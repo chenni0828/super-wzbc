@@ -1,0 +1,207 @@
+.schedule-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.schedule-editor .page-header,
+.schedule-editor .subpage-topbar {
+  margin-bottom: 0;
+}
+
+.schedule-editor__layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: var(--space-5);
+  align-items: start;
+}
+
+.schedule-editor__panel {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-board);
+  padding: var(--space-6);
+  background-color: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.schedule-editor__panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.schedule-editor__panel-title {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.schedule-editor__panel-desc {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.schedule-editor__count {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-surface);
+}
+
+.schedule-collapse-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  text-align: left;
+}
+
+.schedule-collapse-head__text {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.schedule-editor__empty {
+  padding: var(--space-6) var(--space-5);
+  border-radius: var(--radius-card);
+  border: 1px dashed var(--border-default);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.schedule-editor__empty-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.schedule-editor__empty-desc {
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.schedule-editor__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.schedule-editor__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+}
+
+.schedule-editor__item-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.schedule-editor__item-meta {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.schedule-editor__item-desc {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.schedule-editor__item-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.schedule-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.schedule-form__field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.schedule-form__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.schedule-form__input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 14px;
+  transition: border-color var(--transition-fast);
+}
+
+.schedule-form__input:focus {
+  border-color: var(--border-strong);
+}
+
+.schedule-form__textarea {
+  resize: vertical;
+  min-height: 68px;
+}
+
+.schedule-form__row-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.schedule-form__row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.schedule-form__footer {
+  margin-top: var(--space-1);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+@media (max-width: 840px) {
+  .schedule-editor__layout {
+    grid-template-columns: 1fr;
+  }
+
+  .schedule-editor__panel {
+    padding: var(--space-5) var(--space-4);
+  }
+
+  .schedule-form__row-2,
+  .schedule-form__row-3 {
+    grid-template-columns: 1fr;
+  }
+}

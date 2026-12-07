@@ -1,0 +1,667 @@
+.schedule-board {
+  --schedule-sections: 12;
+  --section-row-height: 64px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: var(--radius-board);
+  background-color: var(--bg-canvas);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.schedule-board__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-5) var(--space-6) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.schedule-board__title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.schedule-board__title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.schedule-board__meta {
+  font-size: 13px;
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.schedule-board__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-shrink: 0;
+}
+
+.schedule-board__pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.schedule-board__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-chip);
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.schedule-board__icon-btn:hover {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.schedule-board__today-btn {
+  padding: 0 8px;
+  height: 28px;
+  border-radius: var(--radius-chip);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  background-color: var(--bg-surface);
+}
+
+.schedule-board__today-btn:hover {
+  background-color: var(--bg-surface-hover);
+}
+
+/* 课表右上角文字切换按钮（日 / 周 / 月） */
+.schedule-board__view-switch {
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.schedule-board__view-switch:hover {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+/* 移动端顶部可左右滑动日期条 */
+.schedule-date-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.schedule-date-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.schedule-date-pill {
+  flex: 0 0 46px;
+  scroll-snap-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 8px 0 6px;
+  border-radius: var(--radius-control);
+  border: 1px solid transparent;
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.schedule-date-pill:hover:not(.is-selected) {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.schedule-date-pill.is-selected {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.schedule-date-pill__week {
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.schedule-date-pill__day {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.schedule-date-pill__dot {
+  width: 4px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background-color: transparent;
+}
+
+.schedule-date-pill.is-today .schedule-date-pill__dot {
+  background-color: var(--ink-primary);
+}
+
+.schedule-date-pill.is-today.is-selected .schedule-date-pill__dot {
+  background-color: var(--ink-inverted);
+}
+
+/* 课表内部独立上下滚动容器，适配桌面与安卓端高度限制 */
+.schedule-board__viewport {
+  height: clamp(320px, 50vh, 470px);
+  overflow-y: auto;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  position: relative;
+}
+
+/* 周视图网格 */
+.week-grid {
+  min-width: 560px;
+}
+
+.week-grid__header {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: grid;
+  grid-template-columns: 48px repeat(7, minmax(0, 1fr));
+  background-color: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.week-grid__corner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  color: var(--ink-muted);
+  border-right: 1px solid var(--border-subtle);
+}
+
+.week-grid__day-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 10px 4px;
+  color: var(--ink-secondary);
+}
+
+.week-grid__day-name {
+  font-size: 11px;
+}
+
+.week-grid__day-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-pill);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.week-grid__day-head.is-today .week-grid__day-num {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.week-grid__body {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  position: relative;
+}
+
+.week-grid__sections {
+  display: grid;
+  grid-template-rows: repeat(var(--schedule-sections), var(--section-row-height));
+  border-right: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+}
+
+.week-grid__section-label {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.week-grid__section-time {
+  font-size: 9px;
+  color: var(--ink-muted);
+}
+
+.week-grid__canvas {
+  position: relative;
+  height: calc(var(--schedule-sections) * var(--section-row-height));
+  min-width: 0;
+}
+
+/* 独立背景网格层：避免与显式定位的课程卡片发生 CSS Grid 自动流挤位错位 */
+.week-grid__backdrop {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-rows: repeat(var(--schedule-sections), var(--section-row-height));
+  pointer-events: none;
+  z-index: 1;
+}
+
+.week-grid__cell {
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.week-grid__cell:nth-child(7n) {
+  border-right: none;
+}
+
+/* 独立课程层：仅容纳课程卡片，严格对齐每一节次轨道 */
+.week-grid__courses {
+  position: relative;
+  z-index: 2;
+  height: 100%;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-rows: repeat(var(--schedule-sections), var(--section-row-height));
+}
+
+.week-grid__course {
+  margin: 3px;
+  padding: 6px 7px;
+  min-width: 0;
+  min-height: 0;
+  align-self: stretch;
+  justify-self: stretch;
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow: hidden;
+}
+
+.week-grid__course.is-compact {
+  padding: 4px 6px;
+}
+
+.week-grid__course-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+
+.week-grid__course-name {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.28;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.week-grid__course-stack {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.week-grid__course-meta {
+  font-size: 11px;
+  line-height: 1.28;
+  color: var(--ink-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.week-grid__course-weeks {
+  margin-top: auto;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.schedule-empty-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 72px var(--space-4) var(--space-4);
+  z-index: 3;
+  pointer-events: none;
+}
+
+.schedule-empty-card {
+  pointer-events: auto;
+  max-width: 360px;
+  padding: var(--space-6);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  text-align: center;
+}
+
+.schedule-empty-card__title {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.schedule-empty-card__desc {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.schedule-empty-card__actions {
+  margin-top: var(--space-5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
+/* 日视图（手机端默认，桌面切换可用） */
+.day-list {
+  padding: var(--space-4) var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.day-list__empty-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-card);
+  border: 1px dashed var(--border-default);
+  background-color: var(--bg-surface);
+}
+
+.day-list__empty-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.day-list__empty-desc {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.day-list__empty-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.day-list__slots {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.day-list__row {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  align-items: stretch;
+  gap: var(--space-3);
+}
+
+.day-list__section {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.day-list__section-time {
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
+.day-list__placeholder {
+  min-height: 44px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  color: var(--ink-muted);
+}
+
+.day-list__dash {
+  font-size: 13px;
+  letter-spacing: 0.08em;
+}
+
+.day-list__course-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.day-list__course {
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1.5px solid var(--border-strong);
+  background-color: var(--bg-surface);
+}
+
+.day-list__course-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.day-list__course-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.day-list__course-span {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.day-list__course-meta {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+/* 月视图矩阵 */
+.month-matrix {
+  padding: var(--space-4) var(--space-5);
+}
+
+.month-matrix__weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  margin-bottom: var(--space-2);
+}
+
+.month-matrix__weekday {
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-muted);
+  padding: 4px 0;
+}
+
+.month-matrix__grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.month-matrix__cell {
+  min-height: 58px;
+  padding: 8px 6px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.month-matrix__cell:hover {
+  border-color: var(--border-strong);
+  background-color: var(--bg-surface);
+}
+
+.month-matrix__cell.is-outside {
+  opacity: 0.35;
+}
+
+.month-matrix__cell.is-selected {
+  border-color: var(--border-strong);
+  background-color: var(--bg-surface);
+}
+
+.month-matrix__cell.is-today .month-matrix__day {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.month-matrix__day {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.month-matrix__indicator {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.schedule-board__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-6);
+  border-top: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+}
+
+.schedule-board__sync-note {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.schedule-board__footer-link {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  padding: 4px 8px;
+  border-radius: var(--radius-chip);
+}
+
+.schedule-board__footer-link:hover {
+  background-color: var(--bg-surface);
+}
+
+@media (max-width: 767px) {
+  .schedule-board__header {
+    padding: var(--space-4) var(--space-4) var(--space-3);
+  }
+
+  .schedule-board__title {
+    font-size: 19px;
+  }
+
+  .schedule-board__viewport {
+    height: clamp(290px, 44dvh, 410px);
+  }
+
+  .day-list {
+    padding: var(--space-3) var(--space-4);
+  }
+
+  .month-matrix {
+    padding: var(--space-3);
+  }
+
+  .month-matrix__cell {
+    min-height: 48px;
+    padding: 6px 2px;
+  }
+
+  .schedule-board__footer {
+    padding: var(--space-3) var(--space-4);
+  }
+}

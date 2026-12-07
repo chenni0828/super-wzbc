@@ -1,0 +1,22 @@
+.home-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+/* 课表下方双栏重要指标卡片（桌面与移动端均保持清晰双栏对称排布） */
+.home-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+}
+
+@media (max-width: 767px) {
+  .home-page {
+    gap: var(--space-4);
+  }
+
+  .home-metrics {
+    gap: var(--space-3);
+  }
+}

@@ -1,0 +1,207 @@
+.tasks-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.tasks-detail .page-header,
+.tasks-detail .subpage-topbar {
+  margin-bottom: 0;
+}
+
+.tasks-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.tasks-metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(120px, 160px)) minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.tasks-metric-pill {
+  padding: var(--space-4) var(--space-5);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tasks-metric-pill__label {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.tasks-metric-pill__value {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.tasks-metric-pill__text {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.tasks-filter {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  align-self: flex-start;
+}
+
+.tasks-filter__tab {
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-chip);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.tasks-filter__tab.is-active {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-weight: 600;
+}
+
+.tasks-panel {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-board);
+  padding: var(--space-6);
+  background-color: var(--bg-canvas);
+}
+
+.tasks-empty {
+  padding: var(--space-8) var(--space-5);
+  border-radius: var(--radius-card);
+  border: 1px dashed var(--border-default);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.tasks-empty__title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.tasks-empty__desc {
+  font-size: 13px;
+  color: var(--ink-secondary);
+  max-width: 54ch;
+}
+
+.tasks-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.tasks-list__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+}
+
+.tasks-list__item--overdue {
+  border: 1.5px dashed var(--border-strong);
+  background-color: var(--bg-surface);
+}
+
+.tasks-list__main {
+  min-width: 0;
+}
+
+.tasks-list__title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tasks-list__type {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: var(--radius-chip);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.tasks-list__title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.tasks-list__meta {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.tasks-list__countdown {
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.tasks-list__badge {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.tasks-list__badge--pending {
+  background-color: var(--bg-inverted);
+  border-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.tasks-list__badge--overdue {
+  border-color: var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+}
+
+@media (max-width: 767px) {
+  .tasks-metrics-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .tasks-metric-pill--wide {
+    grid-column: span 2;
+  }
+
+  .tasks-panel {
+    padding: var(--space-5) var(--space-4);
+  }
+}

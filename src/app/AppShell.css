@@ -1,0 +1,200 @@
+.app-shell {
+  min-height: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+}
+
+.app-shell--desktop {
+  display: flex;
+  min-height: 100vh;
+}
+
+.app-shell--mobile {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
+
+/* 桌面端左侧导航栏 */
+.desktop-rail {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  width: var(--rail-width);
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-7) var(--space-4) var(--space-6);
+  border-right: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+}
+
+.desktop-rail__brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 var(--space-3) var(--space-7);
+}
+
+.desktop-rail__mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background-color: var(--bg-inverted);
+  position: relative;
+  flex-shrink: 0;
+}
+
+.desktop-rail__mark::after {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: 2px;
+  border: 1.5px solid var(--ink-inverted);
+}
+
+.desktop-rail__wordmark {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.desktop-rail__nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+}
+
+.desktop-rail__item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  color: var(--ink-secondary);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.desktop-rail__item:hover:not(.is-active) {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.desktop-rail__item.is-active {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-weight: 600;
+}
+
+.desktop-rail__footer {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.desktop-rail__theme {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.desktop-rail__theme:hover {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+/* 主内容区 */
+.app-shell__main {
+  flex: 1;
+  min-width: 0;
+  background-color: var(--bg-canvas);
+}
+
+.app-shell--desktop .app-shell__container {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: var(--space-8) var(--space-8) var(--space-10);
+}
+
+.app-shell--mobile .app-shell__container {
+  width: 100%;
+  padding: calc(var(--space-5) + var(--safe-top))
+    calc(var(--space-4) + var(--safe-right))
+    calc(var(--bottom-nav-height) + var(--space-6) + var(--safe-bottom))
+    calc(var(--space-4) + var(--safe-left));
+}
+
+/* 移动端底部导航栏 */
+.mobile-tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  align-items: center;
+  padding: 6px calc(var(--space-3) + var(--safe-right))
+    calc(8px + var(--safe-bottom)) calc(var(--space-3) + var(--safe-left));
+  border-top: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+}
+
+.mobile-tabbar__item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 48px;
+  color: var(--ink-muted);
+  transition: color var(--transition-fast);
+}
+
+.mobile-tabbar__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.mobile-tabbar__item.is-active {
+  color: var(--ink-primary);
+}
+
+.mobile-tabbar__item.is-active .mobile-tabbar__icon {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.mobile-tabbar__label {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.mobile-tabbar__item.is-active .mobile-tabbar__label {
+  font-weight: 600;
+}

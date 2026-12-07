@@ -1,0 +1,130 @@
+use crate::features::exams::models::{ExamItem, ExamsListResponse};
+use regex::Regex;
+use serde_json::Value;
+use std::sync::OnceLock;
+
+/// 解析教务考试时间 `kssj`（格式 `YYYY-MM-DD(HH:mm-HH:mm)`）为 ISO 8601 +08:00 起止时间。
+/// 格式不符返回 None，按教务文档 §4.10 跳过该条，不做猜测。
+pub fn parse_exam_time_range(kssj: &str) -> Option<(String, String)> {
+    static RE_KSSJ: OnceLock<Regex> = OnceLock::new();
+    let re = RE_KSSJ.get_or_init(|| {
+        Regex::new(r"^(\d{4}-\d{2}-\d{2})\((\d{2}:\d{2})-(\d{2}:\d{2})\)$")
+            .expect("valid kssj regex")
+    });
+    let caps = re.captures(kssj.trim())?;
+    let date = caps.get(1)?.as_str();
+    let start_hm = caps.get(2)?.as_str();
+    let end_hm = caps.get(3)?.as_str();
+    Some((
+        format!("{}T{}:00+08:00", date, start_hm),
+        format!("{}T{}:00+08:00", date, end_hm),
+    ))
+}
+
+/// 解析教务 `POST kscx_cxXsksxxIndex.html?doType=query` 返回的 JSON。
+pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListResponse, String> {
+    let root: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("解析教务考试安排 JSON 失败：{}", e))?;
+
+    let mut items = Vec::new();
+    let mut semester_label: Option<String> = None;
+
+    if let Some(arr) = root.get("items").and_then(Value::as_array) {
+        for item in arr {
+            let course_name = match item.get("kcmc").and_then(val_str) {
+                Some(v) => v,
+                None => continue,
+            };
+            let kssj = match item.get("kssj").and_then(val_str) {
+                Some(v) => v,
+                None => continue,
+            };
+            let (starts_at, ends_at) = match parse_exam_time_range(&kssj) {
+                Some(pair) => pair,
+                None => continue,
+            };
+
+            if semester_label.is_none() {
+                if let (Some(xnmc), Some(xqmmc)) = (
+                    item.get("xnmc").and_then(val_str),
+                    item.get("xqmmc").and_then(val_str),
+                ) {
+                    semester_label = Some(format!("{}学年第{}学期", xnmc, xqmmc));
+                }
+            }
+
+            let course_code = item.get("kch").and_then(val_str);
+            let exam_name = item
+                .get("ksmc")
+                .and_then(val_str)
+                .unwrap_or_else(|| "期末考试".to_string());
+            let campus = item
+                .get("cdxqmc")
+                .and_then(val_str)
+                .or_else(|| item.get("xqmc").and_then(val_str));
+
+            let mut notes = Vec::new();
+            if let Some(cdjc) = item.get("cdjc").and_then(val_str) {
+                if cdjc != "无简称" {
+                    notes.push(format!("场地简称 {}", cdjc));
+                }
+            }
+            if let Some(sjbh) = item.get("sjbh").and_then(val_str) {
+                notes.push(format!("考试编号 {}", sjbh));
+            }
+            let note = if notes.is_empty() {
+                None
+            } else {
+                Some(notes.join(" "))
+            };
+
+            let id = format!(
+                "jwxt-exam-{}-{}",
+                course_code.as_deref().unwrap_or(&course_name),
+                kssj
+            );
+
+            items.push(ExamItem {
+                id,
+                course_name,
+                exam_name,
+                starts_at,
+                ends_at,
+                location: item.get("cdmc").and_then(val_str),
+                campus,
+                exam_method: item.get("ksfs").and_then(val_str),
+                retake_flag: item.get("cxbj").and_then(val_str),
+                course_code,
+                teaching_class: item.get("jxbmc").and_then(val_str),
+                college: item
+                    .get("kkxy")
+                    .and_then(val_str)
+                    .or_else(|| item.get("jgmc").and_then(val_str)),
+                note,
+            });
+        }
+    }
+
+    items.sort_by(|a, b| a.starts_at.cmp(&b.starts_at));
+
+    Ok(ExamsListResponse {
+        semester_label,
+        items,
+        last_synced_at: Some(synced_at),
+    })
+}
+
+fn val_str(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}

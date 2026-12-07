@@ -1,0 +1,450 @@
+name: Release SuperWZBC (Windows + Android -> CrabNebula Cloud)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "可选发布通道（留空表示默认 stable 主通道，例如 beta）"
+        required: false
+        default: ""
+        type: string
+      release_notes:
+        description: "本次发布说明（展示在 Windows 与 Android 更新弹窗中）"
+        required: false
+        default: ""
+        type: string
+      skip_windows:
+        description: "跳过 Windows 构建与上传（仅用于复用同一 Draft 补跑 Android）"
+        required: false
+        default: false
+        type: boolean
+      skip_android:
+        description: "跳过 Android 构建与上传（仅用于复用同一 Draft 补跑 Windows）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CN_ORG_SLUG: chenni0828
+  CN_APP_SLUG: superwzbc
+  CN_APPLICATION: chenni0828/superwzbc
+  ANDROID_APK_FILENAME: SuperWZBC-android.apk
+  ANDROID_MANIFEST_FILENAME: android-latest.json
+  NDK_VERSION: 27.2.12479018
+
+jobs:
+  draft:
+    name: Validate & Draft Release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      channel: ${{ steps.meta.outputs.channel }}
+      channel_flag: ${{ steps.meta.outputs.channel_flag }}
+      notes: ${{ steps.meta.outputs.notes }}
+      sync_github_release: ${{ steps.meta.outputs.sync_github_release }}
+      gh_release_is_draft: ${{ steps.ensure_gh_release.outputs.is_draft }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate release metadata and CrabNebula config
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${CN_ORG_SLUG}" == "YOUR_ORG_SLUG" || "${CN_APP_SLUG}" == "YOUR_APP_SLUG" ]]; then
+            echo "::error::请先替换 .github/workflows/release.yml 中的 CN_ORG_SLUG / CN_APP_SLUG 占位值"
+            exit 1
+          fi
+
+          if [[ -z "${{ secrets.CN_API_KEY }}" ]]; then
+            echo "::error::缺少 GitHub Secret: CN_API_KEY"
+            exit 1
+          fi
+
+          TAURI_VERSION="$(jq -r '.version' src-tauri/tauri.conf.json)"
+          PKG_VERSION="$(jq -r '.version' package.json)"
+          CARGO_VERSION="$(awk -F'"' '/^version =/{print $2; exit}' src-tauri/Cargo.toml)"
+
+          if [[ "${TAURI_VERSION}" != "${PKG_VERSION}" || "${TAURI_VERSION}" != "${CARGO_VERSION}" ]]; then
+            echo "::error::版本号不一致：tauri.conf.json=${TAURI_VERSION}, package.json=${PKG_VERSION}, Cargo.toml=${CARGO_VERSION}"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${TAURI_VERSION}" ]]; then
+            echo "::error::Git Tag (${GITHUB_REF_NAME}) 与配置版本号 (v${TAURI_VERSION}) 不匹配"
+            exit 1
+          fi
+
+          CHANNEL="$(echo "${{ inputs.channel }}" | xargs)"
+          CHANNEL_FLAG=""
+          if [[ -n "${CHANNEL}" ]]; then
+            CHANNEL_FLAG="--channel ${CHANNEL}"
+          fi
+
+          RAW_NOTES="${{ inputs.release_notes }}"
+          if [[ -z "$(echo "${RAW_NOTES}" | xargs)" ]]; then
+            RAW_NOTES="SuperWZBC v${TAURI_VERSION} 常规版本更新"
+          fi
+          SAFE_NOTES="$(echo "${RAW_NOTES}" | tr '\r\n' ' ' | sed 's/"/\\"/g')"
+
+          SYNC_GH_RELEASE="false"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            SYNC_GH_RELEASE="true"
+          fi
+
+          echo "version=${TAURI_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "channel=${CHANNEL}" >> "${GITHUB_OUTPUT}"
+          echo "channel_flag=${CHANNEL_FLAG}" >> "${GITHUB_OUTPUT}"
+          echo "notes=${SAFE_NOTES}" >> "${GITHUB_OUTPUT}"
+          echo "sync_github_release=${SYNC_GH_RELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Ensure GitHub Release exists for tag
+        id: ensure_gh_release
+        if: steps.meta.outputs.sync_github_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: v${{ steps.meta.outputs.version }}
+          RELEASE_NOTES: ${{ steps.meta.outputs.notes }}
+        run: |
+          set -euo pipefail
+          EXISTING_DRAFT="$(gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,isDraft \
+            | jq -r --arg tag "${RELEASE_TAG}" '[.[] | select(.tagName == $tag) | .isDraft] | first // ""')"
+
+          if [[ "${EXISTING_DRAFT}" == "false" ]]; then
+            echo "复用已存在的正式 GitHub Release: ${RELEASE_TAG}"
+            echo "is_draft=false" >> "${GITHUB_OUTPUT}"
+          elif [[ "${EXISTING_DRAFT}" == "true" ]]; then
+            echo "复用已存在的草稿 GitHub Release: ${RELEASE_TAG}"
+            echo "is_draft=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "创建草稿 GitHub Release: ${RELEASE_TAG}"
+            gh release create "${RELEASE_TAG}" \
+              --repo "${{ github.repository }}" \
+              --draft \
+              --verify-tag \
+              --title "${RELEASE_TAG}" \
+              --notes "${RELEASE_NOTES}"
+            echo "is_draft=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Check whether CrabNebula Draft Release already exists
+        id: check_draft
+        uses: crabnebula-dev/cloud-release@v0
+        continue-on-error: true
+        with:
+          command: release show ${{ env.CN_APPLICATION }} ${{ steps.meta.outputs.version }} ${{ steps.meta.outputs.channel_flag }}
+          api-key: ${{ secrets.CN_API_KEY }}
+
+      - name: Create CrabNebula Cloud Draft Release
+        if: steps.check_draft.outcome != 'success'
+        uses: crabnebula-dev/cloud-release@v0
+        with:
+          command: release draft ${{ env.CN_APPLICATION }} ${{ steps.meta.outputs.version }} ${{ steps.meta.outputs.channel_flag }} --notes "${{ steps.meta.outputs.notes }}"
+          api-key: ${{ secrets.CN_API_KEY }}
+
+  build-windows:
+    name: Build & Upload Windows (NSIS Updater)
+    needs: draft
+    if: ${{ inputs.skip_windows != true }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Windows signing configuration
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace("${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}")) {
+            Write-Error "缺少 GitHub Secret: TAURI_SIGNING_PRIVATE_KEY"
+            exit 1
+          }
+          $conf = Get-Content -Raw src-tauri/tauri.conf.json
+          if ($conf -match "REPLACE_WITH_TAURI_SIGNING_PUBLIC_KEY" -or $conf -match "YOUR_ORG_SLUG" -or $conf -match "YOUR_APP_SLUG") {
+            Write-Error "src-tauri/tauri.conf.json 仍包含占位配置，请先替换为真实公钥与 CrabNebula Slug"
+            exit 1
+          }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build signed Windows NSIS bundle & updater artifacts
+        run: npx tauri build
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Upload Windows updater artifacts to CrabNebula Cloud
+        uses: crabnebula-dev/cloud-release@v0
+        with:
+          command: release upload ${{ env.CN_APPLICATION }} --framework tauri ${{ needs.draft.outputs.channel_flag }}
+          api-key: ${{ secrets.CN_API_KEY }}
+
+      - name: Upload Windows NSIS installer (.exe) to GitHub Release
+        if: needs.draft.outputs.sync_github_release == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.draft.outputs.version }}
+          RELEASE_TAG: v${{ needs.draft.outputs.version }}
+        run: |
+          $installer = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*_$($env:RELEASE_VERSION)_*-setup.exe" -File |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $installer) {
+            Write-Error "未找到版本 $($env:RELEASE_VERSION) 对应的 Windows NSIS 安装包（*_$($env:RELEASE_VERSION)_*-setup.exe），无法上传至 GitHub Release"
+            exit 1
+          }
+          gh release upload "$env:RELEASE_TAG" $installer.FullName --clobber --repo "${{ github.repository }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build-android:
+    name: Build & Upload Android (Signed APK + Manifest)
+    needs: draft
+    if: ${{ inputs.skip_android != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Android signing secrets and updater config
+        shell: bash
+        run: |
+          set -euo pipefail
+          for var_name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "::error::缺少必填的 Android 签名 Secret: ${var_name}（禁止发布未签名或 debug 签名的 Release APK）"
+              exit 1
+            fi
+          done
+          if grep -Eq 'YOUR_ORG_SLUG|YOUR_APP_SLUG' src-tauri/src/features/updater/service.rs; then
+            echo "::error::src-tauri/src/features/updater/service.rs 仍包含占位 Slug，请先替换为真实 CrabNebula Cloud 组织与应用 Slug"
+            exit 1
+          fi
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Rust stable toolchain with Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;${{ env.NDK_VERSION }} platform-tools"
+
+      - name: Export NDK_HOME
+        run: echo "NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize Android project if absent
+        run: |
+          if [[ ! -d "src-tauri/gen/android" ]]; then
+            npx tauri android init --ci
+          fi
+
+      - name: Configure Android Release Keystore signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP}/superwzbc-release.jks"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          storeFile=${KEYSTORE_PATH}
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          gradle_path = Path("src-tauri/gen/android/app/build.gradle.kts")
+          text = gradle_path.read_text(encoding="utf-8")
+
+          if "import java.util.Properties" not in text:
+              text = "import java.util.Properties\n" + text
+
+          signing_block = """
+              signingConfigs {
+                  create("release") {
+                      val propsFile = rootProject.file("keystore.properties")
+                      if (propsFile.exists()) {
+                          val props = Properties().apply {
+                              propsFile.inputStream().use { load(it) }
+                          }
+                          storeFile = file(props.getProperty("storeFile"))
+                          storePassword = props.getProperty("storePassword")
+                          keyAlias = props.getProperty("keyAlias")
+                          keyPassword = props.getProperty("keyPassword")
+                      }
+                  }
+              }
+          """
+
+          if 'create("release")' not in text:
+              marker = "buildTypes {"
+              assert marker in text, "未在 build.gradle.kts 中找到 buildTypes 块"
+              text = text.replace(marker, signing_block + "\n    " + marker, 1)
+
+          if 'signingConfig = signingConfigs.getByName("release")' not in text:
+              release_marker = 'getByName("release") {'
+              assert release_marker in text, "未在 build.gradle.kts 中找到 release buildType"
+              text = text.replace(
+                  release_marker,
+                  release_marker + '\n            signingConfig = signingConfigs.getByName("release")',
+                  1,
+              )
+
+          gradle_path.write_text(text, encoding="utf-8")
+          PY
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Build signed Android APK (arm64-v8a)
+        run: npx tauri android build --apk --target aarch64 --ci
+
+      - name: Prepare APK and android-latest.json manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/android-release-assets"
+          mkdir -p "${OUT_DIR}"
+
+          APK_SRC="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          if [[ -z "${APK_SRC}" || ! -f "${APK_SRC}" ]]; then
+            echo "::error::未找到已签名的 Android Release APK，请检查 Gradle 签名配置"
+            exit 1
+          fi
+
+          APK_DEST="${OUT_DIR}/${ANDROID_APK_FILENAME}"
+          cp "${APK_SRC}" "${APK_DEST}"
+
+          SHA256="$(sha256sum "${APK_DEST}" | awk '{print $1}')"
+          FILE_SIZE="$(stat -c%s "${APK_DEST}")"
+          PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          DOWNLOAD_URL="https://cdn.crabnebula.app/download/${CN_ORG_SLUG}/${CN_APP_SLUG}/latest/${ANDROID_APK_FILENAME}"
+          if [[ -n "${{ needs.draft.outputs.channel }}" ]]; then
+            DOWNLOAD_URL="${DOWNLOAD_URL}?channel=${{ needs.draft.outputs.channel }}"
+          fi
+
+          jq -n \
+            --arg version "${{ needs.draft.outputs.version }}" \
+            --arg notes "${{ needs.draft.outputs.notes }}" \
+            --arg pubDate "${PUB_DATE}" \
+            --arg url "${DOWNLOAD_URL}" \
+            --arg sha256 "${SHA256}" \
+            --arg abi "arm64-v8a" \
+            --argjson fileSize "${FILE_SIZE}" \
+            '{
+              version: $version,
+              notes: $notes,
+              pubDate: $pubDate,
+              url: $url,
+              sha256: $sha256,
+              abi: $abi,
+              fileSize: $fileSize
+            }' > "${OUT_DIR}/${ANDROID_MANIFEST_FILENAME}"
+
+          cat "${OUT_DIR}/${ANDROID_MANIFEST_FILENAME}"
+
+      - name: Upload Android APK to CrabNebula Cloud
+        uses: crabnebula-dev/cloud-release@v0
+        with:
+          command: release upload ${{ env.CN_APPLICATION }} ${{ needs.draft.outputs.version }} --file ${{ runner.temp }}/android-release-assets/${{ env.ANDROID_APK_FILENAME }} ${{ needs.draft.outputs.channel_flag }}
+          api-key: ${{ secrets.CN_API_KEY }}
+
+      - name: Upload android-latest.json manifest to CrabNebula Cloud
+        uses: crabnebula-dev/cloud-release@v0
+        with:
+          command: release upload ${{ env.CN_APPLICATION }} ${{ needs.draft.outputs.version }} --file ${{ runner.temp }}/android-release-assets/${{ env.ANDROID_MANIFEST_FILENAME }} ${{ needs.draft.outputs.channel_flag }}
+          api-key: ${{ secrets.CN_API_KEY }}
+
+      - name: Upload Android APK (.apk) to GitHub Release
+        if: needs.draft.outputs.sync_github_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: v${{ needs.draft.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK_FILE="${RUNNER_TEMP}/android-release-assets/${ANDROID_APK_FILENAME}"
+          if [[ ! -f "${APK_FILE}" ]]; then
+            echo "::error::未找到待上传的 Android APK：${APK_FILE}"
+            exit 1
+          fi
+          gh release upload "${RELEASE_TAG}" "${APK_FILE}" --clobber --repo "${{ github.repository }}"
+
+  publish:
+    name: Publish CrabNebula Cloud Release
+    needs:
+      - draft
+      - build-windows
+      - build-android
+    if: ${{ always() && needs.draft.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish Release atomically
+        uses: crabnebula-dev/cloud-release@v0
+        with:
+          command: release publish ${{ env.CN_APPLICATION }} ${{ needs.draft.outputs.version }} ${{ needs.draft.outputs.channel_flag }}
+          api-key: ${{ secrets.CN_API_KEY }}
+
+      - name: Publish GitHub Release draft if created by workflow
+        if: needs.draft.outputs.sync_github_release == 'true' && needs.draft.outputs.gh_release_is_draft == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: v${{ needs.draft.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release edit "${RELEASE_TAG}" --draft=false --repo "${{ github.repository }}"

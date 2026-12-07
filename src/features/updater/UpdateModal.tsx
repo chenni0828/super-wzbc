@@ -1,0 +1,214 @@
+import {
+  ArrowRight,
+  Download,
+  ExternalLink,
+  RotateCcw,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import { formatBytes } from "./UpdateSectionCard";
+import type { UpdateCheckResult, UpdateProgressPayload } from "./types";
+import "./updater.css";
+
+interface UpdateModalProps {
+  open: boolean;
+  updateInfo: UpdateCheckResult | null;
+  progress: UpdateProgressPayload | null;
+  updating: boolean;
+  onStartUpdate: () => void;
+  onRelaunch: () => void;
+  onIgnoreVersion: () => void;
+  onClose: () => void;
+}
+
+function formatPubDate(raw: string | null): string | null {
+  if (!raw) return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    return raw;
+  }
+  const yyyy = parsed.getFullYear();
+  const mm = String(parsed.getMonth() + 1).padStart(2, "0");
+  const dd = String(parsed.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function UpdateModal({
+  open,
+  updateInfo,
+  progress,
+  updating,
+  onStartUpdate,
+  onRelaunch,
+  onIgnoreVersion,
+  onClose,
+}: UpdateModalProps) {
+  if (!open || !updateInfo || !updateInfo.hasUpdate || !updateInfo.latestVersion) {
+    return null;
+  }
+
+  const isAndroidBrowser = updateInfo.installStrategy === "externalBrowser";
+  const isInProgress =
+    updating ||
+    progress?.stage === "downloading" ||
+    progress?.stage === "installing";
+  const isReadyToRestart = progress?.stage === "ready";
+  const pubDateLabel = formatPubDate(updateInfo.pubDate);
+
+  return (
+    <div
+      className="updater-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="updater-modal-title"
+      data-testid="updater-modal"
+    >
+      <div className="updater-modal">
+        <div className="updater-modal__head">
+          <div>
+            <h2 id="updater-modal-title" className="updater-modal__title">
+              发现新版本
+            </h2>
+            <p className="updater-modal__subtitle">
+              通过 CrabNebula Cloud 分发通道检测到可用更新
+            </p>
+          </div>
+          <button
+            type="button"
+            className="updater-modal__close"
+            onClick={onClose}
+            disabled={isInProgress}
+            aria-label="关闭更新弹窗"
+          >
+            <X size={18} strokeWidth={1.9} />
+          </button>
+        </div>
+
+        <div className="updater-modal__version-bar">
+          <span className="updater-badge tabular">
+            v{updateInfo.currentVersion || "--"}
+          </span>
+          <ArrowRight size={14} strokeWidth={2} aria-hidden="true" />
+          <span className="updater-badge updater-badge--solid tabular">
+            v{updateInfo.latestVersion}
+          </span>
+          {pubDateLabel && (
+            <span className="updater-modal__meta tabular">
+              发布于 {pubDateLabel}
+            </span>
+          )}
+          {updateInfo.fileSize != null && updateInfo.fileSize > 0 && (
+            <span className="updater-modal__meta tabular">
+              {formatBytes(updateInfo.fileSize)}
+            </span>
+          )}
+        </div>
+
+        <div className="updater-modal__notes-box">
+          <div className="updater-modal__notes-label">更新说明</div>
+          <div className="updater-modal__notes-body">
+            {updateInfo.notes || "本次发布未附带额外更新日志。"}
+          </div>
+        </div>
+
+        {isAndroidBrowser && (
+          <div className="updater-modal__hint" data-testid="updater-android-hint">
+            <div className="updater-modal__hint-row">
+              <ShieldCheck size={15} strokeWidth={1.9} aria-hidden="true" />
+              <span>
+                将调起系统浏览器下载新版 APK，下载完成后点击安装包即可覆盖升级。
+              </span>
+            </div>
+            {updateInfo.sha256 && (
+              <div className="updater-modal__sha" data-testid="updater-android-sha256">
+                <span className="updater-modal__sha-label">SHA-256</span>
+                <code className="updater-modal__sha-value">{updateInfo.sha256}</code>
+              </div>
+            )}
+          </div>
+        )}
+
+        {progress && (
+          <div className="updater-progress" data-testid="updater-modal-progress">
+            <div className="updater-progress__head">
+              <span>{progress.message}</span>
+              {progress.percent != null && (
+                <span className="tabular">{progress.percent}%</span>
+              )}
+            </div>
+            {(progress.stage === "downloading" ||
+              progress.stage === "installing" ||
+              progress.stage === "ready") && (
+              <div
+                className="updater-progress__track"
+                role="progressbar"
+                aria-valuenow={progress.percent ?? undefined}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div
+                  className="updater-progress__fill"
+                  style={{ width: `${progress.percent ?? 100}%` }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="updater-modal__actions">
+          <div className="updater-modal__actions-left">
+            <button
+              type="button"
+              className="btn-ghost"
+              data-testid="updater-ignore-button"
+              disabled={isInProgress}
+              onClick={onIgnoreVersion}
+            >
+              忽略此版本
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={isInProgress}
+              onClick={onClose}
+            >
+              稍后提醒
+            </button>
+          </div>
+
+          {isReadyToRestart ? (
+            <button
+              type="button"
+              className="btn-primary"
+              data-testid="updater-modal-relaunch"
+              onClick={onRelaunch}
+            >
+              <RotateCcw size={15} strokeWidth={1.9} aria-hidden="true" />
+              <span>立即重启应用</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn-primary"
+              data-testid="updater-primary-action"
+              disabled={isInProgress}
+              onClick={onStartUpdate}
+            >
+              {isAndroidBrowser ? (
+                <>
+                  <ExternalLink size={15} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{updating ? "正在打开浏览器..." : "前往浏览器下载 APK"}</span>
+                </>
+              ) : (
+                <>
+                  <Download size={15} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{isInProgress ? "更新中..." : "立即更新"}</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,52 @@
+export type AccountConnectionStatus =
+  | "unauthenticated"
+  | "authenticated"
+  | "expired"
+  | "checking"
+  | "error";
+
+export interface SubServiceSession {
+  serviceId: string;
+  label: string;
+  host: string;
+  status: AccountConnectionStatus;
+  detail: string | null;
+}
+
+export interface AccountState {
+  providerId: string;
+  status: AccountConnectionStatus;
+  /** 学号（教务 xsxx.XH）或脱敏登录账号 */
+  accountIdentifier: string | null;
+  /** 姓名（教务 xsxx.XM）或学习通昵称 */
+  displayName: string | null;
+  /** 班级名称（教务 xsxx.BJMC） */
+  className: string | null;
+  /** 专业名称（教务 xsxx.ZYMC） */
+  majorName: string | null;
+  lastVerifiedAt: string | null;
+  statusDetail: string | null;
+  subSessions: SubServiceSession[];
+}
+
+export interface WebViewLoginInput {
+  providerId: string;
+  targetSubService?: string | null;
+}
+
+export interface LogoutAccountInput {
+  providerId: string;
+}
+
+export interface AccountProviderDescriptor {
+  id: string;
+  name: string;
+  scopeSummary: string;
+  loginEntryUrl: string;
+  authSteps: readonly string[];
+  defaultSubSessions: readonly {
+    serviceId: string;
+    label: string;
+    host: string;
+  }[];
+}

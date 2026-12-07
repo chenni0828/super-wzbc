@@ -1,0 +1,443 @@
+.account-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.account-page .page-header {
+  margin-bottom: 0;
+}
+
+.account-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.account-section__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.account-section__title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.account-section__count {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.account-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+  align-items: start;
+}
+
+.account-card {
+  padding: var(--space-6);
+  border-radius: var(--radius-board);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.account-card--authenticated {
+  border-color: var(--border-strong);
+}
+
+.account-card--expired,
+.account-card--error {
+  border: 1.5px dashed var(--border-strong);
+  background-color: var(--bg-surface);
+}
+
+.account-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.account-card__name {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.account-card__scope {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.account-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  color: var(--ink-secondary);
+}
+
+.account-status-badge--authenticated {
+  background-color: var(--bg-inverted);
+  border-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.account-status-badge--expired,
+.account-status-badge--error {
+  border-color: var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+}
+
+.account-card__meta-grid {
+  margin: 0;
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.account-card--expired .account-card__meta-grid,
+.account-card--error .account-card__meta-grid {
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.account-card__meta-item--span2 {
+  grid-column: span 2;
+}
+
+.account-card__meta-item dt {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.account-card__meta-item dd {
+  margin: 4px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 智慧门户子服务会话列表（教务 / 电费） */
+.account-subsessions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.account-subsessions__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+}
+
+.account-subsessions__info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.account-subsessions__label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.account-subsessions__host {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.account-subsessions__right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.account-subsessions__action {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-primary);
+  background-color: var(--bg-canvas);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.account-subsessions__action:hover:not(:disabled) {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.account-subsessions__action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.account-subsessions__pill {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  color: var(--ink-secondary);
+}
+
+.account-subsessions__pill--authenticated {
+  background-color: var(--bg-inverted);
+  border-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.account-subsessions__pill--expired,
+.account-subsessions__pill--error {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.account-card__notice {
+  font-size: 13px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+
+.account-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.account-card__confirm {
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  font-size: 13px;
+}
+
+.account-card__confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.account-extensible-note {
+  padding: var(--space-4) var(--space-5);
+  border-radius: var(--radius-card);
+  border: 1px dashed var(--border-default);
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+/* 外观主题切换卡 */
+.account-pref-card {
+  padding: var(--space-5) var(--space-6);
+  border-radius: var(--radius-board);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.account-pref-card__title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.account-pref-card__desc {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.theme-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+}
+
+.theme-segmented__item {
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-chip);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.theme-segmented__item.is-active {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-weight: 600;
+}
+
+/* WebView 授权引导弹窗 */
+.account-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background-color: rgba(0, 0, 0, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+}
+
+.account-modal {
+  width: 100%;
+  max-width: 460px;
+  padding: var(--space-6);
+  border-radius: var(--radius-board);
+  border: 1.5px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.account-modal__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.account-modal__title {
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.account-modal__desc {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.account-modal__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-chip);
+  color: var(--ink-secondary);
+}
+
+.account-modal__close:hover {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.account-modal__entry {
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-modal__entry-label {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.account-modal__entry-url {
+  font-size: 12px;
+  font-weight: 500;
+  word-break: break-all;
+}
+
+.account-modal__steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.account-modal__security {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--ink-primary);
+}
+
+.account-modal__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+@media (max-width: 840px) {
+  .account-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .account-card {
+    padding: var(--space-5);
+  }
+
+  .account-card__meta-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+  }
+
+  .account-card__meta-item--span2 {
+    grid-column: span 2;
+  }
+
+  .account-pref-card {
+    padding: var(--space-5);
+  }
+}

@@ -1,0 +1,84 @@
+use crate::shared::http::HttpClient;
+use crate::shared::vault::CookieVault;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tokio::sync::RwLock;
+
+/// 全局应用共享状态：负责数据目录读写、加密 Cookie 保险库和复用 HTTP 客户端。
+pub struct AppState {
+    pub base_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub vault: CookieVault,
+    pub http: HttpClient,
+    io_lock: RwLock<()>,
+}
+
+impl AppState {
+    pub fn new(base_dir: PathBuf) -> Result<Self, String> {
+        let data_dir = base_dir.join("data");
+        fs::create_dir_all(&data_dir).map_err(|e| format!("初始化数据目录失败：{}", e))?;
+        let vault = CookieVault::new(&base_dir);
+        let http = HttpClient::new()?;
+        Ok(Self {
+            base_dir,
+            data_dir,
+            vault,
+            http,
+            io_lock: RwLock::new(()),
+        })
+    }
+
+    fn data_file_path(&self, filename: &str) -> PathBuf {
+        self.data_dir.join(filename)
+    }
+
+    pub async fn read_json<T: DeserializeOwned>(&self, filename: &str) -> Result<Option<T>, String> {
+        let _guard = self.io_lock.read().await;
+        let path = self.data_file_path(filename);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let content = fs::read_to_string(&path)
+            .map_err(|e| format!("读取本地文件 {} 失败：{}", filename, e))?;
+        if content.trim().is_empty() {
+            return Ok(None);
+        }
+        let parsed = serde_json::from_str(&content)
+            .map_err(|e| format!("解析本地文件 {} 失败：{}", filename, e))?;
+        Ok(Some(parsed))
+    }
+
+    pub async fn write_json_atomic<T: Serialize>(
+        &self,
+        filename: &str,
+        value: &T,
+    ) -> Result<(), String> {
+        let _guard = self.io_lock.write().await;
+        fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("创建数据目录失败：{}", e))?;
+        let target = self.data_file_path(filename);
+        let tmp = tmp_path_for(&target);
+        let content = serde_json::to_string_pretty(value)
+            .map_err(|e| format!("序列化 {} 失败：{}", filename, e))?;
+        fs::write(&tmp, content).map_err(|e| format!("写入临时文件 {} 失败：{}", filename, e))?;
+        fs::rename(&tmp, &target).map_err(|e| format!("原子落盘 {} 失败：{}", filename, e))?;
+        Ok(())
+    }
+
+    pub async fn remove_data_file(&self, filename: &str) -> Result<(), String> {
+        let _guard = self.io_lock.write().await;
+        let path = self.data_file_path(filename);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("删除缓存文件 {} 失败：{}", filename, e))?;
+        }
+        Ok(())
+    }
+}
+
+fn tmp_path_for(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}

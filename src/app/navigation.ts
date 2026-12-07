@@ -1,0 +1,23 @@
+export type NavTabId = "home" | "toolbox" | "account";
+
+export type ToolboxFeatureId =
+  | "schedule-editor"
+  | "exams"
+  | "electricity"
+  | "tasks";
+
+export interface AppRoute {
+  tab: NavTabId;
+  toolboxFeature: ToolboxFeatureId | null;
+}
+
+export interface NavItemDescriptor {
+  id: NavTabId;
+  label: string;
+}
+
+export const PRIMARY_NAV_ITEMS: readonly NavItemDescriptor[] = [
+  { id: "home", label: "首页" },
+  { id: "toolbox", label: "功能" },
+  { id: "account", label: "个人中心" },
+];
