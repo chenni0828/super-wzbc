@@ -2,6 +2,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
+  padding-bottom: var(--space-10);
 }
 
 .tasks-detail .page-header,
@@ -12,56 +13,95 @@
 .tasks-topbar-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--space-2);
 }
 
-.tasks-metrics-strip {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(120px, 160px)) minmax(0, 1fr);
-  gap: var(--space-3);
-}
-
-.tasks-metric-pill {
-  padding: var(--space-4) var(--space-5);
-  border-radius: var(--radius-card);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-surface);
+.tasks-warning-banner {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px dashed var(--border-strong);
+  background-color: var(--bg-surface);
+  font-size: 13px;
+  color: var(--ink-primary);
 }
 
-.tasks-metric-pill__label {
-  font-size: 11px;
-  color: var(--ink-muted);
+.tasks-warning-banner__content {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
 }
 
-.tasks-metric-pill__value {
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1.15;
-}
-
-.tasks-metric-pill__text {
-  font-size: 14px;
+.tasks-warning-banner__retry {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  font-size: 12px;
   font-weight: 600;
-  line-height: 1.4;
+  color: var(--ink-primary);
+}
+
+.tasks-warning-banner__retry:disabled {
+  opacity: 0.5;
+}
+
+.tasks-feedback-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.tasks-feedback-undo {
+  padding: 2px 10px;
+  border-radius: var(--radius-chip);
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-size: 12px;
+  font-weight: 600;
+  transition: opacity var(--transition-fast);
+}
+
+.tasks-feedback-undo:hover:not(:disabled) {
+  opacity: 0.85;
+}
+
+.tasks-feedback-undo:disabled {
+  opacity: 0.45;
+}
+
+/* 顶部统一控制栏：左侧带计数状态筛选，右侧时间/课程视图切换 */
+.tasks-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
 }
 
 .tasks-filter {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   padding: 4px;
   border-radius: var(--radius-control);
   background-color: var(--bg-surface);
-  align-self: flex-start;
 }
 
 .tasks-filter__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   min-height: 32px;
-  padding: 0 14px;
+  padding: 0 12px;
   border-radius: var(--radius-chip);
   font-size: 13px;
   font-weight: 500;
@@ -71,17 +111,65 @@
     color var(--transition-fast);
 }
 
+.tasks-filter__tab:hover:not(.is-active) {
+  color: var(--ink-primary);
+}
+
 .tasks-filter__tab.is-active {
   background-color: var(--bg-inverted);
   color: var(--ink-inverted);
   font-weight: 600;
 }
 
-.tasks-panel {
+.tasks-filter__count {
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.72;
+}
+
+.tasks-filter__tab.is-active .tasks-filter__count {
+  opacity: 0.88;
+}
+
+.tasks-view-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-control);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-board);
-  padding: var(--space-6);
+  background-color: var(--bg-surface);
+}
+
+.tasks-view-switch__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-chip);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.tasks-view-switch__btn:hover:not(.is-active) {
+  color: var(--ink-primary);
+}
+
+.tasks-view-switch__btn.is-active {
   background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--border-default);
+}
+
+.tasks-content {
+  display: flex;
+  flex-direction: column;
 }
 
 .tasks-empty {
@@ -106,102 +194,485 @@
   max-width: 54ch;
 }
 
-.tasks-list {
+/* 分组与单一外框细分割线列表（去双层卡片嵌套） */
+.tasks-groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.tasks-overdue-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+}
+
+.tasks-overdue-bar__text {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.tasks-overdue-bar__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.tasks-overdue-bar__btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background-color: var(--bg-surface-hover);
+}
+
+.tasks-overdue-bar__btn:disabled {
+  opacity: 0.45;
+}
+
+.tasks-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.tasks-group__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 0 2px;
+}
+
+.tasks-group__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  letter-spacing: -0.01em;
+}
+
+.tasks-group__title::before {
+  content: "";
+  width: 3px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  background-color: var(--ink-primary);
+}
+
+.tasks-group__count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.tasks-group__action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-chip);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.tasks-group__action:hover:not(:disabled) {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.tasks-group__action:disabled {
+  opacity: 0.45;
+}
+
+/* 不使用 overflow: hidden，确保桌面端末行更多菜单不被裁剪 */
+.tasks-group__card {
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  background-color: var(--bg-canvas);
 }
 
-.tasks-list__item {
+.tasks-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: var(--space-4);
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border-subtle);
+  padding: 14px var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background-color var(--transition-fast);
 }
 
-.tasks-list__item--overdue {
-  border: 1.5px dashed var(--border-strong);
+.tasks-row:first-child {
+  border-top-left-radius: calc(var(--radius-card) - 1px);
+  border-top-right-radius: calc(var(--radius-card) - 1px);
+}
+
+.tasks-row:last-child {
+  border-bottom: none;
+  border-bottom-left-radius: calc(var(--radius-card) - 1px);
+  border-bottom-right-radius: calc(var(--radius-card) - 1px);
+}
+
+.tasks-row--overdue {
   background-color: var(--bg-surface);
+  box-shadow: inset 3px 0 0 var(--border-strong);
 }
 
-.tasks-list__main {
+.tasks-row--completed .tasks-row__title,
+.tasks-row--ignored .tasks-row__title {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.tasks-row__main {
   min-width: 0;
+  flex: 1 1 auto;
 }
 
-.tasks-list__title-row {
+.tasks-row__title-row {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
-.tasks-list__type {
+.tasks-type {
   flex-shrink: 0;
-  padding: 2px 7px;
+  padding: 1px 7px;
   border-radius: var(--radius-chip);
-  background-color: var(--bg-surface);
   border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
   font-size: 11px;
   font-weight: 600;
-  color: var(--ink-primary);
-}
-
-.tasks-list__title {
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.tasks-list__meta {
-  margin-top: 6px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-3);
-  font-size: 12px;
+  line-height: 1.5;
   color: var(--ink-secondary);
 }
 
-.tasks-list__countdown {
-  font-weight: 600;
-  color: var(--ink-primary);
-}
-
-.tasks-list__badge {
-  flex-shrink: 0;
-  padding: 4px 10px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-default);
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-secondary);
-}
-
-.tasks-list__badge--pending {
+/* 考试为高风险任务，以纯黑反白与普通作业一眼区分 */
+.tasks-type--exam {
   background-color: var(--bg-inverted);
   border-color: var(--bg-inverted);
   color: var(--ink-inverted);
 }
 
-.tasks-list__badge--overdue {
-  border-color: var(--border-strong);
+.tasks-type--course {
   background-color: var(--bg-canvas);
+  border-color: var(--border-strong);
   color: var(--ink-primary);
 }
 
+.tasks-row__title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.tasks-row__meta {
+  margin-top: 5px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.tasks-row__side {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+/* 紧迫度视觉阶梯：仅 24h 内为纯黑反白胶囊，2-7d 为黑粗体，>7d 为中灰 */
+.tasks-urgency {
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.tasks-urgency--critical {
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-weight: 700;
+}
+
+.tasks-urgency--soon {
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.tasks-urgency--later {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.tasks-urgency--overdue {
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.tasks-row__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tasks-row__action-btn,
+.tasks-restore-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.tasks-row__action-btn:hover:not(:disabled),
+.tasks-restore-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background-color: var(--bg-surface);
+}
+
+.tasks-row__action-btn:disabled,
+.tasks-restore-btn:disabled {
+  opacity: 0.45;
+}
+
+.tasks-more-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.tasks-row__more-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-pill);
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.tasks-row__more-btn:hover:not(:disabled),
+.tasks-row__more-btn.is-open {
+  background-color: var(--bg-surface-hover);
+  color: var(--ink-primary);
+}
+
+.tasks-row__more-btn:disabled {
+  opacity: 0.45;
+}
+
+/* 桌面端弹出操作菜单（纯黑白锐利边界） */
+.tasks-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  min-width: 220px;
+  max-width: 280px;
+  padding: 4px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tasks-popover__item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: var(--radius-chip);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  text-align: left;
+  transition: background-color var(--transition-fast);
+}
+
+.tasks-popover__item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tasks-popover__item:hover {
+  background-color: var(--bg-surface);
+}
+
+/* Android / 移动端底部操作表（大触控热区 + 安全区适配） */
+.tasks-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background-color: rgba(0, 0, 0, 0.42);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.tasks-sheet {
+  width: 100%;
+  max-width: 520px;
+  border-top-left-radius: var(--radius-board);
+  border-top-right-radius: var(--radius-board);
+  border-top: 1px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  padding: var(--space-5) var(--space-4) calc(var(--space-5) + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.tasks-sheet__head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 4px;
+}
+
+.tasks-sheet__title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  line-height: 1.4;
+}
+
+.tasks-sheet__subtitle {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.tasks-sheet__actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.tasks-sheet__btn {
+  width: 100%;
+  min-height: 46px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  text-align: left;
+}
+
+.tasks-sheet__btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tasks-sheet__cancel {
+  width: 100%;
+  min-height: 44px;
+  margin-top: 4px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
 @media (max-width: 767px) {
-  .tasks-metrics-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .tasks-toolbar {
+    flex-direction: column;
+    align-items: stretch;
   }
 
-  .tasks-metric-pill--wide {
-    grid-column: span 2;
+  .tasks-filter {
+    width: 100%;
+    justify-content: space-between;
   }
 
-  .tasks-panel {
-    padding: var(--space-5) var(--space-4);
+  .tasks-filter__tab {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 0 8px;
+  }
+
+  .tasks-view-switch {
+    align-self: flex-end;
+  }
+
+  .tasks-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-3);
+    padding: 13px var(--space-3);
+  }
+
+  .tasks-row__side {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .tasks-row__actions {
+    margin-left: auto;
+  }
+
+  .tasks-warning-banner {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }

@@ -1,6 +1,16 @@
-import type { TaskEventType, TaskStatus } from "./types";
+import type { TaskEventType, TaskItem, TaskStatus } from "./types";
 
 const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * DAY_MS;
+
+export type TaskUrgencyLevel =
+  | "critical"
+  | "soon"
+  | "later"
+  | "none"
+  | "overdue"
+  | "completed";
 
 /**
  * 格式化绝对截止时间为 `MM-DD HH:mm`（如 `12-07 23:00`）。
@@ -14,6 +24,13 @@ export function formatShortDeadline(dueAt: string | null): string | null {
   const hours = String(date.getHours()).padStart(2, "0");
   const minutes = String(date.getMinutes()).padStart(2, "0");
   return `${month}-${day} ${hours}:${minutes}`;
+}
+
+/**
+ * 格式化上次同步时间为简洁本地可读格式 `MM-DD HH:mm`。
+ */
+export function formatSyncedAtShort(iso: string | null): string | null {
+  return formatShortDeadline(iso);
 }
 
 /**
@@ -52,6 +69,67 @@ export function formatLiveCountdown(
   }
   const mins = remainMin % 60;
   return hours > 0 ? `剩余 ${hours} 小时 ${mins} 分钟` : `剩余 ${mins} 分钟`;
+}
+
+/**
+ * 任务列表右侧焦点区使用的紧凑倒计时格式（突出天数/小时，减少扫读噪音）。
+ */
+export function formatCompactCountdown(
+  dueAt: string | null,
+  status: TaskStatus,
+  nowMs: number = Date.now()
+): string | null {
+  if (!dueAt || status === "completed") return null;
+  const targetMs = Date.parse(dueAt);
+  if (Number.isNaN(targetMs)) return null;
+
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) {
+    const overdueMin = Math.max(1, Math.floor(Math.abs(diffMs) / 60_000));
+    const days = Math.floor(overdueMin / 1440);
+    if (days > 0) {
+      return `逾期 ${days} 天`;
+    }
+    const hours = Math.floor(overdueMin / 60);
+    if (hours > 0) {
+      return `逾期 ${hours} 小时`;
+    }
+    return `逾期 ${overdueMin} 分钟`;
+  }
+
+  const remainMin = Math.max(1, Math.floor(diffMs / 60_000));
+  const days = Math.floor(remainMin / 1440);
+  const hours = Math.floor((remainMin % 1440) / 60);
+  if (days > 0) {
+    return hours > 0 ? `剩 ${days} 天 ${hours} 小时` : `剩 ${days} 天`;
+  }
+  const mins = remainMin % 60;
+  return hours > 0 ? `剩 ${hours} 小时 ${mins} 分` : `剩 ${mins} 分钟`;
+}
+
+/**
+ * 基于绝对截止时间划分紧迫度等级：
+ * - critical: 24 小时内截止（最高视觉权重）
+ * - soon: 2–7 天内截止
+ * - later: 超过 7 天
+ * - none: 无截止时间
+ */
+export function getTaskUrgency(
+  item: Pick<TaskItem, "dueAt" | "status">,
+  nowMs: number = Date.now()
+): TaskUrgencyLevel {
+  if (item.status === "completed") return "completed";
+  if (item.status === "overdue") return "overdue";
+  if (!item.dueAt) return "none";
+
+  const targetMs = Date.parse(item.dueAt);
+  if (Number.isNaN(targetMs)) return "none";
+
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return "overdue";
+  if (diffMs <= DAY_MS) return "critical";
+  if (diffMs <= SEVEN_DAYS_MS) return "soon";
+  return "later";
 }
 
 /**

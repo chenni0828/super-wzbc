@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskStatus {
     Pending,
@@ -8,7 +8,7 @@ pub enum TaskStatus {
     Completed,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskEventType {
     Work,
@@ -16,8 +16,8 @@ pub enum TaskEventType {
     Other,
 }
 
-/// 同步口径："near"=学习通规划助手4小时缓存子集；"full"=遍历课程作业/考试实时全量
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 同步口径："near"=学习通规划助手4小时缓存子集；"full"=遍历本学期在修课程实时全量
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskSyncScope {
     Near,
@@ -31,16 +31,89 @@ pub struct TaskItem {
     pub event_type: TaskEventType,
     pub title: String,
     pub course_name: Option<String>,
+    /// 可选所属课程 ID，用于部分课程失败时精准保留旧缓存与防跨课冲突
+    #[serde(default)]
+    pub course_id: Option<String>,
     pub source_provider: String,
     /// 权威截止时间（ISO 8601 +08:00，由 endTime / onclick 第4参数 / 详情作答时间转换）
     pub due_at: Option<String>,
     /// 展示用起止时间文本
     pub time_range: Option<String>,
+    /// 纯展示用剩余时间参考文本（来自列表页 `.time`，仅当 due_at 为空时提示，绝不参与逾期判断）
+    #[serde(default)]
+    pub remain_hint: Option<String>,
     /// 题目数量（作业常见）
     pub question_num: Option<u32>,
     /// 去完成跳转 URL
     pub action_url: Option<String>,
     pub status: TaskStatus,
+    /// 当前是否已被用户忽略（单条忽略或整门课程忽略）
+    #[serde(default)]
+    pub ignored: bool,
+    /// 是否由“整门课程忽略”规则命中
+    #[serde(default)]
+    pub ignored_by_course: bool,
+}
+
+/// 已忽略的整门课程规则（优先按 courseId 匹配，缺省按 courseName 兜底）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredCourseRule {
+    pub key: String,
+    #[serde(default)]
+    pub course_id: Option<String>,
+    pub course_name: String,
+    pub ignored_at: String,
+}
+
+/// 已忽略的单条任务规则（保留标题与课程名，便于后续缓存缺失时仍可识别恢复）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredTaskRule {
+    pub task_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub course_name: Option<String>,
+    pub ignored_at: String,
+}
+
+/// 持久化于本地的双粒度任务忽略配置
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskIgnoreRules {
+    #[serde(default)]
+    pub ignored_tasks: Vec<IgnoredTaskRule>,
+    #[serde(default)]
+    pub ignored_courses: Vec<IgnoredCourseRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskIgnoreAction {
+    IgnoreTask,
+    RestoreTask,
+    IgnoreCourse,
+    RestoreCourse,
+    IgnoreTasksBatch,
+    RestoreTasksBatch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTaskIgnoreInput {
+    pub action: TaskIgnoreAction,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_ids: Vec<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub course_id: Option<String>,
+    #[serde(default)]
+    pub course_name: Option<String>,
+    #[serde(default)]
+    pub course_key: Option<String>,
 }
 
 /// 首页待办摘要：严格拆分 pendingCount（待完成）与 overdueCount（已逾期），避免混合口径歧义
@@ -54,15 +127,21 @@ pub struct TasksSummary {
     pub nearest_pending_due_at: Option<String>,
     pub nearest_overdue_title: Option<String>,
     pub nearest_overdue_due_at: Option<String>,
-    /// 仅当 sync_scope = "near" 时有效：学习通服务端 4 小时缓存生成时间（YYYY-MM-DD HH:mm）
+    /// 学习通服务端 4 小时缓存生成时间（YYYY-MM-DD HH:mm）
     pub cache_generate_time: Option<String>,
     pub last_synced_at: Option<String>,
+    /// 最近一次完整同步失败的课程数
+    #[serde(default)]
+    pub failed_courses: Option<u32>,
+    /// 同步降级或部分失败提示
+    #[serde(default)]
+    pub sync_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TasksQuery {
-    /// "all" | "pending" | "overdue" | "completed"
+    /// "all" | "pending" | "overdue" | "completed" | "ignored" | "all_including_ignored"
     pub filter: Option<String>,
 }
 
@@ -74,11 +153,32 @@ pub struct TasksRefreshInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OpenTaskActionInput {
+    pub url: String,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TasksListResponse {
     pub sync_scope: Option<TaskSyncScope>,
     pub items: Vec<TaskItem>,
     pub pending_count: Option<u32>,
     pub overdue_count: Option<u32>,
+    #[serde(default)]
+    pub completed_count: Option<u32>,
+    #[serde(default)]
+    pub ignored_count: Option<u32>,
+    #[serde(default)]
+    pub ignored_courses: Vec<IgnoredCourseRule>,
+    #[serde(default)]
+    pub ignored_tasks: Vec<IgnoredTaskRule>,
     pub cache_generate_time: Option<String>,
     pub last_synced_at: Option<String>,
+    /// 最近一次完整同步失败的课程数
+    #[serde(default)]
+    pub failed_courses: Option<u32>,
+    /// 同步降级或部分失败提示
+    #[serde(default)]
+    pub sync_warning: Option<String>,
 }

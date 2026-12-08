@@ -81,6 +81,8 @@ pub fn run() {
             features::tasks::commands::tasks_get_summary,
             features::tasks::commands::tasks_list,
             features::tasks::commands::tasks_refresh,
+            features::tasks::commands::tasks_update_ignore,
+            features::tasks::commands::tasks_open_action_url,
             // 个人中心多账号模块接口
             features::account::commands::account_list_states,
             features::account::commands::account_login,

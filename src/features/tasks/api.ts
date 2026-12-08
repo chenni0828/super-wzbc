@@ -1,10 +1,12 @@
 import type { ApiResponse } from "../../platform/contracts";
 import { invokeBackend } from "../../platform/tauriBridge";
 import type {
+  OpenTaskActionInput,
   TasksListResponse,
   TasksQuery,
   TasksRefreshInput,
   TasksSummary,
+  UpdateTaskIgnoreInput,
 } from "./types";
 
 export function getTasksSummary(): Promise<ApiResponse<TasksSummary>> {
@@ -22,6 +24,8 @@ export function getTasksSummary(): Promise<ApiResponse<TasksSummary>> {
       nearestOverdueDueAt: null,
       cacheGenerateTime: null,
       lastSyncedAt: null,
+      failedCourses: null,
+      syncWarning: null,
     },
   }));
 }
@@ -38,8 +42,14 @@ export function listTasks(
       items: [],
       pendingCount: null,
       overdueCount: null,
+      completedCount: null,
+      ignoredCount: 0,
+      ignoredCourses: [],
+      ignoredTasks: [],
       cacheGenerateTime: null,
       lastSyncedAt: null,
+      failedCourses: null,
+      syncWarning: null,
     },
   }));
 }
@@ -49,12 +59,38 @@ export function refreshTasks(
 ): Promise<ApiResponse<TasksListResponse>> {
   const modeLabel =
     input.mode === "full"
-      ? "完整实时同步（课程作业与考试遍历）"
+      ? "完整实时同步（本学期在修课程作业与考试）"
       : "临近聚合同步（4 小时缓存接口）";
   return invokeBackend<TasksListResponse>("tasks_refresh", { input }, () => ({
     ok: false,
     code: "NOT_IMPLEMENTED",
     message: `学习通${modeLabel}接口已预留，待接入 Cookie 会话与抓取解析服务`,
+    data: null,
+  }));
+}
+
+export function updateTaskIgnore(
+  input: UpdateTaskIgnoreInput
+): Promise<ApiResponse<TasksListResponse>> {
+  return invokeBackend<TasksListResponse>(
+    "tasks_update_ignore",
+    { input },
+    () => ({
+      ok: false,
+      code: "NOT_IMPLEMENTED",
+      message: "请在 Windows 或 Android 客户端中保存任务忽略设置",
+      data: null,
+    })
+  );
+}
+
+export function openTaskActionUrl(
+  input: OpenTaskActionInput
+): Promise<ApiResponse<null>> {
+  return invokeBackend<null>("tasks_open_action_url", { input }, () => ({
+    ok: false,
+    code: "NOT_IMPLEMENTED",
+    message: "请在 Windows 或 Android 客户端内直接打开学习通任务页面",
     data: null,
   }));
 }

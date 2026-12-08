@@ -11,6 +11,9 @@
       "allow": [
         {
           "url": "https://cdn.crabnebula.app/*"
+        },
+        {
+          "url": "https://*.chaoxing.com/*"
         }
       ]
     }
