@@ -64,7 +64,7 @@ pub struct UnscheduledCourseItem {
     pub description: Option<String>,
 }
 
-/// 用户手动初始化与维护的学期时间轴配置（教务接口不返回开学日期与当前周）
+/// 用户维护的课程表与学期配置（教务接口不返回开学日期与当前周）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleSettings {
@@ -73,14 +73,27 @@ pub struct ScheduleSettings {
     /// 学期代码 xqm："3"=第1学期，"12"=第2学期，"16"=第3学期
     pub term_code: Option<String>,
     pub semester_label: Option<String>,
-    /// 第 1 周周一日期（YYYY-MM-DD）
+    /// 开始上课时间（第 1 周起始参考日期，YYYY-MM-DD）
     pub semester_start_date: Option<String>,
     pub total_weeks: u8,
     /// 手动覆盖当前周（为空时由 semester_start_date 自动计算）
     pub current_week_override: Option<u8>,
-    pub max_sections: u8,
-    pub default_campus: Option<String>,
-    pub show_unscheduled_courses: bool,
+    /// 是否显示周末（关闭时周视图仅展示周一至周五）
+    pub show_weekend: bool,
+    /// 是否显示非本周课程（开启后单双周/非本周课程以弱化样式一同展示）
+    pub show_non_current_week: bool,
+    /// 上午节数（默认 4）
+    pub morning_sections: u8,
+    /// 下午节数（默认 4）
+    pub afternoon_sections: u8,
+    /// 晚上节数（默认 4）
+    pub evening_sections: u8,
+    /// 每周起始日：1 = 周一，7 = 周日
+    pub week_start_day: u8,
+    /// 每节课时长是否相同（开启后改开始时间可一键顺推结束时间）
+    pub uniform_period_duration: bool,
+    /// 每节课统一时长（分钟，默认 45）
+    pub period_duration_minutes: u16,
     pub period_times: Vec<PeriodTimeSlot>,
 }
 
@@ -109,6 +122,12 @@ pub struct ScheduleSnapshot {
     pub current_week: Option<u8>,
     pub total_weeks: Option<u8>,
     pub max_sections: u8,
+    pub show_weekend: bool,
+    pub show_non_current_week: bool,
+    pub morning_sections: u8,
+    pub afternoon_sections: u8,
+    pub evening_sections: u8,
+    pub week_start_day: u8,
     pub courses: Vec<CourseItem>,
     pub unscheduled_courses: Vec<UnscheduledCourseItem>,
     pub period_times: Vec<PeriodTimeSlot>,

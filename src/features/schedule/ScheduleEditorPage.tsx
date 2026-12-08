@@ -1,5 +1,12 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { ArrowLeft, ChevronDown, ChevronUp, RefreshCw, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import {
   createDefaultScheduleSettings,
   deleteCourse,
@@ -11,15 +18,23 @@ import {
 } from "./api";
 import {
   WEEKDAY_FULL_LABELS,
-  isMondayIsoDate,
+  normalizeDate,
+  resolveWeekForDate,
   toIsoDate,
 } from "./dateUtils";
+import {
+  NumberSelectModal,
+  PeriodTimesModal,
+  SectionCountModal,
+  StartDateModal,
+} from "./ScheduleSettingsModals";
 import {
   TERM_CODE_OPTIONS,
   type AcademicTermCode,
   type CourseItem,
   type ScheduleSettings,
   type UnscheduledCourseItem,
+  type WeekStartDay,
 } from "./types";
 import "./ScheduleEditorPage.css";
 
@@ -94,6 +109,14 @@ function parseWeeksExpression(raw: string): number[] {
   return Array.from(result).sort((a, b) => a - b);
 }
 
+type ActiveSettingModal =
+  | null
+  | "startDate"
+  | "currentWeek"
+  | "totalWeeks"
+  | "sectionCount"
+  | "periodTimes";
+
 export function ScheduleEditorPage({
   onBack,
   onOpenAccountCenter,
@@ -107,13 +130,15 @@ export function ScheduleEditorPage({
   const [settings, setSettings] = useState<ScheduleSettings>(
     createDefaultScheduleSettings
   );
-  const [currentWeekInput, setCurrentWeekInput] = useState("");
+  const [activeModal, setActiveModal] = useState<ActiveSettingModal>(null);
   const [savingSettings, setSavingSettings] = useState(false);
 
   const [form, setForm] = useState<CourseFormState>(INITIAL_FORM);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [syncing, setSyncing] = useState(false);
+
+  const today = useMemo(() => normalizeDate(new Date()), []);
 
   const reloadSchedule = async () => {
     const snapRes = await getScheduleSnapshot({
@@ -135,11 +160,6 @@ export function ScheduleEditorPage({
       setUnscheduledCourses(snapRes.data?.unscheduledCourses ?? []);
       if (settingsRes.data) {
         setSettings(settingsRes.data);
-        setCurrentWeekInput(
-          settingsRes.data.currentWeekOverride != null
-            ? String(settingsRes.data.currentWeekOverride)
-            : ""
-        );
       }
     });
     return () => {
@@ -147,33 +167,20 @@ export function ScheduleEditorPage({
     };
   }, []);
 
-  const handleSaveSettings = async (event: FormEvent) => {
-    event.preventDefault();
-    if (
-      settings.semesterStartDate &&
-      !isMondayIsoDate(settings.semesterStartDate)
-    ) {
-      setFeedback("所选第 1 周起始日期不是周一，请确认是否为学期第 1 周周一。");
-      return;
-    }
+  const persistSettings = async (next: ScheduleSettings) => {
+    const clampedTotal = Math.max(1, Math.min(30, next.totalWeeks));
+    const normalized: ScheduleSettings = {
+      ...next,
+      totalWeeks: clampedTotal,
+      currentWeekOverride:
+        next.currentWeekOverride != null
+          ? Math.max(1, Math.min(clampedTotal, next.currentWeekOverride))
+          : null,
+    };
 
-    const overrideNum =
-      currentWeekInput.trim() === "" ? null : Number(currentWeekInput.trim());
-    if (
-      overrideNum != null &&
-      (!Number.isInteger(overrideNum) ||
-        overrideNum < 1 ||
-        overrideNum > settings.totalWeeks)
-    ) {
-      setFeedback(`手动修正当前周需为 1 到 ${settings.totalWeeks} 的整数。`);
-      return;
-    }
-
+    setSettings(normalized);
     setSavingSettings(true);
-    const res = await saveScheduleSettings({
-      ...settings,
-      currentWeekOverride: overrideNum,
-    });
+    const res = await saveScheduleSettings(normalized);
     setSavingSettings(false);
     if (res.ok && res.data) {
       setSettings(res.data);
@@ -238,8 +245,52 @@ export function ScheduleEditorPage({
     setFeedback(res.message);
   };
 
+  const computedAutoWeek = useMemo(
+    () =>
+      resolveWeekForDate(
+        today,
+        settings.semesterStartDate,
+        null,
+        today,
+        settings.weekStartDay
+      ),
+    [today, settings.semesterStartDate, settings.weekStartDay]
+  );
+
+  const currentWeekDisplay = useMemo(() => {
+    if (settings.currentWeekOverride != null) {
+      return `${settings.currentWeekOverride}`;
+    }
+    if (computedAutoWeek != null) {
+      return computedAutoWeek <= 0 ? "未开学" : `${computedAutoWeek}（自动）`;
+    }
+    return "未设置";
+  }, [settings.currentWeekOverride, computedAutoWeek]);
+
+  const totalSections =
+    settings.morningSections +
+    settings.afternoonSections +
+    settings.eveningSections;
+
+  const configuredTimesCount = settings.periodTimes.filter(
+    (slot) =>
+      slot.section <= totalSections &&
+      Boolean(slot.startTime) &&
+      Boolean(slot.endTime)
+  ).length;
+
+  const periodTimesSummary =
+    configuredTimesCount === 0
+      ? "未设置"
+      : `${configuredTimesCount}/${totalSections} 节`;
+
   const currentYear = new Date().getFullYear();
-  const yearOptions = [currentYear + 1, currentYear, currentYear - 1, currentYear - 2];
+  const yearOptions = [
+    currentYear + 1,
+    currentYear,
+    currentYear - 1,
+    currentYear - 2,
+  ];
 
   return (
     <div className="schedule-editor">
@@ -262,9 +313,9 @@ export function ScheduleEditorPage({
 
       <header className="page-header">
         <div>
-          <h1 className="page-header__title">课表管理</h1>
+          <h1 className="page-header__title">课程表设置</h1>
           <p className="page-header__subtitle">
-            初始化当前学期时间轴（教务接口不提供开学日期与当前周），并管理课程与未排课实践课
+            配置学期周次、显示偏好、节次时间与本地课程；修改后立即生效
           </p>
         </div>
       </header>
@@ -283,31 +334,213 @@ export function ScheduleEditorPage({
       )}
 
       <section
-        className="schedule-editor__panel"
-        aria-label="学期时间轴初始化"
+        className="schedule-editor__panel schedule-editor__panel--settings"
+        aria-label="基本设置"
         data-testid="schedule-timeline-settings"
       >
-        <div className="schedule-editor__panel-head">
-          <div>
-            <h2 className="schedule-editor__panel-title">学期时间轴设置</h2>
-            <p className="schedule-editor__panel-desc">
-              用于计算当前周次与过滤非本周课程；修改后立即生效，无需重复请求教务系统
-            </p>
+        <div className="settings-section-label">
+          <span>基本设置</span>
+          {savingSettings && (
+            <span className="settings-section-label__saving">保存中...</span>
+          )}
+        </div>
+
+        <div className="settings-list">
+          <button
+            type="button"
+            className="setting-row setting-row--button"
+            onClick={() => setActiveModal("startDate")}
+            data-testid="setting-start-date"
+          >
+            <div className="setting-row__info">
+              <span className="setting-row__title">开始上课时间</span>
+              <span className="setting-row__desc">
+                课表开始的第一天，不是开学时间
+              </span>
+            </div>
+            <span className="setting-row__value tabular">
+              <span>{settings.semesterStartDate ?? "未设置"}</span>
+              <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="setting-row setting-row--button"
+            onClick={() => setActiveModal("currentWeek")}
+            data-testid="setting-current-week"
+          >
+            <div className="setting-row__info">
+              <span className="setting-row__title">当前的周数</span>
+              <span className="setting-row__desc">
+                开学到现在几周，便于我们确定单双周
+              </span>
+            </div>
+            <span className="setting-row__value tabular">
+              <span>{currentWeekDisplay}</span>
+              <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="setting-row setting-row--button"
+            onClick={() => setActiveModal("totalWeeks")}
+            data-testid="setting-total-weeks"
+          >
+            <div className="setting-row__info">
+              <span className="setting-row__title">本学期总周数</span>
+              <span className="setting-row__desc">
+                请选择本学期总共多少周
+              </span>
+            </div>
+            <span className="setting-row__value tabular">
+              <span>{settings.totalWeeks}</span>
+              <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
+            </span>
+          </button>
+
+          <div className="setting-row">
+            <div className="setting-row__info">
+              <span className="setting-row__title">是否显示周末</span>
+              <span className="setting-row__desc">
+                如果周末有课程，可打开该设置
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.showWeekend}
+              aria-label="是否显示周末"
+              data-testid="setting-show-weekend"
+              className={`setting-switch ${settings.showWeekend ? "is-checked" : ""}`}
+              onClick={() =>
+                void persistSettings({
+                  ...settings,
+                  showWeekend: !settings.showWeekend,
+                })
+              }
+            >
+              <span className="setting-switch__thumb" />
+            </button>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row__info">
+              <span className="setting-row__title">是否显示非本周课程</span>
+              <span className="setting-row__desc">
+                开启后单双周课程都可以看见
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.showNonCurrentWeek}
+              aria-label="是否显示非本周课程"
+              data-testid="setting-show-non-current"
+              className={`setting-switch ${settings.showNonCurrentWeek ? "is-checked" : ""}`}
+              onClick={() =>
+                void persistSettings({
+                  ...settings,
+                  showNonCurrentWeek: !settings.showNonCurrentWeek,
+                })
+              }
+            >
+              <span className="setting-switch__thumb" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="setting-row setting-row--button"
+            onClick={() => setActiveModal("sectionCount")}
+            data-testid="setting-section-count"
+          >
+            <div className="setting-row__info">
+              <span className="setting-row__title">课表节数设置</span>
+              <span className="setting-row__desc tabular">
+                设置课程节数（上午 {settings.morningSections} · 下午{" "}
+                {settings.afternoonSections} · 晚上 {settings.eveningSections}）
+              </span>
+            </div>
+            <span className="setting-row__value tabular">
+              <span>{totalSections} 节</span>
+              <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="setting-row setting-row--button"
+            onClick={() => setActiveModal("periodTimes")}
+            data-testid="setting-period-times"
+          >
+            <div className="setting-row__info">
+              <span className="setting-row__title">课表时间设置</span>
+              <span className="setting-row__desc">
+                调整每节课上下课时间，日视图与周视图同步生效
+              </span>
+            </div>
+            <span className="setting-row__value tabular">
+              <span>{periodTimesSummary}</span>
+              <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
+            </span>
+          </button>
+
+          <div className="setting-row">
+            <div className="setting-row__info">
+              <span className="setting-row__title">设置每周起始日</span>
+              <span className="setting-row__desc">
+                周日也可以作为一周的起始
+              </span>
+            </div>
+            <div
+              className="setting-segment"
+              role="radiogroup"
+              aria-label="设置每周起始日"
+              data-testid="setting-week-start"
+            >
+              {([1, 7] as WeekStartDay[]).map((day) => {
+                const active = settings.weekStartDay === day;
+                return (
+                  <button
+                    key={day}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={`setting-segment__btn ${active ? "is-active" : ""}`}
+                    onClick={() => {
+                      if (!active) {
+                        void persistSettings({
+                          ...settings,
+                          weekStartDay: day,
+                        });
+                      }
+                    }}
+                  >
+                    {day === 1 ? "周一" : "周日"}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
 
-        <form className="schedule-form" onSubmit={handleSaveSettings}>
-          <div className="schedule-form__row-3">
+        <div className="settings-term-sync">
+          <div className="settings-section-label">
+            <span>教务同步学年学期</span>
+          </div>
+          <div className="schedule-form__row-2">
             <label className="schedule-form__field">
               <span className="schedule-form__label">学年（xnm）</span>
               <select
                 className="schedule-form__input tabular"
                 value={settings.academicYear ?? ""}
                 onChange={(e) =>
-                  setSettings((prev) => ({
-                    ...prev,
+                  void persistSettings({
+                    ...settings,
                     academicYear: e.target.value || null,
-                  }))
+                  })
                 }
               >
                 <option value="">默认当前学年</option>
@@ -325,10 +558,10 @@ export function ScheduleEditorPage({
                 className="schedule-form__input"
                 value={settings.termCode ?? ""}
                 onChange={(e) =>
-                  setSettings((prev) => ({
-                    ...prev,
+                  void persistSettings({
+                    ...settings,
                     termCode: (e.target.value || null) as AcademicTermCode | null,
-                  }))
+                  })
                 }
               >
                 <option value="">默认当前学期</option>
@@ -339,82 +572,8 @@ export function ScheduleEditorPage({
                 ))}
               </select>
             </label>
-
-            <label className="schedule-form__field">
-              <span className="schedule-form__label">第 1 周周一日期</span>
-              <input
-                type="date"
-                className="schedule-form__input tabular"
-                value={settings.semesterStartDate ?? ""}
-                onChange={(e) =>
-                  setSettings((prev) => ({
-                    ...prev,
-                    semesterStartDate: e.target.value || null,
-                  }))
-                }
-              />
-            </label>
           </div>
-
-          <div className="schedule-form__row-3">
-            <label className="schedule-form__field">
-              <span className="schedule-form__label">学期总周数（1-30）</span>
-              <input
-                type="number"
-                min={1}
-                max={30}
-                className="schedule-form__input tabular"
-                value={settings.totalWeeks}
-                onChange={(e) =>
-                  setSettings((prev) => ({
-                    ...prev,
-                    totalWeeks: Number(e.target.value) || 18,
-                  }))
-                }
-              />
-            </label>
-
-            <label className="schedule-form__field">
-              <span className="schedule-form__label">手动修正当前周（留空自动计算）</span>
-              <input
-                type="number"
-                min={1}
-                max={settings.totalWeeks}
-                className="schedule-form__input tabular"
-                placeholder="自动由起始日期推算"
-                value={currentWeekInput}
-                onChange={(e) => setCurrentWeekInput(e.target.value)}
-              />
-            </label>
-
-            <label className="schedule-form__field">
-              <span className="schedule-form__label">最大节次（1-20）</span>
-              <input
-                type="number"
-                min={1}
-                max={20}
-                className="schedule-form__input tabular"
-                value={settings.maxSections}
-                onChange={(e) =>
-                  setSettings((prev) => ({
-                    ...prev,
-                    maxSections: Number(e.target.value) || 12,
-                  }))
-                }
-              />
-            </label>
-          </div>
-
-          <div className="schedule-form__footer">
-            <button
-              type="submit"
-              className="btn-primary"
-              disabled={savingSettings}
-            >
-              {savingSettings ? "保存中" : "保存学期设置"}
-            </button>
-          </div>
-        </form>
+        </div>
       </section>
 
       <div className="schedule-editor__layout">
@@ -556,7 +715,10 @@ export function ScheduleEditorPage({
                   className="schedule-form__input"
                   value={form.weekday}
                   onChange={(e) =>
-                    setForm((prev) => ({ ...prev, weekday: Number(e.target.value) }))
+                    setForm((prev) => ({
+                      ...prev,
+                      weekday: Number(e.target.value),
+                    }))
                   }
                 >
                   {WEEKDAY_FULL_LABELS.map((label, idx) => (
@@ -582,7 +744,7 @@ export function ScheduleEditorPage({
                   }}
                 >
                   {Array.from(
-                    { length: Math.max(12, settings.maxSections) },
+                    { length: Math.max(12, totalSections) },
                     (_, idx) => idx + 1
                   ).map((sec) => (
                     <option key={sec} value={sec}>
@@ -605,7 +767,7 @@ export function ScheduleEditorPage({
                   }
                 >
                   {Array.from(
-                    { length: Math.max(12, settings.maxSections) },
+                    { length: Math.max(12, totalSections) },
                     (_, idx) => idx + 1
                   ).map((sec) => (
                     <option key={sec} value={sec}>
@@ -677,7 +839,9 @@ export function ScheduleEditorPage({
                 rows={2}
                 placeholder="补充说明（选填）"
                 value={form.note}
-                onChange={(e) => setForm((prev) => ({ ...prev, note: e.target.value }))}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, note: e.target.value }))
+                }
               />
             </label>
 
@@ -759,6 +923,109 @@ export function ScheduleEditorPage({
             </ul>
           ))}
       </section>
+
+      <StartDateModal
+        open={activeModal === "startDate"}
+        value={settings.semesterStartDate}
+        onCancel={() => setActiveModal(null)}
+        onConfirm={(nextDate) => {
+          setActiveModal(null);
+          void persistSettings({
+            ...settings,
+            semesterStartDate: nextDate,
+            currentWeekOverride: null,
+          });
+        }}
+      />
+
+      <NumberSelectModal
+        open={activeModal === "currentWeek"}
+        title="当前的周数"
+        description="开学到现在几周，便于我们确定单双周"
+        min={1}
+        max={settings.totalWeeks}
+        value={settings.currentWeekOverride}
+        unit=" 周"
+        allowAuto
+        autoLabel={
+          computedAutoWeek != null && computedAutoWeek > 0
+            ? `按开始上课时间自动推算（第 ${computedAutoWeek} 周）`
+            : "自动推算（需设置开始上课时间）"
+        }
+        onCancel={() => setActiveModal(null)}
+        onConfirm={(nextWeek) => {
+          setActiveModal(null);
+          void persistSettings({
+            ...settings,
+            currentWeekOverride: nextWeek,
+          });
+        }}
+      />
+
+      <NumberSelectModal
+        open={activeModal === "totalWeeks"}
+        title="本学期总周数"
+        description="请选择本学期总共多少周（1-30 周）"
+        min={1}
+        max={30}
+        value={settings.totalWeeks}
+        unit=" 周"
+        onCancel={() => setActiveModal(null)}
+        onConfirm={(nextTotal) => {
+          setActiveModal(null);
+          if (nextTotal != null) {
+            void persistSettings({
+              ...settings,
+              totalWeeks: nextTotal,
+            });
+          }
+        }}
+      />
+
+      <SectionCountModal
+        open={activeModal === "sectionCount"}
+        morning={settings.morningSections}
+        afternoon={settings.afternoonSections}
+        evening={settings.eveningSections}
+        onCancel={() => setActiveModal(null)}
+        onConfirm={({ morningSections, afternoonSections, eveningSections }) => {
+          setActiveModal(null);
+          const nextMax = morningSections + afternoonSections + eveningSections;
+          void persistSettings({
+            ...settings,
+            morningSections,
+            afternoonSections,
+            eveningSections,
+            periodTimes: settings.periodTimes.filter(
+              (slot) => slot.section <= nextMax
+            ),
+          });
+        }}
+      />
+
+      <PeriodTimesModal
+        open={activeModal === "periodTimes"}
+        morningSections={settings.morningSections}
+        afternoonSections={settings.afternoonSections}
+        eveningSections={settings.eveningSections}
+        periodTimes={settings.periodTimes}
+        uniformPeriodDuration={settings.uniformPeriodDuration}
+        periodDurationMinutes={settings.periodDurationMinutes}
+        onCancel={() => setActiveModal(null)}
+        onConfirm={({
+          periodTimes,
+          uniformPeriodDuration,
+          periodDurationMinutes,
+        }) => {
+          setActiveModal(null);
+          void persistSettings({
+            ...settings,
+            periodTimes,
+            uniformPeriodDuration,
+            periodDurationMinutes,
+          });
+        }}
+      />
     </div>
   );
 }

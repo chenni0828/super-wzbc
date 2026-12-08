@@ -2,11 +2,15 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { ViewportMode } from "../../platform/viewport";
 import { getScheduleSnapshot } from "./api";
+import { CourseDetailSheet } from "./CourseDetailSheet";
 import {
   WEEKDAY_SHORT_LABELS,
   addDays,
   addMonths,
+  buildWeekCourseBlocks,
   filterCoursesByWeek,
+  findNextCourseDay,
+  formatSectionTimeRange,
   formatWeekStatusLabel,
   getMonthGrid,
   getNextScheduleView,
@@ -14,41 +18,80 @@ import {
   getSlidingDateRange,
   getWeekDays,
   getWeekdayMondayFirst,
+  getWeekdayShortLabels,
+  isCourseActiveInWeek,
   isSameDay,
   normalizeDate,
   resolveWeekForDate,
   toIsoDate,
+  type DecoratedCourse,
+  type UpcomingCourseDay,
 } from "./dateUtils";
 import type {
   CourseItem,
   PeriodTimeSlot,
   ScheduleSnapshot,
   ScheduleViewMode,
+  WeekStartDay,
 } from "./types";
 import "./ScheduleBoard.css";
 
 interface ScheduleBoardProps {
   viewport: ViewportMode;
+  refreshKey?: number;
   onOpenAccountCenter: () => void;
   onOpenScheduleEditor: () => void;
+  /** 可选外部传入课表快照，便于核心冒烟测试稳定校验不同排课形态 */
+  snapshotOverride?: ScheduleSnapshot | null;
+  /** 可选覆盖初始选中日期与今日基准 */
+  initialDateOverride?: Date;
 }
 
 const DEFAULT_SECTIONS = 12;
 
+function formatCompactLocation(
+  course: CourseItem,
+  omitCampusPrefix: boolean
+): string {
+  if (omitCampusPrefix && course.location) {
+    return course.location;
+  }
+  return [course.campus, course.location].filter(Boolean).join(" ");
+}
+
+function getCourseMarkTone(courseMark: string | null): "lecture" | "lab" | "other" {
+  if (!courseMark || courseMark === "★") return "lecture";
+  if (courseMark === "☆" || courseMark === "■" || courseMark === "◆") {
+    return "lab";
+  }
+  return "other";
+}
+
 export function ScheduleBoard({
   viewport,
+  refreshKey = 0,
   onOpenAccountCenter,
   onOpenScheduleEditor,
+  snapshotOverride,
+  initialDateOverride,
 }: ScheduleBoardProps) {
   const [viewMode, setViewMode] = useState<ScheduleViewMode>(() =>
     viewport === "desktop" ? "week" : "day"
   );
-  const [selectedDate, setSelectedDate] = useState<Date>(() => normalizeDate(new Date()));
-  const [snapshot, setSnapshot] = useState<ScheduleSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [selectedDate, setSelectedDate] = useState<Date>(() =>
+    normalizeDate(initialDateOverride ?? new Date())
+  );
+  const [fetchedSnapshot, setFetchedSnapshot] = useState<ScheduleSnapshot | null>(
+    null
+  );
+  const [loading, setLoading] = useState(() => snapshotOverride === undefined);
+  const [detailItems, setDetailItems] = useState<DecoratedCourse[] | null>(null);
 
   const dateStripRef = useRef<HTMLDivElement | null>(null);
-  const today = useMemo(() => normalizeDate(new Date()), []);
+  const today = useMemo(
+    () => normalizeDate(initialDateOverride ?? new Date()),
+    [initialDateOverride]
+  );
 
   useEffect(() => {
     setViewMode(viewport === "desktop" ? "week" : "day");
@@ -57,17 +100,26 @@ export function ScheduleBoard({
   const anchorIso = toIsoDate(selectedDate);
 
   useEffect(() => {
+    if (snapshotOverride !== undefined) {
+      setLoading(false);
+      return;
+    }
     let active = true;
     setLoading(true);
-    void getScheduleSnapshot({ view: viewMode, anchorDate: anchorIso }).then((res) => {
-      if (!active) return;
-      setSnapshot(res.data);
-      setLoading(false);
-    });
+    void getScheduleSnapshot({ view: viewMode, anchorDate: anchorIso }).then(
+      (res) => {
+        if (!active) return;
+        setFetchedSnapshot(res.data);
+        setLoading(false);
+      }
+    );
     return () => {
       active = false;
     };
-  }, [viewMode, anchorIso]);
+  }, [viewMode, anchorIso, refreshKey, snapshotOverride]);
+
+  const snapshot =
+    snapshotOverride !== undefined ? snapshotOverride : fetchedSnapshot;
 
   useEffect(() => {
     if (viewMode !== "day" || !dateStripRef.current) return;
@@ -84,6 +136,12 @@ export function ScheduleBoard({
   }, [viewMode, anchorIso]);
 
   const courses = snapshot?.courses ?? [];
+  const showWeekend = snapshot?.showWeekend ?? true;
+  const showNonCurrentWeek = snapshot?.showNonCurrentWeek ?? false;
+  const weekStartDay: WeekStartDay = snapshot?.weekStartDay ?? 1;
+  const morningSections = snapshot?.morningSections ?? 4;
+  const afternoonSections = snapshot?.afternoonSections ?? 4;
+
   const dataMaxSection = useMemo(
     () => courses.reduce((max, item) => Math.max(max, item.endSection), 0),
     [courses]
@@ -106,12 +164,28 @@ export function ScheduleBoard({
     return map;
   }, [snapshot?.periodTimes]);
 
-  const weekDays = useMemo(() => getWeekDays(selectedDate, today), [selectedDate, today]);
+  // 全部课程处于同一校区时，课表卡片内省去重复的“北校区”前缀，详情抽屉仍保留完整校区
+  const omitCampusPrefix = useMemo(() => {
+    const campuses = new Set<string>();
+    for (const c of courses) {
+      const trimmed = c.campus?.trim();
+      if (trimmed) campuses.add(trimmed);
+    }
+    return campuses.size <= 1;
+  }, [courses]);
+
+  const weekDays = useMemo(
+    () => getWeekDays(selectedDate, today, weekStartDay, showWeekend),
+    [selectedDate, today, weekStartDay, showWeekend]
+  );
   const slidingDays = useMemo(
     () => getSlidingDateRange(selectedDate, 14, today),
     [selectedDate, today]
   );
-  const monthGrid = useMemo(() => getMonthGrid(selectedDate, today), [selectedDate, today]);
+  const monthGrid = useMemo(
+    () => getMonthGrid(selectedDate, today, weekStartDay),
+    [selectedDate, today, weekStartDay]
+  );
 
   const displayWeek = useMemo(
     () =>
@@ -119,22 +193,81 @@ export function ScheduleBoard({
         selectedDate,
         snapshot?.semesterStartDate ?? null,
         snapshot?.currentWeek ?? null,
-        today
+        today,
+        weekStartDay
       ),
-    [selectedDate, snapshot?.semesterStartDate, snapshot?.currentWeek, today]
+    [
+      selectedDate,
+      snapshot?.semesterStartDate,
+      snapshot?.currentWeek,
+      today,
+      weekStartDay,
+    ]
   );
 
-  // 严格按当前周次过滤课程，防止非本周课程混入（教务接口参考 §6.5）
-  const activeWeekCourses = useMemo(
-    () => filterCoursesByWeek(courses, displayWeek),
-    [courses, displayWeek]
-  );
+  const visibleDecoratedCourses = useMemo<DecoratedCourse[]>(() => {
+    if (displayWeek === null) {
+      return courses.map((course) => ({ course, isCurrentWeek: true }));
+    }
+    if (showNonCurrentWeek) {
+      return courses.map((course) => ({
+        course,
+        isCurrentWeek: isCourseActiveInWeek(course, displayWeek),
+      }));
+    }
+    return filterCoursesByWeek(courses, displayWeek).map((course) => ({
+      course,
+      isCurrentWeek: true,
+    }));
+  }, [courses, displayWeek, showNonCurrentWeek]);
 
   const selectedWeekday = getWeekdayMondayFirst(selectedDate);
   const dayCourses = useMemo(
-    () => activeWeekCourses.filter((item) => item.weekday === selectedWeekday),
-    [activeWeekCourses, selectedWeekday]
+    () =>
+      visibleDecoratedCourses
+        .filter((entry) => entry.course.weekday === selectedWeekday)
+        .sort((a, b) => {
+          if (a.course.startSection !== b.course.startSection) {
+            return a.course.startSection - b.course.startSection;
+          }
+          if (a.isCurrentWeek !== b.isCurrentWeek) {
+            return a.isCurrentWeek ? -1 : 1;
+          }
+          return a.course.endSection - b.course.endSection;
+        }),
+    [visibleDecoratedCourses, selectedWeekday]
   );
+
+  const upcomingDay = useMemo(() => {
+    if (
+      viewMode !== "day" ||
+      loading ||
+      courses.length === 0 ||
+      dayCourses.length > 1
+    ) {
+      return null;
+    }
+    return findNextCourseDay({
+      selectedDate,
+      courses,
+      semesterStartDate: snapshot?.semesterStartDate ?? null,
+      currentWeek: snapshot?.currentWeek ?? null,
+      totalWeeks: snapshot?.totalWeeks ?? null,
+      today,
+      weekStartDay,
+    });
+  }, [
+    viewMode,
+    loading,
+    courses,
+    dayCourses.length,
+    selectedDate,
+    snapshot?.semesterStartDate,
+    snapshot?.currentWeek,
+    snapshot?.totalWeeks,
+    today,
+    weekStartDay,
+  ]);
 
   const nextView = getNextScheduleView(viewMode);
   const weekStatusText = formatWeekStatusLabel(
@@ -172,11 +305,24 @@ export function ScheduleBoard({
 
   const showTodayButton = !isSameDay(selectedDate, today);
 
+  const footerNote = snapshot?.semesterLabel
+    ? displayWeek === null && courses.length > 0
+      ? "未设开学周 · 当前展示全学期排课"
+      : snapshot.lastSyncedAt
+        ? `${snapshot.semesterLabel} · 同步于 ${snapshot.lastSyncedAt}`
+        : snapshot.semesterLabel
+    : "等待智慧门户同步与学期设置";
+
   return (
     <section
       className="schedule-board"
       aria-label="课程表"
-      style={{ "--schedule-sections": maxSections } as CSSProperties}
+      style={
+        {
+          "--schedule-sections": maxSections,
+          "--week-columns": weekDays.length,
+        } as CSSProperties
+      }
     >
       <header className="schedule-board__header">
         <div className="schedule-board__title-group">
@@ -225,6 +371,7 @@ export function ScheduleBoard({
         </div>
       </header>
 
+      {/* 日视图顶部滑动日期条：严格保持原结构与滚动行为不变 */}
       {viewMode === "day" && (
         <div
           ref={dateStripRef}
@@ -245,8 +392,12 @@ export function ScheduleBoard({
                 className={`schedule-date-pill ${selected ? "is-selected" : ""} ${cell.isToday ? "is-today" : ""}`}
                 onClick={() => setSelectedDate(cell.date)}
               >
-                <span className="schedule-date-pill__week">{cell.weekdayShort}</span>
-                <span className="schedule-date-pill__day tabular">{cell.day}</span>
+                <span className="schedule-date-pill__week">
+                  {cell.weekdayShort}
+                </span>
+                <span className="schedule-date-pill__day tabular">
+                  {cell.day}
+                </span>
                 <span className="schedule-date-pill__dot" aria-hidden="true" />
               </button>
             );
@@ -263,11 +414,18 @@ export function ScheduleBoard({
           <WeekGridView
             weekDays={weekDays}
             sections={sections}
+            morningSections={morningSections}
+            afternoonSections={afternoonSections}
             periodTimeMap={periodTimeMap}
-            courses={activeWeekCourses}
+            courses={visibleDecoratedCourses}
             hasAnyCourses={courses.length > 0}
-            showWeeksHint={displayWeek === null}
+            omitCampusPrefix={omitCampusPrefix}
             loading={loading}
+            onSelectDay={(date) => {
+              setSelectedDate(date);
+              setViewMode("day");
+            }}
+            onOpenDetail={(items) => setDetailItems(items)}
             onOpenAccountCenter={onOpenAccountCenter}
             onOpenScheduleEditor={onOpenScheduleEditor}
           />
@@ -275,12 +433,14 @@ export function ScheduleBoard({
 
         {viewMode === "day" && (
           <DayListView
-            sections={sections}
             periodTimeMap={periodTimeMap}
             courses={dayCourses}
+            upcomingDay={upcomingDay}
             hasAnyCourses={courses.length > 0}
-            showWeeksHint={displayWeek === null}
+            omitCampusPrefix={omitCampusPrefix}
             loading={loading}
+            onOpenDetail={(item) => setDetailItems([item])}
+            onSelectDate={(date) => setSelectedDate(date)}
             onOpenAccountCenter={onOpenAccountCenter}
             onOpenScheduleEditor={onOpenScheduleEditor}
           />
@@ -289,6 +449,7 @@ export function ScheduleBoard({
         {viewMode === "month" && (
           <MonthMatrixView
             monthGrid={monthGrid}
+            weekStartDay={weekStartDay}
             selectedIso={anchorIso}
             courses={courses}
             semesterStartDate={snapshot?.semesterStartDate ?? null}
@@ -303,14 +464,8 @@ export function ScheduleBoard({
       </div>
 
       <footer className="schedule-board__footer">
-        <span className="schedule-board__sync-note tabular">
-          {snapshot?.semesterLabel
-            ? displayWeek === null && courses.length > 0
-              ? `${snapshot.semesterLabel}  未设置开学周，当前展示全学期排课`
-              : snapshot.lastSyncedAt
-                ? `${snapshot.semesterLabel} 上次同步 ${snapshot.lastSyncedAt}`
-                : snapshot.semesterLabel
-            : "等待智慧门户同步与学期时间轴初始化"}
+        <span className="schedule-board__sync-note tabular" title={footerNote}>
+          {footerNote}
         </span>
         <button
           type="button"
@@ -320,6 +475,14 @@ export function ScheduleBoard({
           课表与学期设置
         </button>
       </footer>
+
+      <CourseDetailSheet
+        open={detailItems !== null}
+        items={detailItems ?? []}
+        periodTimeMap={periodTimeMap}
+        showWeekBadge={displayWeek !== null}
+        onClose={() => setDetailItems(null)}
+      />
     </section>
   );
 }
@@ -327,43 +490,17 @@ export function ScheduleBoard({
 interface WeekGridViewProps {
   weekDays: ReturnType<typeof getWeekDays>;
   sections: number[];
+  morningSections: number;
+  afternoonSections: number;
   periodTimeMap: Map<number, PeriodTimeSlot>;
-  courses: CourseItem[];
+  courses: DecoratedCourse[];
   hasAnyCourses: boolean;
-  showWeeksHint: boolean;
+  omitCampusPrefix: boolean;
   loading: boolean;
+  onSelectDay: (date: Date) => void;
+  onOpenDetail: (items: DecoratedCourse[]) => void;
   onOpenAccountCenter: () => void;
   onOpenScheduleEditor: () => void;
-}
-
-interface CourseSlotGroup {
-  key: string;
-  weekday: number;
-  startSection: number;
-  endSection: number;
-  items: CourseItem[];
-}
-
-function groupOverlappingCourses(courses: CourseItem[]): CourseSlotGroup[] {
-  const map = new Map<string, CourseSlotGroup>();
-  for (const course of courses) {
-    const start = Math.max(1, course.startSection);
-    const end = Math.max(start, course.endSection);
-    const key = `${course.weekday}-${start}-${end}`;
-    const existing = map.get(key);
-    if (existing) {
-      existing.items.push(course);
-    } else {
-      map.set(key, {
-        key,
-        weekday: course.weekday,
-        startSection: start,
-        endSection: end,
-        items: [course],
-      });
-    }
-  }
-  return Array.from(map.values());
 }
 
 function formatCourseTooltip(course: CourseItem): string {
@@ -381,29 +518,58 @@ function formatCourseTooltip(course: CourseItem): string {
 function WeekGridView({
   weekDays,
   sections,
+  morningSections,
+  afternoonSections,
   periodTimeMap,
   courses,
   hasAnyCourses,
-  showWeeksHint,
+  omitCampusPrefix,
   loading,
+  onSelectDay,
+  onOpenDetail,
   onOpenAccountCenter,
   onOpenScheduleEditor,
 }: WeekGridViewProps) {
-  const isEmpty = !loading && courses.length === 0;
-  const slotGroups = useMemo(() => groupOverlappingCourses(courses), [courses]);
+  const weekdayColumnMap = useMemo(() => {
+    const map = new Map<number, number>();
+    weekDays.forEach((day, idx) => {
+      map.set(day.weekday, idx + 1);
+    });
+    return map;
+  }, [weekDays]);
+
+  const visibleCourses = useMemo(
+    () => courses.filter((entry) => weekdayColumnMap.has(entry.course.weekday)),
+    [courses, weekdayColumnMap]
+  );
+
+  const isEmpty = !loading && visibleCourses.length === 0;
+  const blocks = useMemo(
+    () => buildWeekCourseBlocks(visibleCourses),
+    [visibleCourses]
+  );
+
+  const dividerAfterMorning = morningSections > 0 ? morningSections : -1;
+  const dividerAfterAfternoon =
+    afternoonSections > 0 ? morningSections + afternoonSections : -1;
 
   return (
-    <div className="week-grid">
+    <div
+      className={`week-grid ${weekDays.length <= 5 ? "week-grid--5col" : "week-grid--7col"}`}
+    >
       <div className="week-grid__header">
         <div className="week-grid__corner">节</div>
         {weekDays.map((day) => (
-          <div
+          <button
             key={day.iso}
+            type="button"
             className={`week-grid__day-head ${day.isToday ? "is-today" : ""}`}
+            onClick={() => onSelectDay(day.date)}
+            aria-label={`查看 ${day.month}月${day.day}日 ${day.weekdayFull} 日视图`}
           >
             <span className="week-grid__day-name">{day.weekdayShort}</span>
             <span className="week-grid__day-num tabular">{day.day}</span>
-          </div>
+          </button>
         ))}
       </div>
 
@@ -411,11 +577,19 @@ function WeekGridView({
         <div className="week-grid__sections">
           {sections.map((section) => {
             const slot = periodTimeMap.get(section);
+            const isPeriodBoundary =
+              section === dividerAfterMorning ||
+              section === dividerAfterAfternoon;
             return (
-              <div key={section} className="week-grid__section-label tabular">
+              <div
+                key={section}
+                className={`week-grid__section-label tabular ${isPeriodBoundary ? "is-period-boundary" : ""}`}
+              >
                 <span>{section}</span>
-                {slot && (
-                  <span className="week-grid__section-time">{slot.startTime}</span>
+                {slot?.startTime && (
+                  <span className="week-grid__section-time">
+                    {slot.startTime}
+                  </span>
                 )}
               </div>
             );
@@ -429,57 +603,98 @@ function WeekGridView({
             aria-hidden="true"
             data-testid="week-grid-backdrop"
           >
-            {sections.map((section) =>
-              weekDays.map((day) => (
-                <div key={`${day.iso}-${section}`} className="week-grid__cell" />
-              ))
-            )}
+            {sections.map((section) => {
+              const isPeriodBoundary =
+                section === dividerAfterMorning ||
+                section === dividerAfterAfternoon;
+              return weekDays.map((day) => (
+                <div
+                  key={`${day.iso}-${section}`}
+                  className={`week-grid__cell ${isPeriodBoundary ? "is-period-boundary" : ""}`}
+                />
+              ));
+            })}
           </div>
 
-          {/* 独立课程覆盖层：严格按 weekday 与 startSection..endSection 精确定位 */}
+          {/* 独立课程覆盖层：按列映射与冲突并排子列定位，彻底避免部分重叠互相压盖 */}
           <div className="week-grid__courses" data-testid="week-grid-courses">
-            {slotGroups.map((group) => {
-              const span = Math.max(1, group.endSection - group.startSection + 1);
-              const primary = group.items[0];
-              const extraCount = group.items.length - 1;
-              const locationText = [primary.campus, primary.location]
-                .filter(Boolean)
-                .join(" ");
-              const tooltip = group.items.map(formatCourseTooltip).join("\n");
+            {blocks.map((block) => {
+              const colIndex = weekdayColumnMap.get(block.weekday);
+              if (!colIndex) return null;
+
+              const span = Math.max(
+                1,
+                block.endSection - block.startSection + 1
+              );
+              const { course: primary, isCurrentWeek } = block.primary;
+              const extraCount = block.items.length - 1;
+              const locationText = formatCompactLocation(
+                primary,
+                omitCampusPrefix
+              );
+              const tooltip = block.items
+                .map((entry) => formatCourseTooltip(entry.course))
+                .join("\n");
+              const tone = getCourseMarkTone(primary.courseMark);
+              const isSplit = block.laneCount > 1;
+
+              const splitStyle: CSSProperties = isSplit
+                ? {
+                    width: `calc((100% - 6px) / ${block.laneCount})`,
+                    marginLeft:
+                      block.laneIndex === 0
+                        ? "2px"
+                        : `calc(4px + (100% - 6px) * ${block.laneIndex} / ${block.laneCount})`,
+                    marginRight: "0px",
+                  }
+                : {};
 
               return (
-                <article
-                  key={group.key}
-                  className={`week-grid__course ${span === 1 ? "is-compact" : ""}`}
+                <button
+                  key={block.key}
+                  type="button"
+                  className={[
+                    "week-grid__course",
+                    `week-grid__course--${tone}`,
+                    span === 1 ? "is-compact" : "",
+                    isSplit ? "is-split" : "",
+                    !isCurrentWeek ? "is-non-current" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
                   title={tooltip}
+                  onClick={() => onOpenDetail(block.clusterCourses)}
+                  data-testid="week-course-card"
                   style={{
-                    gridColumn: `${group.weekday} / span 1`,
-                    gridRow: `${group.startSection} / span ${span}`,
+                    gridColumn: `${colIndex} / span 1`,
+                    gridRow: `${block.startSection} / span ${span}`,
+                    ...splitStyle,
                   }}
                 >
-                  <div className="week-grid__course-head">
-                    <div className="week-grid__course-name">
-                      {primary.courseMark ? `${primary.courseMark} ` : ""}
-                      {primary.name}
-                    </div>
-                    {extraCount > 0 && (
-                      <span className="week-grid__course-stack tabular">
-                        +{extraCount}
-                      </span>
-                    )}
-                  </div>
+                  <div className="week-grid__course-name">{primary.name}</div>
                   {locationText && (
-                    <div className="week-grid__course-meta">{locationText}</div>
-                  )}
-                  {primary.teacher && (
-                    <div className="week-grid__course-meta">{primary.teacher}</div>
-                  )}
-                  {showWeeksHint && primary.weeksText && span >= 2 && (
-                    <div className="week-grid__course-weeks tabular">
-                      {primary.weeksText}
+                    <div className="week-grid__course-meta">
+                      @{locationText}
                     </div>
                   )}
-                </article>
+                  {primary.teacher && !isSplit && span >= 2 && (
+                    <div className="week-grid__course-teacher">
+                      {primary.teacher}
+                    </div>
+                  )}
+                  {(extraCount > 0 || !isCurrentWeek) && (
+                    <div className="week-grid__course-foot">
+                      {!isCurrentWeek && (
+                        <span className="week-grid__course-tag">非本周</span>
+                      )}
+                      {extraCount > 0 && (
+                        <span className="week-grid__course-stack tabular">
+                          +{extraCount}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </button>
               );
             })}
           </div>
@@ -492,8 +707,8 @@ function WeekGridView({
                 </p>
                 <p className="schedule-empty-card__desc">
                   {hasAnyCourses
-                    ? "可切换其它周次查看，或前往课表管理核对学期时间轴。"
-                    : "授权登录智慧门户同步教务课表，并初始化第 1 周日期与总周数。"}
+                    ? "可切换其它周次查看，或前往课表设置调整周次与非本周显示。"
+                    : "授权登录智慧门户同步教务课表，并初始化课程表设置。"}
                 </p>
                 <div className="schedule-empty-card__actions">
                   <button
@@ -521,31 +736,38 @@ function WeekGridView({
 }
 
 interface DayListViewProps {
-  sections: number[];
   periodTimeMap: Map<number, PeriodTimeSlot>;
-  courses: CourseItem[];
+  courses: DecoratedCourse[];
+  upcomingDay: UpcomingCourseDay | null;
   hasAnyCourses: boolean;
-  showWeeksHint: boolean;
+  omitCampusPrefix: boolean;
   loading: boolean;
+  onOpenDetail: (item: DecoratedCourse) => void;
+  onSelectDate: (date: Date) => void;
   onOpenAccountCenter: () => void;
   onOpenScheduleEditor: () => void;
 }
 
+const UPCOMING_PREVIEW_LIMIT = 2;
+
 function DayListView({
-  sections,
   periodTimeMap,
   courses,
+  upcomingDay,
   hasAnyCourses,
-  showWeeksHint,
+  omitCampusPrefix,
   loading,
+  onOpenDetail,
+  onSelectDate,
   onOpenAccountCenter,
   onOpenScheduleEditor,
 }: DayListViewProps) {
   const isEmpty = !loading && courses.length === 0;
+  const showUpcomingSection = !loading && hasAnyCourses && courses.length <= 1;
 
   return (
     <div className="day-list">
-      {isEmpty && (
+      {isEmpty ? (
         <div className="day-list__empty-banner">
           <div>
             <p className="day-list__empty-title">
@@ -554,100 +776,166 @@ function DayListView({
             <p className="day-list__empty-desc">
               {hasAnyCourses
                 ? "左右滑动上方日期切换查看其它日期。"
-                : "授权智慧门户同步课表，或在功能箱中配置学期时间轴与手工课表。"}
+                : "授权智慧门户同步课表，或在设置中配置学期与手工课表。"}
             </p>
           </div>
-          <div className="day-list__empty-actions">
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={onOpenAccountCenter}
-            >
-              授权登录
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={onOpenScheduleEditor}
-            >
-              管理课表
-            </button>
-          </div>
+          {!hasAnyCourses && (
+            <div className="day-list__empty-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={onOpenAccountCenter}
+              >
+                授权登录
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={onOpenScheduleEditor}
+              >
+                管理课表
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="day-list__cards">
+          {courses.map((entry) => {
+            const { course, isCurrentWeek } = entry;
+            const timeRange = formatSectionTimeRange(
+              course.startSection,
+              course.endSection,
+              periodTimeMap
+            );
+            const timeDisplay =
+              timeRange ?? `第 ${course.startSection}-${course.endSection} 节`;
+            const locationText = formatCompactLocation(course, omitCampusPrefix);
+            const tone = getCourseMarkTone(course.courseMark);
+
+            return (
+              <button
+                key={course.id}
+                type="button"
+                className={[
+                  "day-card",
+                  `day-card--${tone}`,
+                  !isCurrentWeek ? "is-non-current" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+                onClick={() => onOpenDetail(entry)}
+                data-testid="day-course-card"
+              >
+                <div className="day-card__top">
+                  <span className="day-card__time tabular">{timeDisplay}</span>
+                  {!isCurrentWeek && (
+                    <span className="day-card__tag">非本周</span>
+                  )}
+                </div>
+
+                <div className="day-card__name">{course.name}</div>
+
+                <div className="day-card__meta">
+                  <span>{locationText || "地点未填写"}</span>
+                  {course.teacher && (
+                    <>
+                      <span className="day-card__dot" aria-hidden="true">
+                        ·
+                      </span>
+                      <span>{course.teacher}</span>
+                    </>
+                  )}
+                </div>
+              </button>
+            );
+          })}
         </div>
       )}
 
-      <div className="day-list__slots">
-        {sections.map((section) => {
-          const startingHere = courses.filter((c) => c.startSection === section);
-          const coveredByEarlier = courses.some(
-            (c) => section > c.startSection && section <= c.endSection
-          );
-          if (startingHere.length === 0 && coveredByEarlier) {
-            return null;
-          }
-
-          const slot = periodTimeMap.get(section);
-
-          return (
-            <div key={section} className="day-list__row">
-              <div className="day-list__section tabular">
-                <span>第 {section} 节</span>
-                {slot && (
-                  <span className="day-list__section-time">{slot.startTime}</span>
-                )}
+      {showUpcomingSection &&
+        (upcomingDay ? (
+          <div className="day-upcoming" data-testid="day-upcoming-preview">
+            <div className="day-upcoming__header">
+              <div className="day-upcoming__heading">
+                <span className="day-upcoming__title">
+                  {upcomingDay.heading} · {upcomingDay.dayLabel}
+                </span>
+                <span className="day-upcoming__count tabular">
+                  {upcomingDay.courses.length} 门
+                </span>
               </div>
-              {startingHere.length > 0 ? (
-                <div className="day-list__course-stack">
-                  {startingHere.map((matched) => {
-                    const locationText = [matched.campus, matched.location]
-                      .filter(Boolean)
-                      .join(" ");
-                    return (
-                      <article key={matched.id} className="day-list__course">
-                        <div className="day-list__course-head">
-                          <span className="day-list__course-name">
-                            {matched.courseMark ? `${matched.courseMark} ` : ""}
-                            {matched.name}
-                          </span>
-                          <span className="day-list__course-span tabular">
-                            {matched.startSection}-{matched.endSection} 节
-                          </span>
-                        </div>
-                        <div className="day-list__course-meta">
-                          <span>{locationText || "地点 --"}</span>
-                          <span>{matched.teacher ?? "教师 --"}</span>
-                          {showWeeksHint && matched.weeksText && (
-                            <span className="tabular">{matched.weeksText}</span>
-                          )}
-                          {matched.courseMarkLabel && (
-                            <span>{matched.courseMarkLabel}</span>
-                          )}
-                          {matched.credits && (
-                            <span className="tabular">{matched.credits} 学分</span>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div
-                  className="day-list__placeholder"
-                  aria-label={`第 ${section} 节无数据`}
-                >
-                  <span className="day-list__dash">--</span>
-                </div>
-              )}
+              <button
+                type="button"
+                className="day-upcoming__jump"
+                onClick={() => onSelectDate(upcomingDay.date)}
+                data-testid="day-upcoming-jump"
+              >
+                <span>查看该日</span>
+                <ChevronRight size={14} strokeWidth={1.8} aria-hidden="true" />
+              </button>
             </div>
-          );
-        })}
-      </div>
+
+            <div className="day-upcoming__list">
+              {upcomingDay.courses
+                .slice(0, UPCOMING_PREVIEW_LIMIT)
+                .map(({ course }) => {
+                  const timeRange = formatSectionTimeRange(
+                    course.startSection,
+                    course.endSection,
+                    periodTimeMap
+                  );
+                  const timeDisplay =
+                    timeRange ??
+                    `第 ${course.startSection}-${course.endSection} 节`;
+                  const locationText = formatCompactLocation(
+                    course,
+                    omitCampusPrefix
+                  );
+
+                  return (
+                    <button
+                      key={`${upcomingDay.iso}-${course.id}`}
+                      type="button"
+                      className="day-upcoming__row"
+                      onClick={() => onSelectDate(upcomingDay.date)}
+                      data-testid="day-upcoming-row"
+                    >
+                      <span className="day-upcoming__time tabular">
+                        {timeDisplay}
+                      </span>
+                      <span className="day-upcoming__name">{course.name}</span>
+                      {locationText && (
+                        <span className="day-upcoming__loc">
+                          {locationText}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+            </div>
+
+            {upcomingDay.courses.length > UPCOMING_PREVIEW_LIMIT && (
+              <button
+                type="button"
+                className="day-upcoming__more"
+                onClick={() => onSelectDate(upcomingDay.date)}
+              >
+                还有 {upcomingDay.courses.length - UPCOMING_PREVIEW_LIMIT} 门课程，点击查看全天
+              </button>
+            )}
+          </div>
+        ) : courses.length === 1 ? (
+          <p className="day-list__summary-note">
+            本日共 1 门课 · 近两周暂无后续排课
+          </p>
+        ) : null)}
     </div>
   );
 }
 
 interface MonthMatrixViewProps {
   monthGrid: ReturnType<typeof getMonthGrid>;
+  weekStartDay: WeekStartDay;
   selectedIso: string;
   courses: CourseItem[];
   semesterStartDate: string | null;
@@ -658,6 +946,7 @@ interface MonthMatrixViewProps {
 
 function MonthMatrixView({
   monthGrid,
+  weekStartDay,
   selectedIso,
   courses,
   semesterStartDate,
@@ -665,10 +954,12 @@ function MonthMatrixView({
   today,
   onSelectDate,
 }: MonthMatrixViewProps) {
+  const weekdayHeaders = getWeekdayShortLabels(weekStartDay);
+
   return (
     <div className="month-matrix">
       <div className="month-matrix__weekdays">
-        {WEEKDAY_SHORT_LABELS.map((label) => (
+        {weekdayHeaders.map((label) => (
           <div key={label} className="month-matrix__weekday">
             {label}
           </div>
@@ -681,10 +972,13 @@ function MonthMatrixView({
             cell.date,
             semesterStartDate,
             currentWeek,
-            today
+            today,
+            weekStartDay
           );
           const weekCourses = filterCoursesByWeek(courses, cellWeek);
-          const count = weekCourses.filter((c) => c.weekday === cell.weekday).length;
+          const count = weekCourses.filter(
+            (c) => c.weekday === cell.weekday
+          ).length;
           const isSelected = cell.iso === selectedIso;
           return (
             <button
@@ -695,7 +989,7 @@ function MonthMatrixView({
             >
               <span className="month-matrix__day tabular">{cell.day}</span>
               <span className="month-matrix__indicator tabular">
-                {count > 0 ? `${count} 节` : "--"}
+                {count > 0 ? `${count} 门` : "--"}
               </span>
             </button>
           );

@@ -1,4 +1,10 @@
-import type { CourseItem, ScheduleViewMode } from "./types";
+import {
+  PRESET_PERIOD_TIMES,
+  type CourseItem,
+  type PeriodTimeSlot,
+  type ScheduleViewMode,
+  type WeekStartDay,
+} from "./types";
 
 export const WEEKDAY_SHORT_LABELS = ["一", "二", "三", "四", "五", "六", "日"] as const;
 export const WEEKDAY_FULL_LABELS = [
@@ -10,6 +16,14 @@ export const WEEKDAY_FULL_LABELS = [
   "周六",
   "周日",
 ] as const;
+
+export function getWeekdayShortLabels(
+  weekStartDay: WeekStartDay = 1
+): readonly string[] {
+  return weekStartDay === 7
+    ? ["日", "一", "二", "三", "四", "五", "六"]
+    : WEEKDAY_SHORT_LABELS;
+}
 
 export interface CalendarDayCell {
   date: Date;
@@ -58,10 +72,14 @@ export function getWeekdayMondayFirst(date: Date): number {
   return raw === 0 ? 7 : raw;
 }
 
-export function isMondayIsoDate(iso: string): boolean {
-  const parsed = parseIsoDate(iso);
-  if (!parsed) return false;
-  return getWeekdayMondayFirst(parsed) === 1;
+export function getOffsetFromWeekStart(
+  date: Date,
+  weekStartDay: WeekStartDay = 1
+): number {
+  if (weekStartDay === 7) {
+    return date.getDay(); // 周日=0 ... 周六=6
+  }
+  return getWeekdayMondayFirst(date) - 1; // 周一=0 ... 周日=6
 }
 
 export function addDays(date: Date, delta: number): Date {
@@ -90,9 +108,13 @@ function diffCalendarDays(target: Date, base: Date): number {
   return Math.floor((utcTarget - utcBase) / 86_400_000);
 }
 
+function getWeekStartDate(date: Date, weekStartDay: WeekStartDay = 1): Date {
+  return addDays(normalizeDate(date), -getOffsetFromWeekStart(date, weekStartDay));
+}
+
 /**
  * 计算指定日期属于学期的第几周：
- * - 优先使用 semesterStartDate（第 1 周周一）精确计算；
+ * - 优先使用 semesterStartDate 按每周起始日对齐自然周计算；
  * - 若未配置 semesterStartDate 但后端给出了 currentWeek，则按与今天所在周的偏移量推算；
  * - 两者皆为空时返回 null（不伪造当前周）。
  */
@@ -100,12 +122,15 @@ export function resolveWeekForDate(
   targetDate: Date,
   semesterStartDate: string | null,
   currentWeek: number | null,
-  today: Date = new Date()
+  today: Date = new Date(),
+  weekStartDay: WeekStartDay = 1
 ): number | null {
   if (semesterStartDate) {
     const start = parseIsoDate(semesterStartDate);
     if (start) {
-      const days = diffCalendarDays(targetDate, start);
+      const startWeekBegin = getWeekStartDate(start, weekStartDay);
+      const targetWeekBegin = getWeekStartDate(targetDate, weekStartDay);
+      const days = diffCalendarDays(targetWeekBegin, startWeekBegin);
       if (days < 0) {
         return 0;
       }
@@ -114,16 +139,26 @@ export function resolveWeekForDate(
   }
 
   if (currentWeek != null) {
-    const todayMonday = addDays(today, -(getWeekdayMondayFirst(today) - 1));
-    const targetMonday = addDays(
-      targetDate,
-      -(getWeekdayMondayFirst(targetDate) - 1)
-    );
-    const weekDelta = Math.round(diffCalendarDays(targetMonday, todayMonday) / 7);
+    const todayWeekBegin = getWeekStartDate(today, weekStartDay);
+    const targetWeekBegin = getWeekStartDate(targetDate, weekStartDay);
+    const weekDelta = Math.round(diffCalendarDays(targetWeekBegin, todayWeekBegin) / 7);
     return currentWeek + weekDelta;
   }
 
   return null;
+}
+
+export function isCourseActiveInWeek(
+  course: CourseItem,
+  weekNumber: number | null
+): boolean {
+  if (weekNumber === null) {
+    return true;
+  }
+  if (weekNumber <= 0) {
+    return false;
+  }
+  return course.weeks.length === 0 || course.weeks.includes(weekNumber);
 }
 
 /**
@@ -177,13 +212,21 @@ function buildCell(date: Date, today: Date, referenceMonth: number): CalendarDay
   };
 }
 
-export function getWeekDays(anchorDate: Date, today: Date = new Date()): CalendarDayCell[] {
+export function getWeekDays(
+  anchorDate: Date,
+  today: Date = new Date(),
+  weekStartDay: WeekStartDay = 1,
+  showWeekend = true
+): CalendarDayCell[] {
   const base = normalizeDate(anchorDate);
-  const offsetToMonday = getWeekdayMondayFirst(base) - 1;
-  const monday = addDays(base, -offsetToMonday);
-  return Array.from({ length: 7 }, (_, index) =>
-    buildCell(addDays(monday, index), today, base.getMonth())
+  const weekStart = getWeekStartDate(base, weekStartDay);
+  const allSeven = Array.from({ length: 7 }, (_, index) =>
+    buildCell(addDays(weekStart, index), today, base.getMonth())
   );
+  if (showWeekend) {
+    return allSeven;
+  }
+  return allSeven.filter((cell) => cell.weekday <= 5);
 }
 
 /**
@@ -202,12 +245,16 @@ export function getSlidingDateRange(
 }
 
 /**
- * 生成以周一为起始列的月历网格（固定 42 格以稳定高度）。
+ * 生成以设定起始日为第一列的月历网格（固定 42 格以稳定高度）。
  */
-export function getMonthGrid(anchorDate: Date, today: Date = new Date()): CalendarDayCell[] {
+export function getMonthGrid(
+  anchorDate: Date,
+  today: Date = new Date(),
+  weekStartDay: WeekStartDay = 1
+): CalendarDayCell[] {
   const base = normalizeDate(anchorDate);
   const firstOfMonth = new Date(base.getFullYear(), base.getMonth(), 1);
-  const leadingDays = getWeekdayMondayFirst(firstOfMonth) - 1;
+  const leadingDays = getOffsetFromWeekStart(firstOfMonth, weekStartDay);
   const gridStart = addDays(firstOfMonth, -leadingDays);
 
   return Array.from({ length: 42 }, (_, index) =>
@@ -238,4 +285,361 @@ export function getScheduleViewLabel(view: ScheduleViewMode): string {
     case "month":
       return "月视图";
   }
+}
+
+const CHINESE_SECTION_DIGITS = [
+  "",
+  "一",
+  "二",
+  "三",
+  "四",
+  "五",
+  "六",
+  "七",
+  "八",
+  "九",
+  "十",
+];
+
+export function formatChineseSectionLabel(section: number): string {
+  if (section >= 1 && section <= 10) {
+    return `第${CHINESE_SECTION_DIGITS[section]}节`;
+  }
+  if (section > 10 && section < 20) {
+    return `第十${CHINESE_SECTION_DIGITS[section - 10]}节`;
+  }
+  if (section === 20) {
+    return "第二十节";
+  }
+  return `第 ${section} 节`;
+}
+
+export function parseHhmmToMinutes(raw: string): number | null {
+  const match = /^(\d{2}):(\d{2})$/.exec(raw.trim());
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return h * 60 + m;
+}
+
+export function formatMinutesToHhmm(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.round(totalMinutes)));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+export function addMinutesToTime(hhmm: string, deltaMinutes: number): string {
+  const parsed = parseHhmmToMinutes(hhmm);
+  if (parsed === null) return hhmm;
+  return formatMinutesToHhmm(parsed + deltaMinutes);
+}
+
+/**
+ * 构建指定总节数对应的参考作息时间模板（基于 PRESET_PERIOD_TIMES，超过 12 节按统一时长顺推）。
+ */
+export function buildPresetPeriodTimes(
+  totalSections: number,
+  durationMinutes = 45
+): PeriodTimeSlot[] {
+  const count = Math.max(1, Math.min(20, totalSections));
+  const result: PeriodTimeSlot[] = [];
+  for (let sec = 1; sec <= count; sec += 1) {
+    const preset = PRESET_PERIOD_TIMES.find((p) => p.section === sec);
+    if (preset) {
+      result.push({
+        section: sec,
+        startTime: preset.startTime,
+        endTime: addMinutesToTime(preset.startTime, durationMinutes),
+      });
+    } else {
+      const prev = result[result.length - 1];
+      const nextStart = prev ? addMinutesToTime(prev.endTime, 10) : "08:10";
+      result.push({
+        section: sec,
+        startTime: nextStart,
+        endTime: addMinutesToTime(nextStart, durationMinutes),
+      });
+    }
+  }
+  return result;
+}
+
+export function formatSectionTimeRange(
+  startSection: number,
+  endSection: number,
+  periodTimeMap: Map<number, PeriodTimeSlot>
+): string | null {
+  const startSlot = periodTimeMap.get(startSection);
+  const endSlot = periodTimeMap.get(endSection);
+  if (startSlot?.startTime && endSlot?.endTime) {
+    return `${startSlot.startTime} - ${endSlot.endTime}`;
+  }
+  if (startSlot?.startTime && startSlot?.endTime && startSection === endSection) {
+    return `${startSlot.startTime} - ${startSlot.endTime}`;
+  }
+  return null;
+}
+
+export interface DecoratedCourse {
+  course: CourseItem;
+  isCurrentWeek: boolean;
+}
+
+export interface WeekCourseBlock {
+  key: string;
+  weekday: number;
+  startSection: number;
+  endSection: number;
+  items: DecoratedCourse[];
+  primary: DecoratedCourse;
+  /** 同一天部分重叠课程的并排子列下标 (0-based) */
+  laneIndex: number;
+  /** 所属冲突簇的总子列数（1 或 2），保证相邻重叠课程互不遮挡 */
+  laneCount: number;
+  /** 点击时展开该冲突簇中所有与之重叠的课程 */
+  clusterCourses: DecoratedCourse[];
+}
+
+/**
+ * 为周视图构建无遮挡课程布局：
+ * 1. 同星期、同起止节次的课程先合并为同一块（本周课程优先排首位）；
+ * 2. 同星期、节次存在部分交集的块自动归入冲突簇并分配并排子列（最多 2 列，第 3 列起归并进第 2 列），
+ *    彻底避免部分重叠课程相互压盖。
+ */
+export function buildWeekCourseBlocks(
+  decoratedCourses: DecoratedCourse[]
+): WeekCourseBlock[] {
+  const byWeekday = new Map<number, DecoratedCourse[]>();
+  for (const entry of decoratedCourses) {
+    const list = byWeekday.get(entry.course.weekday) ?? [];
+    list.push(entry);
+    byWeekday.set(entry.course.weekday, list);
+  }
+
+  const allBlocks: WeekCourseBlock[] = [];
+
+  for (const [weekday, dayEntries] of byWeekday.entries()) {
+    // 1. 先按完全相同的起止节次分组，本周课排在最前
+    const exactMap = new Map<
+      string,
+      {
+        startSection: number;
+        endSection: number;
+        items: DecoratedCourse[];
+      }
+    >();
+    for (const entry of dayEntries) {
+      const start = Math.max(1, entry.course.startSection);
+      const end = Math.max(start, entry.course.endSection);
+      const key = `${weekday}-${start}-${end}`;
+      const existing = exactMap.get(key);
+      if (existing) {
+        existing.items.push(entry);
+      } else {
+        exactMap.set(key, { startSection: start, endSection: end, items: [entry] });
+      }
+    }
+
+    const slots = Array.from(exactMap.entries())
+      .map(([key, value]) => {
+        value.items.sort((a, b) => {
+          if (a.isCurrentWeek !== b.isCurrentWeek) {
+            return a.isCurrentWeek ? -1 : 1;
+          }
+          return a.course.name.localeCompare(b.course.name, "zh-CN");
+        });
+        return { key, ...value };
+      })
+      .sort((a, b) => {
+        if (a.startSection !== b.startSection) {
+          return a.startSection - b.startSection;
+        }
+        return b.endSection - a.endSection;
+      });
+
+    // 2. 将区间有交集的块聚合成连通冲突簇
+    const clusters: (typeof slots)[] = [];
+    let currentCluster: typeof slots = [];
+    let clusterEnd = -1;
+
+    for (const slot of slots) {
+      if (currentCluster.length === 0 || slot.startSection <= clusterEnd) {
+        currentCluster.push(slot);
+        clusterEnd = Math.max(clusterEnd, slot.endSection);
+      } else {
+        clusters.push(currentCluster);
+        currentCluster = [slot];
+        clusterEnd = slot.endSection;
+      }
+    }
+    if (currentCluster.length > 0) {
+      clusters.push(currentCluster);
+    }
+
+    // 3. 对每个冲突簇分配最多 2 个并排子列
+    for (const cluster of clusters) {
+      const clusterCourses = cluster.flatMap((slot) => slot.items);
+      const laneEndTimes: number[] = [];
+      const placed: {
+        slot: (typeof slots)[number];
+        laneIndex: number;
+      }[] = [];
+
+      for (const slot of cluster) {
+        let assignedLane = -1;
+        for (let i = 0; i < laneEndTimes.length; i += 1) {
+          if (slot.startSection > laneEndTimes[i]) {
+            assignedLane = i;
+            laneEndTimes[i] = slot.endSection;
+            break;
+          }
+        }
+        if (assignedLane === -1) {
+          if (laneEndTimes.length < 2) {
+            assignedLane = laneEndTimes.length;
+            laneEndTimes.push(slot.endSection);
+          } else {
+            // 超过 2 列时并入当前结束最早且与该块有交集的已有块，避免产生过窄的 3 列碎片
+            const target = placed[placed.length - 1];
+            target.slot.items.push(...slot.items);
+            target.slot.endSection = Math.max(target.slot.endSection, slot.endSection);
+            laneEndTimes[target.laneIndex] = Math.max(
+              laneEndTimes[target.laneIndex],
+              slot.endSection
+            );
+            continue;
+          }
+        }
+        placed.push({ slot, laneIndex: assignedLane });
+      }
+
+      const laneCount = Math.max(1, laneEndTimes.length);
+      for (const { slot, laneIndex } of placed) {
+        allBlocks.push({
+          key: slot.key,
+          weekday,
+          startSection: slot.startSection,
+          endSection: slot.endSection,
+          items: slot.items,
+          primary: slot.items[0],
+          laneIndex,
+          laneCount,
+          clusterCourses,
+        });
+      }
+    }
+  }
+
+  return allBlocks;
+}
+
+export interface UpcomingCourseDay {
+  date: Date;
+  iso: string;
+  /** 相对选中日期向后偏移的天数（>= 1） */
+  offsetDays: number;
+  /** 预告区块标题，如「明日预告」「后天预告」「次日预告」「下一有课日」 */
+  heading: string;
+  /** 预告日期副标签，如「周三」「12月11日 周五」 */
+  dayLabel: string;
+  courses: DecoratedCourse[];
+}
+
+export interface FindNextCourseDayParams {
+  selectedDate: Date;
+  courses: CourseItem[];
+  semesterStartDate: string | null;
+  currentWeek: number | null;
+  totalWeeks: number | null;
+  today?: Date;
+  weekStartDay?: WeekStartDay;
+  maxLookaheadDays?: number;
+}
+
+/**
+ * 从选中日期次日起向后扫描最近 `maxLookaheadDays` 天，找到首个有排课的日期，
+ * 供日视图少课（0~1 节）时展示轻量「明日 / 下一有课日」预告。
+ */
+export function findNextCourseDay({
+  selectedDate,
+  courses,
+  semesterStartDate,
+  currentWeek,
+  totalWeeks,
+  today = new Date(),
+  weekStartDay = 1,
+  maxLookaheadDays = 14,
+}: FindNextCourseDayParams): UpcomingCourseDay | null {
+  if (courses.length === 0) {
+    return null;
+  }
+
+  const base = normalizeDate(selectedDate);
+  const todayNorm = normalizeDate(today);
+  const selectedIsToday = isSameDay(base, todayNorm);
+
+  for (let offset = 1; offset <= maxLookaheadDays; offset += 1) {
+    const candidate = addDays(base, offset);
+    const week = resolveWeekForDate(
+      candidate,
+      semesterStartDate,
+      currentWeek,
+      todayNorm,
+      weekStartDay
+    );
+
+    if (totalWeeks != null && week != null && week > totalWeeks) {
+      break;
+    }
+
+    const activeCourses = filterCoursesByWeek(courses, week);
+    const weekday = getWeekdayMondayFirst(candidate);
+    const matched = activeCourses
+      .filter((course) => course.weekday === weekday)
+      .sort((a, b) => {
+        if (a.startSection !== b.startSection) {
+          return a.startSection - b.startSection;
+        }
+        if (a.endSection !== b.endSection) {
+          return a.endSection - b.endSection;
+        }
+        return a.name.localeCompare(b.name, "zh-CN");
+      });
+
+    if (matched.length === 0) {
+      continue;
+    }
+
+    const weekdayText = `周${WEEKDAY_SHORT_LABELS[weekday - 1]}`;
+    const monthDayText = `${candidate.getMonth() + 1}月${candidate.getDate()}日`;
+
+    let heading: string;
+    let dayLabel: string;
+    if (selectedIsToday && offset === 1) {
+      heading = "明日预告";
+      dayLabel = weekdayText;
+    } else if (selectedIsToday && offset === 2) {
+      heading = "后天预告";
+      dayLabel = weekdayText;
+    } else if (!selectedIsToday && offset === 1) {
+      heading = "次日预告";
+      dayLabel = `${monthDayText} ${weekdayText}`;
+    } else {
+      heading = "下一有课日";
+      dayLabel = `${monthDayText} ${weekdayText}`;
+    }
+
+    return {
+      date: candidate,
+      iso: toIsoDate(candidate),
+      offsetDays: offset,
+      heading,
+      dayLabel,
+      courses: matched.map((course) => ({ course, isCurrentWeek: true })),
+    };
+  }
+
+  return null;
 }

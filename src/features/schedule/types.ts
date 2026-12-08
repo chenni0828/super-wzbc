@@ -2,11 +2,30 @@ export type ScheduleViewMode = "day" | "week" | "month";
 
 export type AcademicTermCode = "3" | "12" | "16";
 
+/** 每周起始日：1 = 周一，7 = 周日 */
+export type WeekStartDay = 1 | 7;
+
 export interface PeriodTimeSlot {
   section: number;
   startTime: string;
   endTime: string;
 }
+
+/** 常用高校标准 12 节参考作息模板（仅在用户主动点击「一键填充参考作息」时写入，不作为未配置时的假数据） */
+export const PRESET_PERIOD_TIMES: readonly PeriodTimeSlot[] = [
+  { section: 1, startTime: "08:10", endTime: "08:55" },
+  { section: 2, startTime: "09:05", endTime: "09:50" },
+  { section: 3, startTime: "10:10", endTime: "10:55" },
+  { section: 4, startTime: "11:05", endTime: "11:50" },
+  { section: 5, startTime: "13:30", endTime: "14:15" },
+  { section: 6, startTime: "14:25", endTime: "15:10" },
+  { section: 7, startTime: "15:30", endTime: "16:15" },
+  { section: 8, startTime: "16:25", endTime: "17:10" },
+  { section: 9, startTime: "18:30", endTime: "19:15" },
+  { section: 10, startTime: "19:25", endTime: "20:10" },
+  { section: 11, startTime: "20:20", endTime: "21:05" },
+  { section: 12, startTime: "21:15", endTime: "22:00" },
+];
 
 export interface CourseItem {
   id: string;
@@ -58,9 +77,14 @@ export interface ScheduleSettings {
   semesterStartDate: string | null;
   totalWeeks: number;
   currentWeekOverride: number | null;
-  maxSections: number;
-  defaultCampus: string | null;
-  showUnscheduledCourses: boolean;
+  showWeekend: boolean;
+  showNonCurrentWeek: boolean;
+  morningSections: number;
+  afternoonSections: number;
+  eveningSections: number;
+  weekStartDay: WeekStartDay;
+  uniformPeriodDuration: boolean;
+  periodDurationMinutes: number;
   periodTimes: PeriodTimeSlot[];
 }
 
@@ -82,6 +106,12 @@ export interface ScheduleSnapshot {
   currentWeek: number | null;
   totalWeeks: number | null;
   maxSections: number;
+  showWeekend: boolean;
+  showNonCurrentWeek: boolean;
+  morningSections: number;
+  afternoonSections: number;
+  eveningSections: number;
+  weekStartDay: WeekStartDay;
   courses: CourseItem[];
   unscheduledCourses: UnscheduledCourseItem[];
   periodTimes: PeriodTimeSlot[];

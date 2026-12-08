@@ -49,10 +49,30 @@ pub fn default_settings() -> ScheduleSettings {
         semester_start_date: None,
         total_weeks: 18,
         current_week_override: None,
-        max_sections: 12,
-        default_campus: None,
-        show_unscheduled_courses: false,
+        show_weekend: true,
+        show_non_current_week: false,
+        morning_sections: 4,
+        afternoon_sections: 4,
+        evening_sections: 4,
+        week_start_day: 1,
+        uniform_period_duration: false,
+        period_duration_minutes: 45,
         period_times: Vec::new(),
+    }
+}
+
+fn parse_hhmm_minutes(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed.split_once(':')?;
+    if h_str.len() != 2 || m_str.len() != 2 {
+        return None;
+    }
+    let h: u16 = h_str.parse().ok()?;
+    let m: u16 = m_str.parse().ok()?;
+    if h <= 23 && m <= 59 {
+        Some(h * 60 + m)
+    } else {
+        None
     }
 }
 
@@ -69,17 +89,42 @@ pub async fn get_settings(state: &AppState) -> ApiResponse<ScheduleSettings> {
 
 pub async fn save_settings(
     state: &AppState,
-    settings: ScheduleSettings,
+    mut settings: ScheduleSettings,
 ) -> ApiResponse<ScheduleSettings> {
     if !(1..=30).contains(&settings.total_weeks) {
         return ApiResponse::validation_error("学期总周数需在 1 到 30 之间");
     }
-    if !(1..=20).contains(&settings.max_sections) {
-        return ApiResponse::validation_error("课表最大节次需在 1 到 20 之间");
+    if settings.morning_sections > 8
+        || settings.afternoon_sections > 8
+        || settings.evening_sections > 8
+    {
+        return ApiResponse::validation_error("上午、下午、晚上各时段节数不能超过 8 节");
+    }
+    let section_sum = settings
+        .morning_sections
+        .saturating_add(settings.afternoon_sections)
+        .saturating_add(settings.evening_sections);
+    if !(1..=20).contains(&section_sum) {
+        return ApiResponse::validation_error("上午、下午、晚上总节次需在 1 到 20 之间");
+    }
+
+    if settings.week_start_day != 1 && settings.week_start_day != 7 {
+        return ApiResponse::validation_error("每周起始日仅支持周一（1）或周日（7）");
+    }
+    if !(10..=180).contains(&settings.period_duration_minutes) {
+        return ApiResponse::validation_error("单节课程时长需在 10 到 180 分钟之间");
+    }
+    if let Some(ref start_date) = settings.semester_start_date {
+        let trimmed = start_date.trim();
+        if trimmed.is_empty() {
+            settings.semester_start_date = None;
+        } else if chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_err() {
+            return ApiResponse::validation_error("开始上课时间格式需为 YYYY-MM-DD");
+        }
     }
     if let Some(week) = settings.current_week_override {
         if week == 0 || week > settings.total_weeks {
-            return ApiResponse::validation_error("手动指定的当前周超出学期总周数范围");
+            return ApiResponse::validation_error("当前周数超出本学期总周数范围");
         }
     }
     if let Some(ref code) = settings.term_code {
@@ -90,13 +135,49 @@ pub async fn save_settings(
         }
     }
 
+    let mut normalized_times = Vec::with_capacity(settings.period_times.len());
+    let mut seen_sections = HashSet::new();
+    for mut slot in settings.period_times.drain(..) {
+        if !(1..=20).contains(&slot.section) {
+            return ApiResponse::validation_error("课程时间节次需在 1 到 20 之间");
+        }
+        slot.start_time = slot.start_time.trim().to_string();
+        slot.end_time = slot.end_time.trim().to_string();
+        if slot.start_time.is_empty() && slot.end_time.is_empty() {
+            continue;
+        }
+        let Some(start_min) = parse_hhmm_minutes(&slot.start_time) else {
+            return ApiResponse::validation_error(format!(
+                "第 {} 节上课时间格式无效（需为 HH:MM）",
+                slot.section
+            ));
+        };
+        let Some(end_min) = parse_hhmm_minutes(&slot.end_time) else {
+            return ApiResponse::validation_error(format!(
+                "第 {} 节下课时间格式无效（需为 HH:MM）",
+                slot.section
+            ));
+        };
+        if end_min < start_min {
+            return ApiResponse::validation_error(format!(
+                "第 {} 节下课时间不能早于上课时间",
+                slot.section
+            ));
+        }
+        if seen_sections.insert(slot.section) {
+            normalized_times.push(slot);
+        }
+    }
+    normalized_times.sort_by_key(|s| s.section);
+    settings.period_times = normalized_times;
+
     if let Err(err) = state
         .write_json_atomic(SCHEDULE_SETTINGS_FILE, &settings)
         .await
     {
         return ApiResponse::internal_error(err);
     }
-    ApiResponse::ok(settings, "学期时间轴配置已保存")
+    ApiResponse::ok(settings, "课程表设置已保存")
 }
 
 pub async fn build_merged_snapshot(state: &AppState) -> Result<(ScheduleSnapshot, bool), String> {
@@ -132,7 +213,11 @@ pub async fn build_merged_snapshot(state: &AppState) -> Result<(ScheduleSnapshot
     merged.extend(edits.custom_courses);
 
     let data_max_section = merged.iter().map(|c| c.end_section).max().unwrap_or(0);
-    let max_sections = settings.max_sections.max(data_max_section).clamp(1, 20);
+    let grouped_sections = settings
+        .morning_sections
+        .saturating_add(settings.afternoon_sections)
+        .saturating_add(settings.evening_sections);
+    let max_sections = grouped_sections.max(data_max_section).clamp(1, 20);
     let current_week = compute_current_week(&settings, today_shanghai());
     let has_data = !merged.is_empty()
         || !cache.unscheduled_courses.is_empty()
@@ -146,6 +231,12 @@ pub async fn build_merged_snapshot(state: &AppState) -> Result<(ScheduleSnapshot
         current_week,
         total_weeks: Some(settings.total_weeks),
         max_sections,
+        show_weekend: settings.show_weekend,
+        show_non_current_week: settings.show_non_current_week,
+        morning_sections: settings.morning_sections,
+        afternoon_sections: settings.afternoon_sections,
+        evening_sections: settings.evening_sections,
+        week_start_day: settings.week_start_day,
         courses: merged,
         unscheduled_courses: cache.unscheduled_courses,
         period_times: settings.period_times,

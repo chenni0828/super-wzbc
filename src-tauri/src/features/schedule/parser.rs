@@ -142,13 +142,28 @@ pub fn build_course_id(
 }
 
 /// 根据用户初始化的学期时间轴计算当前周次（教务系统不提供开学日期与当前周）。
+/// 支持按每周起始日（周一=1 / 周日=7）将开始上课日期与今天对齐到自然周起始后计算周差。
 pub fn compute_current_week(settings: &ScheduleSettings, today: NaiveDate) -> Option<u8> {
+    use chrono::{Datelike, Duration};
+
     if let Some(override_week) = settings.current_week_override {
         return Some(override_week);
     }
     let start_str = settings.semester_start_date.as_deref()?;
     let start = NaiveDate::parse_from_str(start_str.trim(), "%Y-%m-%d").ok()?;
-    let diff_days = (today - start).num_days();
+
+    let week_start = |date: NaiveDate| -> NaiveDate {
+        let offset = if settings.week_start_day == 7 {
+            i64::from(date.weekday().num_days_from_sunday())
+        } else {
+            i64::from(date.weekday().num_days_from_monday())
+        };
+        date - Duration::days(offset)
+    };
+
+    let start_week_begin = week_start(start);
+    let today_week_begin = week_start(today);
+    let diff_days = (today_week_begin - start_week_begin).num_days();
     if diff_days < 0 {
         return Some(0);
     }
