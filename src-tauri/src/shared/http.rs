@@ -1,5 +1,5 @@
 use crate::shared::vault::StoredCookie;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, REFERER, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, LOCATION, REFERER, USER_AGENT};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -10,6 +10,7 @@ use url::Url;
 
 pub const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 pub const UPDATER_UA: &str = "SuperWZBC-Updater/1.0";
+const MAX_REDIRECTS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct HttpResponseData {
@@ -25,11 +26,13 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub fn new() -> Result<Self, String> {
+        // 禁用 reqwest 自动跟随重定向：跨 host 重定向时 reqwest 会自动剥离手动设置的 Cookie 头，
+        // 改为在 get_text / post_form 中手动逐跳跟随并按每一跳的目标 URL 重新计算 Cookie。
         let client = reqwest::Client::builder()
             .user_agent(DESKTOP_CHROME_UA)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(25))
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("初始化 HTTP 客户端失败：{}", e))?;
         Ok(Self { client })
@@ -42,17 +45,9 @@ impl HttpClient {
         referer: Option<&str>,
     ) -> Result<HttpResponseData, String> {
         let url = Url::parse(url_str).map_err(|e| format!("无效 URL：{}", e))?;
-        let headers = build_request_headers(&url, cookies, referer, false)?;
 
         with_retry(|| async {
-            let resp = self
-                .client
-                .get(url.clone())
-                .headers(headers.clone())
-                .send()
-                .await
-                .map_err(|e| format!("网络请求失败：{}", e))?;
-            extract_response(resp).await
+            self.send_with_redirects(&url, cookies, referer, None).await
         })
         .await
     }
@@ -65,24 +60,107 @@ impl HttpClient {
         referer: Option<&str>,
     ) -> Result<HttpResponseData, String> {
         let url = Url::parse(url_str).map_err(|e| format!("无效 URL：{}", e))?;
-        let headers = build_request_headers(&url, cookies, referer, true)?;
         let owned_form: Vec<(String, String)> = form
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
 
         with_retry(|| async {
-            let resp = self
-                .client
-                .post(url.clone())
-                .headers(headers.clone())
-                .form(&owned_form)
+            self.send_with_redirects(&url, cookies, referer, Some(&owned_form))
+                .await
+        })
+        .await
+    }
+
+    /// 手动逐跳跟随 3xx 重定向（上限 MAX_REDIRECTS 跳）：
+    /// - 每一跳按新目标 URL 重新通过 `build_cookie_header` 计算并附加匹配 Cookie，防止跨 host 丢 Cookie；
+    /// - 301/302/303 按规范将 POST 转为 GET；307/308 保留原方法；
+    /// - 同安全级别下自动更新 Referer 为上一跳 URL，HTTPS -> HTTP 降级时剥离 Referer；
+    /// - 返回最终落地 `final_url` 供业务层做登录页判定。
+    async fn send_with_redirects(
+        &self,
+        initial_url: &Url,
+        cookies: &[StoredCookie],
+        initial_referer: Option<&str>,
+        initial_form: Option<&[(String, String)]>,
+    ) -> Result<HttpResponseData, String> {
+        let mut current_url = initial_url.clone();
+        let mut current_referer = initial_referer.map(ToOwned::to_owned);
+        let mut pending_form = initial_form;
+
+        for hop in 0..=MAX_REDIRECTS {
+            let is_xhr = pending_form.is_some();
+            let headers = build_request_headers(
+                &current_url,
+                cookies,
+                current_referer.as_deref(),
+                is_xhr,
+            )?;
+
+            let req = match pending_form {
+                Some(form) => self
+                    .client
+                    .post(current_url.clone())
+                    .headers(headers)
+                    .form(form),
+                None => self.client.get(current_url.clone()).headers(headers),
+            };
+
+            let resp = req
                 .send()
                 .await
                 .map_err(|e| format!("网络请求失败：{}", e))?;
-            extract_response(resp).await
-        })
-        .await
+
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc_raw) = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if hop >= MAX_REDIRECTS {
+                        return Err(format!(
+                            "网络请求重定向次数超过上限（{} 次）",
+                            MAX_REDIRECTS
+                        ));
+                    }
+
+                    let next_url = current_url
+                        .join(loc_raw)
+                        .map_err(|e| format!("解析重定向地址失败：{}", e))?;
+                    if !matches!(next_url.scheme(), "http" | "https") {
+                        return Err(format!(
+                            "不支持的重定向协议：{}",
+                            next_url.scheme()
+                        ));
+                    }
+
+                    let downgraded = current_url.scheme().eq_ignore_ascii_case("https")
+                        && !next_url.scheme().eq_ignore_ascii_case("https");
+                    current_referer = if downgraded {
+                        None
+                    } else {
+                        Some(current_url.to_string())
+                    };
+
+                    if matches!(status, 301 | 302 | 303) {
+                        pending_form = None;
+                    }
+
+                    current_url = next_url;
+                    continue;
+                }
+            }
+
+            return extract_response(resp).await;
+        }
+
+        Err(format!(
+            "网络请求重定向次数超过上限（{} 次）",
+            MAX_REDIRECTS
+        ))
     }
 
     /// 流式下载二进制文件到指定路径并同步计算小写十六进制 SHA-256（无固定总超时，避免大文件慢网中断）。
