@@ -111,7 +111,7 @@
 .electricity-detail {
   display: flex;
   flex-direction: column;
-  gap: var(--space-5);
+  gap: var(--space-4);
 }
 
 .electricity-detail .page-header,
@@ -119,54 +119,136 @@
   margin-bottom: 0;
 }
 
-.electricity-summary-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--space-4);
+.electricity-page-header__body {
+  width: 100%;
 }
 
-.electricity-stat-box {
-  padding: var(--space-5);
-  border-radius: var(--radius-card);
+.electricity-page-header__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.electricity-room-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-surface);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.electricity-stat-box__label {
   font-size: 12px;
   font-weight: 500;
   color: var(--ink-secondary);
 }
 
-.electricity-stat-box__value {
-  font-size: 24px;
-  font-weight: 700;
-  letter-spacing: -0.025em;
+/* 一体式紧凑核心指标概览卡 */
+.electricity-hero {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-board);
+  background-color: var(--bg-surface);
+  overflow: hidden;
 }
 
-.electricity-stat-box__sub {
+.electricity-hero__cells {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.electricity-hero__cell {
+  padding: var(--space-4) var(--space-5);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.electricity-hero__cell + .electricity-hero__cell {
+  border-left: 1px solid var(--border-subtle);
+}
+
+.electricity-hero__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.electricity-hero__label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.electricity-hero__date {
   font-size: 11px;
   color: var(--ink-muted);
 }
 
+.electricity-hero__primary-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.electricity-hero__value {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--ink-primary);
+}
+
+.electricity-hero__value--lg {
+  font-size: 26px;
+}
+
+.electricity-hero__sub {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.electricity-hero__foot {
+  padding: 9px var(--space-5);
+  border-top: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+  font-size: 11px;
+  color: var(--ink-muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+/* 桌面端双栏（左趋势图 sticky + 右明细记录）；窄屏自动单列 */
 .electricity-detail__grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.9fr);
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr);
   gap: var(--space-5);
   align-items: start;
+}
+
+.electricity-detail__chart-col {
+  position: sticky;
+  top: var(--space-5);
+  min-width: 0;
 }
 
 .electricity-panel {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-board);
-  padding: var(--space-6);
+  padding: var(--space-5);
   background-color: var(--bg-canvas);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+  min-width: 0;
 }
 
 .electricity-panel__head {
@@ -209,66 +291,263 @@
   font-weight: 600;
 }
 
-.electricity-readonly-room {
-  padding: var(--space-4);
+/* 用电趋势折线图 */
+.electricity-chart-panel {
+  gap: var(--space-3);
+}
+
+.electricity-chart__meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 26px;
+}
+
+.electricity-chart__readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ink-secondary);
+}
+
+.electricity-chart__readout-primary,
+.electricity-chart__readout-strong {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.electricity-chart__readout-muted {
+  color: var(--ink-muted);
+}
+
+.electricity-chart__readout-sep {
+  color: var(--border-default);
+}
+
+.electricity-chart__readout-badge {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.electricity-chart__ranges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.electricity-chart__range-btn {
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.electricity-chart__range-btn:hover:not(.is-active) {
+  border-color: var(--border-default);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.electricity-chart__range-btn.is-active {
+  border-color: var(--border-strong);
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-weight: 600;
+}
+
+.electricity-chart__canvas {
+  width: 100%;
   border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  padding: 8px 6px 4px;
+}
+
+.electricity-chart__svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  color: var(--ink-primary);
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: crosshair;
+}
+
+.electricity-chart__svg:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+  border-radius: var(--radius-chip);
+}
+
+.electricity-chart__grid-line {
+  stroke: var(--border-subtle);
+  stroke-width: 1;
+}
+
+.electricity-chart__axis-line {
+  stroke: var(--border-default);
+  stroke-width: 1;
+}
+
+.electricity-chart__ref-line {
+  stroke: var(--ink-muted);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+
+.electricity-chart__ref-label {
+  fill: var(--ink-muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.electricity-chart__tick {
+  fill: var(--ink-muted);
+  font-size: 10px;
+}
+
+.electricity-chart__area {
+  pointer-events: none;
+}
+
+.electricity-chart__line {
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.electricity-chart__crosshair {
+  stroke: var(--border-default);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  pointer-events: none;
+}
+
+.electricity-chart__point-group {
+  cursor: pointer;
+}
+
+.electricity-chart__dot {
+  fill: currentColor;
+  pointer-events: none;
+}
+
+.electricity-chart__dot--recharge {
+  fill: var(--bg-canvas);
+  stroke: currentColor;
+  stroke-width: 1.8;
+}
+
+.electricity-chart__dot--active {
+  fill: currentColor;
+  stroke: var(--bg-canvas);
+  stroke-width: 2;
+}
+
+.electricity-chart__foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.electricity-chart__legend {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.electricity-chart__legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.electricity-chart__swatch {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.electricity-chart__swatch--solid {
+  width: 12px;
+  height: 2px;
+  border-radius: 1px;
+  background-color: var(--ink-primary);
+}
+
+.electricity-chart__swatch--dashed {
+  width: 12px;
+  height: 0;
+  border-top: 1.5px dashed var(--ink-muted);
+}
+
+.electricity-chart__swatch--ring {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.6px solid var(--ink-primary);
+  background-color: var(--bg-canvas);
+}
+
+.electricity-chart__hint {
+  color: var(--ink-muted);
+}
+
+.electricity-chart__reset {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  padding: 2px 6px;
+  border-radius: var(--radius-chip);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.electricity-chart__reset:hover {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.electricity-chart-empty {
+  padding: var(--space-5) var(--space-4);
+  border-radius: var(--radius-card);
+  border: 1px dashed var(--border-default);
   background-color: var(--bg-surface);
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-.electricity-readonly-room__label {
-  font-size: 11px;
-  color: var(--ink-muted);
-}
-
-.electricity-readonly-room__value {
-  font-size: 16px;
-  font-weight: 700;
-}
-
-.electricity-readonly-room__hint {
-  font-size: 12px;
-  color: var(--ink-secondary);
-}
-
-.electricity-form {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
-
-.electricity-form__field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.electricity-form__label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-secondary);
-}
-
-.electricity-form__input {
-  width: 100%;
-  min-height: 40px;
-  padding: 8px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-canvas);
-  font-size: 14px;
-}
-
-.electricity-form__input:focus {
-  border-color: var(--border-strong);
-}
-
 .electricity-footnote {
   font-size: 12px;
   color: var(--ink-muted);
   line-height: 1.5;
+  padding: 0 2px;
 }
 
 .electricity-empty {
@@ -354,6 +633,11 @@
 @media (max-width: 840px) {
   .electricity-detail__grid {
     grid-template-columns: 1fr;
+    gap: var(--space-4);
+  }
+
+  .electricity-detail__chart-col {
+    position: static;
   }
 }
 
@@ -381,11 +665,58 @@
     display: none;
   }
 
-  .electricity-summary-grid {
-    grid-template-columns: 1fr;
+  .electricity-hero {
+    border-radius: var(--radius-card);
+  }
+
+  .electricity-hero__cells {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .electricity-hero__cell {
+    padding: 11px var(--space-4);
+  }
+
+  .electricity-hero__cell--primary {
+    grid-column: 1 / -1;
+    padding: 13px var(--space-4);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .electricity-hero__cell + .electricity-hero__cell {
+    border-left: none;
+  }
+
+  .electricity-hero__cell:nth-child(3) {
+    border-left: 1px solid var(--border-subtle);
+  }
+
+  .electricity-hero__primary-row {
+    flex-direction: row;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .electricity-hero__value {
+    font-size: 19px;
+  }
+
+  .electricity-hero__value--lg {
+    font-size: 25px;
+  }
+
+  .electricity-hero__foot {
+    padding: 8px var(--space-4);
   }
 
   .electricity-panel {
-    padding: var(--space-5) var(--space-4);
+    border-radius: var(--radius-card);
+    padding: var(--space-4);
+  }
+
+  .electricity-chart__canvas {
+    padding: 6px 4px 2px;
   }
 }

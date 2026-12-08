@@ -1,12 +1,9 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { listAccountStates } from "../account/api";
 import type { AccountConnectionStatus } from "../account/types";
-import {
-  getElectricityDetail,
-  refreshElectricity,
-  saveElectricityPreferences,
-} from "./api";
+import { getElectricityDetail, refreshElectricity } from "./api";
+import { ElectricityTrendChart } from "./ElectricityTrendChart";
 import {
   computeElectricityPrediction,
   formatElectricityCountdownText,
@@ -18,6 +15,10 @@ interface ElectricityDetailPageProps {
   refreshKey?: number;
   onBack: () => void;
   onOpenAccountCenter: () => void;
+  /** 可选外部注入详情数据，便于确定性冒烟测试 */
+  detailOverride?: ElectricityDetail | null;
+  /** 可选覆盖当前时间戳（毫秒），便于确定性冒烟测试 */
+  nowMsOverride?: number;
 }
 
 type RecordTab = "usage" | "recharge";
@@ -26,19 +27,22 @@ export function ElectricityDetailPage({
   refreshKey = 0,
   onBack,
   onOpenAccountCenter,
+  detailOverride,
+  nowMsOverride,
 }: ElectricityDetailPageProps) {
-  const [detail, setDetail] = useState<ElectricityDetail | null>(null);
+  const [fetchedDetail, setFetchedDetail] = useState<ElectricityDetail | null>(
+    null
+  );
   const [elecStatus, setElecStatus] =
     useState<AccountConnectionStatus>("unauthenticated");
   const [recordTab, setRecordTab] = useState<RecordTab>("usage");
-  const [alias, setAlias] = useState("");
-  const [tariffText, setTariffText] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    const syncClock = () => setNowMs(Date.now());
+    if (nowMsOverride !== undefined) return;
+    const syncClock = () => setClockNowMs(Date.now());
     const timer = window.setInterval(syncClock, 60_000);
     const handleVisibility = () => {
       if (document.visibilityState === "visible") {
@@ -52,9 +56,10 @@ export function ElectricityDetailPage({
       window.removeEventListener("focus", syncClock);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, []);
+  }, [nowMsOverride]);
 
   useEffect(() => {
+    if (detailOverride !== undefined) return;
     let active = true;
     void listAccountStates().then((res) => {
       if (!active || !res.data) return;
@@ -67,24 +72,19 @@ export function ElectricityDetailPage({
     return () => {
       active = false;
     };
-  }, [refreshKey]);
+  }, [refreshKey, detailOverride]);
 
   useEffect(() => {
+    if (detailOverride !== undefined) return;
     let active = true;
     void getElectricityDetail().then((res) => {
       if (!active) return;
-      setDetail(res.data);
-      if (res.data?.summary.customRoomAlias) {
-        setAlias(res.data.summary.customRoomAlias);
-      }
-      if (res.data?.summary.tariffCnyPerKwh != null) {
-        setTariffText(String(res.data.summary.tariffCnyPerKwh));
-      }
+      setFetchedDetail(res.data);
     });
     return () => {
       active = false;
     };
-  }, [refreshKey]);
+  }, [refreshKey, detailOverride]);
 
   const handleRefresh = async () => {
     setBusy(true);
@@ -98,71 +98,39 @@ export function ElectricityDetailPage({
       setElecStatus("unauthenticated");
     }
     if (res.data) {
-      setDetail(res.data);
+      setFetchedDetail(res.data);
     }
     setFeedback(res.message);
   };
 
-  const handleSavePreferences = async (event: FormEvent) => {
-    event.preventDefault();
-    const trimmedTariff = tariffText.trim();
-    let parsedTariff: number | null = null;
-    if (trimmedTariff !== "") {
-      parsedTariff = Number(trimmedTariff);
-      if (!Number.isFinite(parsedTariff) || parsedTariff <= 0 || parsedTariff > 10) {
-        setFeedback("参考电价需为大于 0 且不超过 10 的数字（留空则不估算人民币余额）。");
-        return;
-      }
-    }
-
-    setBusy(true);
-    const res = await saveElectricityPreferences({
-      customRoomAlias: alias.trim() || null,
-      tariffCnyPerKwh: parsedTariff,
-    });
-    setBusy(false);
-    if (res.data) {
-      setDetail((prev) =>
-        prev
-          ? { ...prev, summary: res.data! }
-          : { summary: res.data!, usageRecords: [], rechargeRecords: [] }
-      );
-    }
-    setFeedback(res.message);
-  };
-
+  const detail = detailOverride !== undefined ? detailOverride : fetchedDetail;
+  const effectiveNowMs = nowMsOverride ?? clockNowMs;
   const summary = detail?.summary ?? null;
   const usageRecords = detail?.usageRecords ?? [];
   const rechargeRecords = detail?.rechargeRecords ?? [];
 
   const prediction = useMemo(
-    () => computeElectricityPrediction(summary, nowMs),
-    [summary, nowMs]
+    () => computeElectricityPrediction(summary, effectiveNowMs),
+    [summary, effectiveNowMs]
   );
 
-  const estimatedCny =
-    summary?.remainingKwh != null && summary?.tariffCnyPerKwh != null
-      ? (summary.remainingKwh * summary.tariffCnyPerKwh).toFixed(2)
-      : null;
+  const latestDayUsageKwh = useMemo(() => {
+    const latestUsage = usageRecords.find((rec) => rec.kind === "usage");
+    if (!latestUsage || !Number.isFinite(latestUsage.deltaKwh)) {
+      return null;
+    }
+    return Math.max(0, -latestUsage.deltaKwh);
+  }, [usageRecords]);
 
   const remainingSubText = (() => {
     if (
       prediction.isExtrapolated &&
       prediction.estimatedRemainingKwh != null
     ) {
-      const estPart = `离线估余 ${prediction.estimatedRemainingKwh.toFixed(1)} 度`;
-      if (estimatedCny != null) {
-        return `${estPart} · 结算约 ¥ ${estimatedCny}`;
-      }
-      return summary?.latestReadingDate
-        ? `结算 ${summary.latestReadingDate} · ${estPart}`
-        : estPart;
-    }
-    if (estimatedCny != null) {
-      return `按自定义电价约 ¥ ${estimatedCny}`;
+      return `离线估余 ${prediction.estimatedRemainingKwh.toFixed(1)} 度`;
     }
     if (summary?.latestReadingDate) {
-      return `结算日期 ${summary.latestReadingDate}`;
+      return "最新结算读数";
     }
     return "读数日期 --";
   })();
@@ -172,29 +140,32 @@ export function ElectricityDetailPage({
       case "counting": {
         if ((prediction.days ?? 0) >= 1) {
           const dateLabel = prediction.depletionRelativeDateLabel;
-          const dateSegment =
-            dateLabel === "今日" || dateLabel === "明日"
-              ? `约${dateLabel}用完`
-              : dateLabel
-                ? `约 ${dateLabel} 用完`
-                : null;
-          return dateSegment
-            ? `${dateSegment} · 按近 7 日均耗离线推算`
-            : "按最近 7 天日均用电离线推算";
+          if (dateLabel === "今日" || dateLabel === "明日") {
+            return `约${dateLabel}用完`;
+          }
+          return dateLabel ? `约 ${dateLabel} 用完` : "按近 7 日均耗推算";
         }
         return prediction.depletionDateTimeLabel
-          ? `约 ${prediction.depletionDateTimeLabel} 用完 · 按近 7 日均耗离线推算`
-          : "按最近 7 天日均用电离线推算";
+          ? `约 ${prediction.depletionDateTimeLabel} 用完`
+          : "按近 7 日均耗推算";
       }
       case "depleted":
-        return "按近 7 日均耗推算已耗尽，请联网核对";
+        return "请联网刷新核对";
       case "no_usage":
-        return summary?.avgDailyKwh === 0
-          ? "近 7 日零耗电，暂无法估算耗尽时间"
-          : "暂无足够近 7 日用电数据";
+        return summary?.avgDailyKwh === 0 ? "近 7 日零耗电" : "暂无均耗数据";
       case "empty":
-        return "按最近 7 天日均用电估算";
+        return "按近 7 日估算";
     }
+  })();
+
+  const avgSubText = (() => {
+    if (latestDayUsageKwh != null) {
+      return `最近一日 ${latestDayUsageKwh.toFixed(2)} 度`;
+    }
+    if (summary?.avgDailyKwh != null) {
+      return "最近 7 天日均";
+    }
+    return "同步后自动计算";
   })();
 
   return (
@@ -216,14 +187,24 @@ export function ElectricityDetailPage({
         </button>
       </div>
 
-      <header className="page-header">
-        <div>
-          <h1 className="page-header__title">宿舍电费</h1>
-          <p className="page-header__subtitle tabular">
-            {summary?.roomLabel
-              ? `系统绑定房间 ${summary.roomLabel}${summary.customRoomAlias ? `（备注：${summary.customRoomAlias}）` : ""}`
-              : "房间 --，通过智慧门户会话自动读取校方绑定寝室"}
-          </p>
+      <header className="page-header electricity-page-header">
+        <div className="electricity-page-header__body">
+          <div className="electricity-page-header__row">
+            <h1 className="page-header__title">宿舍电费</h1>
+            {summary?.roomLabel && (
+              <span
+                className="electricity-room-pill tabular"
+                data-testid="electricity-room-pill"
+              >
+                {summary.roomLabel}
+              </span>
+            )}
+          </div>
+          {!summary?.roomLabel && (
+            <p className="page-header__subtitle tabular">
+              通过智慧门户会话自动读取校方绑定寝室
+            </p>
+          )}
         </div>
       </header>
 
@@ -240,51 +221,81 @@ export function ElectricityDetailPage({
         </div>
       )}
 
-      <section className="electricity-summary-grid" aria-label="电费核心指标">
-        <div className="electricity-stat-box" data-testid="electricity-stat-remaining">
-          <span className="electricity-stat-box__label">剩余电量</span>
-          <div className="electricity-stat-box__value tabular">
-            {summary?.remainingKwh != null
-              ? `${summary.remainingKwh.toFixed(1)} 度`
-              : "--.- 度"}
+      <section className="electricity-hero" aria-label="电费核心指标">
+        <div className="electricity-hero__cells">
+          <div
+            className="electricity-hero__cell electricity-hero__cell--primary"
+            data-testid="electricity-stat-remaining"
+          >
+            <div className="electricity-hero__top">
+              <span className="electricity-hero__label">剩余电量</span>
+              {summary?.latestReadingDate && (
+                <span className="electricity-hero__date tabular">
+                  结算 {summary.latestReadingDate}
+                </span>
+              )}
+            </div>
+            <div className="electricity-hero__primary-row">
+              <div className="electricity-hero__value electricity-hero__value--lg tabular">
+                {summary?.remainingKwh != null
+                  ? `${summary.remainingKwh.toFixed(1)} 度`
+                  : "--.- 度"}
+              </div>
+              <span className="electricity-hero__sub tabular">
+                {remainingSubText}
+              </span>
+            </div>
           </div>
-          <span className="electricity-stat-box__sub tabular">
-            {remainingSubText}
-          </span>
+
+          <div
+            className="electricity-hero__cell"
+            data-testid="electricity-stat-days"
+          >
+            <span className="electricity-hero__label">预计可用</span>
+            <div className="electricity-hero__value tabular">
+              {formatElectricityCountdownText(prediction)}
+            </div>
+            <span className="electricity-hero__sub tabular">{daysSubText}</span>
+          </div>
+
+          <div
+            className="electricity-hero__cell"
+            data-testid="electricity-stat-avg"
+          >
+            <span className="electricity-hero__label">近 7 日均耗</span>
+            <div className="electricity-hero__value tabular">
+              {summary?.avgDailyKwh != null
+                ? `${summary.avgDailyKwh.toFixed(2)} 度/天`
+                : "--.- 度/天"}
+            </div>
+            <span className="electricity-hero__sub tabular">{avgSubText}</span>
+          </div>
         </div>
 
-        <div className="electricity-stat-box" data-testid="electricity-stat-avg">
-          <span className="electricity-stat-box__label">近 7 日均耗</span>
-          <div className="electricity-stat-box__value tabular">
-            {summary?.avgDailyKwh != null
-              ? `${summary.avgDailyKwh.toFixed(2)} 度/天`
-              : "--.- 度/天"}
-          </div>
-          <span className="electricity-stat-box__sub tabular">
+        <div className="electricity-hero__foot tabular">
+          <span>
             累计用电{" "}
             {summary?.totalUsedKwh != null
               ? `${summary.totalUsedKwh.toFixed(1)} 度`
               : "-- 度"}
-            {" / "}
+            {" · "}
             累计充值{" "}
             {summary?.totalRechargedKwh != null
               ? `${summary.totalRechargedKwh.toFixed(1)} 度`
               : "-- 度"}
           </span>
         </div>
-
-        <div className="electricity-stat-box" data-testid="electricity-stat-days">
-          <span className="electricity-stat-box__label">预计可用</span>
-          <div className="electricity-stat-box__value tabular">
-            {formatElectricityCountdownText(prediction)}
-          </div>
-          <span className="electricity-stat-box__sub tabular">
-            {daysSubText}
-          </span>
-        </div>
       </section>
 
       <div className="electricity-detail__grid">
+        <div className="electricity-detail__chart-col">
+          <ElectricityTrendChart
+            usageRecords={usageRecords}
+            avgDailyKwh={summary?.avgDailyKwh ?? null}
+            hasSynced={Boolean(summary?.lastSyncedAt)}
+          />
+        </div>
+
         <section className="electricity-panel" aria-label="电费明细记录">
           <div className="electricity-panel__head">
             <h2 className="electricity-panel__title">电费记录</h2>
@@ -407,62 +418,11 @@ export function ElectricityDetailPage({
             </ul>
           )}
         </section>
-
-        <section className="electricity-panel" aria-label="寝室信息与本地换算">
-          <h2 className="electricity-panel__title">房间与显示偏好</h2>
-
-          <div className="electricity-readonly-room">
-            <span className="electricity-readonly-room__label">
-              系统绑定寝室（只读）
-            </span>
-            <strong className="electricity-readonly-room__value tabular">
-              {summary?.roomLabel ?? "--"}
-            </strong>
-            <span className="electricity-readonly-room__hint">
-              实际查询以校方账号绑定房间 dorm 为准，无需手工填写楼栋与寝室号。
-            </span>
-          </div>
-
-          <form className="electricity-form" onSubmit={handleSavePreferences}>
-            <label className="electricity-form__field">
-              <span className="electricity-form__label">本地备注名（选填）</span>
-              <input
-                type="text"
-                className="electricity-form__input"
-                placeholder="例如 北区 3 栋 402（仅作本地显示别名）"
-                value={alias}
-                onChange={(e) => setAlias(e.target.value)}
-              />
-            </label>
-
-            <label className="electricity-form__field">
-              <span className="electricity-form__label">
-                参考电价（元/度，选填）
-              </span>
-              <input
-                type="number"
-                step="0.001"
-                min="0"
-                max="10"
-                className="electricity-form__input tabular"
-                placeholder="接口不提供人民币余额，留空则不换算"
-                value={tariffText}
-                onChange={(e) => setTariffText(e.target.value)}
-              />
-            </label>
-
-            <div>
-              <button type="submit" className="btn-primary" disabled={busy}>
-                保存本地偏好
-              </button>
-            </div>
-          </form>
-
-          <p className="electricity-footnote">
-            电费数据由电控服务按天结算，并非实时读数。
-          </p>
-        </section>
       </div>
+
+      <p className="electricity-footnote">
+        电费数据由电控服务按天结算，并非实时读数。
+      </p>
     </div>
   );
 }
