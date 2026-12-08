@@ -1,5 +1,3 @@
-import type { AccountState } from "./types";
-
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const SHANGHAI_OFFSET_MS = 8 * HOUR_MS;
@@ -66,15 +64,4 @@ export function formatStudentSubline(
   const major = majorName?.trim() || null;
   if (cls) return cls;
   return major;
-}
-
-/**
- * 判断账号卡片是否需要用户关注（未登录、失效、异常或任意子服务未完成授权）。
- * 需要关注时卡片自动展开，正常已登录态默认紧凑折叠以节省首屏空间。
- */
-export function isAccountNeedsAttention(state: AccountState): boolean {
-  if (state.status !== "authenticated") {
-    return true;
-  }
-  return state.subSessions.some((sub) => sub.status !== "authenticated");
 }

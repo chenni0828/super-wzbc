@@ -253,6 +253,27 @@
   color: var(--ink-secondary);
 }
 
+.account-subchip--authenticated {
+  border-color: var(--border-default);
+  color: var(--ink-primary);
+}
+
+.account-subchip--unauthenticated,
+.account-subchip--checking {
+  background-color: var(--bg-canvas);
+  border-style: dashed;
+  border-color: var(--border-default);
+  color: var(--ink-muted);
+}
+
+.account-subchip--expired,
+.account-subchip--error {
+  background-color: var(--bg-canvas);
+  border-style: dashed;
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
 .account-card__compact-ident {
   font-size: 12px;
   color: var(--ink-secondary);

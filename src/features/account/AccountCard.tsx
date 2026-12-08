@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -8,7 +8,7 @@ import {
   LogOut,
   RefreshCw,
 } from "lucide-react";
-import { formatVerifiedTime, isAccountNeedsAttention } from "./formatUtils";
+import { formatVerifiedTime } from "./formatUtils";
 import type {
   AccountConnectionStatus,
   AccountProviderDescriptor,
@@ -74,6 +74,59 @@ function renderStatusIcon(status: AccountConnectionStatus) {
   }
 }
 
+function renderSubChipIcon(status: AccountConnectionStatus) {
+  switch (status) {
+    case "authenticated":
+      return <Check size={11} strokeWidth={2.4} aria-hidden="true" />;
+    case "expired":
+    case "error":
+      return <AlertCircle size={11} strokeWidth={2.1} aria-hidden="true" />;
+    default:
+      return <Circle size={10} strokeWidth={1.9} aria-hidden="true" />;
+  }
+}
+
+function getCompactIdentText(state: AccountState): string {
+  const identity = state.displayName || state.accountIdentifier;
+  if (identity) {
+    return identity;
+  }
+  switch (state.status) {
+    case "authenticated":
+      return "会话有效";
+    case "expired":
+      return "登录凭证已过期";
+    case "error":
+      return "连接检测异常";
+    case "checking":
+      return "正在校验会话";
+    case "unauthenticated":
+    default:
+      return "尚未授权登录";
+  }
+}
+
+function getCompactTrailingText(
+  state: AccountState,
+  verifiedText: string
+): string | null {
+  if (verifiedText !== "--" && state.status !== "unauthenticated") {
+    return `${verifiedText} 校验`;
+  }
+  switch (state.status) {
+    case "unauthenticated":
+      return "点击展开授权";
+    case "expired":
+      return "需重新登录";
+    case "error":
+      return "点击查看详情";
+    case "checking":
+    case "authenticated":
+    default:
+      return null;
+  }
+}
+
 export function AccountCard({
   provider,
   state,
@@ -84,18 +137,14 @@ export function AccountCard({
   onRequestCheck,
   nowMsOverride,
 }: AccountCardProps) {
-  const needsAttention = isAccountNeedsAttention(state);
-  const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState(false);
   const [confirmingLogout, setConfirmingLogout] = useState(false);
 
-  useEffect(() => {
-    setManualExpanded(null);
-  }, [needsAttention]);
-
-  const expanded = manualExpanded ?? needsAttention;
   const meta = getStatusMeta(state.status);
   const isPortal = provider.id === "portal";
   const verifiedText = formatVerifiedTime(state.lastVerifiedAt, nowMsOverride);
+  const compactIdentText = getCompactIdentText(state);
+  const compactTrailingText = getCompactTrailingText(state, verifiedText);
 
   const hasMetaValues = Boolean(
     state.accountIdentifier || state.displayName || state.lastVerifiedAt
@@ -116,8 +165,8 @@ export function AccountCard({
     (state.status !== "authenticated" ? meta.helper : null);
 
   const handleToggle = () => {
-    setManualExpanded((prev) => {
-      const next = !(prev ?? needsAttention);
+    setExpanded((prev) => {
+      const next = !prev;
       if (!next) {
         setConfirmingLogout(false);
       }
@@ -180,20 +229,22 @@ export function AccountCard({
                     data-testid={`subsession-${sub.serviceId}`}
                     data-status={sub.status}
                   >
-                    <Check size={11} strokeWidth={2.4} aria-hidden="true" />
+                    {renderSubChipIcon(sub.status)}
                     <span>{sub.label}</span>
                   </span>
                 ))}
               </div>
             ) : (
               <span className="account-card__compact-ident tabular">
-                {state.displayName || state.accountIdentifier || "会话有效"}
+                {compactIdentText}
               </span>
             )}
 
-            <span className="account-card__compact-time tabular">
-              {verifiedText !== "--" ? `${verifiedText} 校验` : "已连接"}
-            </span>
+            {compactTrailingText && (
+              <span className="account-card__compact-time tabular">
+                {compactTrailingText}
+              </span>
+            )}
           </div>
         )}
       </button>
