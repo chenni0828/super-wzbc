@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test:smoke": "vitest run test/smoke.test.tsx",
+    "android:icons": "node scripts/sync-android-icons.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

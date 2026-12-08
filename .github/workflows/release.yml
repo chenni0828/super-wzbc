@@ -371,6 +371,9 @@ jobs:
             npx tauri android init --ci
           fi
 
+      - name: Sync SuperWZBC Android adaptive and launcher icons
+        run: npm run android:icons
+
       - name: Configure Android Release Keystore signing
         shell: bash
         run: |
