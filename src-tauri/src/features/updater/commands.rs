@@ -9,9 +9,11 @@ use crate::shared::ApiResponse;
 use tauri::{AppHandle, Emitter, State};
 
 #[cfg(target_os = "android")]
-use crate::features::updater::parser;
+use std::path::PathBuf;
 #[cfg(target_os = "android")]
-use tauri_plugin_opener::OpenerExt;
+use tauri::Manager;
+#[cfg(target_os = "android")]
+use tauri_plugin_android_auth::AndroidAuthExt;
 
 #[cfg(desktop)]
 use crate::shared::time::now_iso_shanghai;
@@ -22,13 +24,23 @@ use std::sync::Arc;
 #[cfg(desktop)]
 use tauri_plugin_updater::UpdaterExt;
 
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone)]
+struct PendingAndroidUpdate {
+    version: String,
+    download_url: String,
+    expected_sha256: Option<String>,
+    file_size: Option<u64>,
+    downloaded_apk_path: Option<PathBuf>,
+}
+
 /// 跨命令暂存最近一次检查到的待安装更新对象，避免安装时重复请求远端。
 #[derive(Default)]
 pub struct PendingUpdateState {
     #[cfg(desktop)]
     desktop_update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
     #[cfg(target_os = "android")]
-    android_download_url: tokio::sync::Mutex<Option<String>>,
+    android_pending: tokio::sync::Mutex<Option<PendingAndroidUpdate>>,
 }
 
 #[cfg(desktop)]
@@ -173,14 +185,34 @@ pub async fn updater_check(
         )
         .await;
 
-        let next_url = response
+        let next_pending = response
             .data
             .as_ref()
             .filter(|d| d.has_update)
-            .and_then(|d| d.download_url.clone());
+            .and_then(|d| {
+                let version = d.latest_version.clone()?;
+                let download_url = d.download_url.clone()?;
+                Some(PendingAndroidUpdate {
+                    version,
+                    download_url,
+                    expected_sha256: d.sha256.clone(),
+                    file_size: d.file_size,
+                    downloaded_apk_path: None,
+                })
+            });
 
-        let mut guard = pending.android_download_url.lock().await;
-        *guard = next_url;
+        let mut guard = pending.android_pending.lock().await;
+        *guard = match (guard.take(), next_pending) {
+            (Some(prev), Some(mut next))
+                if prev.version == next.version
+                    && prev.download_url == next.download_url
+                    && prev.expected_sha256 == next.expected_sha256 =>
+            {
+                next.downloaded_apk_path = prev.downloaded_apk_path;
+                Some(next)
+            }
+            (_, next) => next,
+        };
 
         Ok(response)
     }
@@ -192,10 +224,11 @@ pub async fn updater_check(
     }
 }
 
-/// 执行更新主动作：Windows 下载验签并安装；Android 唤起系统浏览器下载 APK。
+/// 执行更新主动作：Windows 应用内下载验签安装；Android 应用内流式下载 APK、校验 SHA-256 并调起系统安装器。
 #[tauri::command]
 pub async fn updater_install_or_open(
     app: AppHandle,
+    state: State<'_, AppState>,
     pending: State<'_, PendingUpdateState>,
 ) -> Result<ApiResponse<UpdateProgressPayload>, String> {
     if !is_current_platform_configured(&app) {
@@ -206,6 +239,7 @@ pub async fn updater_install_or_open(
 
     #[cfg(desktop)]
     {
+        let _ = &state;
         let update = {
             let mut guard = pending.desktop_update.lock().await;
             guard.take()
@@ -309,44 +343,138 @@ pub async fn updater_install_or_open(
 
     #[cfg(target_os = "android")]
     {
-        let download_url = {
-            let guard = pending.android_download_url.lock().await;
+        let target = {
+            let guard = pending.android_pending.lock().await;
             guard.clone()
         };
 
-        let Some(raw_url) = download_url else {
+        let Some(target) = target else {
             return Ok(ApiResponse::validation_error(
-                "当前没有待下载的 APK 更新，请先点击「检查更新」",
+                "当前没有待安装的 APK 更新，请先点击「检查更新」",
             ));
         };
 
-        let validated = match parser::validate_download_url(&raw_url, service::ALLOWED_UPDATE_HOSTS)
-        {
-            Ok(url) => url,
-            Err(err) => return Ok(ApiResponse::validation_error(err)),
+        let updates_dir = app
+            .path()
+            .app_cache_dir()
+            .unwrap_or_else(|_| state.base_dir.clone())
+            .join("updates");
+
+        let app_for_progress = app.clone();
+        let mut last_percent: Option<u8> = None;
+        let mut last_emitted_bytes: u64 = 0;
+
+        let download_res = service::download_and_verify_android_apk(
+            &state.http,
+            &target.download_url,
+            &target.version,
+            target.expected_sha256.as_deref(),
+            target.file_size,
+            service::ALLOWED_UPDATE_HOSTS,
+            &updates_dir,
+            move |downloaded, total| {
+                let percent = total.and_then(|t| {
+                    if t == 0 {
+                        None
+                    } else {
+                        Some(((downloaded.saturating_mul(100)) / t).min(100) as u8)
+                    }
+                });
+                let should_emit = match (percent, last_percent) {
+                    (Some(curr), Some(prev)) => curr != prev,
+                    (Some(_), None) => true,
+                    (None, _) => {
+                        last_emitted_bytes == 0
+                            || downloaded.saturating_sub(last_emitted_bytes) >= 256 * 1024
+                    }
+                };
+                if should_emit {
+                    last_percent = percent;
+                    last_emitted_bytes = downloaded;
+                    let payload = UpdateProgressPayload {
+                        stage: UpdateProgressStage::Downloading,
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent,
+                        message: match percent {
+                            Some(pct) => format!("正在下载新版 APK（{}%）...", pct),
+                            None => "正在下载新版 APK...".to_string(),
+                        },
+                    };
+                    let _ = app_for_progress.emit(service::UPDATE_PROGRESS_EVENT, payload);
+                }
+            },
+        )
+        .await;
+
+        let (apk_path, downloaded_bytes) = match download_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                let payload = UpdateProgressPayload {
+                    stage: UpdateProgressStage::Error,
+                    downloaded_bytes: 0,
+                    total_bytes: target.file_size,
+                    percent: None,
+                    message: err.clone(),
+                };
+                let _ = app.emit(service::UPDATE_PROGRESS_EVENT, payload);
+                return Ok(ApiResponse::internal_error(err));
+            }
         };
 
-        if let Err(err) = app.opener().open_url(validated.as_str(), None::<&str>) {
-            return Ok(ApiResponse::internal_error(format!(
-                "无法调起系统浏览器下载更新：{}",
-                err
-            )));
+        {
+            let mut guard = pending.android_pending.lock().await;
+            if let Some(ref mut item) = *guard {
+                if item.version == target.version {
+                    item.downloaded_apk_path = Some(apk_path.clone());
+                }
+            }
         }
 
-        let payload = UpdateProgressPayload {
-            stage: UpdateProgressStage::OpenedBrowser,
-            downloaded_bytes: 0,
-            total_bytes: None,
-            percent: None,
-            message: "已调起系统浏览器下载新版 APK，下载完成后点击安装即可覆盖升级".to_string(),
+        let installing_payload = UpdateProgressPayload {
+            stage: UpdateProgressStage::Installing,
+            downloaded_bytes,
+            total_bytes: Some(downloaded_bytes),
+            percent: Some(100),
+            message: "下载与 SHA-256 校验通过，正在调起系统安装器...".to_string(),
         };
-        let _ = app.emit(service::UPDATE_PROGRESS_EVENT, payload.clone());
-        Ok(ApiResponse::ok(payload, "已打开浏览器开始下载新版 APK"))
+        let _ = app.emit(service::UPDATE_PROGRESS_EVENT, installing_payload);
+
+        let apk_path_str = apk_path.to_string_lossy().to_string();
+        match app.android_auth().install_apk(apk_path_str).await {
+            Ok(resp) => {
+                let stage = if resp.needs_permission {
+                    UpdateProgressStage::PermissionRequired
+                } else {
+                    UpdateProgressStage::OpenedInstaller
+                };
+                let payload = UpdateProgressPayload {
+                    stage,
+                    downloaded_bytes,
+                    total_bytes: Some(downloaded_bytes),
+                    percent: Some(100),
+                    message: resp.message.clone(),
+                };
+                let _ = app.emit(service::UPDATE_PROGRESS_EVENT, payload.clone());
+                Ok(ApiResponse::ok(payload, resp.message))
+            }
+            Err(err) => {
+                let payload = UpdateProgressPayload {
+                    stage: UpdateProgressStage::Error,
+                    downloaded_bytes,
+                    total_bytes: Some(downloaded_bytes),
+                    percent: Some(100),
+                    message: err.clone(),
+                };
+                let _ = app.emit(service::UPDATE_PROGRESS_EVENT, payload);
+                Ok(ApiResponse::internal_error(err))
+            }
+        }
     }
 
     #[cfg(not(any(desktop, target_os = "android")))]
     {
-        let _ = (&app, &pending);
+        let _ = (&app, &state, &pending);
         Ok(ApiResponse::not_implemented("当前平台暂不支持执行更新"))
     }
 }

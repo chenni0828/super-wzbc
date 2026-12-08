@@ -59,6 +59,20 @@ struct BytesResponse {
     data_base64: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallApkRequest {
+    file_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallApkResponse {
+    pub launched: bool,
+    pub needs_permission: bool,
+    pub message: String,
+}
+
 pub struct AndroidAuth<R: Runtime> {
     #[cfg(not(target_os = "android"))]
     _marker: std::marker::PhantomData<fn() -> R>,
@@ -200,6 +214,24 @@ impl<R: Runtime> AndroidAuth<R> {
         {
             let _ = sealed;
             Err("AndroidKeyStore 解密仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub async fn install_apk(&self, file_path: String) -> Result<InstallApkResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<InstallApkResponse>(
+                    "installApk",
+                    InstallApkRequest { file_path },
+                )
+                .await
+                .map_err(|e| format!("调起 Android 系统安装器失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = file_path;
+            Err("Android APK 安装仅在 Android 平台可用".to_string())
         }
     }
 }

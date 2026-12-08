@@ -15,7 +15,9 @@ pub enum UpdaterPlatform {
 pub enum InstallStrategy {
     /// Windows 桌面端：由 Tauri updater 应用内下载、验签、安装并重启。
     InApp,
-    /// Android 端：应用内展示日志，调用系统浏览器下载 CrabNebula CDN 的 APK。
+    /// Android 端：应用内流式下载 APK、自动校验 SHA-256 并通过 FileProvider 调起系统安装器。
+    AndroidApkInstaller,
+    /// 兜底策略：调用系统浏览器下载 APK。
     ExternalBrowser,
     /// 其他暂未接入自动更新的平台。
     Unsupported,
@@ -39,6 +41,8 @@ pub enum UpdateProgressStage {
     Installing,
     Ready,
     OpenedBrowser,
+    OpenedInstaller,
+    PermissionRequired,
     Error,
 }
 

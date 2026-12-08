@@ -98,7 +98,9 @@ export function useUpdater(): UpdaterController {
         setFeedback(payload.message);
       } else if (
         payload.stage === "ready" ||
-        payload.stage === "opened_browser"
+        payload.stage === "opened_browser" ||
+        payload.stage === "opened_installer" ||
+        payload.stage === "permission_required"
       ) {
         setUpdating(false);
         setFeedback(payload.message);

@@ -3,11 +3,15 @@ use crate::features::updater::models::{
 };
 use crate::features::updater::parser::{
     build_android_manifest_url, is_newer_version, is_placeholder_config, is_placeholder_value,
-    parse_android_manifest,
+    parse_android_manifest, sanitize_apk_filename, validate_download_url, verify_sha256_matches,
 };
 use crate::shared::http::HttpClient;
 use crate::shared::time::now_iso_shanghai;
 use crate::shared::ApiResponse;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 /// 更新托管提供方显示名。
 pub const UPDATE_PROVIDER_NAME: &str = "CrabNebula Cloud";
@@ -48,7 +52,7 @@ pub fn current_install_strategy() -> InstallStrategy {
     }
     #[cfg(target_os = "android")]
     {
-        InstallStrategy::ExternalBrowser
+        InstallStrategy::AndroidApkInstaller
     }
     #[cfg(not(any(desktop, target_os = "android")))]
     {
@@ -185,6 +189,12 @@ pub async fn check_android_update(
         );
     }
 
+    if resp.status == 429 {
+        return ApiResponse::internal_error(
+            "更新服务请求过于频繁（HTTP 429），请稍后重试或切换网络环境",
+        );
+    }
+
     if resp.status < 200 || resp.status >= 300 {
         return ApiResponse::internal_error(format!(
             "更新服务返回异常状态码 HTTP {}",
@@ -203,7 +213,7 @@ pub async fn check_android_update(
     };
 
     if !has_update {
-        return build_up_to_date_response(current_version, InstallStrategy::ExternalBrowser);
+        return build_up_to_date_response(current_version, InstallStrategy::AndroidApkInstaller);
     }
 
     let latest_version = manifest.version.clone();
@@ -218,9 +228,104 @@ pub async fn check_android_update(
             download_url: Some(manifest.url),
             sha256: manifest.sha256,
             file_size: manifest.file_size,
-            install_strategy: InstallStrategy::ExternalBrowser,
+            install_strategy: InstallStrategy::AndroidApkInstaller,
             checked_at: now_iso_shanghai(),
         },
         format!("发现新版本 v{}", latest_version),
     )
+}
+
+/// 计算本地文件大小与小写十六进制 SHA-256（用于复验已缓存 APK，避免授权返回后重复下载）。
+pub fn compute_file_sha256(path: &Path) -> Result<(u64, String), String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("打开本地 APK 失败：{}", e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取本地 APK 失败：{}", e))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        total = total.saturating_add(read as u64);
+    }
+    let digest = hasher.finalize();
+    let hex = digest.iter().map(|b| format!("{:02x}", b)).collect::<String>();
+    Ok((total, hex))
+}
+
+/// 清理更新缓存目录中的历史 `.apk` / `.part` 文件，防止占用设备存储空间。
+pub fn cleanup_old_apk_files(updates_dir: &Path, keep_filename: Option<&str>) {
+    let Ok(entries) = fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if keep_filename == Some(name) {
+            continue;
+        }
+        if name.ends_with(".apk") || name.ends_with(".part") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Android 端纯业务下载与 SHA-256 校验逻辑：
+/// - 校验下载链接白名单；
+/// - 若目标 `.apk` 已存在且通过 SHA-256 校验，直接复用（适用于首次开启「未知来源」授权返回后立即续装）；
+/// - 否则清理旧包、流式下载并校验 SHA-256，校验失败自动删除损坏文件。
+pub async fn download_and_verify_android_apk<F>(
+    http: &HttpClient,
+    download_url: &str,
+    version: &str,
+    expected_sha256: Option<&str>,
+    expected_file_size: Option<u64>,
+    allowed_hosts: &[&str],
+    updates_dir: &Path,
+    mut on_progress: F,
+) -> Result<(PathBuf, u64), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let validated = validate_download_url(download_url, allowed_hosts)?;
+    let filename = sanitize_apk_filename(version);
+    let target_path = updates_dir.join(&filename);
+
+    // 若已存在同版本本地包且完整性校验通过，直接复用避免重复下载
+    if target_path.is_file() {
+        if let Ok((existing_size, existing_sha)) = compute_file_sha256(&target_path) {
+            let size_ok = existing_size > 0
+                && expected_file_size
+                    .map(|exp| exp == existing_size)
+                    .unwrap_or(true);
+            if size_ok && verify_sha256_matches(expected_sha256, &existing_sha).is_ok() {
+                on_progress(existing_size, Some(existing_size));
+                return Ok((target_path, existing_size));
+            }
+        }
+        let _ = fs::remove_file(&target_path);
+    }
+
+    cleanup_old_apk_files(updates_dir, None);
+
+    let (downloaded_bytes, actual_sha256) = http
+        .download_file_with_sha256(validated.as_str(), &target_path, |done, total| {
+            on_progress(done, total.or(expected_file_size));
+        })
+        .await?;
+
+    if let Err(err) = verify_sha256_matches(expected_sha256, &actual_sha256) {
+        let _ = fs::remove_file(&target_path);
+        return Err(err);
+    }
+
+    Ok((target_path, downloaded_bytes))
 }

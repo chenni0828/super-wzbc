@@ -1,6 +1,10 @@
 export type UpdaterPlatform = "windows" | "android" | "other";
 
-export type InstallStrategy = "inApp" | "externalBrowser" | "unsupported";
+export type InstallStrategy =
+  | "inApp"
+  | "androidApkInstaller"
+  | "externalBrowser"
+  | "unsupported";
 
 export type UpdateCheckStatus =
   | "available"
@@ -13,6 +17,8 @@ export type UpdateProgressStage =
   | "installing"
   | "ready"
   | "opened_browser"
+  | "opened_installer"
+  | "permission_required"
   | "error";
 
 export interface UpdaterRuntimeStatus {

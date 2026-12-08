@@ -1,14 +1,20 @@
 package com.superwzbc.androidauth
 
 import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.util.Base64
 import android.webkit.CookieManager
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
+import java.io.File
 
 @InvokeArg
 class OpenAuthSessionArgs {
@@ -36,6 +42,11 @@ class SetAuthTitleArgs {
 @InvokeArg
 class BytesArgs {
     lateinit var dataBase64: String
+}
+
+@InvokeArg
+class InstallApkArgs {
+    lateinit var filePath: String
 }
 
 @TauriPlugin
@@ -204,6 +215,73 @@ class AndroidAuthPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolveObject(mapOf("dataBase64" to encoded))
         } catch (ex: Exception) {
             invoke.reject("AndroidKeyStore 解密失败：${ex.message}")
+        }
+    }
+
+    @Command
+    fun installApk(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(InstallApkArgs::class.java)
+        } catch (ex: Exception) {
+            invoke.reject("解析 APK 安装参数失败：${ex.message}")
+            return
+        }
+
+        val apkFile = File(args.filePath)
+        if (!apkFile.exists() || !apkFile.isFile || apkFile.length() <= 0L) {
+            invoke.reject("待安装的 APK 文件不存在或为空")
+            return
+        }
+        if (!apkFile.name.endsWith(".apk", ignoreCase = true)) {
+            invoke.reject("仅允许安装 .apk 格式安装包")
+            return
+        }
+
+        if (activity.isFinishing || activity.isDestroyed) {
+            invoke.reject("当前 Android 界面已关闭，无法调起安装器")
+            return
+        }
+
+        activity.runOnUiThread {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !activity.packageManager.canRequestPackageInstalls()
+                ) {
+                    val settingsIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${activity.packageName}")
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    activity.startActivity(settingsIntent)
+                    invoke.resolveObject(
+                        mapOf(
+                            "launched" to false,
+                            "needsPermission" to true,
+                            "message" to "请在系统设置中开启「允许安装来自此来源的应用」，开启后返回点击「授权后继续安装」即可直接安装（无需重新下载）。"
+                        )
+                    )
+                    return@runOnUiThread
+                }
+
+                val authority = "${activity.packageName}.superwzbc.apkprovider"
+                val apkUri = FileProvider.getUriForFile(activity, authority, apkFile)
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(installIntent)
+                invoke.resolveObject(
+                    mapOf(
+                        "launched" to true,
+                        "needsPermission" to false,
+                        "message" to "已调起系统安装器，请按提示完成覆盖升级。"
+                    )
+                )
+            } catch (ex: Exception) {
+                invoke.reject("调起 Android 系统安装器失败：${ex.message}")
+            }
         }
     }
 }

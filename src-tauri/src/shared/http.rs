@@ -1,10 +1,15 @@
 use crate::shared::vault::StoredCookie;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, REFERER, USER_AGENT};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 use url::Url;
 
 pub const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+pub const UPDATER_UA: &str = "SuperWZBC-Updater/1.0";
 
 #[derive(Debug, Clone)]
 pub struct HttpResponseData {
@@ -78,6 +83,99 @@ impl HttpClient {
             extract_response(resp).await
         })
         .await
+    }
+
+    /// 流式下载二进制文件到指定路径并同步计算小写十六进制 SHA-256（无固定总超时，避免大文件慢网中断）。
+    pub async fn download_file_with_sha256<F>(
+        &self,
+        url_str: &str,
+        dest_path: &Path,
+        mut on_chunk: F,
+    ) -> Result<(u64, String), String>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        let url = Url::parse(url_str).map_err(|e| format!("无效下载 URL：{}", e))?;
+        let download_client = reqwest::Client::builder()
+            .user_agent(UPDATER_UA)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .map_err(|e| format!("初始化下载客户端失败：{}", e))?;
+
+        let mut resp = download_client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("连接更新下载服务失败：{}", e))?;
+
+        let status = resp.status().as_u16();
+        if status == 429 {
+            return Err("下载服务请求过于频繁（HTTP 429），请稍后重试或切换网络".to_string());
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("下载安装包失败，服务返回 HTTP {}", status));
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建更新缓存目录失败：{}", e))?;
+        }
+
+        let mut tmp_os = dest_path.as_os_str().to_os_string();
+        tmp_os.push(".part");
+        let tmp_path = std::path::PathBuf::from(tmp_os);
+
+        let mut file =
+            fs::File::create(&tmp_path).map_err(|e| format!("创建临时安装包文件失败：{}", e))?;
+        let total_bytes = resp.content_length();
+        let mut downloaded: u64 = 0;
+        let mut hasher = Sha256::new();
+
+        let stream_result: Result<(), String> = async {
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("下载安装包中断：{}", e))?
+            {
+                if chunk.is_empty() {
+                    continue;
+                }
+                file.write_all(&chunk)
+                    .map_err(|e| format!("写入安装包缓存失败：{}", e))?;
+                hasher.update(&chunk);
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                on_chunk(downloaded, total_bytes);
+            }
+            file.flush()
+                .map_err(|e| format!("刷新安装包文件缓冲失败：{}", e))?;
+            Ok(())
+        }
+        .await;
+
+        drop(file);
+
+        if let Err(err) = stream_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if downloaded == 0 {
+            let _ = fs::remove_file(&tmp_path);
+            return Err("下载到的安装包为空，已中止安装".to_string());
+        }
+
+        if dest_path.exists() {
+            let _ = fs::remove_file(dest_path);
+        }
+        fs::rename(&tmp_path, dest_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("保存安装包失败：{}", e)
+        })?;
+
+        let digest = hasher.finalize();
+        let sha256_hex = digest.iter().map(|b| format!("{:02x}", b)).collect::<String>();
+        Ok((downloaded, sha256_hex))
     }
 }
 

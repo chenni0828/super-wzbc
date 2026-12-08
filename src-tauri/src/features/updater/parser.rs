@@ -30,6 +30,39 @@ pub fn is_valid_sha256_hex(raw: &str) -> bool {
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// 校验实际计算出的 SHA-256 摘要是否与更新清单一致（忽略大小写）。
+pub fn verify_sha256_matches(expected: Option<&str>, actual_hex: &str) -> Result<(), String> {
+    if !is_valid_sha256_hex(actual_hex) {
+        return Err("计算得到的本地 APK SHA-256 格式异常".to_string());
+    }
+    let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if !is_valid_sha256_hex(exp) {
+        return Err("更新清单中的 SHA-256 摘要格式非法".to_string());
+    }
+    if !exp.eq_ignore_ascii_case(actual_hex.trim()) {
+        return Err("APK 完整性校验失败（SHA-256 不匹配），已中止安装".to_string());
+    }
+    Ok(())
+}
+
+/// 生成安全的本地 APK 文件名（固定 `.apk` 后缀，杜绝路径穿越与浏览器改写后缀）。
+pub fn sanitize_apk_filename(version: &str) -> String {
+    let cleaned: String = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "SuperWZBC-update.apk".to_string()
+    } else {
+        format!("SuperWZBC-{}.apk", trimmed)
+    }
+}
+
 /// 校验更新下载链接必须为 HTTPS 且主机名位于受信任域名白名单内。
 pub fn validate_download_url(url_str: &str, allowed_hosts: &[&str]) -> Result<Url, String> {
     let trimmed = url_str.trim();

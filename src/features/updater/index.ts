@@ -8,6 +8,11 @@ export {
   isVersionIgnored,
   setIgnoredUpdateVersion,
 } from "./ignoredVersion";
+export {
+  parseReleaseNotes,
+  type ReleaseNotesBlock,
+  type ReleaseNotesListItem,
+} from "./notesParser";
 export type {
   InstallStrategy,
   UpdateCheckResult,
