@@ -50,15 +50,20 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       channel: ${{ steps.meta.outputs.channel }}
       channel_flag: ${{ steps.meta.outputs.channel_flag }}
-      notes: ${{ steps.meta.outputs.notes }}
+      notes_b64: ${{ steps.meta.outputs.notes_b64 }}
       sync_github_release: ${{ steps.meta.outputs.sync_github_release }}
       gh_release_is_draft: ${{ steps.ensure_gh_release.outputs.is_draft }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Validate release metadata and CrabNebula config
+      - name: Validate release metadata and resolve release notes
         id: meta
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           set -euo pipefail
 
@@ -92,21 +97,101 @@ jobs:
             CHANNEL_FLAG="--channel ${CHANNEL}"
           fi
 
-          RAW_NOTES="${{ inputs.release_notes }}"
-          if [[ -z "$(echo "${RAW_NOTES}" | xargs)" ]]; then
-            RAW_NOTES="SuperWZBC v${TAURI_VERSION} 常规版本更新"
-          fi
-          SAFE_NOTES="$(echo "${RAW_NOTES}" | tr '\r\n' ' ' | sed 's/"/\\"/g')"
-
           SYNC_GH_RELEASE="false"
           if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
             SYNC_GH_RELEASE="true"
           fi
 
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          export TAURI_VERSION SYNC_GH_RELEASE NOTES_FILE
+          export REPO_NAME="${{ github.repository }}"
+
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          version = os.environ["TAURI_VERSION"]
+          tag = f"v{version}"
+          repo = os.environ["REPO_NAME"]
+          sync_gh = os.environ["SYNC_GH_RELEASE"] == "true"
+          input_notes = os.environ.get("INPUT_RELEASE_NOTES", "").replace("\r\n", "\n").strip()
+          notes_path = Path(os.environ["NOTES_FILE"])
+
+          def run_cmd(args):
+              proc = subprocess.run(args, capture_output=True, text=True, check=False)
+              return proc.returncode, proc.stdout
+
+          resolved = ""
+          if input_notes:
+              resolved = input_notes
+          elif sync_gh:
+              rc, out = run_cmd([
+                  "gh", "release", "view", tag,
+                  "--repo", repo,
+                  "--json", "body",
+                  "--jq", ".body // \"\"",
+              ])
+              existing_body = out.replace("\r\n", "\n").strip() if rc == 0 else ""
+              generic_placeholder = f"SuperWZBC {tag} 常规版本更新"
+              if existing_body and existing_body != generic_placeholder:
+                  resolved = existing_body
+
+          if not resolved:
+              _, tags_out = run_cmd(["git", "tag", "--merged", "HEAD", "--sort=-v:refname", "v*"])
+              tags = [t.strip() for t in tags_out.splitlines() if t.strip() and t.strip() != tag]
+              prev_tag = tags[0] if tags else ""
+              log_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+              _, log_out = run_cmd(["git", "log", "--no-merges", "--format=%h%x1f%s", log_range])
+
+              feats, fixes, others = [], [], []
+              for line in log_out.splitlines():
+                  if "\x1f" not in line:
+                      continue
+                  sha, subject = line.split("\x1f", 1)
+                  sha = sha.strip()
+                  subject = subject.strip()
+                  if not subject:
+                      continue
+                  entry = f"- {subject} ({sha})"
+                  if re.match(r"^feat(\([^)]+\))?!?: ", subject):
+                      feats.append(entry)
+                  elif re.match(r"^fix(\([^)]+\))?!?: ", subject):
+                      fixes.append(entry)
+                  else:
+                      others.append(entry)
+
+              sections = []
+              if feats:
+                  sections.append("### 新功能\n" + "\n".join(feats))
+              if fixes:
+                  sections.append("### 问题修复\n" + "\n".join(fixes))
+              if others:
+                  sections.append("### 其他变更\n" + "\n".join(others))
+
+              if sections:
+                  changelog_url = (
+                      f"https://github.com/{repo}/compare/{prev_tag}...{tag}"
+                      if prev_tag
+                      else f"https://github.com/{repo}/commits/{tag}"
+                  )
+                  sections.append(f"**Full Changelog**: {changelog_url}")
+                  resolved = "\n\n".join(sections)
+              else:
+                  resolved = f"SuperWZBC {tag} 常规版本更新"
+
+          notes_path.write_text(resolved + "\n", encoding="utf-8")
+          print("=== Resolved Release Notes ===")
+          print(resolved)
+          PY
+
+          NOTES_B64="$(base64 -w 0 "${NOTES_FILE}")"
+
           echo "version=${TAURI_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "channel=${CHANNEL}" >> "${GITHUB_OUTPUT}"
           echo "channel_flag=${CHANNEL_FLAG}" >> "${GITHUB_OUTPUT}"
-          echo "notes=${SAFE_NOTES}" >> "${GITHUB_OUTPUT}"
+          echo "notes_b64=${NOTES_B64}" >> "${GITHUB_OUTPUT}"
           echo "sync_github_release=${SYNC_GH_RELEASE}" >> "${GITHUB_OUTPUT}"
 
       - name: Ensure GitHub Release exists for tag
@@ -116,7 +201,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: v${{ steps.meta.outputs.version }}
-          RELEASE_NOTES: ${{ steps.meta.outputs.notes }}
         run: |
           set -euo pipefail
           EXISTING_DRAFT="$(gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,isDraft \
@@ -135,7 +219,7 @@ jobs:
               --draft \
               --verify-tag \
               --title "${RELEASE_TAG}" \
-              --notes "${RELEASE_NOTES}"
+              --notes-file "${RUNNER_TEMP}/release-notes.md"
             echo "is_draft=true" >> "${GITHUB_OUTPUT}"
           fi
 
@@ -151,7 +235,7 @@ jobs:
         if: steps.check_draft.outcome != 'success'
         uses: crabnebula-dev/cloud-release@v0
         with:
-          command: release draft ${{ env.CN_APPLICATION }} ${{ steps.meta.outputs.version }} ${{ steps.meta.outputs.channel_flag }} --notes "${{ steps.meta.outputs.notes }}"
+          command: release draft ${{ env.CN_APPLICATION }} ${{ steps.meta.outputs.version }} ${{ steps.meta.outputs.channel_flag }} --notes-file ${{ runner.temp }}/release-notes.md
           api-key: ${{ secrets.CN_API_KEY }}
 
   build-windows:
@@ -377,9 +461,11 @@ jobs:
             DOWNLOAD_URL="${DOWNLOAD_URL}?channel=${{ needs.draft.outputs.channel }}"
           fi
 
+          RELEASE_NOTES="$(printf '%s' "${{ needs.draft.outputs.notes_b64 }}" | base64 --decode)"
+
           jq -n \
             --arg version "${{ needs.draft.outputs.version }}" \
-            --arg notes "${{ needs.draft.outputs.notes }}" \
+            --arg notes "${RELEASE_NOTES}" \
             --arg pubDate "${PUB_DATE}" \
             --arg url "${DOWNLOAD_URL}" \
             --arg sha256 "${SHA256}" \
