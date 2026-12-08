@@ -9,6 +9,8 @@ export interface ElectricitySummary {
   avgDailyKwh: number | null;
   /** 预计可用天数（按最近 7 天日均用电估算） */
   estimatedDaysLeft: number | null;
+  /** 预计耗尽时刻（ISO 8601 +08:00，供离线实时倒计时使用） */
+  predictedDepletionAt?: string | null;
   /** 累计用电（度，allused） */
   totalUsedKwh: number | null;
   /** 累计充值（度，allin） */

@@ -14,6 +14,9 @@ pub struct ElectricitySummary {
     pub avg_daily_kwh: Option<f64>,
     /// 预计可用天数（按最近 7 天日均用电估算；avg_daily_kwh <= 0 时为 None）
     pub estimated_days_left: Option<u32>,
+    /// 预计耗尽时刻（ISO 8601 +08:00，基于最新结算日与近 7 日均耗推算，供断网离线倒计时使用）
+    #[serde(default)]
+    pub predicted_depletion_at: Option<String>,
     /// 累计用电（度，allused）
     pub total_used_kwh: Option<f64>,
     /// 累计充值（度，allin）

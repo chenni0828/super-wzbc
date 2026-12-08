@@ -51,11 +51,22 @@
   gap: 5px;
 }
 
+.metric-card__value-row--countdown {
+  flex-wrap: nowrap;
+  gap: 3px;
+  white-space: nowrap;
+}
+
 .metric-card__value {
   font-size: 28px;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.1;
+}
+
+.metric-card__value--sub {
+  margin-left: 3px;
+  font-size: 22px;
 }
 
 .metric-card__unit {
@@ -70,6 +81,23 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 首页电费防截断双段副文案：宽屏单行带分隔点，超窄移动端自动整段换行 */
+.metric-card__foot--meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 5px;
+  row-gap: 2px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.35;
+}
+
+.metric-card__foot-sep {
+  color: var(--border-default);
 }
 
 /* 电费详情页 */
@@ -330,6 +358,20 @@
 
   .metric-card__value {
     font-size: 24px;
+  }
+
+  .metric-card__value--sub {
+    margin-left: 2px;
+    font-size: 19px;
+  }
+
+  .metric-card__unit {
+    font-size: 12px;
+  }
+
+  .metric-card__foot--meta {
+    font-size: 11px;
+    column-gap: 4px;
   }
 
   .electricity-summary-grid {

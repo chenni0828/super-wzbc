@@ -1,7 +1,12 @@
 use crate::features::electricity::models::{
     ElectricityRechargeRecord, ElectricitySummary, ElectricityUsageRecord,
 };
+use crate::shared::time::{parse_iso_to_ms, shanghai_offset, unix_ms_to_iso_shanghai};
+use chrono::{Duration, NaiveDate, TimeZone};
 use serde_json::Value;
+
+const DAY_MS_F64: f64 = 86_400_000.0;
+const MAX_PREDICTION_DAYS: f64 = 3650.0;
 
 #[derive(Debug, Clone)]
 pub enum ElectricityApiOutcome<T> {
@@ -92,13 +97,22 @@ pub fn parse_usage_response(
         _ => None,
     };
 
+    let rounded_remaining = remaining_kwh.map(round2);
+    let predicted_depletion_at = compute_predicted_depletion_at(
+        rounded_remaining,
+        avg_daily_kwh,
+        latest_reading_date.as_deref(),
+        Some(synced_at.as_str()),
+    );
+
     Ok(ElectricityApiOutcome::Ok(ParsedUsagePayload {
         summary: ElectricitySummary {
             room_label,
             custom_room_alias: None,
-            remaining_kwh: remaining_kwh.map(round2),
+            remaining_kwh: rounded_remaining,
             avg_daily_kwh,
             estimated_days_left,
+            predicted_depletion_at,
             total_used_kwh: total_used_kwh.map(round2),
             total_recharged_kwh: total_recharged_kwh.map(round2),
             latest_reading_date,
@@ -107,6 +121,119 @@ pub fn parse_usage_response(
         },
         usage_records,
     }))
+}
+
+/// 解析电费离线推算的基准锚点（Unix 毫秒，Asia/Shanghai）：
+/// - 电控接口 `pdate` 为已结算日，其日终结算边界为次日 `00:00:00+08:00`；
+/// - 若同时存在 `last_synced_at`，取两者较小值，确保重复刷新旧账单不顺延、当日盘中读数不落到未来；
+/// - 若缺失 `latest_reading_date`，回退使用 `last_synced_at`。
+pub fn resolve_electricity_anchor_ms(
+    latest_reading_date: Option<&str>,
+    last_synced_at: Option<&str>,
+) -> Option<i64> {
+    let reading_end_ms = latest_reading_date.and_then(|raw| {
+        let date = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok()?;
+        let next_day = date.checked_add_signed(Duration::days(1))?;
+        let naive = next_day.and_hms_opt(0, 0, 0)?;
+        shanghai_offset()
+            .from_local_datetime(&naive)
+            .single()
+            .map(|dt| dt.timestamp_millis())
+    });
+    let synced_ms = last_synced_at.and_then(parse_iso_to_ms);
+
+    match (reading_end_ms, synced_ms) {
+        (Some(r), Some(s)) => Some(r.min(s)),
+        (Some(r), None) => Some(r),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+/// 基于最新剩余电量、近 7 日均耗与结算锚点推算预计耗尽时间戳（Unix 毫秒）。
+pub fn compute_predicted_depletion_ms(
+    remaining_kwh: Option<f64>,
+    avg_daily_kwh: Option<f64>,
+    latest_reading_date: Option<&str>,
+    last_synced_at: Option<&str>,
+) -> Option<i64> {
+    let rem = remaining_kwh?;
+    let avg = avg_daily_kwh?;
+    if !rem.is_finite() || !avg.is_finite() || avg <= 0.0 {
+        return None;
+    }
+    let anchor_ms = resolve_electricity_anchor_ms(latest_reading_date, last_synced_at)?;
+    if rem <= 0.0 {
+        return Some(anchor_ms);
+    }
+    let days = (rem / avg).min(MAX_PREDICTION_DAYS);
+    let duration_ms = (days * DAY_MS_F64).round() as i64;
+    Some(anchor_ms.saturating_add(duration_ms))
+}
+
+/// 推算预计耗尽的绝对 ISO 8601 字符串（`+08:00`）。
+pub fn compute_predicted_depletion_at(
+    remaining_kwh: Option<f64>,
+    avg_daily_kwh: Option<f64>,
+    latest_reading_date: Option<&str>,
+    last_synced_at: Option<&str>,
+) -> Option<String> {
+    compute_predicted_depletion_ms(
+        remaining_kwh,
+        avg_daily_kwh,
+        latest_reading_date,
+        last_synced_at,
+    )
+    .and_then(unix_ms_to_iso_shanghai)
+}
+
+/// 基于指定时钟 `now_ms` 实时计算离线剩余整天数（耗尽返回 `Some(0)`）。
+pub fn compute_live_estimated_days_left(summary: &ElectricitySummary, now_ms: i64) -> Option<u32> {
+    let depletion_ms = summary
+        .predicted_depletion_at
+        .as_deref()
+        .and_then(parse_iso_to_ms)
+        .or_else(|| {
+            compute_predicted_depletion_ms(
+                summary.remaining_kwh,
+                summary.avg_daily_kwh,
+                summary.latest_reading_date.as_deref(),
+                summary.last_synced_at.as_deref(),
+            )
+        })?;
+
+    let anchor_ms = resolve_electricity_anchor_ms(
+        summary.latest_reading_date.as_deref(),
+        summary.last_synced_at.as_deref(),
+    );
+    let effective_now_ms = match anchor_ms {
+        Some(a) => now_ms.max(a),
+        None => now_ms,
+    };
+
+    let diff_ms = depletion_ms.saturating_sub(effective_now_ms);
+    if diff_ms <= 0 {
+        Some(0)
+    } else {
+        Some(((diff_ms as f64) / DAY_MS_F64).floor() as u32)
+    }
+}
+
+/// 补齐旧缓存中可能缺失的 `predicted_depletion_at`，并按当前时钟动态刷新 `estimated_days_left`。
+pub fn hydrate_summary_prediction(summary: &mut ElectricitySummary, now_ms: i64) {
+    if summary.predicted_depletion_at.is_none() {
+        summary.predicted_depletion_at = compute_predicted_depletion_at(
+            summary.remaining_kwh,
+            summary.avg_daily_kwh,
+            summary.latest_reading_date.as_deref(),
+            summary.last_synced_at.as_deref(),
+        );
+    }
+    if let Some(live_days) = compute_live_estimated_days_left(summary, now_ms) {
+        summary.estimated_days_left = Some(live_days);
+    } else if summary.avg_daily_kwh.map(|v| v <= 0.0).unwrap_or(false) {
+        summary.estimated_days_left = None;
+    }
 }
 
 /// 解析电费充值查询单页响应（`act=查看更多记录&page=N`），返回独立人民币充值记录列表。

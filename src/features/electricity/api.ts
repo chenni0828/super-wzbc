@@ -13,6 +13,7 @@ function createEmptySummary(): ElectricitySummary {
     remainingKwh: null,
     avgDailyKwh: null,
     estimatedDaysLeft: null,
+    predictedDepletionAt: null,
     totalUsedKwh: null,
     totalRechargedKwh: null,
     latestReadingDate: null,

@@ -4,10 +4,10 @@ use crate::features::electricity::models::{
     ElectricityDetail, ElectricityPreferencesInput, ElectricityRechargeRecord, ElectricitySummary,
 };
 use crate::features::electricity::parser::{
-    parse_recharge_page, parse_usage_response, ElectricityApiOutcome,
+    hydrate_summary_prediction, parse_recharge_page, parse_usage_response, ElectricityApiOutcome,
 };
 use crate::shared::storage::AppState;
-use crate::shared::time::now_iso_shanghai;
+use crate::shared::time::{now_iso_shanghai, now_shanghai_ms};
 use crate::shared::ApiResponse;
 use std::collections::HashSet;
 
@@ -25,6 +25,7 @@ pub fn empty_summary() -> ElectricitySummary {
         remaining_kwh: None,
         avg_daily_kwh: None,
         estimated_days_left: None,
+        predicted_depletion_at: None,
         total_used_kwh: None,
         total_recharged_kwh: None,
         latest_reading_date: None,
@@ -60,7 +61,8 @@ pub async fn get_summary(state: &AppState) -> ApiResponse<ElectricitySummary> {
         .await
     {
         Ok(Some(detail)) => {
-            let summary = apply_preferences(detail.summary, prefs.as_ref());
+            let mut summary = apply_preferences(detail.summary, prefs.as_ref());
+            hydrate_summary_prediction(&mut summary, now_shanghai_ms());
             ApiResponse::ok(summary, "已加载本地电费摘要")
         }
         Ok(None) => ApiResponse::empty(
@@ -83,6 +85,7 @@ pub async fn get_detail(state: &AppState) -> ApiResponse<ElectricityDetail> {
     {
         Ok(Some(mut detail)) => {
             detail.summary = apply_preferences(detail.summary, prefs.as_ref());
+            hydrate_summary_prediction(&mut detail.summary, now_shanghai_ms());
             ApiResponse::ok(detail, "已加载本地电费详情")
         }
         Ok(None) => ApiResponse::empty(
@@ -132,10 +135,10 @@ pub async fn save_preferences(
         .map(|d| d.summary)
         .unwrap_or_else(empty_summary);
 
-    ApiResponse::ok(
-        apply_preferences(base_summary, Some(&normalized)),
-        "电费本地显示偏好已保存",
-    )
+    let mut summary = apply_preferences(base_summary, Some(&normalized));
+    hydrate_summary_prediction(&mut summary, now_shanghai_ms());
+
+    ApiResponse::ok(summary, "电费本地显示偏好已保存")
 }
 
 /// 校验指定 Cookie 是否为已认证的电费会话（匿名 PHPSESSID 会返回 code=2001，被判定为 Expired）。
@@ -179,6 +182,16 @@ pub enum ElectricityProbeStatus {
 }
 
 pub async fn refresh_electricity(state: &AppState) -> ApiResponse<ElectricityDetail> {
+    refresh_electricity_with_progress(state, |_, _, _| {}).await
+}
+
+pub async fn refresh_electricity_with_progress<F>(
+    state: &AppState,
+    mut on_progress: F,
+) -> ApiResponse<ElectricityDetail>
+where
+    F: FnMut(Option<u32>, Option<u32>, String),
+{
     let cookies = match state.vault.load_cookies("electricity") {
         Ok(c) if !c.is_empty() => c,
         Ok(_) => {
@@ -188,6 +201,8 @@ pub async fn refresh_electricity(state: &AppState) -> ApiResponse<ElectricityDet
         }
         Err(err) => return ApiResponse::internal_error(err),
     };
+
+    on_progress(None, None, "正在获取宿舍用电明细…".to_string());
 
     let usage_resp = match state
         .http
@@ -237,6 +252,12 @@ pub async fn refresh_electricity(state: &AppState) -> ApiResponse<ElectricityDet
         Err(err) => return ApiResponse::internal_error(err),
     };
 
+    on_progress(
+        Some(0),
+        None,
+        "用电明细已获取，正在查询人民币充值记录…".to_string(),
+    );
+
     // 采集独立的人民币充值记录（page=0 为当天，page>=1 为历史分页，最多翻 50 页）
     let mut recharge_records: Vec<ElectricityRechargeRecord> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -272,6 +293,17 @@ pub async fn refresh_electricity(state: &AppState) -> ApiResponse<ElectricityDet
                         added_any = true;
                     }
                 }
+                if added_any {
+                    on_progress(
+                        Some(page + 1),
+                        None,
+                        format!(
+                            "正在拉取充值记录（第 {} 页，已获取 {} 条）…",
+                            page + 1,
+                            recharge_records.len()
+                        ),
+                    );
+                }
                 if page >= 1 && !added_any {
                     break;
                 }
@@ -288,7 +320,7 @@ pub async fn refresh_electricity(state: &AppState) -> ApiResponse<ElectricityDet
         .ok()
         .flatten();
 
-    let detail = ElectricityDetail {
+    let mut detail = ElectricityDetail {
         summary: apply_preferences(parsed_usage.summary, prefs.as_ref()),
         usage_records: parsed_usage.usage_records,
         recharge_records,
@@ -300,6 +332,8 @@ pub async fn refresh_electricity(state: &AppState) -> ApiResponse<ElectricityDet
     {
         return ApiResponse::internal_error(err);
     }
+
+    hydrate_summary_prediction(&mut detail.summary, now_shanghai_ms());
 
     let _ = account_service::update_portal_subsession(
         state,

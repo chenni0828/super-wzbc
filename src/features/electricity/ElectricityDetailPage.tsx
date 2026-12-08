@@ -1,14 +1,21 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { ArrowLeft, RefreshCw } from "lucide-react";
+import { listAccountStates } from "../account/api";
+import type { AccountConnectionStatus } from "../account/types";
 import {
   getElectricityDetail,
   refreshElectricity,
   saveElectricityPreferences,
 } from "./api";
+import {
+  computeElectricityPrediction,
+  formatElectricityCountdownText,
+} from "./predictionUtils";
 import type { ElectricityDetail } from "./types";
 import "./electricity.css";
 
 interface ElectricityDetailPageProps {
+  refreshKey?: number;
   onBack: () => void;
   onOpenAccountCenter: () => void;
 }
@@ -16,15 +23,51 @@ interface ElectricityDetailPageProps {
 type RecordTab = "usage" | "recharge";
 
 export function ElectricityDetailPage({
+  refreshKey = 0,
   onBack,
   onOpenAccountCenter,
 }: ElectricityDetailPageProps) {
   const [detail, setDetail] = useState<ElectricityDetail | null>(null);
+  const [elecStatus, setElecStatus] =
+    useState<AccountConnectionStatus>("unauthenticated");
   const [recordTab, setRecordTab] = useState<RecordTab>("usage");
   const [alias, setAlias] = useState("");
   const [tariffText, setTariffText] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const syncClock = () => setNowMs(Date.now());
+    const timer = window.setInterval(syncClock, 60_000);
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        syncClock();
+      }
+    };
+    window.addEventListener("focus", syncClock);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", syncClock);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void listAccountStates().then((res) => {
+      if (!active || !res.data) return;
+      const portal = res.data.find((acc) => acc.providerId === "portal");
+      const elec = portal?.subSessions.find((s) => s.serviceId === "electricity");
+      if (elec) {
+        setElecStatus(elec.status);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [refreshKey]);
 
   useEffect(() => {
     let active = true;
@@ -41,12 +84,19 @@ export function ElectricityDetailPage({
     return () => {
       active = false;
     };
-  }, []);
+  }, [refreshKey]);
 
   const handleRefresh = async () => {
     setBusy(true);
     const res = await refreshElectricity();
     setBusy(false);
+    if (res.ok) {
+      setElecStatus("authenticated");
+    } else if (res.code === "SESSION_EXPIRED") {
+      setElecStatus("expired");
+    } else if (res.code === "UNAUTHENTICATED") {
+      setElecStatus("unauthenticated");
+    }
     if (res.data) {
       setDetail(res.data);
     }
@@ -81,14 +131,58 @@ export function ElectricityDetailPage({
     setFeedback(res.message);
   };
 
-  const summary = detail?.summary;
+  const summary = detail?.summary ?? null;
   const usageRecords = detail?.usageRecords ?? [];
   const rechargeRecords = detail?.rechargeRecords ?? [];
+
+  const prediction = useMemo(
+    () => computeElectricityPrediction(summary, nowMs),
+    [summary, nowMs]
+  );
 
   const estimatedCny =
     summary?.remainingKwh != null && summary?.tariffCnyPerKwh != null
       ? (summary.remainingKwh * summary.tariffCnyPerKwh).toFixed(2)
       : null;
+
+  const remainingSubText = (() => {
+    if (
+      prediction.isExtrapolated &&
+      prediction.estimatedRemainingKwh != null
+    ) {
+      const estPart = `离线估余 ${prediction.estimatedRemainingKwh.toFixed(1)} 度`;
+      if (estimatedCny != null) {
+        return `${estPart} · 结算约 ¥ ${estimatedCny}`;
+      }
+      return summary?.latestReadingDate
+        ? `结算 ${summary.latestReadingDate} · ${estPart}`
+        : estPart;
+    }
+    if (estimatedCny != null) {
+      return `按自定义电价约 ¥ ${estimatedCny}`;
+    }
+    if (summary?.latestReadingDate) {
+      return `结算日期 ${summary.latestReadingDate}`;
+    }
+    return "读数日期 --";
+  })();
+
+  const daysSubText = (() => {
+    switch (prediction.status) {
+      case "counting":
+        return prediction.depletionDateTimeLabel
+          ? `约 ${prediction.depletionDateTimeLabel} 用完 · 按近 7 日均耗离线推算`
+          : "按最近 7 天日均用电离线推算";
+      case "depleted":
+        return "按近 7 日均耗推算已耗尽，请联网核对";
+      case "no_usage":
+        return summary?.avgDailyKwh === 0
+          ? "近 7 日零耗电，暂无法估算耗尽时间"
+          : "暂无足够近 7 日用电数据";
+      case "empty":
+        return "按最近 7 天日均用电估算";
+    }
+  })();
 
   return (
     <div className="electricity-detail">
@@ -142,11 +236,7 @@ export function ElectricityDetailPage({
               : "--.- 度"}
           </div>
           <span className="electricity-stat-box__sub tabular">
-            {estimatedCny != null
-              ? `按自定义电价约 ¥ ${estimatedCny}`
-              : summary?.latestReadingDate
-                ? `结算日期 ${summary.latestReadingDate}`
-                : "读数日期 --"}
+            {remainingSubText}
           </span>
         </div>
 
@@ -173,11 +263,11 @@ export function ElectricityDetailPage({
         <div className="electricity-stat-box" data-testid="electricity-stat-days">
           <span className="electricity-stat-box__label">预计可用</span>
           <div className="electricity-stat-box__value tabular">
-            {summary?.estimatedDaysLeft != null
-              ? `${summary.estimatedDaysLeft} 天`
-              : "-- 天"}
+            {formatElectricityCountdownText(prediction)}
           </div>
-          <span className="electricity-stat-box__sub">按最近 7 天日均用电估算</span>
+          <span className="electricity-stat-box__sub tabular">
+            {daysSubText}
+          </span>
         </div>
       </section>
 
@@ -218,15 +308,30 @@ export function ElectricityDetailPage({
               <div className="electricity-empty">
                 <p className="electricity-empty__title">暂无用电与度数记录</p>
                 <p className="electricity-empty__desc">
-                  同步电费用电接口后，此处按天展示每日用电（度）、当日充值度数与结算剩余电量。
+                  {summary?.lastSyncedAt
+                    ? "已完成电费同步，当前寝室暂无近期每日用电记录。"
+                    : elecStatus === "authenticated"
+                      ? "电费会话已就绪，点击下方刷新即可拉取每日用电与剩余电量。"
+                      : "同步电费用电接口后，此处按天展示每日用电（度）、当日充值度数与结算剩余电量。"}
                 </p>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={onOpenAccountCenter}
-                >
-                  前往个人中心授权
-                </button>
+                {summary?.lastSyncedAt || elecStatus === "authenticated" ? (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={busy}
+                    onClick={handleRefresh}
+                  >
+                    立即刷新电费
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={onOpenAccountCenter}
+                  >
+                    前往个人中心授权
+                  </button>
+                )}
               </div>
             ) : (
               <ul className="electricity-records">
@@ -341,7 +446,7 @@ export function ElectricityDetailPage({
           </form>
 
           <p className="electricity-footnote">
-            电费数据由电控服务按天结算，并非实时读数；原始服务为校园网 HTTP 接口，移动端需经自建后端代理访问。
+            电费数据由电控服务按天结算，并非实时读数；原始服务为校园网 HTTP 接口，请在校园网或学校 VPN 环境下同步。
           </p>
         </section>
       </div>
