@@ -54,7 +54,7 @@ jobs:
       sync_github_release: ${{ steps.meta.outputs.sync_github_release }}
       gh_release_is_draft: ${{ steps.ensure_gh_release.outputs.is_draft }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -244,7 +244,7 @@ jobs:
     if: ${{ inputs.skip_windows != true }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Validate Windows signing configuration
         shell: pwsh
@@ -259,9 +259,9 @@ jobs:
             exit 1
           }
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       - name: Install Rust stable toolchain
@@ -311,7 +311,7 @@ jobs:
     if: ${{ inputs.skip_android != true }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Validate Android signing secrets and updater config
         shell: bash
@@ -333,9 +333,9 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       - name: Install Rust stable toolchain with Android arm64 target
@@ -355,7 +355,7 @@ jobs:
           java-version: 17
 
       - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;${{ env.NDK_VERSION }} platform-tools"
 
