@@ -7,12 +7,14 @@ import "./HomePage.css";
 
 interface HomePageProps {
   viewport: ViewportMode;
+  dataRevision?: number;
   onOpenToolboxFeature: (featureId: ToolboxFeatureId) => void;
   onOpenAccountCenter: () => void;
 }
 
 export function HomePage({
   viewport,
+  dataRevision = 0,
   onOpenToolboxFeature,
   onOpenAccountCenter,
 }: HomePageProps) {
@@ -20,15 +22,20 @@ export function HomePage({
     <div className="home-page">
       <ScheduleBoard
         viewport={viewport}
+        refreshKey={dataRevision}
         onOpenAccountCenter={onOpenAccountCenter}
         onOpenScheduleEditor={() => onOpenToolboxFeature("schedule-editor")}
       />
 
       <section className="home-metrics" aria-label="快捷指标">
         <ElectricityMetricCard
+          refreshKey={dataRevision}
           onOpenDetail={() => onOpenToolboxFeature("electricity")}
         />
-        <TasksMetricCard onOpenDetail={() => onOpenToolboxFeature("tasks")} />
+        <TasksMetricCard
+          refreshKey={dataRevision}
+          onOpenDetail={() => onOpenToolboxFeature("tasks")}
+        />
       </section>
     </div>
   );

@@ -56,3 +56,55 @@ pub struct WebViewLoginInput {
 pub struct LogoutAccountInput {
     pub provider_id: String,
 }
+
+/// 登录后自动数据同步请求：支持全量模块同步或仅重试指定步骤。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSyncInput {
+    pub provider_id: String,
+    #[serde(default)]
+    pub step_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncStepStatus {
+    Pending,
+    Running,
+    Succeeded,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncOverallStatus {
+    Running,
+    Completed,
+    Partial,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStepProgress {
+    pub id: String,
+    pub label: String,
+    pub status: SyncStepStatus,
+    pub detail: String,
+    pub current: Option<u32>,
+    pub total: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSyncProgress {
+    pub sync_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub status: SyncOverallStatus,
+    pub percent: u8,
+    pub summary: String,
+    pub steps: Vec<SyncStepProgress>,
+    pub updated_at: String,
+}

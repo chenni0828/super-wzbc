@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <!-- 温州商学院校园网宿舍电费查询服务为 HTTP -->
+        <domain includeSubdomains="false">qd.wzbc.edu.cn</domain>
+        <!-- Tauri v2 Android 默认前端资产协议 Host -->
+        <domain includeSubdomains="true">tauri.localhost</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">10.0.2.2</domain>
+    </domain-config>
+</network-security-config>

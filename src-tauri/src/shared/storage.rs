@@ -1,9 +1,10 @@
 use crate::shared::http::HttpClient;
-use crate::shared::vault::CookieVault;
+use crate::shared::vault::{ByteSealer, CookieVault};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// 全局应用共享状态：负责数据目录读写、加密 Cookie 保险库和复用 HTTP 客户端。
@@ -17,9 +18,21 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(base_dir: PathBuf) -> Result<Self, String> {
+        let vault = CookieVault::new(&base_dir);
+        Self::with_vault(base_dir, vault)
+    }
+
+    pub fn new_with_sealer(
+        base_dir: PathBuf,
+        sealer: Arc<dyn ByteSealer>,
+    ) -> Result<Self, String> {
+        let vault = CookieVault::with_sealer(&base_dir, sealer);
+        Self::with_vault(base_dir, vault)
+    }
+
+    fn with_vault(base_dir: PathBuf, vault: CookieVault) -> Result<Self, String> {
         let data_dir = base_dir.join("data");
         fs::create_dir_all(&data_dir).map_err(|e| format!("初始化数据目录失败：{}", e))?;
-        let vault = CookieVault::new(&base_dir);
         let http = HttpClient::new()?;
         Ok(Self {
             base_dir,

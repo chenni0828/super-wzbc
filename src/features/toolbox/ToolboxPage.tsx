@@ -15,6 +15,7 @@ import "./ToolboxPage.css";
 
 interface ToolboxPageProps {
   activeFeature: ToolboxFeatureId | null;
+  dataRevision?: number;
   onSelectFeature: (feature: ToolboxFeatureId | null) => void;
   onOpenAccountCenter: () => void;
 }
@@ -34,6 +35,7 @@ function renderFeatureIcon(id: ToolboxFeatureId) {
 
 export function ToolboxPage({
   activeFeature,
+  dataRevision = 0,
   onSelectFeature,
   onOpenAccountCenter,
 }: ToolboxPageProps) {
@@ -49,6 +51,7 @@ export function ToolboxPage({
   if (activeFeature === "exams") {
     return (
       <ExamsDetailPage
+        refreshKey={dataRevision}
         onBack={() => onSelectFeature(null)}
         onOpenAccountCenter={onOpenAccountCenter}
       />
@@ -58,6 +61,7 @@ export function ToolboxPage({
   if (activeFeature === "electricity") {
     return (
       <ElectricityDetailPage
+        refreshKey={dataRevision}
         onBack={() => onSelectFeature(null)}
         onOpenAccountCenter={onOpenAccountCenter}
       />
@@ -67,6 +71,7 @@ export function ToolboxPage({
   if (activeFeature === "tasks") {
     return (
       <TasksDetailPage
+        refreshKey={dataRevision}
         onBack={() => onSelectFeature(null)}
         onOpenAccountCenter={onOpenAccountCenter}
       />

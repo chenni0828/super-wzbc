@@ -1,0 +1,237 @@
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tauri::{plugin::TauriPlugin, Manager, Runtime};
+
+#[cfg(target_os = "android")]
+use tauri::plugin::PluginHandle;
+
+#[cfg(target_os = "android")]
+const PLUGIN_IDENTIFIER: &str = "com.superwzbc.androidauth";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAuthSessionRequest {
+    pub title: String,
+    pub url: String,
+    pub clear_browsing_data: bool,
+    pub intercept_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PollAuthSessionRequest {
+    urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PollAuthSessionResponse {
+    pub alive: bool,
+    pub current_url: String,
+    #[serde(default)]
+    pub cookies_by_url: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NavigateAuthSessionRequest {
+    url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetAuthTitleRequest {
+    title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BytesPayload {
+    data_base64: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BytesResponse {
+    data_base64: String,
+}
+
+pub struct AndroidAuth<R: Runtime> {
+    #[cfg(not(target_os = "android"))]
+    _marker: std::marker::PhantomData<fn() -> R>,
+    #[cfg(target_os = "android")]
+    handle: Arc<PluginHandle<R>>,
+}
+
+impl<R: Runtime> Clone for AndroidAuth<R> {
+    fn clone(&self) -> Self {
+        Self {
+            #[cfg(not(target_os = "android"))]
+            _marker: std::marker::PhantomData,
+            #[cfg(target_os = "android")]
+            handle: Arc::clone(&self.handle),
+        }
+    }
+}
+
+impl<R: Runtime> AndroidAuth<R> {
+    pub async fn open_auth_session(&self, request: OpenAuthSessionRequest) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<()>("openAuthSession", request)
+                .await
+                .map_err(|e| format!("打开 Android 授权 WebView 失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = request;
+            Err("AndroidAuth 插件仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub async fn poll_auth_session(
+        &self,
+        urls: Vec<String>,
+    ) -> Result<PollAuthSessionResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<PollAuthSessionResponse>(
+                    "pollAuthSession",
+                    PollAuthSessionRequest { urls },
+                )
+                .await
+                .map_err(|e| format!("轮询 Android 授权状态失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = urls;
+            Err("AndroidAuth 插件仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub async fn navigate_auth_session(&self, url: String) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<()>(
+                    "navigateAuthSession",
+                    NavigateAuthSessionRequest { url },
+                )
+                .await
+                .map_err(|e| format!("Android 授权页导航失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = url;
+            Err("AndroidAuth 插件仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub async fn set_auth_title(&self, title: String) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<()>("setAuthTitle", SetAuthTitleRequest { title })
+                .await
+                .map_err(|e| format!("更新 Android 授权页标题失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = title;
+            Err("AndroidAuth 插件仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub async fn close_auth_session(&self) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<()>("closeAuthSession", serde_json::json!({}))
+                .await
+                .map_err(|e| format!("关闭 Android 授权页失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Err("AndroidAuth 插件仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub fn protect_bytes(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+        #[cfg(target_os = "android")]
+        {
+            let payload = BytesPayload {
+                data_base64: BASE64_STD.encode(plain),
+            };
+            let resp: BytesResponse = self
+                .handle
+                .run_mobile_plugin("protectBytes", payload)
+                .map_err(|e| format!("AndroidKeyStore 加密会话数据失败：{}", e))?;
+            BASE64_STD
+                .decode(resp.data_base64.as_bytes())
+                .map_err(|e| format!("解码 AndroidKeyStore 密文失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = plain;
+            Err("AndroidKeyStore 加密仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub fn unprotect_bytes(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        #[cfg(target_os = "android")]
+        {
+            let payload = BytesPayload {
+                data_base64: BASE64_STD.encode(sealed),
+            };
+            let resp: BytesResponse = self
+                .handle
+                .run_mobile_plugin("unprotectBytes", payload)
+                .map_err(|e| format!("AndroidKeyStore 解密会话数据失败：{}", e))?;
+            BASE64_STD
+                .decode(resp.data_base64.as_bytes())
+                .map_err(|e| format!("解码 AndroidKeyStore 明文失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = sealed;
+            Err("AndroidKeyStore 解密仅在 Android 平台可用".to_string())
+        }
+    }
+}
+
+pub trait AndroidAuthExt<R: Runtime> {
+    fn android_auth(&self) -> &AndroidAuth<R>;
+}
+
+impl<R: Runtime, T: Manager<R>> AndroidAuthExt<R> for T {
+    fn android_auth(&self) -> &AndroidAuth<R> {
+        self.state::<AndroidAuth<R>>().inner()
+    }
+}
+
+pub fn init<R: Runtime>() -> TauriPlugin<R> {
+    tauri::plugin::Builder::new("android-auth")
+        .setup(|app, api| {
+            #[cfg(target_os = "android")]
+            {
+                let handle = api.register_android_plugin(PLUGIN_IDENTIFIER, "AndroidAuthPlugin")?;
+                app.manage(AndroidAuth {
+                    handle: Arc::new(handle),
+                });
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = api;
+                app.manage(AndroidAuth::<R> {
+                    _marker: std::marker::PhantomData,
+                });
+            }
+            Ok(())
+        })
+        .build()
+}

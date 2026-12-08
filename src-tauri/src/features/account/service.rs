@@ -1,5 +1,6 @@
 use crate::features::account::models::{
-    AccountConnectionStatus, AccountState, LogoutAccountInput, SubServiceSession,
+    AccountConnectionStatus, AccountState, AccountSyncInput, AccountSyncProgress,
+    LogoutAccountInput, SubServiceSession, SyncOverallStatus, SyncStepProgress, SyncStepStatus,
     WebViewLoginInput,
 };
 use crate::features::account::webview_auth::{
@@ -9,15 +10,19 @@ use crate::features::electricity::service as electricity_service;
 use crate::features::exams::service as exams_service;
 use crate::features::schedule::parser::StudentProfileInfo;
 use crate::features::schedule::service as schedule_service;
+use crate::features::tasks::models::{TaskSyncScope, TasksRefreshInput};
 use crate::features::tasks::service as tasks_service;
 use crate::shared::storage::AppState;
-use crate::shared::time::now_iso_shanghai;
+use crate::shared::time::{now_iso_shanghai, now_shanghai_ms};
 use crate::shared::vault::find_cookie_value;
-use crate::shared::ApiResponse;
+use crate::shared::{ApiCode, ApiResponse};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 
 pub const ACCOUNT_META_FILE: &str = "account_meta.json";
+pub const ACCOUNT_SYNC_PROGRESS_EVENT: &str = "account://sync-progress";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -600,4 +605,522 @@ fn decode_cookie_display_name(raw: &str) -> Option<String> {
     } else {
         Some(clean.to_string())
     }
+}
+
+/// 根据所有步骤状态与子进度计算 0..=100 的实时总进度百分比。
+pub fn compute_sync_percent(steps: &[SyncStepProgress]) -> u8 {
+    if steps.is_empty() {
+        return 100;
+    }
+    let all_finished = steps.iter().all(|s| {
+        matches!(
+            s.status,
+            SyncStepStatus::Succeeded | SyncStepStatus::Skipped | SyncStepStatus::Failed
+        )
+    });
+    if all_finished {
+        return 100;
+    }
+
+    let step_weight = 100.0 / (steps.len() as f64);
+    let mut sum = 0.0;
+    for step in steps {
+        let ratio = match step.status {
+            SyncStepStatus::Pending => 0.0,
+            SyncStepStatus::Running => match (step.current, step.total) {
+                (Some(cur), Some(tot)) if tot > 0 => {
+                    let frac = (cur as f64 / tot as f64).clamp(0.0, 1.0);
+                    0.1 + 0.85 * frac
+                }
+                (Some(cur), None) if cur > 0 => {
+                    // 翻页类未知总数任务按平滑渐近曲线推进，避免长时间停在固定值
+                    (0.25 + 0.65 * (1.0 - 1.0 / (1.0 + (cur as f64) * 0.35))).clamp(0.25, 0.9)
+                }
+                _ => 0.25,
+            },
+            SyncStepStatus::Succeeded | SyncStepStatus::Skipped | SyncStepStatus::Failed => 1.0,
+        };
+        sum += step_weight * ratio;
+    }
+
+    (sum.round() as u8).clamp(0, 99)
+}
+
+/// 根据所有步骤状态归并整体同步状态。
+pub fn compute_sync_overall_status(steps: &[SyncStepProgress]) -> SyncOverallStatus {
+    if steps
+        .iter()
+        .any(|s| matches!(s.status, SyncStepStatus::Pending | SyncStepStatus::Running))
+    {
+        return SyncOverallStatus::Running;
+    }
+    let succeeded = steps
+        .iter()
+        .filter(|s| s.status == SyncStepStatus::Succeeded)
+        .count();
+    let failed = steps
+        .iter()
+        .filter(|s| s.status == SyncStepStatus::Failed)
+        .count();
+    let skipped = steps
+        .iter()
+        .filter(|s| s.status == SyncStepStatus::Skipped)
+        .count();
+
+    if failed == 0 {
+        if succeeded > 0 {
+            SyncOverallStatus::Completed
+        } else if skipped > 0 {
+            SyncOverallStatus::Partial
+        } else {
+            SyncOverallStatus::Completed
+        }
+    } else if succeeded > 0 {
+        SyncOverallStatus::Partial
+    } else {
+        SyncOverallStatus::Failed
+    }
+}
+
+fn build_sync_summary(provider_name: &str, steps: &[SyncStepProgress]) -> String {
+    if let Some(running) = steps.iter().find(|s| s.status == SyncStepStatus::Running) {
+        return running.detail.clone();
+    }
+    let succeeded = steps
+        .iter()
+        .filter(|s| s.status == SyncStepStatus::Succeeded)
+        .count();
+    let failed = steps
+        .iter()
+        .filter(|s| s.status == SyncStepStatus::Failed)
+        .count();
+    let skipped = steps
+        .iter()
+        .filter(|s| s.status == SyncStepStatus::Skipped)
+        .count();
+
+    if failed == 0 && skipped == 0 {
+        format!("{}数据同步完成", provider_name)
+    } else if failed == 0 && succeeded > 0 {
+        format!(
+            "{}同步完成（{} 项已更新，{} 项已跳过）",
+            provider_name, succeeded, skipped
+        )
+    } else if succeeded > 0 {
+        format!(
+            "{}部分同步完成（{} 项成功，{} 项失败）",
+            provider_name, succeeded, failed
+        )
+    } else if failed > 0 {
+        format!("{}数据同步失败，可点击重试", provider_name)
+    } else {
+        format!("{}暂无可同步的数据项", provider_name)
+    }
+}
+
+fn build_initial_sync_steps(
+    provider_id: &str,
+    filter_ids: Option<&[String]>,
+) -> Option<(&'static str, Vec<SyncStepProgress>)> {
+    let (provider_name, all_defs): (&'static str, Vec<(&'static str, &'static str)>) =
+        match provider_id {
+            "portal" => (
+                "智慧门户",
+                vec![
+                    ("schedule", "教务课表"),
+                    ("exams", "考试安排"),
+                    ("electricity", "宿舍电费"),
+                ],
+            ),
+            "chaoxing" => (
+                "学习通",
+                vec![
+                    ("tasks_near", "临近待办"),
+                    ("tasks_full", "全部课程待办"),
+                ],
+            ),
+            _ => return None,
+        };
+
+    let allowed: Option<HashSet<&str>> = filter_ids.and_then(|ids| {
+        let set: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if set.is_empty() {
+            None
+        } else {
+            Some(set)
+        }
+    });
+
+    let steps: Vec<SyncStepProgress> = all_defs
+        .into_iter()
+        .filter(|(id, _)| allowed.as_ref().map(|set| set.contains(id)).unwrap_or(true))
+        .map(|(id, label)| SyncStepProgress {
+            id: id.to_string(),
+            label: label.to_string(),
+            status: SyncStepStatus::Pending,
+            detail: "等待开始".to_string(),
+            current: None,
+            total: None,
+        })
+        .collect();
+
+    if steps.is_empty() {
+        return None;
+    }
+
+    Some((provider_name, steps))
+}
+
+/// 登录后按平台自动同步数据，并通过纯回调实时上报各模块与子任务进度（Windows 与 Android 共用）。
+pub async fn sync_provider_data_with_progress(
+    state: &AppState,
+    input: AccountSyncInput,
+    on_progress: Arc<dyn Fn(&AccountSyncProgress) + Send + Sync>,
+) -> ApiResponse<AccountSyncProgress> {
+    let provider_id = input.provider_id.trim();
+    let Some((provider_name, initial_steps)) =
+        build_initial_sync_steps(provider_id, input.step_ids.as_deref())
+    else {
+        return ApiResponse::validation_error(format!(
+            "不支持同步该账号平台或步骤配置无效：{}",
+            input.provider_id
+        ));
+    };
+
+    let sync_id = format!("sync-{}-{}", provider_id, now_shanghai_ms());
+    let progress_state = Arc::new(Mutex::new(AccountSyncProgress {
+        sync_id,
+        provider_id: provider_id.to_string(),
+        provider_name: provider_name.to_string(),
+        status: SyncOverallStatus::Running,
+        percent: 0,
+        summary: format!("准备同步{}数据…", provider_name),
+        steps: initial_steps,
+        updated_at: now_iso_shanghai(),
+    }));
+
+    let emit_snapshot = {
+        let progress_state = Arc::clone(&progress_state);
+        let on_progress = Arc::clone(&on_progress);
+        Arc::new(move || {
+            let snapshot = {
+                let mut guard = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.percent = compute_sync_percent(&guard.steps);
+                guard.status = compute_sync_overall_status(&guard.steps);
+                guard.summary = build_sync_summary(&guard.provider_name, &guard.steps);
+                guard.updated_at = now_iso_shanghai();
+                guard.clone()
+            };
+            on_progress(&snapshot);
+        })
+    };
+
+    let update_step = {
+        let progress_state = Arc::clone(&progress_state);
+        let emit_snapshot = Arc::clone(&emit_snapshot);
+        Arc::new(
+            move |step_id: &str,
+                  status: SyncStepStatus,
+                  detail: String,
+                  current: Option<u32>,
+                  total: Option<u32>| {
+                {
+                    let mut guard = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(step) = guard.steps.iter_mut().find(|s| s.id == step_id) {
+                        step.status = status;
+                        step.detail = detail;
+                        step.current = current;
+                        step.total = total;
+                    }
+                }
+                emit_snapshot();
+            },
+        )
+    };
+
+    emit_snapshot();
+
+    let step_order: Vec<String> = {
+        let guard = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.steps.iter().map(|s| s.id.clone()).collect()
+    };
+
+    match provider_id {
+        "portal" => {
+            let has_jwxt = state.vault.has_cookies("jwxt");
+            let has_elec = state.vault.has_cookies("electricity");
+
+            for step_id in step_order {
+                match step_id.as_str() {
+                    "schedule" => {
+                        if !has_jwxt {
+                            update_step(
+                                "schedule",
+                                SyncStepStatus::Skipped,
+                                "教务会话未授权，已跳过".to_string(),
+                                None,
+                                None,
+                            );
+                            continue;
+                        }
+                        update_step(
+                            "schedule",
+                            SyncStepStatus::Running,
+                            "正在获取本学期课表…".to_string(),
+                            None,
+                            None,
+                        );
+                        let res = schedule_service::sync_from_jwxt(state, None).await;
+                        if res.ok {
+                            update_step(
+                                "schedule",
+                                SyncStepStatus::Succeeded,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        } else {
+                            update_step(
+                                "schedule",
+                                SyncStepStatus::Failed,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    "exams" => {
+                        if !has_jwxt {
+                            update_step(
+                                "exams",
+                                SyncStepStatus::Skipped,
+                                "教务会话未授权，已跳过".to_string(),
+                                None,
+                                None,
+                            );
+                            continue;
+                        }
+                        update_step(
+                            "exams",
+                            SyncStepStatus::Running,
+                            "正在查询本学期考试安排…".to_string(),
+                            None,
+                            None,
+                        );
+                        let res = exams_service::refresh_exams(state, None).await;
+                        if res.ok {
+                            update_step(
+                                "exams",
+                                SyncStepStatus::Succeeded,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        } else {
+                            update_step(
+                                "exams",
+                                SyncStepStatus::Failed,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    "electricity" => {
+                        if !has_elec {
+                            update_step(
+                                "electricity",
+                                SyncStepStatus::Skipped,
+                                "电费会话未授权，可在校园网下补充授权".to_string(),
+                                None,
+                                None,
+                            );
+                            continue;
+                        }
+                        update_step(
+                            "electricity",
+                            SyncStepStatus::Running,
+                            "正在连接宿舍电费服务…".to_string(),
+                            None,
+                            None,
+                        );
+                        let step_updater = Arc::clone(&update_step);
+                        let res = electricity_service::refresh_electricity_with_progress(
+                            state,
+                            move |cur, tot, msg| {
+                                step_updater(
+                                    "electricity",
+                                    SyncStepStatus::Running,
+                                    msg,
+                                    cur,
+                                    tot,
+                                );
+                            },
+                        )
+                        .await;
+                        if res.ok {
+                            let detail_msg = match res.data.as_ref() {
+                                Some(detail) => match detail.summary.remaining_kwh {
+                                    Some(kwh) => format!(
+                                        "剩余 {:.1} 度，充值记录 {} 条",
+                                        kwh,
+                                        detail.recharge_records.len()
+                                    ),
+                                    None => res.message.clone(),
+                                },
+                                None => res.message.clone(),
+                            };
+                            update_step(
+                                "electricity",
+                                SyncStepStatus::Succeeded,
+                                detail_msg,
+                                None,
+                                None,
+                            );
+                        } else {
+                            update_step(
+                                "electricity",
+                                SyncStepStatus::Failed,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "chaoxing" => {
+            let has_cx = state.vault.has_cookies("chaoxing");
+            let mut chaoxing_session_invalid = false;
+
+            for step_id in step_order {
+                match step_id.as_str() {
+                    "tasks_near" => {
+                        if !has_cx {
+                            update_step(
+                                "tasks_near",
+                                SyncStepStatus::Skipped,
+                                "学习通会话未授权，已跳过".to_string(),
+                                None,
+                                None,
+                            );
+                            continue;
+                        }
+                        update_step(
+                            "tasks_near",
+                            SyncStepStatus::Running,
+                            "正在获取学习通临近待办…".to_string(),
+                            None,
+                            None,
+                        );
+                        let res = tasks_service::refresh_tasks(
+                            state,
+                            Some(TasksRefreshInput {
+                                mode: TaskSyncScope::Near,
+                            }),
+                        )
+                        .await;
+                        if res.ok {
+                            update_step(
+                                "tasks_near",
+                                SyncStepStatus::Succeeded,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        } else {
+                            if matches!(
+                                res.code,
+                                ApiCode::SessionExpired | ApiCode::Unauthenticated
+                            ) {
+                                chaoxing_session_invalid = true;
+                            }
+                            update_step(
+                                "tasks_near",
+                                SyncStepStatus::Failed,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    "tasks_full" => {
+                        if !has_cx || chaoxing_session_invalid {
+                            update_step(
+                                "tasks_full",
+                                SyncStepStatus::Skipped,
+                                "学习通会话未生效，已跳过全课程同步".to_string(),
+                                None,
+                                None,
+                            );
+                            continue;
+                        }
+                        update_step(
+                            "tasks_full",
+                            SyncStepStatus::Running,
+                            "正在拉取学习通全部课程…".to_string(),
+                            None,
+                            None,
+                        );
+                        let step_updater = Arc::clone(&update_step);
+                        let res = tasks_service::refresh_tasks_with_progress(
+                            state,
+                            Some(TasksRefreshInput {
+                                mode: TaskSyncScope::Full,
+                            }),
+                            Arc::new(move |cur, tot, msg| {
+                                step_updater(
+                                    "tasks_full",
+                                    SyncStepStatus::Running,
+                                    msg,
+                                    cur,
+                                    tot,
+                                );
+                            }),
+                        )
+                        .await;
+                        if res.ok {
+                            update_step(
+                                "tasks_full",
+                                SyncStepStatus::Succeeded,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        } else {
+                            update_step(
+                                "tasks_full",
+                                SyncStepStatus::Failed,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let final_snapshot = {
+        let mut guard = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.percent = compute_sync_percent(&guard.steps);
+        guard.status = compute_sync_overall_status(&guard.steps);
+        guard.summary = build_sync_summary(&guard.provider_name, &guard.steps);
+        guard.updated_at = now_iso_shanghai();
+        guard.clone()
+    };
+    on_progress(&final_snapshot);
+
+    let msg = final_snapshot.summary.clone();
+    ApiResponse::ok(final_snapshot, msg)
 }

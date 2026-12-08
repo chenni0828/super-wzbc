@@ -3,18 +3,55 @@ pub mod shared;
 
 use crate::features::updater::commands::PendingUpdateState;
 use crate::shared::storage::AppState;
+#[cfg(target_os = "android")]
+use crate::shared::vault::ByteSealer;
+#[cfg(target_os = "android")]
+use std::sync::Arc;
 use tauri::Manager;
+#[cfg(target_os = "android")]
+use tauri_plugin_android_auth::{AndroidAuth, AndroidAuthExt};
+
+#[cfg(target_os = "android")]
+struct AndroidKeystoreSealer {
+    plugin: AndroidAuth<tauri::Wry>,
+}
+
+#[cfg(target_os = "android")]
+impl ByteSealer for AndroidKeystoreSealer {
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+        self.plugin.protect_bytes(plain)
+    }
+
+    fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        self.plugin.unprotect_bytes(sealed)
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
+
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_android_auth::init());
+
+    builder
         .setup(|app| {
             let base_dir = app
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("无法获取应用数据目录：{}", e))?;
+
+            #[cfg(target_os = "android")]
+            let state = {
+                let sealer = Arc::new(AndroidKeystoreSealer {
+                    plugin: app.android_auth().clone(),
+                });
+                AppState::new_with_sealer(base_dir, sealer)?
+            };
+
+            #[cfg(not(target_os = "android"))]
             let state = AppState::new(base_dir)?;
+
             app.manage(state);
             app.manage(PendingUpdateState::default());
 
@@ -47,6 +84,7 @@ pub fn run() {
             // 个人中心多账号模块接口
             features::account::commands::account_list_states,
             features::account::commands::account_login,
+            features::account::commands::account_sync_provider,
             features::account::commands::account_logout,
             features::account::commands::account_check_session,
             // 应用更新模块接口（Windows 应用内更新 + Android 浏览器下载）

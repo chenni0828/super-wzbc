@@ -1,11 +1,16 @@
+import { listen } from "@tauri-apps/api/event";
 import type { ApiResponse } from "../../platform/contracts";
-import { invokeBackend } from "../../platform/tauriBridge";
+import { invokeBackend, isTauriRuntime } from "../../platform/tauriBridge";
 import { ACCOUNT_PROVIDERS } from "./providers";
 import type {
   AccountState,
+  AccountSyncInput,
+  AccountSyncProgress,
   LogoutAccountInput,
   WebViewLoginInput,
 } from "./types";
+
+export const ACCOUNT_SYNC_PROGRESS_EVENT = "account://sync-progress";
 
 export function createDefaultAccountState(providerId: string): AccountState {
   const descriptor = ACCOUNT_PROVIDERS.find((item) => item.id === providerId);
@@ -78,4 +83,38 @@ export function checkAccountSession(
       data: null,
     })
   );
+}
+
+export function syncAccountProvider(
+  input: AccountSyncInput
+): Promise<ApiResponse<AccountSyncProgress>> {
+  return invokeBackend<AccountSyncProgress>(
+    "account_sync_provider",
+    { input },
+    () => ({
+      ok: false,
+      code: "NOT_IMPLEMENTED",
+      message: "纯浏览器预览环境暂不支持自动同步远端校园数据",
+      data: null,
+    })
+  );
+}
+
+export async function subscribeAccountSyncProgress(
+  handler: (payload: AccountSyncProgress) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+
+  try {
+    return await listen<AccountSyncProgress>(
+      ACCOUNT_SYNC_PROGRESS_EVENT,
+      (event) => {
+        handler(event.payload);
+      }
+    );
+  } catch {
+    return () => {};
+  }
 }

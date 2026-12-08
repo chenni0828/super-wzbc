@@ -14,6 +14,7 @@ import { ACCOUNT_PROVIDERS } from "./providers";
 import type {
   AccountProviderDescriptor,
   AccountState,
+  AccountSyncInput,
   WebViewLoginInput,
 } from "./types";
 import "./account.css";
@@ -22,6 +23,8 @@ interface AccountPageProps {
   themePreference: ThemePreference;
   onChangeThemePreference: (pref: ThemePreference) => void;
   updater: UpdaterController;
+  dataRevision?: number;
+  onStartDataSync?: (input: AccountSyncInput) => Promise<void> | void;
 }
 
 const THEME_OPTIONS: readonly { id: ThemePreference; label: string }[] = [
@@ -34,6 +37,8 @@ export function AccountPage({
   themePreference,
   onChangeThemePreference,
   updater,
+  dataRevision = 0,
+  onStartDataSync,
 }: AccountPageProps) {
   const [statesMap, setStatesMap] = useState<Record<string, AccountState>>(() =>
     Object.fromEntries(
@@ -64,7 +69,7 @@ export function AccountPage({
     return () => {
       active = false;
     };
-  }, []);
+  }, [dataRevision]);
 
   const handleStartWebView = async (input: WebViewLoginInput) => {
     setBusyProvider(input.providerId);
@@ -75,6 +80,21 @@ export function AccountPage({
     }
     setLoginTarget(null);
     setFeedback(res.message);
+
+    if (
+      res.ok &&
+      res.data &&
+      res.data.status === "authenticated" &&
+      onStartDataSync
+    ) {
+      void onStartDataSync({
+        providerId: input.providerId,
+        stepIds:
+          input.targetSubService === "electricity"
+            ? ["electricity"]
+            : undefined,
+      });
+    }
   };
 
   const handleLogout = async (providerId: string) => {
@@ -152,7 +172,7 @@ export function AccountPage({
         </div>
 
         <div className="account-extensible-note">
-          桌面端通过 Tauri WebView 登录并由 Rust 本地加密保存 Cookie；Android 端通过自建后端 HTTPS 代理会话，不在设备本地保留敏感凭证。
+          Windows 与 Android 均通过内置 WebView 授权登录，会话 Cookie 分别由 Windows DPAPI 与 Android Keystore 本地加密保存，应用不采集或存储明文密码。
         </div>
       </section>
 

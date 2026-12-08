@@ -1,6 +1,26 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// 字节级加密抽象：Windows 端默认走 DPAPI，Android 端注入 AndroidKeyStore（AES-256-GCM）。
+/// 不引入任何 Tauri 框架类型，保持 shared/vault 纯 Rust 可测与解耦。
+pub trait ByteSealer: Send + Sync {
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String>;
+    fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+struct PlatformDefaultSealer;
+
+impl ByteSealer for PlatformDefaultSealer {
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+        protect_bytes(plain)
+    }
+
+    fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        unprotect_bytes(sealed)
+    }
+}
 
 /// 持久化的单条 Cookie 项（仅存于加密保险库中，严禁写入日志或前端存储）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,15 +42,29 @@ struct CookieJarPayload {
 }
 
 /// 负责把敏感 Cookie Jar 加密存储在 `<app_data_dir>/vault/<scope>.bin`。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CookieVault {
     vault_dir: PathBuf,
+    sealer: Arc<dyn ByteSealer>,
+}
+
+impl std::fmt::Debug for CookieVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CookieVault")
+            .field("vault_dir", &self.vault_dir)
+            .finish()
+    }
 }
 
 impl CookieVault {
     pub fn new(base_dir: &Path) -> Self {
+        Self::with_sealer(base_dir, Arc::new(PlatformDefaultSealer))
+    }
+
+    pub fn with_sealer(base_dir: &Path, sealer: Arc<dyn ByteSealer>) -> Self {
         Self {
             vault_dir: base_dir.join("vault"),
+            sealer,
         }
     }
 
@@ -49,33 +83,21 @@ impl CookieVault {
     }
 
     pub fn save_cookies(&self, scope: &str, cookies: &[StoredCookie]) -> Result<(), String> {
-        #[cfg(target_os = "android")]
-        {
-            let _ = (scope, cookies);
-            return Err(
-                "Android 端禁止在本地持久化第三方会话 Cookie，请通过自建 HTTPS 后端代理访问"
-                    .to_string(),
-            );
-        }
+        fs::create_dir_all(&self.vault_dir)
+            .map_err(|e| format!("创建安全会话目录失败：{}", e))?;
+        let payload = CookieJarPayload {
+            cookies: cookies.to_vec(),
+            saved_at: crate::shared::time::now_iso_shanghai(),
+        };
+        let plain =
+            serde_json::to_vec(&payload).map_err(|e| format!("序列化会话数据失败：{}", e))?;
+        let sealed = self.sealer.seal(&plain)?;
 
-        #[cfg(not(target_os = "android"))]
-        {
-            fs::create_dir_all(&self.vault_dir)
-                .map_err(|e| format!("创建安全会话目录失败：{}", e))?;
-            let payload = CookieJarPayload {
-                cookies: cookies.to_vec(),
-                saved_at: crate::shared::time::now_iso_shanghai(),
-            };
-            let plain = serde_json::to_vec(&payload)
-                .map_err(|e| format!("序列化会话数据失败：{}", e))?;
-            let sealed = protect_bytes(&plain)?;
-
-            let target = self.scope_path(scope);
-            let tmp = target.with_extension("bin.tmp");
-            fs::write(&tmp, sealed).map_err(|e| format!("写入加密会话临时文件失败：{}", e))?;
-            fs::rename(&tmp, &target).map_err(|e| format!("替换加密会话文件失败：{}", e))?;
-            Ok(())
-        }
+        let target = self.scope_path(scope);
+        let tmp = target.with_extension("bin.tmp");
+        fs::write(&tmp, sealed).map_err(|e| format!("写入加密会话临时文件失败：{}", e))?;
+        fs::rename(&tmp, &target).map_err(|e| format!("替换加密会话文件失败：{}", e))?;
+        Ok(())
     }
 
     pub fn load_cookies(&self, scope: &str) -> Result<Vec<StoredCookie>, String> {
@@ -87,7 +109,7 @@ impl CookieVault {
         if sealed.is_empty() {
             return Ok(Vec::new());
         }
-        let plain = unprotect_bytes(&sealed)?;
+        let plain = self.sealer.unseal(&sealed)?;
         let payload: CookieJarPayload = serde_json::from_slice(&plain)
             .map_err(|e| format!("解析加密会话结构失败：{}", e))?;
         Ok(payload.cookies)
@@ -189,12 +211,22 @@ fn unprotect_bytes(sealed: &[u8]) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+fn protect_bytes(_plain: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Android 加密器未初始化，禁止以明文保存会话 Cookie".to_string())
+}
+
+#[cfg(target_os = "android")]
+fn unprotect_bytes(_sealed: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Android 解密器未初始化，无法读取加密会话".to_string())
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
     Ok(plain.to_vec())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android")))]
 fn unprotect_bytes(sealed: &[u8]) -> Result<Vec<u8>, String> {
     Ok(sealed.to_vec())
 }

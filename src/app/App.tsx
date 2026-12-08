@@ -1,5 +1,9 @@
 import { useState } from "react";
-import { AccountPage } from "../features/account";
+import {
+  AccountPage,
+  SyncProgressToast,
+  useAccountSync,
+} from "../features/account";
 import { HomePage } from "../features/home";
 import { ToolboxPage } from "../features/toolbox";
 import { UpdateModal, useUpdater } from "../features/updater";
@@ -13,6 +17,7 @@ export function App() {
   const { preference, resolvedTheme, setPreference, toggleTheme } =
     useThemePreference();
   const updater = useUpdater();
+  const accountSync = useAccountSync();
 
   const [route, setRoute] = useState<AppRoute>({
     tab: "home",
@@ -53,6 +58,7 @@ export function App() {
         {route.tab === "home" && (
           <HomePage
             viewport={viewport}
+            dataRevision={accountSync.dataRevision}
             onOpenToolboxFeature={handleOpenToolboxFeature}
             onOpenAccountCenter={handleOpenAccountCenter}
           />
@@ -61,6 +67,7 @@ export function App() {
         {route.tab === "toolbox" && (
           <ToolboxPage
             activeFeature={route.toolboxFeature}
+            dataRevision={accountSync.dataRevision}
             onSelectFeature={(feature) =>
               setRoute({ tab: "toolbox", toolboxFeature: feature })
             }
@@ -73,9 +80,13 @@ export function App() {
             themePreference={preference}
             onChangeThemePreference={setPreference}
             updater={updater}
+            dataRevision={accountSync.dataRevision}
+            onStartDataSync={accountSync.startSync}
           />
         )}
       </AppShell>
+
+      <SyncProgressToast viewport={viewport} controller={accountSync} />
 
       <UpdateModal
         open={updater.modalOpen}

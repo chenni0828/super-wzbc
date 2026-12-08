@@ -38,6 +38,52 @@ export interface LogoutAccountInput {
   providerId: string;
 }
 
+export interface AccountSyncInput {
+  providerId: string;
+  stepIds?: string[];
+}
+
+export type SyncStepStatus =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "skipped"
+  | "failed";
+
+export type SyncOverallStatus = "running" | "completed" | "partial" | "failed";
+
+export interface SyncStepProgress {
+  id: string;
+  label: string;
+  status: SyncStepStatus;
+  detail: string;
+  current: number | null;
+  total: number | null;
+}
+
+export interface AccountSyncProgress {
+  syncId: string;
+  providerId: string;
+  providerName: string;
+  status: SyncOverallStatus;
+  percent: number;
+  summary: string;
+  steps: SyncStepProgress[];
+  updatedAt: string;
+}
+
+export interface AccountSyncController {
+  progress: AccountSyncProgress | null;
+  visible: boolean;
+  minimized: boolean;
+  syncing: boolean;
+  dataRevision: number;
+  startSync: (input: AccountSyncInput) => Promise<void>;
+  retryFailed: () => Promise<void>;
+  toggleMinimized: () => void;
+  dismiss: () => void;
+}
+
 export interface AccountProviderDescriptor {
   id: string;
   name: string;
