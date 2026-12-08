@@ -1,5 +1,10 @@
 export { TasksMetricCard } from "./TasksMetricCard";
-export { TasksDetailPage } from "./TasksDetailPage";
+export {
+  TasksDetailPage,
+  resolveTasksEmptyView,
+  type TasksEmptyStateKind,
+  type TasksEmptyViewModel,
+} from "./TasksDetailPage";
 export * from "./types";
 export * from "./api";
 export * from "./timeUtils";

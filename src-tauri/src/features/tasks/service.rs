@@ -15,6 +15,7 @@ use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms};
 use crate::shared::vault::{find_cookie_value, StoredCookie};
 use crate::shared::ApiResponse;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -147,6 +148,14 @@ pub async fn refresh_tasks(
     state: &AppState,
     input: Option<TasksRefreshInput>,
 ) -> ApiResponse<TasksListResponse> {
+    refresh_tasks_with_progress(state, input, Arc::new(|_, _, _| {})).await
+}
+
+pub async fn refresh_tasks_with_progress(
+    state: &AppState,
+    input: Option<TasksRefreshInput>,
+    on_progress: Arc<dyn Fn(Option<u32>, Option<u32>, String) + Send + Sync>,
+) -> ApiResponse<TasksListResponse> {
     let mode = input.map(|i| i.mode).unwrap_or(TaskSyncScope::Near);
     let cookies = match state.vault.load_cookies("chaoxing") {
         Ok(c) if !c.is_empty() => c,
@@ -215,7 +224,9 @@ pub async fn refresh_tasks(
         }
         TaskSyncScope::Full => {
             let (realtime_items, failed_courses) =
-                match run_full_course_sync(state, &cookies, &near_items).await {
+                match run_full_course_sync(state, &cookies, &near_items, Arc::clone(&on_progress))
+                    .await
+                {
                     Ok(res) => res,
                     Err(err) => return ApiResponse::internal_error(err),
                 };
@@ -261,7 +272,10 @@ async fn run_full_course_sync(
     state: &AppState,
     cookies: &[StoredCookie],
     near_items: &[TaskItem],
+    on_progress: Arc<dyn Fn(Option<u32>, Option<u32>, String) + Send + Sync>,
 ) -> Result<(Vec<TaskItem>, usize), String> {
+    on_progress(None, None, "正在获取学习通课程列表…".to_string());
+
     let fid = find_cookie_value(cookies, "fid").unwrap_or("");
     let form = [
         ("courseType", "1"),
@@ -288,12 +302,25 @@ async fn run_full_course_sync(
     }
 
     let courses = parse_course_list_html(&list_resp.body);
+    let total_courses = courses.len() as u32;
+    if total_courses == 0 {
+        on_progress(Some(0), Some(0), "当前账号暂无在修课程".to_string());
+        return Ok((Vec::new(), 0));
+    }
+
+    on_progress(
+        Some(0),
+        Some(total_courses),
+        format!("已发现 {} 门课程，正在同步作业与考试…", total_courses),
+    );
+
     let near_due_index: HashMap<String, String> = near_items
         .iter()
         .filter_map(|item| item.due_at.as_ref().map(|d| (item.id.clone(), d.clone())))
         .collect();
 
     let semaphore = Arc::new(Semaphore::new(FULL_SYNC_CONCURRENCY));
+    let completed_counter = Arc::new(AtomicU32::new(0));
     let http = state.http.clone();
     let cookies_arc = Arc::new(cookies.to_vec());
     let near_index_arc = Arc::new(near_due_index);
@@ -304,13 +331,25 @@ async fn run_full_course_sync(
         let http_clone = http.clone();
         let cookies_clone = Arc::clone(&cookies_arc);
         let near_clone = Arc::clone(&near_index_arc);
+        let progress_clone = Arc::clone(&on_progress);
+        let counter_clone = Arc::clone(&completed_counter);
 
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem
                 .acquire_owned()
                 .await
                 .map_err(|e| e.to_string())?;
-            fetch_single_course_tasks(&http_clone, &cookies_clone, &course, &near_clone).await
+            let result =
+                fetch_single_course_tasks(&http_clone, &cookies_clone, &course, &near_clone).await;
+            let done = counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            let label = course.course_name.trim();
+            let msg = if label.is_empty() {
+                format!("正在同步课程待办 {} / {}", done, total_courses)
+            } else {
+                format!("正在同步课程 {} / {}（{}）", done, total_courses, label)
+            };
+            progress_clone(Some(done), Some(total_courses), msg);
+            result
         }));
     }
 

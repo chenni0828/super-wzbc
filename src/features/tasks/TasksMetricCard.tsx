@@ -6,12 +6,14 @@ import type { TasksSummary } from "./types";
 import "../electricity/electricity.css";
 
 interface TasksMetricCardProps {
+  refreshKey?: number;
   onOpenDetail: () => void;
   /** 可选外部传入摘要，便于精确验证不同口径状态渲染 */
   summaryOverride?: TasksSummary | null;
 }
 
 export function TasksMetricCard({
+  refreshKey = 0,
   onOpenDetail,
   summaryOverride,
 }: TasksMetricCardProps) {
@@ -28,7 +30,7 @@ export function TasksMetricCard({
     return () => {
       active = false;
     };
-  }, [summaryOverride]);
+  }, [summaryOverride, refreshKey]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);

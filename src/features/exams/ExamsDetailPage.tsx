@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
 import { ArrowLeft, RefreshCw } from "lucide-react";
+import { listAccountStates } from "../account/api";
+import type { AccountConnectionStatus } from "../account/types";
 import { TERM_CODE_OPTIONS, type AcademicTermCode } from "../schedule/types";
 import { listExams, refreshExams } from "./api";
 import type { ExamItem } from "./types";
 import "./exams.css";
 
 interface ExamsDetailPageProps {
+  refreshKey?: number;
   onBack: () => void;
   onOpenAccountCenter: () => void;
 }
@@ -51,11 +54,14 @@ function formatExamStatusBadge(startsAt: string, endsAt: string, nowMs: number):
 }
 
 export function ExamsDetailPage({
+  refreshKey = 0,
   onBack,
   onOpenAccountCenter,
 }: ExamsDetailPageProps) {
   const [academicYear, setAcademicYear] = useState("");
   const [termCode, setTermCode] = useState<"" | AcademicTermCode>("");
+  const [jwxtStatus, setJwxtStatus] =
+    useState<AccountConnectionStatus>("unauthenticated");
   const [semesterLabel, setSemesterLabel] = useState<string | null>(null);
   const [items, setItems] = useState<ExamItem[]>([]);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
@@ -65,6 +71,23 @@ export function ExamsDetailPage({
   const nowMs = Date.now();
   const currentYear = new Date().getFullYear();
   const yearOptions = [currentYear + 1, currentYear, currentYear - 1, currentYear - 2];
+
+  useEffect(() => {
+    let active = true;
+    void listAccountStates().then((res) => {
+      if (!active || !res.data) return;
+      const portal = res.data.find((acc) => acc.providerId === "portal");
+      const jwxt = portal?.subSessions.find((s) => s.serviceId === "jwxt");
+      if (jwxt) {
+        setJwxtStatus(jwxt.status);
+      } else if (portal) {
+        setJwxtStatus(portal.status);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [refreshKey]);
 
   useEffect(() => {
     let active = true;
@@ -80,7 +103,7 @@ export function ExamsDetailPage({
     return () => {
       active = false;
     };
-  }, [academicYear, termCode]);
+  }, [academicYear, termCode, refreshKey]);
 
   const handleRefresh = async () => {
     setBusy(true);
@@ -89,6 +112,13 @@ export function ExamsDetailPage({
       termCode: termCode || null,
     });
     setBusy(false);
+    if (res.ok) {
+      setJwxtStatus("authenticated");
+    } else if (res.code === "SESSION_EXPIRED") {
+      setJwxtStatus("expired");
+    } else if (res.code === "UNAUTHENTICATED") {
+      setJwxtStatus("unauthenticated");
+    }
     if (res.data) {
       setItems(res.data.items);
       setSemesterLabel(res.data.semesterLabel);
@@ -96,6 +126,8 @@ export function ExamsDetailPage({
     }
     setFeedback(res.message);
   };
+
+  const hasSynced = lastSyncedAt !== null;
 
   return (
     <div className="exams-detail">
@@ -177,17 +209,65 @@ export function ExamsDetailPage({
       <section className="exams-panel" aria-label="考试日程列表">
         {items.length === 0 ? (
           <div className="exams-empty">
-            <p className="exams-empty__title">暂无考试安排数据</p>
-            <p className="exams-empty__desc">
-              考试安排独立于课表与学习通任务。请在个人中心授权登录智慧门户后点击上方同步。
-            </p>
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={onOpenAccountCenter}
-            >
-              前往个人中心授权
-            </button>
+            {jwxtStatus === "expired" ? (
+              <>
+                <p className="exams-empty__title">教务会话已失效</p>
+                <p className="exams-empty__desc">
+                  当前教务登录凭证已过期，请前往个人中心重新授权智慧门户。
+                </p>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={onOpenAccountCenter}
+                >
+                  前往个人中心授权
+                </button>
+              </>
+            ) : hasSynced ? (
+              <>
+                <p className="exams-empty__title">当前学期暂无已公布的考试安排</p>
+                <p className="exams-empty__desc">
+                  已完成教务考试查询，当前所选学年学期尚未公布考场信息，可切换学期或稍后重新同步。
+                </p>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy}
+                  onClick={handleRefresh}
+                >
+                  重新同步
+                </button>
+              </>
+            ) : jwxtStatus === "authenticated" ? (
+              <>
+                <p className="exams-empty__title">已连接教务会话，尚未同步考试</p>
+                <p className="exams-empty__desc">
+                  智慧门户教务会话有效，点击下方按钮立即拉取本学期考试安排。
+                </p>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busy}
+                  onClick={handleRefresh}
+                >
+                  立即同步考试安排
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="exams-empty__title">暂无考试安排数据</p>
+                <p className="exams-empty__desc">
+                  考试安排独立于课表与学习通任务。请在个人中心授权登录智慧门户后点击上方同步。
+                </p>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={onOpenAccountCenter}
+                >
+                  前往个人中心授权
+                </button>
+              </>
+            )}
           </div>
         ) : (
           <ul className="exams-list">
