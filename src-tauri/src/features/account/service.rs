@@ -346,17 +346,30 @@ pub async fn login_via_webview(
                     ApiResponse::unauthenticated("学习通授权登录超时，原有账号状态未改变")
                 }
                 ChaoxingWebViewOutcome::Verified(cookies) => {
-                    if let Err(err) = state.vault.save_cookies("chaoxing", &cookies) {
+                    let normalized_cookies = tasks_service::normalize_chaoxing_cookies(&cookies);
+                    if let Err(err) = state.vault.save_cookies("chaoxing", &normalized_cookies) {
                         return ApiResponse::internal_error(err);
                     }
 
                     let mut next_meta = load_meta(state).await;
-                    if let Some(uid) = find_cookie_value(&cookies, "_uid")
-                        .or_else(|| find_cookie_value(&cookies, "UID"))
-                    {
-                        next_meta.chaoxing.account_identifier = Some(format!("UID {}", uid));
+                    let next_uid = find_cookie_value(&normalized_cookies, "_uid")
+                        .or_else(|| find_cookie_value(&normalized_cookies, "UID"))
+                        .map(|uid| format!("UID {}", uid));
+                    let switched_cx = match (
+                        next_meta.chaoxing.account_identifier.as_deref(),
+                        next_uid.as_deref(),
+                    ) {
+                        (Some(old_id), Some(new_id)) => old_id != new_id,
+                        _ => false,
+                    };
+                    if switched_cx {
+                        let _ = tasks_service::clear_cache(state).await;
+                        next_meta.chaoxing.display_name = None;
                     }
-                    if let Some(raw_uname) = find_cookie_value(&cookies, "web_uname") {
+                    if let Some(uid_label) = next_uid {
+                        next_meta.chaoxing.account_identifier = Some(uid_label);
+                    }
+                    if let Some(raw_uname) = find_cookie_value(&normalized_cookies, "web_uname") {
                         if let Some(decoded) = decode_cookie_display_name(raw_uname) {
                             next_meta.chaoxing.display_name = Some(decoded);
                         }
@@ -1065,7 +1078,7 @@ pub async fn sync_provider_data_with_progress(
                         update_step(
                             "tasks_full",
                             SyncStepStatus::Running,
-                            "正在拉取学习通全部课程…".to_string(),
+                            "正在拉取本学期在修课程…".to_string(),
                             None,
                             None,
                         );
@@ -1095,6 +1108,12 @@ pub async fn sync_provider_data_with_progress(
                                 None,
                             );
                         } else {
+                            if matches!(
+                                res.code,
+                                ApiCode::SessionExpired | ApiCode::Unauthenticated
+                            ) {
+                                chaoxing_session_invalid = true;
+                            }
                             update_step(
                                 "tasks_full",
                                 SyncStepStatus::Failed,

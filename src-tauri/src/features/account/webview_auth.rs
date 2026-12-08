@@ -48,6 +48,7 @@ const CHAOXING_COOKIE_URLS: &[&str] = &[
     "https://stat2-ans.chaoxing.com/",
     "https://mooc2-ans.chaoxing.com/",
     "https://mooc1.chaoxing.com/",
+    "https://mooc1-api.chaoxing.com/",
     "https://i.chaoxing.com/",
 ];
 
@@ -868,7 +869,8 @@ pub async fn run_chaoxing_webview_login(
 
         let current_url = snapshot.current_url;
         let poll_now = Instant::now();
-        let cookies = merge_cookies_for_urls(&snapshot.cookies_by_url, CHAOXING_COOKIE_URLS);
+        let raw_cookies = merge_cookies_for_urls(&snapshot.cookies_by_url, CHAOXING_COOKIE_URLS);
+        let cookies = tasks_service::normalize_chaoxing_cookies(&raw_cookies);
         let has_uid = find_cookie_value(&cookies, "_uid").is_some()
             || find_cookie_value(&cookies, "UID").is_some();
         if has_uid {
