@@ -1,8 +1,10 @@
 export { AccountPage } from "./AccountPage";
 export { AccountCard } from "./AccountCard";
+export { AccountProfileCard } from "./AccountProfileCard";
 export { AccountLoginModal } from "./AccountLoginModal";
 export { SyncProgressToast } from "./SyncProgressToast";
 export { useAccountSync } from "./useAccountSync";
 export { ACCOUNT_PROVIDERS, getProviderDescriptor } from "./providers";
+export * from "./formatUtils";
 export * from "./types";
 export * from "./api";

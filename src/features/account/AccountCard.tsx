@@ -1,5 +1,14 @@
-import { useState } from "react";
-import { AlertCircle, CheckCircle2, Circle, LogOut, RefreshCw } from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Circle,
+  LogOut,
+  RefreshCw,
+} from "lucide-react";
+import { formatVerifiedTime, isAccountNeedsAttention } from "./formatUtils";
 import type {
   AccountConnectionStatus,
   AccountProviderDescriptor,
@@ -15,6 +24,8 @@ interface AccountCardProps {
   onRequestSubServiceAuth?: (providerId: string, serviceId: string) => void;
   onRequestLogout: (providerId: string) => void;
   onRequestCheck: (providerId: string) => void;
+  /** 可选覆盖当前时间戳（毫秒），便于确定性格式化测试 */
+  nowMsOverride?: number;
 }
 
 function getStatusMeta(status: AccountConnectionStatus): {
@@ -54,12 +65,12 @@ function getStatusMeta(status: AccountConnectionStatus): {
 function renderStatusIcon(status: AccountConnectionStatus) {
   switch (status) {
     case "authenticated":
-      return <CheckCircle2 size={14} strokeWidth={2} aria-hidden="true" />;
+      return <CheckCircle2 size={13} strokeWidth={2} aria-hidden="true" />;
     case "expired":
     case "error":
-      return <AlertCircle size={14} strokeWidth={2} aria-hidden="true" />;
+      return <AlertCircle size={13} strokeWidth={2} aria-hidden="true" />;
     default:
-      return <Circle size={13} strokeWidth={1.8} aria-hidden="true" />;
+      return <Circle size={12} strokeWidth={1.8} aria-hidden="true" />;
   }
 }
 
@@ -71,10 +82,48 @@ export function AccountCard({
   onRequestSubServiceAuth,
   onRequestLogout,
   onRequestCheck,
+  nowMsOverride,
 }: AccountCardProps) {
+  const needsAttention = isAccountNeedsAttention(state);
+  const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
   const [confirmingLogout, setConfirmingLogout] = useState(false);
+
+  useEffect(() => {
+    setManualExpanded(null);
+  }, [needsAttention]);
+
+  const expanded = manualExpanded ?? needsAttention;
   const meta = getStatusMeta(state.status);
-  const hasAcademicProfile = provider.id === "portal";
+  const isPortal = provider.id === "portal";
+  const verifiedText = formatVerifiedTime(state.lastVerifiedAt, nowMsOverride);
+
+  const hasMetaValues = Boolean(
+    state.accountIdentifier || state.displayName || state.lastVerifiedAt
+  );
+  const showDistinctMajor = Boolean(
+    isPortal &&
+      state.majorName &&
+      (!state.className || !state.className.includes(state.majorName))
+  );
+  const showChaoxingNickname = Boolean(
+    !isPortal &&
+      state.displayName &&
+      state.displayName !== state.accountIdentifier
+  );
+
+  const noticeText =
+    state.statusDetail ??
+    (state.status !== "authenticated" ? meta.helper : null);
+
+  const handleToggle = () => {
+    setManualExpanded((prev) => {
+      const next = !(prev ?? needsAttention);
+      if (!next) {
+        setConfirmingLogout(false);
+      }
+      return next;
+    });
+  };
 
   const handleConfirmLogout = () => {
     setConfirmingLogout(false);
@@ -83,205 +132,273 @@ export function AccountCard({
 
   return (
     <article
-      className={`account-card account-card--${state.status}`}
+      className={`account-card account-card--${state.status}${expanded ? " is-expanded" : " is-compact"}`}
       data-testid={`account-card-${provider.id}`}
       data-status={state.status}
+      data-expanded={expanded ? "true" : "false"}
     >
-      <div className="account-card__head">
-        <div>
+      <button
+        type="button"
+        className="account-card__toggle"
+        aria-expanded={expanded}
+        onClick={handleToggle}
+        data-testid={`account-card-toggle-${provider.id}`}
+      >
+        <div className="account-card__head-row">
           <h2 className="account-card__name">{provider.name}</h2>
-          <p className="account-card__scope">{provider.scopeSummary}</p>
-        </div>
 
-        <span
-          className={`account-status-badge account-status-badge--${state.status}`}
-        >
-          {renderStatusIcon(state.status)}
-          <span>{meta.label}</span>
-        </span>
-      </div>
-
-      <dl className="account-card__meta-grid">
-        <div className="account-card__meta-item">
-          <dt>{hasAcademicProfile ? "学号" : "绑定账号"}</dt>
-          <dd className="tabular">{state.accountIdentifier ?? "--"}</dd>
-        </div>
-        <div className="account-card__meta-item">
-          <dt>{hasAcademicProfile ? "姓名" : "姓名 / 昵称"}</dt>
-          <dd>{state.displayName ?? "--"}</dd>
-        </div>
-        <div className="account-card__meta-item">
-          <dt>最近校验</dt>
-          <dd className="tabular">{state.lastVerifiedAt ?? "--"}</dd>
-        </div>
-        {hasAcademicProfile && (
-          <>
-            <div className="account-card__meta-item">
-              <dt>专业</dt>
-              <dd>{state.majorName ?? "--"}</dd>
-            </div>
-            <div className="account-card__meta-item account-card__meta-item--span2">
-              <dt>班级</dt>
-              <dd>{state.className ?? "--"}</dd>
-            </div>
-          </>
-        )}
-      </dl>
-
-      {state.subSessions.length > 0 && (
-        <div className="account-subsessions" aria-label="子服务会话状态">
-          {state.subSessions.map((sub) => {
-            const subMeta = getStatusMeta(sub.status);
-            return (
-              <div
-                key={sub.serviceId}
-                className="account-subsessions__row"
-                data-testid={`subsession-${sub.serviceId}`}
-                data-status={sub.status}
-              >
-                <div className="account-subsessions__info">
-                  <span className="account-subsessions__label">{sub.label}</span>
-                  <span className="account-subsessions__host">{sub.host}</span>
-                </div>
-                <div className="account-subsessions__right">
-                  {onRequestSubServiceAuth &&
-                    sub.serviceId === "electricity" &&
-                    sub.status !== "authenticated" && (
-                      <button
-                        type="button"
-                        className="account-subsessions__action"
-                        disabled={busy}
-                        onClick={() =>
-                          onRequestSubServiceAuth(provider.id, sub.serviceId)
-                        }
-                      >
-                        补充授权
-                      </button>
-                    )}
-                  <span
-                    className={`account-subsessions__pill account-subsessions__pill--${sub.status}`}
-                  >
-                    {subMeta.label}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <p className="account-card__notice">{state.statusDetail ?? meta.helper}</p>
-
-      <div className="account-card__actions">
-        {state.status === "unauthenticated" && (
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={busy}
-            onClick={() => onRequestLogin(provider)}
-          >
-            授权登录
-          </button>
-        )}
-
-        {state.status === "expired" && (
-          <>
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={busy}
-              onClick={() => onRequestLogin(provider)}
+          <div className="account-card__head-right">
+            <span
+              className={`account-status-badge account-status-badge--${state.status}`}
             >
-              重新登录
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busy}
-              onClick={() => setConfirmingLogout(true)}
-            >
-              <LogOut size={15} strokeWidth={1.8} aria-hidden="true" />
-              <span>退出账号</span>
-            </button>
-          </>
-        )}
-
-        {state.status === "authenticated" && (
-          <>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busy}
-              onClick={() => onRequestCheck(provider.id)}
-            >
-              <RefreshCw size={15} strokeWidth={1.8} aria-hidden="true" />
-              <span>检查状态</span>
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busy}
-              onClick={() => setConfirmingLogout(true)}
-            >
-              <LogOut size={15} strokeWidth={1.8} aria-hidden="true" />
-              <span>退出账号</span>
-            </button>
-          </>
-        )}
-
-        {state.status === "error" && (
-          <>
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={busy}
-              onClick={() => onRequestLogin(provider)}
-            >
-              重新登录
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busy}
-              onClick={() => onRequestCheck(provider.id)}
-            >
-              重试校验
-            </button>
-          </>
-        )}
-
-        {state.status === "checking" && (
-          <button type="button" className="btn-secondary" disabled>
-            正在校验会话
-          </button>
-        )}
-      </div>
-
-      {confirmingLogout && (
-        <div
-          className="account-card__confirm"
-          role="alertdialog"
-          aria-label="确认退出账号"
-        >
-          <span>
-            退出后将清除 {provider.name} 的本地加密会话与对应缓存数据。
-          </span>
-          <div className="account-card__confirm-actions">
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={handleConfirmLogout}
-            >
-              确认退出
-            </button>
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={() => setConfirmingLogout(false)}
-            >
-              取消
-            </button>
+              {renderStatusIcon(state.status)}
+              <span>{meta.label}</span>
+            </span>
+            <ChevronDown
+              size={16}
+              strokeWidth={1.9}
+              className={`account-card__chevron${expanded ? " is-open" : ""}`}
+              aria-hidden="true"
+            />
           </div>
+        </div>
+
+        {!expanded && (
+          <div
+            className="account-card__compact-row"
+            data-testid={`account-card-summary-${provider.id}`}
+          >
+            {state.subSessions.length > 0 ? (
+              <div
+                className="account-card__compact-chips"
+                aria-label="子服务会话状态"
+              >
+                {state.subSessions.map((sub) => (
+                  <span
+                    key={sub.serviceId}
+                    className={`account-subchip account-subchip--${sub.status}`}
+                    data-testid={`subsession-${sub.serviceId}`}
+                    data-status={sub.status}
+                  >
+                    <Check size={11} strokeWidth={2.4} aria-hidden="true" />
+                    <span>{sub.label}</span>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="account-card__compact-ident tabular">
+                {state.displayName || state.accountIdentifier || "会话有效"}
+              </span>
+            )}
+
+            <span className="account-card__compact-time tabular">
+              {verifiedText !== "--" ? `${verifiedText} 校验` : "已连接"}
+            </span>
+          </div>
+        )}
+      </button>
+
+      {expanded && (
+        <div
+          className="account-card__body"
+          data-testid={`account-card-details-${provider.id}`}
+        >
+          {state.status !== "authenticated" && (
+            <p className="account-card__scope">{provider.scopeSummary}</p>
+          )}
+
+          {hasMetaValues && (
+            <dl className="account-card__meta-grid">
+              <div className="account-card__meta-item">
+                <dt>{isPortal ? "绑定学号" : "绑定账号"}</dt>
+                <dd className="tabular">{state.accountIdentifier ?? "--"}</dd>
+              </div>
+              <div className="account-card__meta-item">
+                <dt>最近校验</dt>
+                <dd className="tabular">{verifiedText}</dd>
+              </div>
+              {showChaoxingNickname && (
+                <div className="account-card__meta-item account-card__meta-item--span2">
+                  <dt>姓名 / 昵称</dt>
+                  <dd>{state.displayName}</dd>
+                </div>
+              )}
+              {showDistinctMajor && (
+                <div className="account-card__meta-item account-card__meta-item--span2">
+                  <dt>专业</dt>
+                  <dd>{state.majorName}</dd>
+                </div>
+              )}
+            </dl>
+          )}
+
+          {state.subSessions.length > 0 && (
+            <div className="account-subsessions" aria-label="子服务会话状态">
+              {state.subSessions.map((sub) => {
+                const subMeta = getStatusMeta(sub.status);
+                return (
+                  <div
+                    key={sub.serviceId}
+                    className="account-subsessions__row"
+                    data-testid={`subsession-${sub.serviceId}`}
+                    data-status={sub.status}
+                  >
+                    <div className="account-subsessions__info">
+                      <span className="account-subsessions__label">
+                        {sub.label}
+                      </span>
+                      <span className="account-subsessions__host">
+                        {sub.host}
+                      </span>
+                    </div>
+                    <div className="account-subsessions__right">
+                      {onRequestSubServiceAuth &&
+                        sub.serviceId === "electricity" &&
+                        sub.status !== "authenticated" && (
+                          <button
+                            type="button"
+                            className="account-subsessions__action"
+                            disabled={busy}
+                            onClick={() =>
+                              onRequestSubServiceAuth(
+                                provider.id,
+                                sub.serviceId
+                              )
+                            }
+                          >
+                            补充授权
+                          </button>
+                        )}
+                      <span
+                        className={`account-subsessions__pill account-subsessions__pill--${sub.status}`}
+                      >
+                        {subMeta.label}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {noticeText && <p className="account-card__notice">{noticeText}</p>}
+
+          <div className="account-card__actions">
+            {state.status === "unauthenticated" && (
+              <button
+                type="button"
+                className="btn-primary account-card__btn"
+                disabled={busy}
+                onClick={() => onRequestLogin(provider)}
+              >
+                授权登录
+              </button>
+            )}
+
+            {state.status === "expired" && (
+              <>
+                <button
+                  type="button"
+                  className="btn-primary account-card__btn"
+                  disabled={busy}
+                  onClick={() => onRequestLogin(provider)}
+                >
+                  重新登录
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary account-card__btn"
+                  disabled={busy}
+                  onClick={() => setConfirmingLogout(true)}
+                >
+                  <LogOut size={14} strokeWidth={1.8} aria-hidden="true" />
+                  <span>退出账号</span>
+                </button>
+              </>
+            )}
+
+            {state.status === "authenticated" && (
+              <>
+                <button
+                  type="button"
+                  className="btn-secondary account-card__btn"
+                  disabled={busy}
+                  onClick={() => onRequestCheck(provider.id)}
+                >
+                  <RefreshCw size={14} strokeWidth={1.8} aria-hidden="true" />
+                  <span>检查状态</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary account-card__btn"
+                  disabled={busy}
+                  onClick={() => setConfirmingLogout(true)}
+                >
+                  <LogOut size={14} strokeWidth={1.8} aria-hidden="true" />
+                  <span>退出账号</span>
+                </button>
+              </>
+            )}
+
+            {state.status === "error" && (
+              <>
+                <button
+                  type="button"
+                  className="btn-primary account-card__btn"
+                  disabled={busy}
+                  onClick={() => onRequestLogin(provider)}
+                >
+                  重新登录
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary account-card__btn"
+                  disabled={busy}
+                  onClick={() => onRequestCheck(provider.id)}
+                >
+                  重试校验
+                </button>
+              </>
+            )}
+
+            {state.status === "checking" && (
+              <button
+                type="button"
+                className="btn-secondary account-card__btn"
+                disabled
+              >
+                正在校验会话
+              </button>
+            )}
+          </div>
+
+          {confirmingLogout && (
+            <div
+              className="account-card__confirm"
+              role="alertdialog"
+              aria-label="确认退出账号"
+            >
+              <span>
+                退出后将清除 {provider.name} 的本地加密会话与对应缓存数据。
+              </span>
+              <div className="account-card__confirm-actions">
+                <button
+                  type="button"
+                  className="btn-primary account-card__btn"
+                  onClick={handleConfirmLogout}
+                >
+                  确认退出
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setConfirmingLogout(false)}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </article>

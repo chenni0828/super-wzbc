@@ -1,17 +1,101 @@
 .account-page {
   display: flex;
   flex-direction: column;
-  gap: var(--space-6);
+  gap: var(--space-5);
 }
 
 .account-page .page-header {
   margin-bottom: 0;
 }
 
+/* 顶部独立个人身份栏 */
+.account-profile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+}
+
+.account-profile__avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.account-profile__avatar--active {
+  border-color: var(--bg-inverted);
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.account-profile__body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-profile__title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+  row-gap: 2px;
+}
+
+.account-profile__name {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink-primary);
+}
+
+.account-profile__id {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.account-profile__subline {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.account-profile__counter {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  color: var(--ink-secondary);
+}
+
+.account-profile__counter--full {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
 .account-section {
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  gap: var(--space-3);
 }
 
 .account-section__head {
@@ -22,11 +106,12 @@
 }
 
 .account-section__title {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
+  color: var(--ink-primary);
 }
 
-.account-section__count {
+.account-section__hint {
   font-size: 12px;
   color: var(--ink-muted);
 }
@@ -34,21 +119,24 @@
 .account-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-4);
+  gap: var(--space-3);
   align-items: start;
 }
 
+/* 可展开账号卡片 */
 .account-card {
-  padding: var(--space-6);
-  border-radius: var(--radius-board);
+  border-radius: var(--radius-card);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-canvas);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-5);
+  overflow: hidden;
+  transition: border-color var(--transition-fast);
 }
 
 .account-card--authenticated {
+  border-color: var(--border-default);
+}
+
+.account-card--authenticated.is-expanded {
   border-color: var(--border-strong);
 }
 
@@ -58,32 +146,61 @@
   background-color: var(--bg-surface);
 }
 
-.account-card__head {
+.account-card__toggle {
+  width: 100%;
+  padding: 14px 16px;
+  text-align: left;
   display: flex;
-  align-items: flex-start;
+  flex-direction: column;
+  gap: 8px;
+  transition: background-color var(--transition-fast);
+}
+
+.account-card__toggle:hover {
+  background-color: var(--bg-surface);
+}
+
+.account-card__head-row {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
 
 .account-card__name {
-  font-size: 17px;
+  font-size: 15px;
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
+  color: var(--ink-primary);
+  min-width: 0;
 }
 
-.account-card__scope {
-  margin-top: 4px;
-  font-size: 12px;
-  color: var(--ink-secondary);
+.account-card__head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.account-card__chevron {
+  color: var(--ink-muted);
+  transition:
+    transform var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.account-card__chevron.is-open {
+  transform: rotate(180deg);
+  color: var(--ink-primary);
 }
 
 .account-status-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 10px;
+  gap: 4px;
+  padding: 3px 9px;
   border-radius: var(--radius-pill);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   flex-shrink: 0;
   border: 1px solid var(--border-default);
@@ -104,14 +221,76 @@
   color: var(--ink-primary);
 }
 
+/* 紧凑折叠态单行摘要 */
+.account-card__compact-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: 8px;
+  row-gap: 4px;
+  min-height: 22px;
+}
+
+.account-card__compact-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.account-subchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: var(--radius-chip);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.account-card__compact-ident {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.account-card__compact-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+/* 展开详情区 */
+.account-card__body {
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.account-card__scope {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
 .account-card__meta-grid {
   margin: 0;
-  padding: var(--space-4);
+  padding: 10px 12px;
   border-radius: var(--radius-control);
   background-color: var(--bg-surface);
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--space-3);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
 }
 
 .account-card--expired .account-card__meta-grid,
@@ -130,7 +309,7 @@
 }
 
 .account-card__meta-item dd {
-  margin: 4px 0 0;
+  margin: 2px 0 0;
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-primary);
@@ -139,11 +318,11 @@
   white-space: nowrap;
 }
 
-/* 智慧门户子服务会话列表（教务 / 电费） */
+/* 智慧门户子服务会话列表（展开态） */
 .account-subsessions {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .account-subsessions__row {
@@ -151,7 +330,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: 10px 12px;
+  padding: 8px 10px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-canvas);
@@ -164,7 +343,7 @@
 }
 
 .account-subsessions__label {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -176,7 +355,7 @@
 .account-subsessions__right {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
@@ -207,16 +386,16 @@
   flex-shrink: 0;
   font-size: 11px;
   font-weight: 600;
-  padding: 3px 9px;
+  padding: 2px 8px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-default);
   color: var(--ink-secondary);
 }
 
 .account-subsessions__pill--authenticated {
-  background-color: var(--bg-inverted);
-  border-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  border-color: var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
 }
 
 .account-subsessions__pill--expired,
@@ -226,9 +405,9 @@
 }
 
 .account-card__notice {
-  font-size: 13px;
+  font-size: 12px;
   color: var(--ink-secondary);
-  line-height: 1.5;
+  line-height: 1.45;
 }
 
 .account-card__actions {
@@ -238,15 +417,22 @@
   gap: var(--space-2);
 }
 
+.account-card__btn {
+  min-height: 36px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
 .account-card__confirm {
-  padding: var(--space-4);
+  padding: 12px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border-strong);
   background-color: var(--bg-surface);
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
-  font-size: 13px;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .account-card__confirm-actions {
@@ -255,34 +441,26 @@
   gap: var(--space-2);
 }
 
-.account-extensible-note {
-  padding: var(--space-4) var(--space-5);
-  border-radius: var(--radius-card);
-  border: 1px dashed var(--border-default);
-  font-size: 13px;
-  color: var(--ink-muted);
-}
-
 /* 外观主题切换卡 */
 .account-pref-card {
-  padding: var(--space-5) var(--space-6);
-  border-radius: var(--radius-board);
+  padding: 14px 18px;
+  border-radius: var(--radius-card);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-canvas);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
+  gap: var(--space-3);
 }
 
 .account-pref-card__title {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
 }
 
 .account-pref-card__desc {
-  margin-top: 4px;
+  margin-top: 2px;
   font-size: 12px;
   color: var(--ink-secondary);
 }
@@ -291,16 +469,16 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 4px;
+  padding: 3px;
   border-radius: var(--radius-control);
   background-color: var(--bg-surface);
 }
 
 .theme-segmented__item {
-  min-height: 32px;
-  padding: 0 14px;
+  min-height: 30px;
+  padding: 0 12px;
   border-radius: var(--radius-chip);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--ink-secondary);
   transition:
@@ -312,6 +490,14 @@
   background-color: var(--bg-inverted);
   color: var(--ink-inverted);
   font-weight: 600;
+}
+
+/* 底部轻量安全脚注 */
+.account-security-footnote {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.5;
+  padding: 0 2px;
 }
 
 /* WebView 授权引导弹窗 */
@@ -420,24 +606,32 @@
 }
 
 @media (max-width: 840px) {
+  .account-page {
+    gap: var(--space-4);
+  }
+
+  .account-page__header .page-header__title {
+    font-size: 22px;
+  }
+
+  .account-profile {
+    padding: 12px 14px;
+  }
+
   .account-grid {
     grid-template-columns: 1fr;
+    gap: 10px;
   }
 
-  .account-card {
-    padding: var(--space-5);
+  .account-card__toggle {
+    padding: 13px 14px;
   }
 
-  .account-card__meta-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-2);
-  }
-
-  .account-card__meta-item--span2 {
-    grid-column: span 2;
+  .account-card__body {
+    padding: 10px 14px 12px;
   }
 
   .account-pref-card {
-    padding: var(--space-5);
+    padding: 13px 14px;
   }
 }

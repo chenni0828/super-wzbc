@@ -120,7 +120,7 @@ fn recompute_portal_overall(portal: &mut AccountState) {
             s.service_id == "jwxt" && s.status != AccountConnectionStatus::Authenticated
         });
         portal.status_detail = if missing_elec {
-            Some("教务会话有效；电费会话尚未激活或已过期，可在校园网下补充授权".to_string())
+            Some("教务会话有效；电费会话尚未激活或已过期，可点击补充授权".to_string())
         } else if missing_jwxt {
             Some("电费会话有效；教务会话尚未激活，请重新授权智慧门户".to_string())
         } else {
@@ -318,7 +318,7 @@ pub async fn login_via_webview(
                         Ok(portal_state) => {
                             let msg = match (has_jwxt, has_elec) {
                                 (true, true) => "智慧门户授权成功（教务与电费会话均已验证）",
-                                (true, false) => "教务会话已验证（电费会话可在校园网下补充授权）",
+                                (true, false) => "教务会话已验证（电费会话可点击补充授权）",
                                 (false, true) => "电费会话已补充授权并验证成功",
                                 (false, false) => "未捕获到已验证会话",
                             };
@@ -432,7 +432,7 @@ async fn check_portal_session(state: &AppState) -> ApiResponse<AccountState> {
                 &mut meta.portal,
                 "electricity",
                 AccountConnectionStatus::Unauthenticated,
-                Some("未获取 PHPSESSID，可在校园网下点击补充授权".to_string()),
+                Some("未获取 PHPSESSID，可点击补充授权".to_string()),
             );
         }
         Ok(electricity_service::ElectricityProbeStatus::Authenticated) => {
@@ -464,7 +464,7 @@ async fn check_portal_session(state: &AppState) -> ApiResponse<AccountState> {
                 &mut meta.portal,
                 "electricity",
                 AccountConnectionStatus::Error,
-                Some(format!("无法连接电费服务（需校园网/VPN）：{}", err)),
+                Some(format!("无法连接电费服务，请检查网络后重试：{}", err)),
             );
         }
     }
@@ -936,7 +936,7 @@ pub async fn sync_provider_data_with_progress(
                             update_step(
                                 "electricity",
                                 SyncStepStatus::Skipped,
-                                "电费会话未授权，可在校园网下补充授权".to_string(),
+                                "电费会话未授权，可在个人中心补充授权".to_string(),
                                 None,
                                 None,
                             );
