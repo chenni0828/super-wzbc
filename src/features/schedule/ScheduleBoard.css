@@ -191,6 +191,206 @@
   background-color: var(--ink-inverted);
 }
 
+/* 课表顶部实时状态条（上课中进度与倒计时 / 下课距下节课倒计时 / 未设作息轻引导） */
+@keyframes scheduleLivePulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.schedule-live-banner {
+  width: 100%;
+  padding: 10px var(--space-6);
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: background-color var(--transition-fast);
+}
+
+.schedule-live-banner--setup {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 8px var(--space-6);
+}
+
+.schedule-live-banner__setup-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.schedule-live-banner__setup-text svg {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+}
+
+.schedule-live-banner__setup-text span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.schedule-live-banner__setup-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.schedule-live-banner__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.schedule-live-banner__lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.schedule-live-banner__icon {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+
+.schedule-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--ink-primary);
+  flex-shrink: 0;
+  animation: scheduleLivePulse 2s ease-in-out infinite;
+}
+
+.schedule-live-dot--inverted {
+  background-color: var(--ink-inverted);
+}
+
+.schedule-live-pill {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.schedule-live-pill--subtle {
+  background-color: var(--bg-canvas);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border-default);
+}
+
+.schedule-live-banner__title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.schedule-live-banner__countdown {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.schedule-live-banner__time {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.schedule-live-banner__sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.schedule-live-banner__meta {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.schedule-live-banner__course-inline {
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.schedule-live-banner__percent {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.schedule-live-progress {
+  width: 100%;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background-color: var(--border-subtle);
+  overflow: hidden;
+}
+
+.schedule-live-progress__fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-inverted);
+  transition: width 300ms linear;
+}
+
+@media (hover: hover) {
+  .schedule-live-banner--in-class:hover,
+  .schedule-live-banner--between:hover {
+    background-color: var(--bg-surface-hover);
+  }
+
+  .schedule-live-banner__setup-btn:hover {
+    border-color: var(--border-strong);
+    background-color: var(--bg-inverted);
+    color: var(--ink-inverted);
+  }
+}
+
 /* 课表内部独立上下滚动容器 */
 .schedule-board__viewport {
   height: clamp(340px, 52vh, 490px);
@@ -348,6 +548,7 @@
 }
 
 .week-grid__course {
+  position: relative;
   margin: 2px;
   padding: 5px 6px 5px 7px;
   min-width: 0;
@@ -384,6 +585,23 @@
   border-left-color: var(--border-default);
   background-color: var(--bg-canvas);
   opacity: 0.62;
+}
+
+.week-grid__course.is-live {
+  border-color: var(--border-strong);
+  border-left-color: var(--ink-primary);
+  background-color: var(--bg-canvas);
+}
+
+.week-grid__live-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background-color: var(--ink-primary);
+  animation: scheduleLivePulse 2s ease-in-out infinite;
 }
 
 @media (hover: hover) {
@@ -580,6 +798,16 @@
   opacity: 0.65;
 }
 
+.day-card.is-live {
+  border-color: var(--border-strong);
+  border-left-color: var(--ink-primary);
+  background-color: var(--bg-canvas);
+}
+
+.day-card.is-past {
+  opacity: 0.56;
+}
+
 @media (hover: hover) {
   .day-card:hover {
     border-color: var(--border-strong);
@@ -594,20 +822,73 @@
   gap: var(--space-2);
 }
 
+.day-card__top-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.day-card__live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.day-card__live-countdown {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
 .day-card__time {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-secondary);
   line-height: 1.3;
+  white-space: nowrap;
 }
 
 .day-card__tag {
+  flex-shrink: 0;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-default);
   font-size: 10px;
   font-weight: 500;
   color: var(--ink-muted);
+}
+
+.day-card__tag--next {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.day-card__live-progress {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.day-card__live-percent {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  min-width: 30px;
+  text-align: right;
 }
 
 .day-card__name {
@@ -1041,6 +1322,27 @@
 
   .schedule-board__meta {
     font-size: 12px;
+  }
+
+  .schedule-live-banner {
+    padding: 9px var(--space-4);
+  }
+
+  .schedule-live-banner--setup {
+    padding: 7px var(--space-4);
+  }
+
+  .schedule-live-banner__title,
+  .schedule-live-banner__countdown {
+    font-size: 12px;
+  }
+
+  .schedule-live-banner__meta {
+    font-size: 11px;
+  }
+
+  .day-card__live-countdown {
+    font-size: 11px;
   }
 
   .schedule-board__viewport {

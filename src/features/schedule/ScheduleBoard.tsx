@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, Clock } from "lucide-react";
 import type { ViewportMode } from "../../platform/viewport";
 import { getScheduleSnapshot } from "./api";
 import { CourseDetailSheet } from "./CourseDetailSheet";
@@ -27,6 +27,12 @@ import {
   type DecoratedCourse,
   type UpcomingCourseDay,
 } from "./dateUtils";
+import {
+  computeScheduleLiveStatus,
+  formatLiveDuration,
+  type CourseLivePhase,
+  type ScheduleLiveState,
+} from "./liveStatusUtils";
 import type {
   CourseItem,
   PeriodTimeSlot,
@@ -45,6 +51,8 @@ interface ScheduleBoardProps {
   snapshotOverride?: ScheduleSnapshot | null;
   /** 可选覆盖初始选中日期与今日基准 */
   initialDateOverride?: Date;
+  /** 可选覆盖当前时间戳（毫秒），便于确定性验证上课进度条与下课倒计时 */
+  nowMsOverride?: number;
 }
 
 const DEFAULT_SECTIONS = 12;
@@ -74,12 +82,26 @@ export function ScheduleBoard({
   onOpenScheduleEditor,
   snapshotOverride,
   initialDateOverride,
+  nowMsOverride,
 }: ScheduleBoardProps) {
   const [viewMode, setViewMode] = useState<ScheduleViewMode>(() =>
     viewport === "desktop" ? "week" : "day"
   );
+  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
+  const effectiveNowMs = nowMsOverride ?? clockNowMs;
+  const todayDayKey = toIsoDate(
+    initialDateOverride ?? new Date(effectiveNowMs)
+  );
+  const today = useMemo(() => {
+    if (initialDateOverride) {
+      return normalizeDate(initialDateOverride);
+    }
+    const [y, m, d] = todayDayKey.split("-").map(Number);
+    return new Date(y, m - 1, d);
+  }, [initialDateOverride, todayDayKey]);
+
   const [selectedDate, setSelectedDate] = useState<Date>(() =>
-    normalizeDate(initialDateOverride ?? new Date())
+    normalizeDate(initialDateOverride ?? new Date(effectiveNowMs))
   );
   const [fetchedSnapshot, setFetchedSnapshot] = useState<ScheduleSnapshot | null>(
     null
@@ -88,10 +110,6 @@ export function ScheduleBoard({
   const [detailItems, setDetailItems] = useState<DecoratedCourse[] | null>(null);
 
   const dateStripRef = useRef<HTMLDivElement | null>(null);
-  const today = useMemo(
-    () => normalizeDate(initialDateOverride ?? new Date()),
-    [initialDateOverride]
-  );
 
   useEffect(() => {
     setViewMode(viewport === "desktop" ? "week" : "day");
@@ -237,6 +255,74 @@ export function ScheduleBoard({
         }),
     [visibleDecoratedCourses, selectedWeekday]
   );
+
+  // 真实今日生效课程列表（不受用户浏览的 selectedDate 影响，用于实时进度条与距下节课倒计时）
+  const todayWeekday = getWeekdayMondayFirst(today);
+  const todayWeek = useMemo(
+    () =>
+      resolveWeekForDate(
+        today,
+        snapshot?.semesterStartDate ?? null,
+        snapshot?.currentWeek ?? null,
+        today,
+        weekStartDay
+      ),
+    [today, snapshot?.semesterStartDate, snapshot?.currentWeek, weekStartDay]
+  );
+
+  const todayActiveCourses = useMemo<DecoratedCourse[]>(() => {
+    const active = filterCoursesByWeek(courses, todayWeek);
+    return active
+      .filter((course) => course.weekday === todayWeekday)
+      .sort((a, b) => {
+        if (a.startSection !== b.startSection) {
+          return a.startSection - b.startSection;
+        }
+        return a.endSection - b.endSection;
+      })
+      .map((course) => ({ course, isCurrentWeek: true }));
+  }, [courses, todayWeek, todayWeekday]);
+
+  const liveResult = useMemo(
+    () =>
+      computeScheduleLiveStatus({
+        todayCourses: todayActiveCourses,
+        periodTimeMap,
+        todayDate: today,
+        nowMs: effectiveNowMs,
+      }),
+    [todayActiveCourses, periodTimeMap, today, effectiveNowMs]
+  );
+
+  useEffect(() => {
+    if (nowMsOverride !== undefined) return;
+    const syncClock = () => setClockNowMs(Date.now());
+    const intervalMs = liveResult.needsSecondTick ? 1_000 : 30_000;
+    const timer = window.setInterval(syncClock, intervalMs);
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        syncClock();
+      }
+    };
+    window.addEventListener("focus", syncClock);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", syncClock);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [nowMsOverride, liveResult.needsSecondTick]);
+
+  const isViewingToday = isSameDay(selectedDate, today);
+  const isViewingTodayInClassDay =
+    viewMode === "day" &&
+    isViewingToday &&
+    liveResult.state.kind === "in_class";
+  const showTopLiveBanner =
+    !loading &&
+    (liveResult.state.kind === "missing_period_times" ||
+      liveResult.state.kind === "between_classes" ||
+      (liveResult.state.kind === "in_class" && !isViewingTodayInClassDay));
 
   const upcomingDay = useMemo(() => {
     if (
@@ -405,6 +491,15 @@ export function ScheduleBoard({
         </div>
       )}
 
+      {showTopLiveBanner && (
+        <ScheduleLiveBanner
+          state={liveResult.state}
+          omitCampusPrefix={omitCampusPrefix}
+          onOpenCourse={(item) => setDetailItems([item])}
+          onOpenScheduleEditor={onOpenScheduleEditor}
+        />
+      )}
+
       <div
         className="schedule-board__viewport"
         data-view-mode={viewMode}
@@ -421,6 +516,8 @@ export function ScheduleBoard({
             hasAnyCourses={courses.length > 0}
             omitCampusPrefix={omitCampusPrefix}
             loading={loading}
+            liveState={liveResult.state}
+            todayWeekday={todayWeekday}
             onSelectDay={(date) => {
               setSelectedDate(date);
               setViewMode("day");
@@ -439,6 +536,9 @@ export function ScheduleBoard({
             hasAnyCourses={courses.length > 0}
             omitCampusPrefix={omitCampusPrefix}
             loading={loading}
+            isViewingToday={isViewingToday}
+            liveState={liveResult.state}
+            coursePhaseMap={liveResult.coursePhaseMap}
             onOpenDetail={(item) => setDetailItems([item])}
             onSelectDate={(date) => setSelectedDate(date)}
             onOpenAccountCenter={onOpenAccountCenter}
@@ -487,6 +587,159 @@ export function ScheduleBoard({
   );
 }
 
+interface ScheduleLiveBannerProps {
+  state: ScheduleLiveState;
+  omitCampusPrefix: boolean;
+  onOpenCourse: (item: DecoratedCourse) => void;
+  onOpenScheduleEditor: () => void;
+}
+
+function ScheduleLiveBanner({
+  state,
+  omitCampusPrefix,
+  onOpenCourse,
+  onOpenScheduleEditor,
+}: ScheduleLiveBannerProps) {
+  if (state.kind === "missing_period_times") {
+    return (
+      <div
+        className="schedule-live-banner schedule-live-banner--setup"
+        data-testid="schedule-live-missing-times"
+      >
+        <div className="schedule-live-banner__setup-text">
+          <Clock size={14} strokeWidth={1.9} aria-hidden="true" />
+          <span>设置作息时间后，可显示上课进度与下节课倒计时</span>
+        </div>
+        <button
+          type="button"
+          className="schedule-live-banner__setup-btn"
+          onClick={onOpenScheduleEditor}
+        >
+          <span>去设置</span>
+          <ChevronRight size={14} strokeWidth={1.9} aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
+
+  if (state.kind === "in_class") {
+    const locationText = formatCompactLocation(state.course, omitCampusPrefix);
+    const metaParts = [
+      locationText || null,
+      state.fullSectionLabel,
+      state.timeRangeLabel,
+      state.concurrentCount > 1 ? `等 ${state.concurrentCount} 门` : null,
+    ].filter(Boolean);
+
+    return (
+      <button
+        type="button"
+        className="schedule-live-banner schedule-live-banner--in-class"
+        onClick={() => onOpenCourse(state.decorated)}
+        data-testid="schedule-live-banner"
+        data-live-kind="in_class"
+      >
+        <div className="schedule-live-banner__top">
+          <div className="schedule-live-banner__lead">
+            <span className="schedule-live-dot" aria-hidden="true" />
+            <span className="schedule-live-pill">上课中</span>
+            <span className="schedule-live-banner__title">
+              {state.course.name}
+            </span>
+          </div>
+          <span
+            className="schedule-live-banner__countdown tabular"
+            data-testid="schedule-live-countdown"
+          >
+            距下课 {formatLiveDuration(state.remainingMs)}
+          </span>
+        </div>
+
+        <div className="schedule-live-banner__sub">
+          <span className="schedule-live-banner__meta tabular">
+            {metaParts.join(" · ")}
+          </span>
+          <span className="schedule-live-banner__percent tabular">
+            {state.progressPercent}%
+          </span>
+        </div>
+
+        <div
+          className="schedule-live-progress"
+          role="progressbar"
+          aria-label={`${state.course.name} 上课进度`}
+          aria-valuenow={state.progressPercent}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div
+            className="schedule-live-progress__fill"
+            style={{ width: `${state.progressWidthPercent}%` }}
+          />
+        </div>
+      </button>
+    );
+  }
+
+  if (state.kind === "between_classes") {
+    const locationText = formatCompactLocation(
+      state.nextCourse,
+      omitCampusPrefix
+    );
+    const leadLabel = state.isSameCourseBreak
+      ? "课间休息"
+      : state.isIntermission
+        ? "下课中"
+        : "即将上课";
+    const subPrefix = state.isSameCourseBreak ? "下节继续：" : "下一节：";
+
+    return (
+      <button
+        type="button"
+        className="schedule-live-banner schedule-live-banner--between"
+        onClick={() => onOpenCourse(state.decorated)}
+        data-testid="schedule-live-banner"
+        data-live-kind="between_classes"
+      >
+        <div className="schedule-live-banner__top">
+          <div className="schedule-live-banner__lead">
+            <Clock
+              size={13}
+              strokeWidth={2}
+              className="schedule-live-banner__icon"
+              aria-hidden="true"
+            />
+            <span className="schedule-live-pill schedule-live-pill--subtle">
+              {leadLabel}
+            </span>
+            <span
+              className="schedule-live-banner__countdown tabular"
+              data-testid="schedule-live-countdown"
+            >
+              距下节课 {formatLiveDuration(state.remainingMs)}
+            </span>
+          </div>
+          <span className="schedule-live-banner__time tabular">
+            {state.startTimeLabel} · {state.compactSectionLabel}
+          </span>
+        </div>
+
+        <div className="schedule-live-banner__sub">
+          <span className="schedule-live-banner__meta">
+            {subPrefix}
+            <strong className="schedule-live-banner__course-inline">
+              {state.nextCourse.name}
+            </strong>
+            {locationText ? ` · ${locationText}` : ""}
+          </span>
+        </div>
+      </button>
+    );
+  }
+
+  return null;
+}
+
 interface WeekGridViewProps {
   weekDays: ReturnType<typeof getWeekDays>;
   sections: number[];
@@ -497,6 +750,8 @@ interface WeekGridViewProps {
   hasAnyCourses: boolean;
   omitCampusPrefix: boolean;
   loading: boolean;
+  liveState: ScheduleLiveState;
+  todayWeekday: number;
   onSelectDay: (date: Date) => void;
   onOpenDetail: (items: DecoratedCourse[]) => void;
   onOpenAccountCenter: () => void;
@@ -525,11 +780,17 @@ function WeekGridView({
   hasAnyCourses,
   omitCampusPrefix,
   loading,
+  liveState,
+  todayWeekday,
   onSelectDay,
   onOpenDetail,
   onOpenAccountCenter,
   onOpenScheduleEditor,
 }: WeekGridViewProps) {
+  const hasTodayInWeek = useMemo(
+    () => weekDays.some((day) => day.isToday),
+    [weekDays]
+  );
   const weekdayColumnMap = useMemo(() => {
     const map = new Map<number, number>();
     weekDays.forEach((day, idx) => {
@@ -637,6 +898,13 @@ function WeekGridView({
                 .join("\n");
               const tone = getCourseMarkTone(primary.courseMark);
               const isSplit = block.laneCount > 1;
+              const isLiveBlock =
+                hasTodayInWeek &&
+                liveState.kind === "in_class" &&
+                block.weekday === todayWeekday &&
+                block.items.some(
+                  (entry) => entry.course.id === liveState.course.id
+                );
 
               const splitStyle: CSSProperties = isSplit
                 ? {
@@ -659,18 +927,26 @@ function WeekGridView({
                     span === 1 ? "is-compact" : "",
                     isSplit ? "is-split" : "",
                     !isCurrentWeek ? "is-non-current" : "",
+                    isLiveBlock ? "is-live" : "",
                   ]
                     .filter(Boolean)
                     .join(" ")}
                   title={tooltip}
                   onClick={() => onOpenDetail(block.clusterCourses)}
                   data-testid="week-course-card"
+                  data-live={isLiveBlock ? "true" : undefined}
                   style={{
                     gridColumn: `${colIndex} / span 1`,
                     gridRow: `${block.startSection} / span ${span}`,
                     ...splitStyle,
                   }}
                 >
+                  {isLiveBlock && (
+                    <span
+                      className="week-grid__live-dot"
+                      aria-label="正在上课"
+                    />
+                  )}
                   <div className="week-grid__course-name">{primary.name}</div>
                   {locationText && (
                     <div className="week-grid__course-meta">
@@ -742,6 +1018,9 @@ interface DayListViewProps {
   hasAnyCourses: boolean;
   omitCampusPrefix: boolean;
   loading: boolean;
+  isViewingToday: boolean;
+  liveState: ScheduleLiveState;
+  coursePhaseMap: Map<string, CourseLivePhase>;
   onOpenDetail: (item: DecoratedCourse) => void;
   onSelectDate: (date: Date) => void;
   onOpenAccountCenter: () => void;
@@ -757,6 +1036,9 @@ function DayListView({
   hasAnyCourses,
   omitCampusPrefix,
   loading,
+  isViewingToday,
+  liveState,
+  coursePhaseMap,
   onOpenDetail,
   onSelectDate,
   onOpenAccountCenter,
@@ -811,6 +1093,16 @@ function DayListView({
               timeRange ?? `第 ${course.startSection}-${course.endSection} 节`;
             const locationText = formatCompactLocation(course, omitCampusPrefix);
             const tone = getCourseMarkTone(course.courseMark);
+            const phase =
+              isViewingToday && isCurrentWeek
+                ? coursePhaseMap.get(course.id)
+                : undefined;
+            const isActivePrimary =
+              phase === "in_class" &&
+              liveState.kind === "in_class" &&
+              liveState.course.id === course.id;
+            const isPast = phase === "past";
+            const isNext = phase === "next";
 
             return (
               <button
@@ -820,23 +1112,64 @@ function DayListView({
                   "day-card",
                   `day-card--${tone}`,
                   !isCurrentWeek ? "is-non-current" : "",
+                  phase === "in_class" ? "is-live" : "",
+                  isPast ? "is-past" : "",
                 ]
                   .filter(Boolean)
                   .join(" ")}
                 onClick={() => onOpenDetail(entry)}
                 data-testid="day-course-card"
+                data-phase={phase}
               >
                 <div className="day-card__top">
-                  <span className="day-card__time tabular">{timeDisplay}</span>
-                  {!isCurrentWeek && (
+                  <div className="day-card__top-left">
+                    {phase === "in_class" && (
+                      <span className="day-card__live-badge">
+                        <span
+                          className="schedule-live-dot schedule-live-dot--inverted"
+                          aria-hidden="true"
+                        />
+                        <span>上课中</span>
+                      </span>
+                    )}
+                    <span className="day-card__time tabular">
+                      {isActivePrimary ? liveState.timeRangeLabel : timeDisplay}
+                    </span>
+                  </div>
+
+                  {isActivePrimary ? (
+                    <span
+                      className="day-card__live-countdown tabular"
+                      data-testid="day-course-live-countdown"
+                    >
+                      距下课 {formatLiveDuration(liveState.remainingMs)}
+                    </span>
+                  ) : !isCurrentWeek ? (
                     <span className="day-card__tag">非本周</span>
-                  )}
+                  ) : isNext ? (
+                    <span className="day-card__tag day-card__tag--next">
+                      下一节
+                    </span>
+                  ) : isPast ? (
+                    <span className="day-card__tag">已结束</span>
+                  ) : null}
                 </div>
 
                 <div className="day-card__name">{course.name}</div>
 
                 <div className="day-card__meta">
                   <span>{locationText || "地点未填写"}</span>
+                  {isActivePrimary &&
+                    course.endSection > course.startSection && (
+                      <>
+                        <span className="day-card__dot" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="tabular">
+                          {liveState.fullSectionLabel}
+                        </span>
+                      </>
+                    )}
                   {course.teacher && (
                     <>
                       <span className="day-card__dot" aria-hidden="true">
@@ -846,6 +1179,30 @@ function DayListView({
                     </>
                   )}
                 </div>
+
+                {isActivePrimary && (
+                  <div
+                    className="day-card__live-progress"
+                    data-testid="day-course-live-progress"
+                  >
+                    <div
+                      className="schedule-live-progress"
+                      role="progressbar"
+                      aria-label={`${course.name} 上课进度`}
+                      aria-valuenow={liveState.progressPercent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className="schedule-live-progress__fill"
+                        style={{ width: `${liveState.progressWidthPercent}%` }}
+                      />
+                    </div>
+                    <span className="day-card__live-percent tabular">
+                      {liveState.progressPercent}%
+                    </span>
+                  </div>
+                )}
               </button>
             );
           })}
