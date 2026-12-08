@@ -51,9 +51,9 @@
   gap: 5px;
 }
 
-.metric-card__value-row--countdown {
+.metric-card__value-row--electricity {
   flex-wrap: nowrap;
-  gap: 3px;
+  gap: 4px;
   white-space: nowrap;
 }
 
@@ -64,11 +64,7 @@
   line-height: 1.1;
 }
 
-.metric-card__value--sub {
-  margin-left: 3px;
-  font-size: 22px;
-}
-
+.metric-card__prefix,
 .metric-card__unit {
   font-size: 13px;
   font-weight: 500;
@@ -83,7 +79,7 @@
   text-overflow: ellipsis;
 }
 
-/* 首页电费防截断双段副文案：宽屏单行带分隔点，超窄移动端自动整段换行 */
+/* 首页电费双段副文案：桌面端单行展示预计可用与耗尽日期，移动端仅保留核心提示防拥挤 */
 .metric-card__foot--meta {
   display: flex;
   flex-wrap: wrap;
@@ -94,6 +90,17 @@
   overflow: visible;
   text-overflow: clip;
   line-height: 1.35;
+}
+
+.metric-card__foot--urgent {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.metric-card__foot-extra {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .metric-card__foot-sep {
@@ -360,11 +367,7 @@
     font-size: 24px;
   }
 
-  .metric-card__value--sub {
-    margin-left: 2px;
-    font-size: 19px;
-  }
-
+  .metric-card__prefix,
   .metric-card__unit {
     font-size: 12px;
   }
@@ -372,6 +375,10 @@
   .metric-card__foot--meta {
     font-size: 11px;
     column-gap: 4px;
+  }
+
+  .metric-card__foot-extra {
+    display: none;
   }
 
   .electricity-summary-grid {

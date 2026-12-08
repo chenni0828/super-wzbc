@@ -3,7 +3,7 @@ import { ChevronRight } from "lucide-react";
 import { getElectricitySummary } from "./api";
 import {
   computeElectricityPrediction,
-  formatElectricityCountdownText,
+  formatElectricityForecastHint,
   formatEstimatedKwhCompact,
 } from "./predictionUtils";
 import type { ElectricitySummary } from "./types";
@@ -12,7 +12,7 @@ import "./electricity.css";
 interface ElectricityMetricCardProps {
   refreshKey?: number;
   onOpenDetail: () => void;
-  /** 可选外部传入摘要，便于精确验证离线倒计时与各边界态 */
+  /** 可选外部传入摘要，便于精确验证离线推算与各边界态 */
   summaryOverride?: ElectricitySummary | null;
   /** 可选覆盖当前时间戳（毫秒），便于确定性冒烟测试 */
   nowMsOverride?: number;
@@ -67,12 +67,17 @@ export function ElectricityMetricCard({
     [summary, effectiveNowMs]
   );
 
+  const forecastHint = formatElectricityForecastHint(prediction);
+  const isUrgent =
+    prediction.status === "depleted" ||
+    (prediction.status === "counting" && (prediction.days ?? 0) === 0);
+
   const renderValueRow = () => {
     if (prediction.status === "empty") {
       return (
         <>
           <span className="metric-card__value">--</span>
-          <span className="metric-card__unit">天</span>
+          <span className="metric-card__unit">度</span>
         </>
       );
     }
@@ -90,65 +95,32 @@ export function ElectricityMetricCard({
     if (prediction.status === "depleted") {
       return (
         <>
+          {prediction.isExtrapolated && (
+            <span className="metric-card__prefix">约</span>
+          )}
           <span className="metric-card__value">0</span>
-          <span className="metric-card__unit">天</span>
+          <span className="metric-card__unit">度</span>
         </>
       );
     }
 
-    const days = prediction.days ?? 0;
-    const hours = prediction.hours ?? 0;
-    const minutes = prediction.minutes ?? 1;
-
-    if (days >= 100) {
+    if (prediction.isExtrapolated && prediction.estimatedRemainingKwh != null) {
       return (
         <>
-          <span className="metric-card__value">{days}</span>
-          <span className="metric-card__unit">天</span>
-        </>
-      );
-    }
-
-    if (days >= 1) {
-      return (
-        <>
-          <span className="metric-card__value">{days}</span>
-          <span className="metric-card__unit">天</span>
-          {hours > 0 && (
-            <>
-              <span className="metric-card__value metric-card__value--sub">
-                {hours}
-              </span>
-              <span className="metric-card__unit">时</span>
-            </>
-          )}
-        </>
-      );
-    }
-
-    if (hours >= 1) {
-      return (
-        <>
-          <span className="metric-card__value">{hours}</span>
-          <span className="metric-card__unit">
-            {minutes > 0 ? "时" : "小时"}
+          <span className="metric-card__prefix">约</span>
+          <span className="metric-card__value">
+            {formatEstimatedKwhCompact(prediction.estimatedRemainingKwh)}
           </span>
-          {minutes > 0 && (
-            <>
-              <span className="metric-card__value metric-card__value--sub">
-                {minutes}
-              </span>
-              <span className="metric-card__unit">分</span>
-            </>
-          )}
+          <span className="metric-card__unit">度</span>
         </>
       );
     }
 
+    const kwh = summary?.remainingKwh ?? 0;
     return (
       <>
-        <span className="metric-card__value">{minutes}</span>
-        <span className="metric-card__unit">分钟</span>
+        <span className="metric-card__value">{kwh.toFixed(1)}</span>
+        <span className="metric-card__unit">度</span>
       </>
     );
   };
@@ -165,17 +137,15 @@ export function ElectricityMetricCard({
 
     if (prediction.status === "no_usage") {
       return (
-        <div className="metric-card__foot metric-card__foot--meta tabular">
-          <span>
-            {summary?.avgDailyKwh === 0 ? "近 7 日零耗电" : "暂无 7 日均耗"}
-          </span>
+        <div className="metric-card__foot tabular">
+          {summary?.avgDailyKwh === 0 ? "近 7 日零耗电" : "暂无 7 日均耗"}
         </div>
       );
     }
 
     if (prediction.status === "depleted") {
       return (
-        <div className="metric-card__foot metric-card__foot--meta tabular">
+        <div className="metric-card__foot metric-card__foot--meta metric-card__foot--urgent tabular">
           <span>预计已用完</span>
           <span className="metric-card__foot-sep" aria-hidden="true">
             ·
@@ -191,31 +161,44 @@ export function ElectricityMetricCard({
         ? `约${dateLabel}用完`
         : dateLabel
           ? `约 ${dateLabel} 用完`
-          : "按近 7 日估算";
-    const estKwhSegment =
-      prediction.estimatedRemainingKwh != null
-        ? `估余 ${formatEstimatedKwhCompact(prediction.estimatedRemainingKwh)} 度`
-        : null;
+          : null;
 
     return (
-      <div className="metric-card__foot metric-card__foot--meta tabular">
-        <span>{depleteSegment}</span>
-        {estKwhSegment && (
-          <>
+      <div
+        className={`metric-card__foot metric-card__foot--meta tabular${isUrgent ? " metric-card__foot--urgent" : ""}`}
+      >
+        <span>{forecastHint ?? "按近 7 日估算"}</span>
+        {depleteSegment && (
+          <span className="metric-card__foot-extra">
             <span className="metric-card__foot-sep" aria-hidden="true">
               ·
             </span>
-            <span>{estKwhSegment}</span>
-          </>
+            <span>{depleteSegment}</span>
+          </span>
         )}
       </div>
     );
   };
 
-  const accessibleSummary =
-    prediction.status === "no_usage" && summary?.remainingKwh != null
-      ? `宿舍电费，剩余 ${summary.remainingKwh.toFixed(1)} 度，近 7 日零耗电`
-      : `宿舍电费，预计可用 ${formatElectricityCountdownText(prediction)}`;
+  const accessibleSummary = (() => {
+    if (prediction.status === "empty") {
+      return "宿舍电费，尚未同步";
+    }
+    if (prediction.status === "no_usage") {
+      const kwh = (summary?.remainingKwh ?? 0).toFixed(1);
+      const reason =
+        summary?.avgDailyKwh === 0 ? "近 7 日零耗电" : "暂无 7 日均耗";
+      return `宿舍电费，剩余 ${kwh} 度，${reason}`;
+    }
+    if (prediction.status === "depleted") {
+      return `宿舍电费，${prediction.isExtrapolated ? "估算剩余" : "剩余"} 0 度，预计已用完`;
+    }
+    const kwhText =
+      prediction.isExtrapolated && prediction.estimatedRemainingKwh != null
+        ? `估余约 ${formatEstimatedKwhCompact(prediction.estimatedRemainingKwh)} 度`
+        : `剩余 ${(summary?.remainingKwh ?? 0).toFixed(1)} 度`;
+    return `宿舍电费，${kwhText}${forecastHint ? `，${forecastHint}` : ""}`;
+  })();
 
   return (
     <button
@@ -236,8 +219,8 @@ export function ElectricityMetricCard({
       </div>
 
       <div
-        className="metric-card__value-row metric-card__value-row--countdown tabular"
-        data-testid="electricity-countdown-value"
+        className="metric-card__value-row metric-card__value-row--electricity tabular"
+        data-testid="electricity-metric-value"
       >
         {renderValueRow()}
       </div>

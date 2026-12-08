@@ -169,10 +169,23 @@ export function ElectricityDetailPage({
 
   const daysSubText = (() => {
     switch (prediction.status) {
-      case "counting":
+      case "counting": {
+        if ((prediction.days ?? 0) >= 1) {
+          const dateLabel = prediction.depletionRelativeDateLabel;
+          const dateSegment =
+            dateLabel === "今日" || dateLabel === "明日"
+              ? `约${dateLabel}用完`
+              : dateLabel
+                ? `约 ${dateLabel} 用完`
+                : null;
+          return dateSegment
+            ? `${dateSegment} · 按近 7 日均耗离线推算`
+            : "按最近 7 天日均用电离线推算";
+        }
         return prediction.depletionDateTimeLabel
           ? `约 ${prediction.depletionDateTimeLabel} 用完 · 按近 7 日均耗离线推算`
           : "按最近 7 天日均用电离线推算";
+      }
       case "depleted":
         return "按近 7 日均耗推算已耗尽，请联网核对";
       case "no_usage":
@@ -446,7 +459,7 @@ export function ElectricityDetailPage({
           </form>
 
           <p className="electricity-footnote">
-            电费数据由电控服务按天结算，并非实时读数；原始服务为校园网 HTTP 接口，请在校园网或学校 VPN 环境下同步。
+            电费数据由电控服务按天结算，并非实时读数。
           </p>
         </section>
       </div>

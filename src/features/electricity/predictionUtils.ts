@@ -254,7 +254,9 @@ export function formatEstimatedKwhCompact(kwh: number): string {
 }
 
 /**
- * 将倒计时格式化为单行可读文本（供详情页与无障碍播报复用）。
+ * 将预测可用时长格式化为详情页可读文本：
+ * - >= 1 天：仅展示整天（如「约 9 天」），避免按日结算数据出现小时级伪精度；
+ * - < 24 小时：细化到小时与分钟，增强临近断电预警精度。
  */
 export function formatElectricityCountdownText(
   prediction: ElectricityPrediction
@@ -270,11 +272,8 @@ export function formatElectricityCountdownText(
       const days = prediction.days ?? 0;
       const hours = prediction.hours ?? 0;
       const minutes = prediction.minutes ?? 1;
-      if (days >= 100) {
-        return `${days} 天`;
-      }
       if (days >= 1) {
-        return hours > 0 ? `${days} 天 ${hours} 时` : `${days} 天`;
+        return `约 ${days} 天`;
       }
       if (hours >= 1) {
         return minutes > 0 ? `${hours} 时 ${minutes} 分` : `${hours} 小时`;
@@ -282,4 +281,24 @@ export function formatElectricityCountdownText(
       return `${minutes} 分钟`;
     }
   }
+}
+
+/**
+ * 格式化首页电费卡片副文案中的预计可用提示（语义明确、移动端单行不拥挤）。
+ */
+export function formatElectricityForecastHint(
+  prediction: ElectricityPrediction
+): string | null {
+  if (prediction.status !== "counting") {
+    return null;
+  }
+  const days = prediction.days ?? 0;
+  const hours = prediction.hours ?? 0;
+  if (days >= 1) {
+    return `预计可用 ${days} 天`;
+  }
+  if (hours >= 1) {
+    return `预计仅剩 ${hours} 小时`;
+  }
+  return "预计不足 1 小时";
 }

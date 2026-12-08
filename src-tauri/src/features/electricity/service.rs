@@ -217,7 +217,7 @@ where
         Ok(r) => r,
         Err(err) => {
             return ApiResponse::internal_error(format!(
-                "无法连接电费服务（请确认处于校园网/VPN 环境）：{}",
+                "无法连接电费服务，请检查网络后重试：{}",
                 err
             ));
         }
