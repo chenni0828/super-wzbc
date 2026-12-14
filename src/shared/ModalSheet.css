@@ -6,6 +6,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  overscroll-behavior: contain;
 }
 
 .shared-modal-backdrop--top {
@@ -46,7 +47,8 @@
 .shared-modal-panel--sheet {
   width: 100%;
   max-width: 440px;
-  max-height: 86dvh;
+  max-height: 86vh;
+  max-height: min(86dvh, calc(100dvh - var(--safe-top) - var(--space-4)));
   padding: var(--space-5);
   border-radius: var(--radius-board);
   border: 1px solid var(--border-default);
@@ -56,6 +58,8 @@
   flex-direction: column;
   gap: var(--space-4);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .shared-modal__head {

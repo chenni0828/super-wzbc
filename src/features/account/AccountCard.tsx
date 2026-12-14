@@ -217,12 +217,12 @@ export function AccountCard({
         </span>
 
         {!expanded && (
-          <div
+          <span
             className="account-card__compact-row"
             data-testid={`account-card-summary-${provider.id}`}
           >
             {state.subSessions.length > 0 ? (
-              <div
+              <span
                 className="account-card__compact-chips"
                 aria-label="子服务会话状态"
               >
@@ -237,7 +237,7 @@ export function AccountCard({
                     <span>{sub.label}</span>
                   </span>
                 ))}
-              </div>
+              </span>
             ) : (
               <span className="account-card__compact-ident tabular">
                 {compactIdentText}
@@ -249,7 +249,7 @@ export function AccountCard({
                 {compactTrailingText}
               </span>
             )}
-          </div>
+          </span>
         )}
       </button>
 
@@ -440,6 +440,7 @@ export function AccountCard({
                 <button
                   type="button"
                   className="account-card__btn account-card__btn--danger-outline"
+                  disabled={busy}
                   onClick={handleConfirmLogout}
                 >
                   <LogOut size={14} strokeWidth={1.8} aria-hidden="true" />

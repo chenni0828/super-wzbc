@@ -213,6 +213,8 @@ export function ScheduleBoard({
   const showLoadFailure = loadFailure !== null && !hasScheduleData;
 
   const handleRetryLoad = useCallback(() => {
+    hasSnapshotRef.current = false;
+    setLoading(true);
     setLoadError(null);
     setReloadTick((n) => n + 1);
   }, []);

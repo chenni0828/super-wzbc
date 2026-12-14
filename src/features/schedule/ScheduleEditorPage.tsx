@@ -9,6 +9,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { ModalSheet } from "../../shared/ModalSheet";
+import { invalidateMemorySnapshot } from "../../shared/snapshotCache";
 import {
   createDefaultScheduleSettings,
   deleteCourse,
@@ -41,6 +42,7 @@ import {
 import "./ScheduleEditorPage.css";
 
 interface ScheduleEditorPageProps {
+  refreshKey?: number;
   onBack: () => void;
   onOpenAccountCenter: () => void;
 }
@@ -117,6 +119,7 @@ type ActiveSettingModal =
   | "periodTimes";
 
 export function ScheduleEditorPage({
+  refreshKey = 0,
   onBack,
   onOpenAccountCenter,
 }: ScheduleEditorPageProps) {
@@ -150,7 +153,7 @@ export function ScheduleEditorPage({
     return () => {
       mountedRef.current = false;
     };
-  }, []);
+  }, [refreshKey]);
 
   const today = useMemo(() => normalizeDate(new Date()), []);
 
@@ -191,7 +194,7 @@ export function ScheduleEditorPage({
     return () => {
       active = false;
     };
-  }, []);
+  }, [refreshKey]);
 
   const persistSettings = async (next: ScheduleSettings) => {
     const clampedTotal = Math.max(1, Math.min(30, next.totalWeeks));
@@ -210,7 +213,10 @@ export function ScheduleEditorPage({
     // 请求按用户操作顺序落盘。中间成功的保存也要作为后续失败的回滚点。
     const save = async () => {
       const res = await saveScheduleSettings(normalized);
-      if (res.ok && res.data) confirmedSettingsRef.current = res.data;
+      if (res.ok && res.data) {
+        confirmedSettingsRef.current = res.data;
+        invalidateMemorySnapshot("schedule.snapshot");
+      }
       if (!mountedRef.current || seq !== settingsSeqRef.current) return;
       setSettings(confirmedSettingsRef.current);
       setFeedback(res.message);
@@ -259,11 +265,12 @@ export function ScheduleEditorPage({
         note: form.note.trim() || null,
       });
       if (!mountedRef.current) return;
+      setFeedback(res.message);
       if (res.ok) {
+        invalidateMemorySnapshot("schedule.snapshot");
         setForm(INITIAL_FORM);
         await reloadSchedule();
       }
-      setFeedback(res.message);
     } finally {
       if (mountedRef.current) {
         setSubmitting(false);
@@ -278,7 +285,9 @@ export function ScheduleEditorPage({
     try {
       const res = await deleteCourse(target.id);
       if (!mountedRef.current) return;
+      setFeedback(res.message);
       if (res.ok) {
+        invalidateMemorySnapshot("schedule.snapshot");
         if (form.id === target.id) {
           setForm(INITIAL_FORM);
         }
@@ -287,7 +296,6 @@ export function ScheduleEditorPage({
       } else {
         setConfirmDeleteCourse(null);
       }
-      setFeedback(res.message);
     } finally {
       if (mountedRef.current) {
         setDeletingCourseId(null);
@@ -304,8 +312,11 @@ export function ScheduleEditorPage({
       });
       if (!mountedRef.current) return;
       if (res.data) {
+        invalidateMemorySnapshot("schedule.snapshot");
         setCourses(res.data.courses);
         setUnscheduledCourses(res.data.unscheduledCourses);
+      } else if (res.ok) {
+        invalidateMemorySnapshot("schedule.snapshot");
       }
       setFeedback(res.message);
     } finally {

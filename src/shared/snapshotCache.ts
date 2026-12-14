@@ -19,7 +19,13 @@ export function writeMemorySnapshot<T>(
   value: T,
   revision = 0
 ): void {
+  const existing = memorySnapshots.get(key);
+  if (existing && existing.revision > revision) return;
   memorySnapshots.set(key, { value, revision });
+}
+
+export function invalidateMemorySnapshot(key: string): void {
+  memorySnapshots.delete(key);
 }
 
 export function clearMemorySnapshots(): void {

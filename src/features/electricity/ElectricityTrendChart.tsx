@@ -107,7 +107,25 @@ export const ElectricityTrendChart = memo(function ElectricityTrendChart({
     [points, metric, showAvgRefLine, avgDailyKwh]
   );
 
-  const padLeft = yAxis.max >= 1000 ? 44 : yAxis.max >= 100 ? 36 : 30;
+  // viewBox 固定 420 宽，窄屏 SVG 实际更窄（如 286px），10 个用户单位的文字会被等比缩到约 7px。
+  // 按 scale = 实际宽度 / 420 反推用户单位字号 = clamp(11 / scale, 10, 18)，桌面端 scale >= 1.1 时仍为 10。
+  const tickFontSize = useMemo(() => {
+    if (!(renderedWidth > 0)) return 10;
+    const scale = renderedWidth / VIEW_WIDTH;
+    const raw = Math.min(18, Math.max(10, 11 / scale));
+    return Math.round(raw * 100) / 100;
+  }, [renderedWidth]);
+
+  const padLeft = useMemo(() => {
+    const maxTickLen = yAxis.ticks.reduce(
+      (max, tick) => Math.max(max, formatAxisTickValue(tick).length),
+      2
+    );
+    return Math.min(
+      88,
+      Math.max(30, Math.ceil(maxTickLen * tickFontSize * 0.62 + 10))
+    );
+  }, [yAxis.ticks, tickFontSize]);
   const plotWidth = VIEW_WIDTH - padLeft - PAD_RIGHT;
   const plotHeight = VIEW_HEIGHT - PAD_TOP - PAD_BOTTOM;
   const baselineY = PAD_TOP + plotHeight;
@@ -134,13 +152,10 @@ export const ElectricityTrendChart = memo(function ElectricityTrendChart({
       .join(" ");
   }, [coords]);
 
-  // 面积基线：坐标轴跨零（min < 0 < max）时取 0 线高度，使零线以下与以上分别填充；不跨零时保持绘图区底边
+  // 面积基线统一锚定到 0 刻度线，覆盖全正、跨零与全负欠费三种场景
   const areaBaselineY = useMemo(
-    () =>
-      yAxis.min < 0 && yAxis.max > 0
-        ? computePointY(0, yAxis, PAD_TOP, plotHeight)
-        : baselineY,
-    [yAxis, plotHeight, baselineY]
+    () => computePointY(0, yAxis, PAD_TOP, plotHeight),
+    [yAxis, plotHeight]
   );
 
   const areaPath = useMemo(() => {
@@ -162,6 +177,7 @@ export const ElectricityTrendChart = memo(function ElectricityTrendChart({
     const svg = svgRef.current;
     if (!svg || typeof ResizeObserver === "undefined") return;
     const measure = () => {
+      svgRectRef.current = null;
       const width = svg.getBoundingClientRect().width;
       setRenderedWidth((prev) => (prev === width ? prev : width));
     };
@@ -172,15 +188,6 @@ export const ElectricityTrendChart = memo(function ElectricityTrendChart({
       observer.disconnect();
     };
   }, [hasChart]);
-
-  // viewBox 固定 420 宽，窄屏 SVG 实际更窄（如 286px），10 个用户单位的文字会被等比缩到约 7px。
-  // 按 scale = 实际宽度 / 420 反推用户单位字号 = clamp(11 / scale, 10, 18)，桌面端 scale >= 1.1 时仍为 10。
-  const tickFontSize = useMemo(() => {
-    if (!(renderedWidth > 0)) return 10;
-    const scale = renderedWidth / VIEW_WIDTH;
-    const raw = Math.min(18, Math.max(10, 11 / scale));
-    return Math.round(raw * 100) / 100;
-  }, [renderedWidth]);
 
   // 网格线照常绘制，仅刻度文字按像素去重（正负混合且 |下界| 很小时 0 与最小刻度会重叠）；
   // 最小间距随字号放大，避免窄屏放大后的相邻标签仍相互压叠
@@ -549,7 +556,7 @@ export const ElectricityTrendChart = memo(function ElectricityTrendChart({
               {/* 水平网格线与左侧 Y 轴刻度 */}
               {yAxis.ticks.map((tick, idx) => {
                 const y = computePointY(tick, yAxis, PAD_TOP, plotHeight);
-                const isBase = idx === 0;
+                const isBase = Math.abs(tick) < 1e-9;
                 return (
                   <g key={`${idx}-${tick}`}>
                     <line

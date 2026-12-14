@@ -19,6 +19,7 @@ import {
 import { useViewportMode } from "../../platform/viewport";
 import { ModalSheet } from "../../shared/ModalSheet";
 import {
+  invalidateMemorySnapshot,
   readMemorySnapshot,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
@@ -37,6 +38,7 @@ import {
   countTaskViewStatuses,
   courseIdsByName,
   findTaskForIgnoredRule,
+  getNextTaskDeadlineTransitionMs,
   groupPendingByUrgency,
   groupTasksByCourse,
   isCourseIgnoredByRules,
@@ -48,6 +50,7 @@ import {
   resolveTaskViewStatus,
   TASKS_LOADING_EMPTY_VIEW,
   TASKS_SNAPSHOT_CACHE_KEY,
+  TASKS_SUMMARY_CACHE_KEY,
 } from "./taskViewUtils";
 import {
   formatCompactCountdown,
@@ -185,11 +188,30 @@ export function TasksDetailPage({
     [snapshot.items, snapshot.syncScope]
   );
 
-  const nowMs = useLiveClock({
+  const liveNowMs = useLiveClock({
     intervalMs: 60_000,
     enabled: hasTimedActiveTasks,
     overrideMs: nowMsOverride,
   });
+  const [boundaryNowMs, setBoundaryNowMs] = useState<number | null>(null);
+  const nowMs =
+    nowMsOverride !== undefined
+      ? nowMsOverride
+      : boundaryNowMs !== null
+        ? Math.max(liveNowMs, boundaryNowMs)
+        : liveNowMs;
+
+  useEffect(() => {
+    if (nowMsOverride !== undefined || !hasTimedActiveTasks || typeof window === "undefined") {
+      return;
+    }
+    const nextDelay = getNextTaskDeadlineTransitionMs(snapshot.items, nowMs);
+    if (nextDelay === null) return;
+    const timer = window.setTimeout(() => {
+      setBoundaryNowMs(Date.now());
+    }, Math.max(50, nextDelay + 50));
+    return () => window.clearTimeout(timer);
+  }, [snapshot.items, nowMs, nowMsOverride, hasTimedActiveTasks]);
 
   useEffect(() => {
     if (!menuTask || viewport === "mobile") return;
@@ -291,6 +313,7 @@ export function TasksDetailPage({
       setMenuTask(null);
       const res = await refreshTasks({ mode });
       if (!mountedRef.current) return;
+      setHasResolvedList(true);
       if (res.ok) {
         setAccountStatus("authenticated");
       } else if (res.code === "SESSION_EXPIRED") {
@@ -302,8 +325,16 @@ export function TasksDetailPage({
         const next = normalizeTasksSnapshot(res.data);
         setSnapshot(next);
         writeMemorySnapshot(TASKS_SNAPSHOT_CACHE_KEY, next, refreshKey);
+        invalidateMemorySnapshot(TASKS_SUMMARY_CACHE_KEY);
       }
-      clearLoadError();
+      if (
+        res.ok ||
+        res.data != null ||
+        res.code === "SESSION_EXPIRED" ||
+        res.code === "UNAUTHENTICATED"
+      ) {
+        clearLoadError();
+      }
       setUndoAction(null);
       setFeedback(res.message);
     });
@@ -357,12 +388,16 @@ export function TasksDetailPage({
     await runAction("ignore", async () => {
       const res = await updateTaskIgnore(input);
       if (!mountedRef.current) return;
+      setHasResolvedList(true);
       if (res.data) {
         const next = normalizeTasksSnapshot(res.data);
         setSnapshot(next);
         writeMemorySnapshot(TASKS_SNAPSHOT_CACHE_KEY, next, refreshKey);
+        invalidateMemorySnapshot(TASKS_SUMMARY_CACHE_KEY);
       }
-      clearLoadError();
+      if (res.ok || res.data != null) {
+        clearLoadError();
+      }
       setFeedback(res.message);
       setUndoAction(res.ok ? undo : null);
     });
@@ -883,6 +918,7 @@ export function TasksDetailPage({
               <button
                 type="button"
                 className="tasks-feedback-undo"
+                disabled={updating}
                 onClick={() => {
                   setFeedback(null);
                   reload();
@@ -994,6 +1030,7 @@ export function TasksDetailPage({
               <button
                 type="button"
                 className="btn-primary"
+                disabled={updating}
                 data-testid="tasks-empty-retry"
                 onClick={() => reload()}
               >

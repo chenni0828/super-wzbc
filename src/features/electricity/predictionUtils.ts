@@ -220,11 +220,12 @@ export function computeElectricityPrediction(
   }
 
   // 统一以 depletionAtMs（remainingMs）作为单一权威源协同反算估余电量，
-  // 消除 predictedDepletionAt 与 anchorMs 双源错位及 counting 状态下四舍五入显示 0.0 度的矛盾
-  const rawEstimated = Math.min(
-    remainingKwh,
-    avgDailyKwh * (remainingMs / DAY_MS)
-  );
+  // 消除 predictedDepletionAt 与 anchorMs 双源错位及 counting 状态下四舍五入显示 0.0 度的矛盾；
+  // 极低耗电触发 3650 天封顶时按 elapsedMs 线性扣减，避免几小时内错误暴跌。
+  const isCapped = remainingKwh / avgDailyKwh > MAX_PREDICTION_DAYS;
+  const rawEstimated = isCapped
+    ? Math.max(0, remainingKwh - avgDailyKwh * (elapsedMs / DAY_MS))
+    : Math.min(remainingKwh, avgDailyKwh * (remainingMs / DAY_MS));
   const estimatedRemainingKwh = Math.max(0.1, round1(rawEstimated));
   const totalMinutes = Math.max(1, Math.floor(remainingMs / MINUTE_MS));
   const days = Math.floor(totalMinutes / 1440);

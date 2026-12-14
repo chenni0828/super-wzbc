@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { registerBackLayer } from "./backStack";
+import { hasActiveModalLayers, registerBackLayer } from "./backStack";
 import "./ModalSheet.css";
 
 interface ModalSheetProps {
@@ -70,6 +70,7 @@ export function ModalSheet({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   const disableDismissRef = useRef(disableDismiss);
+  const startedInsidePanelRef = useRef(false);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -91,7 +92,8 @@ export function ModalSheet({
 
     const backLayer = registerBackLayer(
       () => onCloseRef.current(),
-      () => !disableDismissRef.current
+      () => !disableDismissRef.current,
+      zIndex === "top" ? 1 : 0
     );
 
     const panel = panelRef.current;
@@ -151,6 +153,7 @@ export function ModalSheet({
       backLayer.unregister();
       releaseBodyScrollLock();
       if (
+        !hasActiveModalLayers() &&
         prevFocused &&
         prevFocused.isConnected &&
         typeof prevFocused.focus === "function"
@@ -158,7 +161,7 @@ export function ModalSheet({
         prevFocused.focus({ preventScroll: true });
       }
     };
-  }, [open]);
+  }, [open, zIndex]);
 
   if (!open || typeof document === "undefined") {
     return null;
@@ -186,8 +189,15 @@ export function ModalSheet({
     <div
       className={backdropClasses}
       role="presentation"
+      onPointerDown={(event) => {
+        if (event.target === event.currentTarget) {
+          startedInsidePanelRef.current = false;
+        }
+      }}
       onClick={(event) => {
-        if (event.target === event.currentTarget && !disableDismiss) {
+        const startedInside = startedInsidePanelRef.current;
+        startedInsidePanelRef.current = false;
+        if (!startedInside && event.target === event.currentTarget && !disableDismiss) {
           onClose();
         }
       }}
@@ -201,6 +211,9 @@ export function ModalSheet({
         aria-label={ariaLabel}
         data-testid={panelTestId}
         tabIndex={-1}
+        onPointerDown={() => {
+          startedInsidePanelRef.current = true;
+        }}
         onClick={(event) => event.stopPropagation()}
       >
         {children}

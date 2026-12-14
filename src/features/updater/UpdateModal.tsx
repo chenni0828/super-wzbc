@@ -70,9 +70,11 @@ export function UpdateModal({
   const installerOpened = progress?.stage === "opened_installer";
   const pubDateLabel = formatPubDate(updateInfo.pubDate);
   const clampedPercent =
-    progress?.percent != null
-      ? Math.max(0, Math.min(100, progress.percent))
-      : null;
+    progress?.stage === "ready" && progress.percent == null
+      ? 100
+      : progress?.percent != null
+        ? Math.max(0, Math.min(100, progress.percent))
+        : null;
 
   return (
     <ModalSheet
@@ -208,8 +210,8 @@ export function UpdateModal({
             <div className="updater-progress" data-testid="updater-modal-progress">
               <div className="updater-progress__head">
                 <span>{progress.message}</span>
-                {progress.percent != null && (
-                  <span className="tabular">{progress.percent}%</span>
+                {clampedPercent != null && (
+                  <span className="tabular">{Math.round(clampedPercent)}%</span>
                 )}
               </div>
               {(progress.stage === "downloading" ||
@@ -251,9 +253,6 @@ export function UpdateModal({
               type="button"
               className="btn-ghost"
               disabled={isDismissLocked}
-              aria-label={
-                canBackgroundDownload ? "后台下载并关闭弹窗" : undefined
-              }
               onClick={onClose}
             >
               {canBackgroundDownload ? "后台下载" : "稍后提醒"}

@@ -8,14 +8,15 @@ import { useLiveClock } from "../../shared/useLiveClock";
 import { getTasksSummary, listTasks } from "./api";
 import {
   TASKS_SNAPSHOT_CACHE_KEY,
+  TASKS_SUMMARY_CACHE_KEY,
   countTaskViewStatuses,
+  getNextTaskDeadlineTransitionMs,
   normalizeTasksSnapshot,
+  resolveTaskViewStatus,
 } from "./taskViewUtils";
 import { formatLiveCountdown, formatShortDeadline } from "./timeUtils";
-import type { TasksListResponse, TasksSummary } from "./types";
+import type { TaskItem, TasksListResponse, TasksSummary } from "./types";
 import "../../shared/metricCard.css";
-
-const TASKS_SUMMARY_CACHE_KEY = "tasks.summary";
 
 interface TasksMetricCardProps {
   refreshKey?: number;
@@ -101,10 +102,25 @@ export function TasksMetricCard({
       (item) =>
         !item.ignored && item.status !== "completed" && Boolean(item.dueAt)
     ) ?? false;
-  const nowMs = useLiveClock({
+  const liveNowMs = useLiveClock({
     intervalMs: 60_000,
     enabled: Boolean(summary?.nearestPendingDueAt) || hasTimedActiveTasks,
   });
+  const [boundaryNowMs, setBoundaryNowMs] = useState<number | null>(null);
+  const nowMs =
+    boundaryNowMs !== null ? Math.max(liveNowMs, boundaryNowMs) : liveNowMs;
+
+  useEffect(() => {
+    if (!listSnapshot || !hasTimedActiveTasks || typeof window === "undefined") {
+      return;
+    }
+    const nextDelay = getNextTaskDeadlineTransitionMs(listSnapshot.items, nowMs);
+    if (nextDelay === null) return;
+    const timer = window.setTimeout(() => {
+      setBoundaryNowMs(Date.now());
+    }, Math.max(50, nextDelay + 50));
+    return () => window.clearTimeout(timer);
+  }, [listSnapshot, nowMs, hasTimedActiveTasks]);
 
   const hasCount =
     summary != null &&
@@ -131,25 +147,74 @@ export function TasksMetricCard({
       ? summaryActionable
       : (listActionable ?? summaryActionable);
 
-  const titleLabel = summary?.syncScope === "full" ? "全部待办" : "临近待办";
+  const effectiveScope =
+    summaryOverride !== undefined
+      ? summary?.syncScope
+      : (listSnapshot?.syncScope ?? summary?.syncScope);
+  const titleLabel = effectiveScope === "full" ? "全部待办" : "临近待办";
+
+  const derivedHighlight = useMemo(() => {
+    if (
+      summaryOverride !== undefined ||
+      summary != null ||
+      listActionable === null ||
+      !listSnapshot
+    ) {
+      return null;
+    }
+    let nearestPending: TaskItem | null = null;
+    let nearestPendingDueMs = Number.POSITIVE_INFINITY;
+    let nearestOverdue: TaskItem | null = null;
+    let nearestOverdueDueMs = Number.POSITIVE_INFINITY;
+
+    for (const item of listSnapshot.items) {
+      if (item.ignored) continue;
+      const viewStatus = resolveTaskViewStatus(item, nowMs);
+      if (viewStatus === "pending") {
+        const dueMs = item.dueAt ? Date.parse(item.dueAt) : Number.POSITIVE_INFINITY;
+        const sortMs = Number.isNaN(dueMs) ? Number.POSITIVE_INFINITY : dueMs;
+        if (!nearestPending || sortMs < nearestPendingDueMs) {
+          nearestPending = item;
+          nearestPendingDueMs = sortMs;
+        }
+      } else if (viewStatus === "overdue") {
+        const dueMs = item.dueAt ? Date.parse(item.dueAt) : Number.POSITIVE_INFINITY;
+        const sortMs = Number.isNaN(dueMs) ? Number.POSITIVE_INFINITY : dueMs;
+        if (!nearestOverdue || sortMs < nearestOverdueDueMs) {
+          nearestOverdue = item;
+          nearestOverdueDueMs = sortMs;
+        }
+      }
+    }
+    return { nearestPending, nearestOverdue };
+  }, [summaryOverride, summary, listActionable, listSnapshot, nowMs]);
+
+  const effectivePendingDueAt =
+    summary?.nearestPendingDueAt ?? derivedHighlight?.nearestPending?.dueAt ?? null;
+  const effectivePendingTitle =
+    summary?.nearestPendingTitle ?? derivedHighlight?.nearestPending?.title ?? null;
+  const effectiveOverdueTitle =
+    summary?.nearestOverdueTitle ?? derivedHighlight?.nearestOverdue?.title ?? null;
+  const effectiveOverdueDueAt =
+    summary?.nearestOverdueDueAt ?? derivedHighlight?.nearestOverdue?.dueAt ?? null;
 
   let footerText = "等待学习通同步";
-  if (summary?.nearestPendingDueAt) {
-    const deadline = formatShortDeadline(summary.nearestPendingDueAt);
-    const live = formatLiveCountdown(summary.nearestPendingDueAt, "pending", nowMs);
+  if (effectivePendingDueAt) {
+    const deadline = formatShortDeadline(effectivePendingDueAt);
+    const live = formatLiveCountdown(effectivePendingDueAt, "pending", nowMs);
     footerText = deadline
       ? live
         ? `${deadline} 截止（${live}）`
         : `${deadline} 截止`
-      : summary.nearestPendingTitle ?? "存在待完成任务";
-  } else if (summary?.nearestPendingTitle) {
-    footerText = summary.nearestPendingTitle;
-  } else if (summary?.nearestOverdueTitle || summary?.nearestOverdueDueAt) {
-    const overdueTitle = summary.nearestOverdueTitle ?? "临近任务";
+      : effectivePendingTitle ?? "存在待完成任务";
+  } else if (effectivePendingTitle) {
+    footerText = effectivePendingTitle;
+  } else if (effectiveOverdueTitle || effectiveOverdueDueAt) {
+    const overdueTitle = effectiveOverdueTitle ?? "临近任务";
     footerText = `${overdueTitle}（已逾期）`;
-  } else if (hasCount && totalActionable === 0) {
+  } else if ((hasCount || listActionable !== null) && totalActionable === 0) {
     footerText =
-      summary?.syncScope === "full" ? "当前无待处理任务" : "当前无临近待办";
+      effectiveScope === "full" ? "当前无待处理任务" : "当前无临近待办";
   }
 
   return (

@@ -14,7 +14,7 @@ import {
 import type { ElectricitySummary } from "./types";
 import "../../shared/metricCard.css";
 
-const ELECTRICITY_SUMMARY_CACHE_KEY = "electricity.summary";
+export const ELECTRICITY_SUMMARY_CACHE_KEY = "electricity.summary";
 
 interface ElectricityMetricCardProps {
   refreshKey?: number;

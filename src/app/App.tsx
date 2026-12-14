@@ -115,7 +115,10 @@ export function App() {
               updater={updater}
               dataRevision={dataRevision}
               onStartDataSync={accountSync.startSync}
-              onSessionChange={() => setSessionRevision((value) => value + 1)}
+              onSessionChange={(providerId) => {
+                accountSync.clearProviderSync?.(providerId);
+                setSessionRevision((value) => value + 1);
+              }}
             />
           )}
         </ErrorBoundary>

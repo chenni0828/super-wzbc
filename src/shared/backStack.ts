@@ -3,11 +3,13 @@ import type { AppRoute } from "../app/navigation";
 interface BackLayerEntry {
   canDismiss: () => boolean;
   onBack: () => void;
+  priority: number;
 }
 
 interface HistoryEntry {
   __superwzbcRoute: AppRoute;
   depth: number;
+  isModal?: boolean;
 }
 
 const home: AppRoute = { tab: "home", toolboxFeature: null };
@@ -16,21 +18,70 @@ let route: AppRoute = home;
 let routeDepth = 0;
 let onRouteBack: ((next: AppRoute) => void) | null = null;
 let traversing = false;
+let traversingTimer: number | null = null;
 let listenerBound = false;
+
+function clearTraversingGuard(): void {
+  if (traversingTimer !== null && typeof window !== "undefined") {
+    window.clearTimeout(traversingTimer);
+    traversingTimer = null;
+  }
+}
+
+function getTopModalLayer(): BackLayerEntry | undefined {
+  let best: BackLayerEntry | undefined;
+  for (const entry of modalLayers) {
+    if (!best || entry.priority >= best.priority) {
+      best = entry;
+    }
+  }
+  return best;
+}
+
+export function hasActiveModalLayers(): boolean {
+  return modalLayers.length > 0;
+}
+
+function resolveRouteDepth(targetRoute: AppRoute, candidateDepth?: number): number {
+  if (targetRoute.tab === "home") return 0;
+  if (targetRoute.tab === "toolbox" && targetRoute.toolboxFeature) {
+    return candidateDepth === 2 ? 2 : 1;
+  }
+  return 1;
+}
 
 // 主导航只占一层。从功能箱进入详情时保留总览，从首页直达时直接返回首页。
 function syncHistory(): void {
   if (typeof window === "undefined" || traversing) return;
   const history = window.history;
-  const current = history.state as HistoryEntry | null;
+  const current = history.state as unknown;
   const depth = routeDepth + modalLayers.length;
-  const previous = current?.depth ?? 0;
-  const target: HistoryEntry = { __superwzbcRoute: route, depth };
+  const previous =
+    current &&
+    typeof current === "object" &&
+    "__superwzbcRoute" in current &&
+    typeof (current as HistoryEntry).depth === "number"
+      ? (current as HistoryEntry).depth
+      : 0;
+  const target: HistoryEntry = {
+    __superwzbcRoute: route,
+    depth,
+    isModal: modalLayers.length > 0,
+  };
 
   try {
     if (previous > depth) {
+      if (history.length <= previous - depth) {
+        history.replaceState(target, "");
+        return;
+      }
       // go 是异步操作。完成前的连续点击只需同步最后一次选择。
       traversing = true;
+      clearTraversingGuard();
+      traversingTimer = window.setTimeout(() => {
+        traversing = false;
+        traversingTimer = null;
+      }, 350);
       history.go(depth - previous);
       return;
     }
@@ -42,25 +93,31 @@ function syncHistory(): void {
       history.pushState({
         __superwzbcRoute: level < routeDepth ? { tab: "toolbox", toolboxFeature: null } : route,
         depth: level,
+        isModal: level > routeDepth,
       }, "");
     }
   } catch {
     // 受限 WebView 仍可通过页面按钮导航。
+    clearTraversingGuard();
     traversing = false;
   }
 }
 
 function handlePopState(event: PopStateEvent): void {
   if (traversing) {
+    clearTraversingGuard();
     traversing = false;
     syncHistory();
     return;
   }
 
-  const top = modalLayers.at(-1);
+  const top = getTopModalLayer();
   if (top) {
     if (top.canDismiss()) {
-      modalLayers.pop();
+      const idx = modalLayers.indexOf(top);
+      if (idx >= 0) {
+        modalLayers.splice(idx, 1);
+      }
       top.onBack();
     }
     syncHistory();
@@ -68,6 +125,14 @@ function handlePopState(event: PopStateEvent): void {
   }
 
   const entry = event.state as HistoryEntry | null;
+  if (entry?.isModal) {
+    route = entry.__superwzbcRoute ?? home;
+    routeDepth = resolveRouteDepth(route, routeDepth);
+    onRouteBack?.(route);
+    syncHistory();
+    return;
+  }
+
   route = entry?.__superwzbcRoute ?? home;
   routeDepth = entry?.depth ?? 0;
   onRouteBack?.(route);
@@ -81,16 +146,17 @@ function ensurePopStateListener(): void {
 
 export function registerBackLayer(
   onBack: () => void,
-  canDismiss: () => boolean = () => true
+  canDismiss: () => boolean = () => true,
+  priority = 0
 ) {
   ensurePopStateListener();
-  const entry = { canDismiss, onBack };
+  const entry: BackLayerEntry = { canDismiss, onBack, priority };
   modalLayers.push(entry);
   // 合并 React StrictMode 的重复挂载以及同一帧内的弹窗替换。
   queueMicrotask(syncHistory);
 
   return {
-    isTop: () => modalLayers.at(-1) === entry,
+    isTop: () => getTopModalLayer() === entry,
     unregister() {
       const index = modalLayers.indexOf(entry);
       if (index < 0) return;

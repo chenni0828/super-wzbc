@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import {
+  invalidateMemorySnapshot,
   readMemorySnapshot,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
@@ -10,6 +11,7 @@ import { listAccountStates } from "../account/api";
 import type { AccountConnectionStatus } from "../account/types";
 import { getElectricityDetail, refreshElectricity } from "./api";
 import { buildDailyElectricitySeries } from "./chartUtils";
+import { ELECTRICITY_SUMMARY_CACHE_KEY } from "./ElectricityMetricCard";
 import { ElectricityTrendChart } from "./ElectricityTrendChart";
 import {
   computeElectricityPrediction,
@@ -79,8 +81,16 @@ export function ElectricityDetailPage({
     useState<AccountConnectionStatus>("unauthenticated");
   const [recordTab, setRecordTab] = useState<RecordTab>("usage");
   const [feedback, setFeedback] = useState<string | null>(null);
-  /** 最近一次读取本地电费数据失败时的后端错误信息；读取成功或刷新完成后清空 */
+  /** 最近一次读取本地电费数据失败时的后端错误信息；读取成功或有效同步后清空 */
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(
+    () =>
+      detailOverride === undefined &&
+      readMemorySnapshot<ElectricityDetail>(
+        ELECTRICITY_DETAIL_CACHE_KEY,
+        refreshKey
+      ) === null
+  );
   const { mountedRef, busyMode, beginRead, runAction, reloadTick, reload } =
     useSnapshotRequests();
   const busy = busyMode !== null;
@@ -102,11 +112,16 @@ export function ElectricityDetailPage({
   }, [refreshKey, detailOverride]);
 
   useEffect(() => {
-    if (detailOverride !== undefined) return;
+    if (detailOverride !== undefined) {
+      setIsLoading(false);
+      return;
+    }
     const isCurrent = beginRead();
     if (!isCurrent) return;
+    setIsLoading(true);
     void getElectricityDetail().then((res) => {
       if (!isCurrent()) return;
+      setIsLoading(false);
       if (!res.ok) {
         // 读取失败：记录后端错误信息，由提示条（有缓存数据）或独立错误态（无可展示数据）渲染
         setLoadError(res.message || LOAD_ERROR_FALLBACK_MESSAGE);
@@ -129,6 +144,7 @@ export function ElectricityDetailPage({
     runAction("refresh", async () => {
       const res = await refreshElectricity();
       if (!mountedRef.current) return;
+      setIsLoading(false);
       if (res.ok) {
         setElecStatus("authenticated");
       } else if (res.code === "SESSION_EXPIRED") {
@@ -143,8 +159,16 @@ export function ElectricityDetailPage({
           res.data,
           refreshKey
         );
+        invalidateMemorySnapshot(ELECTRICITY_SUMMARY_CACHE_KEY);
       }
-      setLoadError(null);
+      if (
+        res.ok ||
+        res.data != null ||
+        res.code === "SESSION_EXPIRED" ||
+        res.code === "UNAUTHENTICATED"
+      ) {
+        setLoadError(null);
+      }
       setFeedback(res.message);
     });
 
@@ -273,6 +297,7 @@ export function ElectricityDetailPage({
           <button
             type="button"
             className="btn-secondary"
+            disabled={busy || isLoading}
             onClick={handleRetryRead}
             data-testid="electricity-load-retry"
           >
@@ -334,6 +359,7 @@ export function ElectricityDetailPage({
               <button
                 type="button"
                 className="feedback-banner__close"
+                disabled={busy || isLoading}
                 onClick={handleRetryRead}
               >
                 重试
@@ -428,7 +454,11 @@ export function ElectricityDetailPage({
           />
         </div>
 
-        <section className="electricity-panel" aria-label="电费明细记录">
+        <section
+          className="electricity-panel"
+          aria-label="电费明细记录"
+          aria-busy={isLoading}
+        >
           <div className="electricity-panel__head">
             <h2 className="electricity-panel__title">电费记录</h2>
             <div
@@ -460,7 +490,14 @@ export function ElectricityDetailPage({
           </div>
 
           {recordTab === "usage" ? (
-            usageRecords.length === 0 ? (
+            isLoading && !hasDisplayableElectricityData(detail) ? (
+              <div className="electricity-empty" data-testid="electricity-load-state">
+                <p className="electricity-empty__title">正在读取电费数据</p>
+                <p className="electricity-empty__desc">
+                  正在读取本地电费缓存，请稍候
+                </p>
+              </div>
+            ) : usageRecords.length === 0 ? (
               <div className="electricity-empty">
                 <p className="electricity-empty__title">暂无用电与度数记录</p>
                 <p className="electricity-empty__desc">

@@ -5,9 +5,11 @@ import {
 } from "./api";
 import { getProviderDescriptor } from "./providers";
 import type {
+  AccountProviderId,
   AccountSyncController,
   AccountSyncInput,
   AccountSyncProgress,
+  SyncOverallStatus,
   SyncStepProgress,
 } from "./types";
 
@@ -97,6 +99,8 @@ export function useAccountSync(): AccountSyncController {
   const activeRunSeqRef = useRef(0);
   const activeInputRef = useRef<AccountSyncInput | null>(null);
   const latestSyncIdRef = useRef<string | null>(null);
+  const progressRef = useRef<AccountSyncProgress | null>(null);
+  const lastStatusRef = useRef<SyncOverallStatus | null>(null);
   const dismissedRunSeqRef = useRef<number | null>(null);
   const dismissedSyncIdRef = useRef<string | null>(null);
   const pendingQueueRef = useRef<AccountSyncInput[]>([]);
@@ -129,12 +133,25 @@ export function useAccountSync(): AccountSyncController {
       }
 
       clearAutoDismiss();
+      const prevStatus = lastStatusRef.current;
+      lastStatusRef.current = incoming.status;
       latestSyncIdRef.current = incoming.syncId;
+      progressRef.current = incoming;
       setProgress(incoming);
 
+      const escalatedFailure =
+        prevStatus === "running" &&
+        (incoming.status === "failed" || incoming.status === "partial");
+      if (escalatedFailure) {
+        dismissedRunSeqRef.current = null;
+        dismissedSyncIdRef.current = null;
+      }
+
       const isDismissed =
-        dismissedRunSeqRef.current === activeRunSeqRef.current ||
-        dismissedSyncIdRef.current === incoming.syncId;
+        (activeRunSeqRef.current > 0 &&
+          dismissedRunSeqRef.current === activeRunSeqRef.current) ||
+        (dismissedSyncIdRef.current !== null &&
+          dismissedSyncIdRef.current === incoming.syncId);
       if (!isDismissed) {
         setVisible(true);
       }
@@ -206,7 +223,9 @@ export function useAccountSync(): AccountSyncController {
       setVisible(true);
       setSyncing(true);
       const optimistic = createOptimisticProgress(input);
+      lastStatusRef.current = "running";
       latestSyncIdRef.current = optimistic.syncId;
+      progressRef.current = optimistic;
       setProgress(optimistic);
 
       try {
@@ -218,10 +237,14 @@ export function useAccountSync(): AccountSyncController {
           return;
         }
 
+        lastStatusRef.current = "failed";
+        dismissedRunSeqRef.current = null;
+        dismissedSyncIdRef.current = null;
+        setVisible(true);
         setSyncing(false);
         setProgress((prev) => {
           if (!prev) return null;
-          return {
+          const next: AccountSyncProgress = {
             ...prev,
             status: "failed",
             percent: 100,
@@ -233,6 +256,34 @@ export function useAccountSync(): AccountSyncController {
             ),
             updatedAt: new Date().toISOString(),
           };
+          progressRef.current = next;
+          return next;
+        });
+      } catch (err: unknown) {
+        if (!mountedRef.current || activeRunSeqRef.current !== runSeq) return;
+        const message =
+          err instanceof Error && err.message ? err.message : "数据同步请求异常";
+        lastStatusRef.current = "failed";
+        dismissedRunSeqRef.current = null;
+        dismissedSyncIdRef.current = null;
+        setVisible(true);
+        setSyncing(false);
+        setProgress((prev) => {
+          if (!prev) return null;
+          const next: AccountSyncProgress = {
+            ...prev,
+            status: "failed",
+            percent: 100,
+            summary: message,
+            steps: prev.steps.map((step) =>
+              step.status === "pending" || step.status === "running"
+                ? { ...step, status: "failed", detail: message }
+                : step
+            ),
+            updatedAt: new Date().toISOString(),
+          };
+          progressRef.current = next;
+          return next;
         });
       } finally {
         if (activeRunSeqRef.current === runSeq) {
@@ -295,6 +346,40 @@ export function useAccountSync(): AccountSyncController {
     setVisible(false);
   }, [clearAutoDismiss]);
 
+  const clearProviderSync = useCallback(
+    (providerId?: AccountProviderId) => {
+      pendingQueueRef.current = providerId
+        ? pendingQueueRef.current.filter((item) => item.providerId !== providerId)
+        : [];
+      const activeMatches =
+        !providerId ||
+        activeInputRef.current?.providerId === providerId ||
+        progressRef.current?.providerId === providerId;
+      if (!activeMatches) return;
+
+      activeRunSeqRef.current += 1;
+      syncingRef.current = false;
+      activeInputRef.current = null;
+      latestSyncIdRef.current = null;
+      dismissedRunSeqRef.current = null;
+      dismissedSyncIdRef.current = null;
+      lastStatusRef.current = null;
+      progressRef.current = null;
+      clearAutoDismiss();
+      setSyncing(false);
+      setVisible(false);
+      setProgress(null);
+
+      if (mountedRef.current) {
+        const nextTask = pendingQueueRef.current.shift();
+        if (nextTask) {
+          void executeSync(nextTask);
+        }
+      }
+    },
+    [clearAutoDismiss, executeSync]
+  );
+
   return {
     progress,
     visible,
@@ -305,5 +390,6 @@ export function useAccountSync(): AccountSyncController {
     retryFailed,
     toggleMinimized,
     dismiss,
+    clearProviderSync,
   };
 }

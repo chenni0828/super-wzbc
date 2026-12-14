@@ -35,8 +35,9 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
     renderIcon: () => (
       <CalendarCog size={20} strokeWidth={1.8} aria-hidden="true" />
     ),
-    renderPage: ({ onBack, onOpenAccountCenter }) => (
+    renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
       <ScheduleEditorPage
+        refreshKey={dataRevision}
         onBack={onBack}
         onOpenAccountCenter={onOpenAccountCenter}
       />
@@ -86,15 +87,17 @@ export function ToolboxPage({
 }: ToolboxPageProps) {
   if (activeFeature) {
     const binding = TOOLBOX_FEATURE_BINDINGS[activeFeature];
-    return (
-      <>
-        {binding.renderPage({
-          dataRevision,
-          onBack: () => onSelectFeature(null),
-          onOpenAccountCenter,
-        })}
-      </>
-    );
+    if (binding) {
+      return (
+        <>
+          {binding.renderPage({
+            dataRevision,
+            onBack: () => onSelectFeature(null),
+            onOpenAccountCenter,
+          })}
+        </>
+      );
+    }
   }
 
   return (

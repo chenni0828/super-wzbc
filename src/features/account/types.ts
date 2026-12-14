@@ -84,6 +84,7 @@ export interface AccountSyncController {
   retryFailed: () => Promise<void>;
   toggleMinimized: () => void;
   dismiss: () => void;
+  clearProviderSync?: (providerId?: AccountProviderId) => void;
 }
 
 export interface AccountProviderDescriptor {

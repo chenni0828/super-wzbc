@@ -15,6 +15,7 @@ const DUE_AT_MATCH_TOLERANCE_MS = 60_000;
 
 /** 详情页与首页任务卡共用的内存快照缓存键（revision 口径同为 App 数据版本号）。 */
 export const TASKS_SNAPSHOT_CACHE_KEY = "tasks.snapshot";
+export const TASKS_SUMMARY_CACHE_KEY = "tasks.summary";
 
 /**
  * 实时时钟刚跨过 `dueAt` 的宽限期：
@@ -191,32 +192,57 @@ export function normalizeTasksSnapshot(
 }
 
 /**
- * 实时时钟是否刚把该条目翻转为逾期（原始状态仍为 pending 且 `0 <= nowMs - dueMs <= 60s`）。
- * 后端已落库为 overdue 的条目不属于「刚翻转」，照常归入已逾期。
+ * 实时时钟刚跨过 `dueAt` 的宽限期（半开区间 `[0, 60s)`）：
+ * 无论后端落库为 pending 还是 overdue，宽限期内条目均留在「待完成」原位并标记为「刚刚逾期」，满 60 秒后移入「已逾期」。
  */
 export function isJustOverdueTask(
   item: Pick<TaskItem, "status" | "dueAt">,
   nowMs: number
 ): boolean {
-  if (item.status !== "pending" || !item.dueAt) return false;
+  if (item.status === "completed" || !item.dueAt) return false;
   const dueMs = Date.parse(item.dueAt);
   if (Number.isNaN(dueMs)) return false;
   const lateMs = nowMs - dueMs;
-  return lateMs >= 0 && lateMs <= JUST_OVERDUE_GRACE_MS;
+  return lateMs >= 0 && lateMs < JUST_OVERDUE_GRACE_MS;
 }
 
 /**
- * 列表视图状态：实时时钟跨过 `dueAt` 的 pending 条目归为 overdue，
+ * 列表视图状态：实时时钟跨过 `dueAt` 的条目归为 overdue，
  * 但 60 秒宽限期内的刚逾期条目仍按 pending 保留在原位。
  */
 export function resolveTaskViewStatus(
   item: Pick<TaskItem, "status" | "dueAt">,
   nowMs: number
 ): TaskStatus {
-  if (item.status !== "pending" || !item.dueAt) return item.status;
+  if (item.status === "completed" || !item.dueAt) return item.status;
+  if (isJustOverdueTask(item, nowMs)) return "pending";
   const dueMs = Date.parse(item.dueAt);
-  if (Number.isNaN(dueMs) || dueMs > nowMs) return item.status;
-  return isJustOverdueTask(item, nowMs) ? "pending" : "overdue";
+  if (!Number.isNaN(dueMs) && item.status === "pending" && dueMs <= nowMs) {
+    return "overdue";
+  }
+  return item.status;
+}
+
+/**
+ * 计算下一次即将发生的到期或 60 秒宽限期结束时间距今的毫秒数（仅关注 65 秒内的近期跃迁）。
+ */
+export function getNextTaskDeadlineTransitionMs(
+  items: readonly TaskItem[],
+  nowMs: number
+): number | null {
+  let nearest: number | null = null;
+  for (const item of items) {
+    if (item.ignored || item.status === "completed" || !item.dueAt) continue;
+    const dueMs = Date.parse(item.dueAt);
+    if (Number.isNaN(dueMs)) continue;
+    for (const targetMs of [dueMs, dueMs + JUST_OVERDUE_GRACE_MS]) {
+      const delta = targetMs - nowMs;
+      if (delta > 0 && delta <= 65_000) {
+        nearest = nearest === null ? delta : Math.min(nearest, delta);
+      }
+    }
+  }
+  return nearest;
 }
 
 export interface TaskViewCounts {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import {
@@ -68,6 +68,7 @@ export function ExamsDetailPage({
   const [isLoading, setIsLoading] = useState(true);
   // 读取失败信息独立于提示条保存，关闭提示条后错误态仍可重试
   const [loadErrorMessage, setLoadErrorMessage] = useState<string | null>(null);
+  const loadErrorRef = useRef<string | null>(null);
   const { mountedRef, busyMode, beginRead, runAction, reloadTick, reload } =
     useSnapshotRequests();
   const busy = busyMode !== null;
@@ -108,10 +109,15 @@ export function ExamsDetailPage({
       setIsLoading(false);
       if (!res.ok) {
         const message = res.message || "读取本地考试安排失败";
+        loadErrorRef.current = message;
         setHasLoadError(true);
         setLoadErrorMessage(message);
         setFeedback(message);
         return;
+      }
+      if (loadErrorRef.current !== null) {
+        loadErrorRef.current = null;
+        setFeedback(null);
       }
       setHasLoadError(false);
       setLoadErrorMessage(null);
@@ -134,14 +140,23 @@ export function ExamsDetailPage({
         setJwxtStatus("unauthenticated");
       }
       if (res.data) setResult(res.data);
-      setHasLoadError(false);
-      setLoadErrorMessage(null);
+      if (
+        res.ok ||
+        res.data != null ||
+        res.code === "SESSION_EXPIRED" ||
+        res.code === "UNAUTHENTICATED"
+      ) {
+        loadErrorRef.current = null;
+        setHasLoadError(false);
+        setLoadErrorMessage(null);
+      }
       // 同步期间若读取被取代（失效的读取不会再回来），由同步结果收尾加载态
       setIsLoading(false);
       setFeedback(res.message);
     });
 
   const handleRetryLoad = () => {
+    loadErrorRef.current = null;
     setFeedback(null);
     setIsLoading(true);
     reload();
@@ -187,6 +202,7 @@ export function ExamsDetailPage({
               <button
                 type="button"
                 className="feedback-banner__close"
+                disabled={busy || isLoading}
                 onClick={handleRetryLoad}
               >
                 重试
@@ -211,6 +227,7 @@ export function ExamsDetailPage({
             value={academicYear}
             disabled={busy}
             onChange={(e) => {
+              loadErrorRef.current = null;
               setResult(null);
               setFeedback(null);
               setHasLoadError(false);
@@ -235,6 +252,7 @@ export function ExamsDetailPage({
             value={termCode}
             disabled={busy}
             onChange={(e) => {
+              loadErrorRef.current = null;
               setResult(null);
               setFeedback(null);
               setHasLoadError(false);
@@ -276,6 +294,7 @@ export function ExamsDetailPage({
                 <button
                   type="button"
                   className="btn-primary"
+                  disabled={busy || isLoading}
                   onClick={handleRetryLoad}
                 >
                   重试

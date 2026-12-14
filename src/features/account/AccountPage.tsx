@@ -33,7 +33,7 @@ interface AccountPageProps {
   onChangeThemePreference: (pref: ThemePreference) => void;
   updater: UpdaterController;
   dataRevision?: number;
-  onSessionChange?: () => void;
+  onSessionChange?: (providerId?: AccountProviderId) => void;
   onStartDataSync?: (input: AccountSyncInput) => Promise<void> | void;
 }
 
@@ -195,29 +195,31 @@ export function AccountPage({
   };
 
   // 授权窗口返回或退出成功时，用户可能已经切到其他页面。
-  const invalidateSession = () => {
+  const invalidateSession = (providerId?: AccountProviderId) => {
     clearMemorySnapshots();
-    onSessionChange?.();
+    onSessionChange?.(providerId);
   };
 
   const handleStartWebView = (input: WebViewLoginInput) =>
     runProviderAction(input.providerId, async () => {
       const res = await startWebViewLogin(input);
       if (res.ok && res.data?.status === "authenticated") {
-        invalidateSession();
+        invalidateSession(input.providerId);
         void onStartDataSync?.({
           providerId: input.providerId,
           stepIds: input.targetSubService === "electricity" ? ["electricity"] : undefined,
         });
       }
-      if (mountedRef.current) setLoginTarget(null);
+      if (mountedRef.current) {
+        setLoginTarget((prev) => (prev?.id === input.providerId ? null : prev));
+      }
       return res;
     });
 
   const handleLogout = (providerId: AccountProviderId) =>
     runProviderAction(providerId, async () => {
       const res = await logoutAccount({ providerId });
-      if (res.ok) invalidateSession();
+      if (res.ok) invalidateSession(providerId);
       return res;
     });
 
