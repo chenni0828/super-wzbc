@@ -7,8 +7,16 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import { ChevronLeft, ChevronRight, Clock } from "lucide-react";
+import {
+  AlertCircle,
+  CalendarDays,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  KeyRound,
+} from "lucide-react";
 import type { ViewportMode } from "../../platform/viewport";
+import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice } from "../../shared/FloatingNotice";
 import {
   readMemorySnapshot,
@@ -389,7 +397,13 @@ export function ScheduleBoard({
     viewMode === "day" &&
     isViewingToday &&
     liveResult.state.kind === "in_class";
+  const showNoCourseSetupBanner =
+    !showLoadFailure &&
+    !loading &&
+    !hasScheduleData &&
+    viewMode !== "week";
   const showTopLiveBanner =
+    !showNoCourseSetupBanner &&
     !loading &&
     (liveResult.state.kind === "missing_period_times" ||
       liveResult.state.kind === "between_classes" ||
@@ -561,31 +575,65 @@ export function ScheduleBoard({
         onClose={() => setLoadError(null)}
       />
 
-      {showTopLiveBanner && (
-        <ScheduleLiveBanner
-          state={liveResult.state}
-          omitCampusPrefix={omitCampusPrefix}
-          onOpenCourse={handleOpenSingleCourseDetail}
-          onOpenScheduleEditor={onOpenScheduleEditor}
-        />
+      {showNoCourseSetupBanner ? (
+        <div
+          className="schedule-live-banner schedule-live-banner--setup schedule-setup-banner"
+          data-testid="schedule-empty-banner"
+        >
+          <div className="schedule-setup-banner__lead">
+            <KeyRound
+              size={14}
+              strokeWidth={1.9}
+              className="schedule-setup-banner__icon"
+              aria-hidden="true"
+            />
+            <span className="schedule-setup-banner__copy">
+              <strong className="schedule-setup-banner__title">
+                暂无课表数据
+              </strong>
+              <span className="schedule-setup-banner__desc">
+                授权智慧门户同步教务课表
+              </span>
+            </span>
+          </div>
+          <button
+            type="button"
+            className="schedule-live-banner__setup-btn"
+            onClick={onOpenAccountCenter}
+            data-testid="schedule-empty-login-btn"
+          >
+            <span>去授权</span>
+            <ChevronRight size={14} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+        </div>
+      ) : (
+        showTopLiveBanner && (
+          <ScheduleLiveBanner
+            state={liveResult.state}
+            omitCampusPrefix={omitCampusPrefix}
+            onOpenCourse={handleOpenSingleCourseDetail}
+            onOpenScheduleEditor={onOpenScheduleEditor}
+          />
+        )
       )}
 
       {showLoadFailure ? (
-        <div className="schedule-load-failure" role="alert">
-          <div className="schedule-empty-card schedule-empty-card--error">
-            <p className="schedule-empty-card__title">课表读取失败</p>
-            <p className="schedule-empty-card__desc">{loadFailure}</p>
-            <div className="schedule-empty-card__actions">
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={loading}
-                onClick={handleRetryLoad}
-              >
-                重试
-              </button>
-            </div>
-          </div>
+        <div className="schedule-load-failure">
+          <EmptyStateCard
+            tone="error"
+            role="alert"
+            icon={<AlertCircle size={17} strokeWidth={1.9} />}
+            title="课表读取失败"
+            description={loadFailure ?? undefined}
+            actions={[
+              {
+                label: "重试",
+                onClick: handleRetryLoad,
+                disabled: loading,
+                showChevron: false,
+              },
+            ]}
+          />
         </div>
       ) : (
         <div
@@ -626,7 +674,6 @@ export function ScheduleBoard({
               coursePhaseMap={liveResult.coursePhaseMap}
               onOpenDetail={handleOpenSingleCourseDetail}
               onSelectDate={handleSelectDateOnly}
-              onOpenAccountCenter={onOpenAccountCenter}
               onOpenScheduleEditor={onOpenScheduleEditor}
             />
           )}
@@ -1049,32 +1096,59 @@ const WeekGridView = memo(function WeekGridView({
           </div>
 
           {isEmpty && (
-            <div className="schedule-empty-overlay">
-              <div className="schedule-empty-card">
-                <p className="schedule-empty-card__title">
+            <div
+              className="schedule-empty-mist"
+              data-testid={
+                hasAnyCourses
+                  ? "schedule-empty-week-banner"
+                  : "schedule-empty-banner"
+              }
+            >
+              <div className="schedule-empty-mist__content">
+                <span className="schedule-empty-mist__icon" aria-hidden="true">
+                  {hasAnyCourses ? (
+                    <CalendarDays size={18} strokeWidth={1.8} />
+                  ) : (
+                    <KeyRound size={18} strokeWidth={1.8} />
+                  )}
+                </span>
+                <p className="schedule-empty-mist__title">
                   {hasAnyCourses ? "本周暂无排课" : "暂无课表数据"}
                 </p>
-                <p className="schedule-empty-card__desc">
+                <p className="schedule-empty-mist__desc">
                   {hasAnyCourses
-                    ? "可切换其它周次查看，或前往课表设置调整周次与非本周显示。"
-                    : "授权登录智慧门户同步教务课表，并初始化课程表设置。"}
+                    ? "可切换周次查看，或调整非本周课程显示"
+                    : "授权智慧门户自动导入本学期排课"}
                 </p>
-                <div className="schedule-empty-card__actions">
+                <div className="schedule-empty-mist__actions">
                   {hasAnyCourses ? (
                     <button
                       type="button"
-                      className="btn-secondary"
+                      className="empty-state__btn empty-state__btn--primary has-chevron"
                       onClick={onOpenScheduleEditor}
                     >
-                      课表与学期设置
+                      <span>课表设置</span>
+                      <ChevronRight
+                        size={14}
+                        strokeWidth={2}
+                        className="empty-state__btn-chevron"
+                        aria-hidden="true"
+                      />
                     </button>
                   ) : (
                     <button
                       type="button"
-                      className="btn-primary"
+                      className="empty-state__btn empty-state__btn--primary has-chevron"
                       onClick={onOpenAccountCenter}
+                      data-testid="schedule-empty-login-btn"
                     >
-                      前往登录
+                      <span>去授权</span>
+                      <ChevronRight
+                        size={14}
+                        strokeWidth={2}
+                        className="empty-state__btn-chevron"
+                        aria-hidden="true"
+                      />
                     </button>
                   )}
                 </div>
@@ -1099,7 +1173,6 @@ interface DayListViewProps {
   coursePhaseMap: Map<string, CourseLivePhase>;
   onOpenDetail: (item: DecoratedCourse) => void;
   onSelectDate: (date: Date) => void;
-  onOpenAccountCenter: () => void;
   onOpenScheduleEditor: () => void;
 }
 
@@ -1117,7 +1190,6 @@ const DayListView = memo(function DayListView({
   coursePhaseMap,
   onOpenDetail,
   onSelectDate,
-  onOpenAccountCenter,
   onOpenScheduleEditor,
 }: DayListViewProps) {
   const isEmpty = !loading && courses.length === 0;
@@ -1126,34 +1198,24 @@ const DayListView = memo(function DayListView({
   return (
     <div className="day-list">
       {isEmpty ? (
-        <div className="day-list__empty-banner">
-          <div>
-            <p className="day-list__empty-title">
-              {hasAnyCourses ? "当日无排课" : "当日暂无课程占位"}
-            </p>
-            <p className="day-list__empty-desc">
-              {hasAnyCourses
-                ? "左右滑动上方日期切换查看其它日期。"
-                : "授权智慧门户同步课表，或在设置中配置学期与手工课表。"}
-            </p>
-          </div>
+        <div className="day-list__empty-quiet">
+          <p className="day-list__empty-title">
+            {hasAnyCourses ? "当日无排课" : "当日暂无课程占位"}
+          </p>
+          <p className="day-list__empty-desc">
+            {hasAnyCourses
+              ? "左右滑动上方日期切换查看其它日期。"
+              : "可在上方授权同步，或手动配置本地课表。"}
+          </p>
           {!hasAnyCourses && (
-            <div className="day-list__empty-actions">
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={onOpenAccountCenter}
-              >
-                授权登录
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={onOpenScheduleEditor}
-              >
-                管理课表
-              </button>
-            </div>
+            <button
+              type="button"
+              className="day-list__empty-link"
+              onClick={onOpenScheduleEditor}
+            >
+              <span>管理课表</span>
+              <ChevronRight size={13} strokeWidth={1.9} aria-hidden="true" />
+            </button>
           )}
         </div>
       ) : (

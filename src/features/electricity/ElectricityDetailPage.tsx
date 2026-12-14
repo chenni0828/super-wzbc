@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
-import { ChevronLeft, RefreshCw } from "lucide-react";
+import { AlertCircle, ChevronLeft, RefreshCw, Zap } from "lucide-react";
+import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import {
   FloatingNotice,
   type FloatingNoticeTone,
@@ -295,23 +296,23 @@ export function ElectricityDetailPage({
           </div>
         </header>
 
-        <section
-          className="electricity-error"
+        <EmptyStateCard
+          tone="error"
           role="alert"
-          data-testid="electricity-load-error"
-        >
-          <p className="electricity-error__title">电费数据读取失败</p>
-          <p className="electricity-error__desc">{loadError}</p>
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={busy || isLoading}
-            onClick={handleRetryRead}
-            data-testid="electricity-load-retry"
-          >
-            重试
-          </button>
-        </section>
+          testId="electricity-load-error"
+          icon={<AlertCircle size={17} strokeWidth={1.9} />}
+          title="电费数据读取失败"
+          description={loadError ?? undefined}
+          actions={[
+            {
+              label: "重试",
+              disabled: busy || isLoading,
+              onClick: handleRetryRead,
+              showChevron: false,
+              testId: "electricity-load-retry",
+            },
+          ]}
+        />
       </div>
     );
   }
@@ -484,41 +485,39 @@ export function ElectricityDetailPage({
 
           {recordTab === "usage" ? (
             isLoading && !hasDisplayableElectricityData(detail) ? (
-              <div className="electricity-empty" data-testid="electricity-load-state">
-                <p className="electricity-empty__title">正在读取电费数据</p>
-                <p className="electricity-empty__desc">
-                  正在读取本地电费缓存，请稍候
-                </p>
-              </div>
+              <EmptyStateCard
+                tone="inset"
+                busy
+                testId="electricity-load-state"
+                title="正在读取电费数据"
+                description="正在读取本地电费缓存，请稍候"
+              />
             ) : usageRecords.length === 0 ? (
-              <div className="electricity-empty">
-                <p className="electricity-empty__title">暂无用电与度数记录</p>
-                <p className="electricity-empty__desc">
-                  {summary?.lastSyncedAt
+              <EmptyStateCard
+                tone="inset"
+                icon={<Zap size={17} strokeWidth={1.8} />}
+                title="暂无用电与度数记录"
+                description={
+                  summary?.lastSyncedAt
                     ? "已完成电费同步，当前寝室暂无近期每日用电记录。"
                     : elecStatus === "authenticated"
-                      ? "电费会话已就绪，点击下方刷新即可拉取每日用电与剩余电量。"
-                      : "同步电费用电接口后，此处按天展示每日用电（度）、当日充值度数与结算剩余电量。"}
-                </p>
-                {summary?.lastSyncedAt || elecStatus === "authenticated" ? (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={busy}
-                    onClick={handleRefresh}
-                  >
-                    立即刷新电费
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={onOpenAccountCenter}
-                  >
-                    前往个人中心授权
-                  </button>
-                )}
-              </div>
+                      ? "电费会话已就绪，点击刷新即可拉取每日用电与剩余电量。"
+                      : "同步电费用电接口后，此处按天展示每日用电（度）、当日充值度数与结算剩余电量。"
+                }
+                actions={[
+                  summary?.lastSyncedAt || elecStatus === "authenticated"
+                    ? {
+                        label: "立即刷新电费",
+                        disabled: busy,
+                        onClick: handleRefresh,
+                        showChevron: false,
+                      }
+                    : {
+                        label: "前往个人中心授权",
+                        onClick: onOpenAccountCenter,
+                      },
+                ]}
+              />
             ) : (
               <ul className="electricity-records">
                 {usageRecords.map((rec) => (
@@ -547,12 +546,11 @@ export function ElectricityDetailPage({
               </ul>
             )
           ) : rechargeRecords.length === 0 ? (
-            <div className="electricity-empty">
-              <p className="electricity-empty__title">暂无人民币充值记录</p>
-              <p className="electricity-empty__desc">
-                充值接口返回独立的人民币金额与传输状态，不与按日用电度数强行合并。
-              </p>
-            </div>
+            <EmptyStateCard
+              tone="inset"
+              title="暂无人民币充值记录"
+              description="充值接口返回独立的人民币金额与传输状态，不与按日用电度数强行合并。"
+            />
           ) : (
             <ul className="electricity-records">
               {rechargeRecords.map((rec) => (

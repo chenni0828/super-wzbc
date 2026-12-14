@@ -11,12 +11,17 @@ import {
   EyeOff,
   FolderX,
   Layers,
+  ListChecks,
   LogIn,
   MoreHorizontal,
   RefreshCw,
   RotateCcw,
 } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import {
+  EmptyStateCard,
+  type EmptyStateAction,
+} from "../../shared/EmptyStateCard";
 import {
   FloatingNotice,
   type FloatingNoticeAction,
@@ -1188,95 +1193,94 @@ export function TasksDetailPage({
 
       <section className="tasks-content" aria-label="任务清单">
         {showEmptyState ? (
-          <div
-            className="tasks-empty"
-            data-testid="tasks-empty-state"
-            data-empty-kind={emptyView.kind}
-          >
-            <p className="tasks-empty__title">{emptyView.title}</p>
-            <p className="tasks-empty__desc">{emptyView.description}</p>
-            {emptyView.kind === "load_error" && (
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={updating}
-                data-testid="tasks-empty-retry"
-                onClick={() => reload()}
-              >
-                重试
-              </button>
-            )}
-            {emptyView.kind === "unauthenticated" && (
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={onOpenAccountCenter}
-              >
-                前往个人中心授权
-              </button>
-            )}
-            {emptyView.kind === "unsynced" && (
-              <div className="tasks-topbar-actions">
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={updating}
-                  onClick={() => handleRefresh("near")}
-                >
-                  快捷刷新
-                </button>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={updating}
-                  onClick={() => handleRefresh("full")}
-                >
-                  完整同步
-                </button>
-              </div>
-            )}
-            {emptyView.kind === "filtered_empty" && (
-              <div className="tasks-topbar-actions">
-                {filter !== "pending" && (tabCounts.pending ?? 0) > 0 && (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => setFilter("pending")}
-                  >
-                    查看待完成（{tabCounts.pending}）
-                  </button>
-                )}
-                {filter === "pending" && (tabCounts.overdue ?? 0) > 0 && (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => setFilter("overdue")}
-                  >
-                    查看已逾期（{tabCounts.overdue}）
-                  </button>
-                )}
-                {filter !== "ignored" && (tabCounts.ignored ?? 0) > 0 && (
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => setFilter("ignored")}
-                  >
-                    管理已忽略（{tabCounts.ignored}）
-                  </button>
-                )}
-                {syncScope === "near" && canSync && (
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={updating}
-                    onClick={() => handleRefresh("full")}
-                  >
-                    发起完整同步
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
+          (() => {
+            const emptyActions: EmptyStateAction[] = [];
+            if (emptyView.kind === "load_error") {
+              emptyActions.push({
+                label: "重试",
+                disabled: updating,
+                testId: "tasks-empty-retry",
+                showChevron: false,
+                onClick: () => reload(),
+              });
+            } else if (emptyView.kind === "unauthenticated") {
+              emptyActions.push({
+                label: "前往个人中心授权",
+                onClick: onOpenAccountCenter,
+              });
+            } else if (emptyView.kind === "unsynced") {
+              emptyActions.push(
+                {
+                  label: "快捷刷新",
+                  variant: "ghost",
+                  disabled: updating,
+                  onClick: () => handleRefresh("near"),
+                },
+                {
+                  label: "完整同步",
+                  variant: "primary",
+                  disabled: updating,
+                  showChevron: false,
+                  onClick: () => handleRefresh("full"),
+                }
+              );
+            } else if (emptyView.kind === "filtered_empty") {
+              if (filter !== "pending" && (tabCounts.pending ?? 0) > 0) {
+                emptyActions.push({
+                  label: `查看待完成（${tabCounts.pending}）`,
+                  variant: "ghost",
+                  onClick: () => setFilter("pending"),
+                });
+              }
+              if (filter === "pending" && (tabCounts.overdue ?? 0) > 0) {
+                emptyActions.push({
+                  label: `查看已逾期（${tabCounts.overdue}）`,
+                  variant: "ghost",
+                  onClick: () => setFilter("overdue"),
+                });
+              }
+              if (filter !== "ignored" && (tabCounts.ignored ?? 0) > 0) {
+                emptyActions.push({
+                  label: `管理已忽略（${tabCounts.ignored}）`,
+                  variant: "ghost",
+                  onClick: () => setFilter("ignored"),
+                });
+              }
+              if (syncScope === "near" && canSync) {
+                emptyActions.push({
+                  label: "发起完整同步",
+                  variant: "primary",
+                  disabled: updating,
+                  showChevron: false,
+                  onClick: () => handleRefresh("full"),
+                });
+              }
+            }
+
+            const emptyIcon =
+              emptyView.kind === "load_error" ? (
+                <AlertTriangle size={17} strokeWidth={1.9} />
+              ) : emptyView.kind === "unauthenticated" ? (
+                <LogIn size={17} strokeWidth={1.8} />
+              ) : emptyView.kind === "unsynced" ? (
+                <RefreshCw size={17} strokeWidth={1.8} />
+              ) : (
+                <ListChecks size={17} strokeWidth={1.8} />
+              );
+
+            return (
+              <EmptyStateCard
+                tone={emptyView.kind === "load_error" ? "error" : "surface"}
+                role={emptyView.kind === "load_error" ? "alert" : undefined}
+                icon={emptyIcon}
+                title={emptyView.title}
+                description={emptyView.description}
+                actions={emptyActions}
+                testId="tasks-empty-state"
+                dataEmptyKind={emptyView.kind}
+              />
+            );
+          })()
         ) : filter === "ignored" ? (
           <div className="tasks-groups" data-testid="tasks-ignored-view">
             {ignoredCourses.length > 0 && (

@@ -86,7 +86,7 @@ export function useScheduleHeaderMeta(refreshKey = 0): string {
   const snapshot = useScheduleSnapshotForEntry(refreshKey);
 
   return useMemo(() => {
-    if (!snapshot) return "校园服务与课程设置";
+    if (!snapshot) return "校园服务与课程管理";
     const today = normalizeDate(new Date());
     const week = resolveWeekForDate(
       today,
@@ -104,7 +104,7 @@ export function useScheduleHeaderMeta(refreshKey = 0): string {
     if (snapshot.semesterLabel && weekText) {
       return `${snapshot.semesterLabel} · ${weekText}`;
     }
-    return snapshot.semesterLabel ?? weekText ?? "校园服务与课程设置";
+    return snapshot.semesterLabel ?? weekText ?? "校园服务与课程管理";
   }, [snapshot]);
 }
 

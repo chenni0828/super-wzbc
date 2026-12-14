@@ -1,5 +1,9 @@
 import { useMemo, useState } from "react";
-import { BellRing, RefreshCw, Search, X } from "lucide-react";
+import { Armchair, BellRing, RefreshCw, Search, X } from "lucide-react";
+import {
+  EmptyStateCard,
+  type EmptyStateAction,
+} from "../../shared/EmptyStateCard";
 import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
 import { filterZoneSubareas } from "./seatViewUtils";
 import type {
@@ -302,55 +306,56 @@ export function ZoneSeatExplorer({
         </div>
 
         {!activeZone || activeZone.zone !== selectedZoneName ? (
-          <div className="seat-empty-box" data-testid="library-zone-empty">
-            <p className="seat-empty-box__title">
-              「{selectedZoneName}」尚未加载座位图
-            </p>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busy}
-              onClick={() => onRefreshZone(selectedZoneName)}
-            >
-              拉取本区座位图
-            </button>
-          </div>
+          <EmptyStateCard
+            tone="inset"
+            testId="library-zone-empty"
+            icon={<Armchair size={17} strokeWidth={1.8} />}
+            title={`「${selectedZoneName}」尚未加载座位图`}
+            actions={[
+              {
+                label: "拉取本区座位图",
+                disabled: busy,
+                showChevron: false,
+                onClick: () => onRefreshZone(selectedZoneName),
+              },
+            ]}
+          />
         ) : filteredSubareas.length === 0 ? (
-          <div
-            className="seat-empty-box"
-            data-testid="library-zone-filtered-empty"
-          >
-            <p className="seat-empty-box__title">
-              {onlyAvailable
-                ? `「${activeZone.zone}」暂无可预约空座`
-                : "没有匹配的座位"}
-            </p>
-            <div className="seat-empty-box__actions">
-              {(onlyAvailable || keyword || effectiveSubarea !== "ALL") && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => {
-                    setOnlyAvailable(false);
-                    setSelectedSubarea("ALL");
-                    setKeyword("");
-                  }}
-                >
-                  重置筛选
-                </button>
-              )}
-              {onlyAvailable && !hasMySeat && !isWatchRunning && (
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={busy}
-                  onClick={onOpenWatchModal}
-                >
-                  开启空位提醒
-                </button>
-              )}
-            </div>
-          </div>
+          (() => {
+            const actions: EmptyStateAction[] = [];
+            if (onlyAvailable || keyword || effectiveSubarea !== "ALL") {
+              actions.push({
+                label: "重置筛选",
+                variant: "ghost",
+                onClick: () => {
+                  setOnlyAvailable(false);
+                  setSelectedSubarea("ALL");
+                  setKeyword("");
+                },
+              });
+            }
+            if (onlyAvailable && !hasMySeat && !isWatchRunning) {
+              actions.push({
+                label: "开启空位提醒",
+                variant: "primary",
+                disabled: busy,
+                onClick: onOpenWatchModal,
+              });
+            }
+            return (
+              <EmptyStateCard
+                tone="inset"
+                testId="library-zone-filtered-empty"
+                icon={<Armchair size={17} strokeWidth={1.8} />}
+                title={
+                  onlyAvailable
+                    ? `「${activeZone.zone}」暂无可预约空座`
+                    : "没有匹配的座位"
+                }
+                actions={actions}
+              />
+            );
+          })()
         ) : (
           <div className="seat-subarea-list" data-testid="library-zone-desks">
             {filteredSubareas.map((sub) => (

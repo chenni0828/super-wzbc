@@ -1,6 +1,40 @@
-/* 首页双栏重要指标卡片共享样式（电费与任务复用同一纯粹黑白卡片体系） */
+/* 首页指标卡片共享样式（电费、待办、固定座位、近期考试复用同一克制墨白体系） */
+@keyframes metricCardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes metricValueSwap {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes metricUrgentBarIn {
+  from {
+    opacity: 0;
+    transform: scaleY(0.35);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
 .metric-card {
   width: 100%;
+  min-width: 0;
   min-height: 126px;
   padding: var(--space-5);
   border-radius: var(--radius-card);
@@ -11,11 +45,27 @@
   flex-direction: column;
   justify-content: space-between;
   gap: var(--space-3);
-  transition: background-color var(--transition-fast);
+  transition:
+    background-color var(--transition-fast),
+    transform var(--transition-fast);
 }
 
-.metric-card:hover {
+@media (hover: hover) {
+  .metric-card:hover {
+    background-color: var(--bg-surface-hover);
+    transform: translateY(-1px);
+  }
+
+  .metric-card:hover .metric-card__chevron {
+    color: var(--ink-primary);
+    transform: translateX(2px);
+  }
+}
+
+.metric-card:active {
   background-color: var(--bg-surface-hover);
+  transform: scale(0.985);
+  transition-duration: 100ms;
 }
 
 .metric-card--urgent {
@@ -33,10 +83,8 @@
   width: 3px;
   background-color: var(--signal-critical);
   pointer-events: none;
-}
-
-.metric-card--urgent:hover {
-  background-color: var(--bg-surface-hover);
+  transform-origin: center;
+  animation: metricUrgentBarIn 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .metric-card__head {
@@ -50,16 +98,15 @@
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-secondary);
+  white-space: nowrap;
 }
 
 .metric-card__chevron {
+  flex-shrink: 0;
   color: var(--ink-muted);
-  transition: transform var(--transition-fast);
-}
-
-.metric-card:hover .metric-card__chevron {
-  color: var(--ink-primary);
-  transform: translateX(2px);
+  transition:
+    transform var(--transition-fast),
+    color var(--transition-fast);
 }
 
 .metric-card__value-row {
@@ -72,6 +119,17 @@
   flex-wrap: nowrap;
   gap: 4px;
   white-space: nowrap;
+}
+
+.metric-card__value-swap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: inherit;
+  min-width: 0;
+}
+
+.metric-card__value-swap.is-animating {
+  animation: metricValueSwap 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .metric-card__value {
@@ -97,6 +155,19 @@
   font-size: var(--text-sm);
   color: var(--ink-muted);
   line-height: 1.35;
+}
+
+.metric-card__foot--ellipsis {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.metric-card__foot-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 首页双段副文案：桌面端单行展示预计可用与耗尽日期，移动端仅保留核心提示防拥挤 */
@@ -152,6 +223,10 @@
 
   .metric-card__value {
     font-size: 24px;
+  }
+
+  .metric-card__value--status {
+    font-size: 20px;
   }
 
   .metric-card__prefix,

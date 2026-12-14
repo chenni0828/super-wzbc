@@ -16,12 +16,14 @@ import {
   ElectricityMetricCard,
   type ElectricityCardStatusReport,
 } from "../electricity";
+import { ExamsMetricCard } from "../exams";
 import {
   LibrarySeatMetricCard,
   type LibrarySeatCardStatusReport,
 } from "../library-seat";
 import { ScheduleBoard } from "../schedule";
 import { TasksMetricCard, type TasksCardStatusReport } from "../tasks";
+import { HomeMetricsDeck } from "./HomeMetricsDeck";
 import { HomeUrgentStrip, type HomeUrgentItem } from "./HomeUrgentStrip";
 import "./HomePage.css";
 
@@ -184,6 +186,7 @@ export function HomePage({
   ]);
 
   const hasSeatCard = Boolean(seatReport.hasSeat);
+  const metricCardCount = hasSeatCard ? 4 : 3;
 
   return (
     <div className="home-page">
@@ -200,10 +203,7 @@ export function HomePage({
         </div>
 
         <aside className="home-layout__aside" aria-label="校园状态概览">
-          <section
-            className={`home-metrics${hasSeatCard ? " home-metrics--3col" : ""}`}
-            aria-label="快捷指标"
-          >
+          <HomeMetricsDeck cardCount={metricCardCount}>
             <ElectricityMetricCard
               refreshKey={dataRevision}
               onOpenDetail={() => onOpenToolboxFeature("electricity")}
@@ -219,7 +219,11 @@ export function HomePage({
               onOpenDetail={() => onOpenToolboxFeature("library-seat")}
               onStatusChange={handleSeatStatus}
             />
-          </section>
+            <ExamsMetricCard
+              refreshKey={dataRevision}
+              onOpenDetail={() => onOpenToolboxFeature("exams")}
+            />
+          </HomeMetricsDeck>
         </aside>
       </div>
     </div>

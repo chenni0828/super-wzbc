@@ -5,6 +5,7 @@ import {
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
+import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
 import { getTasksSummary, listTasks } from "./api";
 import {
   TASKS_SNAPSHOT_CACHE_KEY,
@@ -271,6 +272,9 @@ export function TasksMetricCard({
       effectiveScope === "full" ? "当前无待处理任务" : "当前无临近待办";
   }
 
+  const valueText = totalActionable != null ? String(totalActionable) : "--";
+  const valueMotion = useMetricValueMotion(valueText);
+
   return (
     <button
       type="button"
@@ -289,10 +293,13 @@ export function TasksMetricCard({
       </div>
 
       <div className="metric-card__value-row tabular">
-        <span className="metric-card__value">
-          {totalActionable != null ? String(totalActionable) : "--"}
+        <span
+          key={valueMotion.motionKey}
+          className={`metric-card__value-swap${valueMotion.animate ? " is-animating" : ""}`}
+        >
+          <span className="metric-card__value">{valueText}</span>
+          <span className="metric-card__unit">项</span>
         </span>
-        <span className="metric-card__unit">项</span>
       </div>
 
       <div

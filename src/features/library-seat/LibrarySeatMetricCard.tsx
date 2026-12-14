@@ -5,6 +5,7 @@ import {
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
+import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
 import { getLibrarySeatSnapshot } from "./api";
 import {
   computeShanghaiServiceWindow,
@@ -114,15 +115,19 @@ export function LibrarySeatMetricCard({
     });
   }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt, hasSeat]);
 
+  const mainValue =
+    mySeat && guard
+      ? mySeat.checkedInToday
+        ? "已签到"
+        : guard.needsCheckInNow
+          ? "待签到"
+          : "已预约"
+      : "";
+  const valueMotion = useMetricValueMotion(mainValue);
+
   if (!snapshot || !mySeat || !mySeat.hasSeat || !guard) {
     return null;
   }
-
-  const mainValue = mySeat.checkedInToday
-    ? "已签到"
-    : guard.needsCheckInNow
-      ? "待签到"
-      : "已预约";
 
   const footerText = isAbsenceAlert
     ? `缺勤余 ${mySeat.remainingAbsenceQuota ?? 0} 天`
@@ -149,8 +154,13 @@ export function LibrarySeatMetricCard({
       </div>
 
       <div className="metric-card__value-row">
-        <span className="metric-card__value metric-card__value--status">
-          {mainValue}
+        <span
+          key={valueMotion.motionKey}
+          className={`metric-card__value-swap${valueMotion.animate ? " is-animating" : ""}`}
+        >
+          <span className="metric-card__value metric-card__value--status">
+            {mainValue}
+          </span>
         </span>
       </div>
 

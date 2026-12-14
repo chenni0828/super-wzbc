@@ -1,6 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, Filter, RefreshCw, X } from "lucide-react";
+import {
+  AlertCircle,
+  ChevronLeft,
+  ClipboardCheck,
+  Filter,
+  KeyRound,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import {
   FloatingNotice,
   type FloatingNoticeTone,
@@ -385,93 +394,89 @@ export function ExamsDetailPage({
       />
 
       {items.length === 0 ? (
-        <section
-          className="exams-empty"
-          aria-label="考试日程列表"
-          aria-busy={isLoading}
-        >
-          {isLoading ? (
-            <>
-              <p className="exams-empty__title">正在读取考试安排</p>
-              <p className="exams-empty__desc">
-                正在读取本地考试数据，请稍候
-              </p>
-            </>
-          ) : hasLoadError ? (
-            <>
-              <p className="exams-empty__title">考试安排读取失败</p>
-              <p className="exams-empty__desc">
-                {loadErrorMessage ?? "读取本地考试安排失败"}
-              </p>
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={busy || isLoading}
-                onClick={handleRetryLoad}
-              >
-                重试
-              </button>
-            </>
-          ) : jwxtStatus === "expired" ? (
-            <>
-              <p className="exams-empty__title">教务会话已失效</p>
-              <p className="exams-empty__desc">
-                当前教务登录凭证已过期，请前往个人中心重新授权智慧门户。
-              </p>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={onOpenAccountCenter}
-              >
-                前往个人中心授权
-              </button>
-            </>
-          ) : hasSynced ? (
-            <>
-              <p className="exams-empty__title">当前学期暂无已公布的考试安排</p>
-              <p className="exams-empty__desc">
-                已完成教务考试查询，当前所选学年学期尚未公布考场信息。
-              </p>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy}
-                onClick={handleRefresh}
-              >
-                重新同步
-              </button>
-            </>
-          ) : jwxtStatus === "authenticated" ? (
-            <>
-              <p className="exams-empty__title">已连接教务会话，尚未同步考试</p>
-              <p className="exams-empty__desc">
-                点击下方按钮立即拉取本学期考试安排。
-              </p>
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={busy}
-                onClick={handleRefresh}
-              >
-                同步考试
-              </button>
-            </>
-          ) : (
-            <>
-              <p className="exams-empty__title">暂无考试安排数据</p>
-              <p className="exams-empty__desc">
-                请在个人中心授权登录智慧门户后同步考试安排。
-              </p>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={onOpenAccountCenter}
-              >
-                前往个人中心授权
-              </button>
-            </>
-          )}
-        </section>
+        isLoading ? (
+          <EmptyStateCard
+            busy
+            ariaLabel="考试日程列表"
+            icon={<ClipboardCheck size={17} strokeWidth={1.8} />}
+            title="正在读取考试安排"
+            description="正在读取本地考试数据，请稍候"
+          />
+        ) : hasLoadError ? (
+          <EmptyStateCard
+            tone="error"
+            role="alert"
+            ariaLabel="考试日程列表"
+            icon={<AlertCircle size={17} strokeWidth={1.9} />}
+            title="考试安排读取失败"
+            description={loadErrorMessage ?? "读取本地考试安排失败"}
+            actions={[
+              {
+                label: "重试",
+                disabled: busy || isLoading,
+                onClick: handleRetryLoad,
+                showChevron: false,
+              },
+            ]}
+          />
+        ) : jwxtStatus === "expired" ? (
+          <EmptyStateCard
+            tone="error"
+            ariaLabel="考试日程列表"
+            icon={<KeyRound size={17} strokeWidth={1.8} />}
+            title="教务会话已失效"
+            description="当前教务登录凭证已过期，请前往个人中心重新授权智慧门户。"
+            actions={[
+              {
+                label: "前往个人中心授权",
+                onClick: onOpenAccountCenter,
+              },
+            ]}
+          />
+        ) : hasSynced ? (
+          <EmptyStateCard
+            ariaLabel="考试日程列表"
+            icon={<ClipboardCheck size={17} strokeWidth={1.8} />}
+            title="当前学期暂无已公布的考试安排"
+            description="已完成教务考试查询，当前所选学年学期尚未公布考场信息。"
+            actions={[
+              {
+                label: "重新同步",
+                disabled: busy,
+                onClick: handleRefresh,
+                showChevron: false,
+              },
+            ]}
+          />
+        ) : jwxtStatus === "authenticated" ? (
+          <EmptyStateCard
+            ariaLabel="考试日程列表"
+            icon={<ClipboardCheck size={17} strokeWidth={1.8} />}
+            title="已连接教务会话，尚未同步考试"
+            description="点击同步立即拉取本学期考试安排。"
+            actions={[
+              {
+                label: "同步考试",
+                disabled: busy,
+                onClick: handleRefresh,
+                showChevron: false,
+              },
+            ]}
+          />
+        ) : (
+          <EmptyStateCard
+            ariaLabel="考试日程列表"
+            icon={<KeyRound size={17} strokeWidth={1.8} />}
+            title="暂无考试安排数据"
+            description="在个人中心授权登录智慧门户后同步考试安排。"
+            actions={[
+              {
+                label: "前往个人中心授权",
+                onClick: onOpenAccountCenter,
+              },
+            ]}
+          />
+        )
       ) : (
         <div
           className="exams-groups"

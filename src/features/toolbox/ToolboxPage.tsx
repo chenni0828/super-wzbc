@@ -2,7 +2,6 @@ import type { ReactNode } from "react";
 import {
   Armchair,
   BookOpen,
-  CalendarCog,
   ChevronRight,
   ClipboardCheck,
   ListChecks,
@@ -12,11 +11,7 @@ import type { ToolboxFeatureId } from "../../app/navigation";
 import { ElectricityDetailPage } from "../electricity";
 import { ExamsDetailPage } from "../exams";
 import { LibrarySeatDetailPage } from "../library-seat";
-import {
-  CourseManagerPage,
-  ScheduleEditorPage,
-  useScheduleHeaderMeta,
-} from "../schedule";
+import { CourseManagerPage, useScheduleHeaderMeta } from "../schedule";
 import { TasksDetailPage } from "../tasks";
 import {
   TOOLBOX_FEATURES,
@@ -48,6 +43,7 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
     ),
     renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
       <CourseManagerPage
+        initialTab="courses"
         refreshKey={dataRevision}
         onBack={onBack}
         onOpenAccountCenter={onOpenAccountCenter}
@@ -55,11 +51,13 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
     ),
   },
   "schedule-editor": {
+    // 作为首页课表直达「课表设置」页签的深度路由别名，不在功能总览中单独展示
     renderIcon: () => (
-      <CalendarCog size={18} strokeWidth={1.8} aria-hidden="true" />
+      <BookOpen size={18} strokeWidth={1.8} aria-hidden="true" />
     ),
     renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
-      <ScheduleEditorPage
+      <CourseManagerPage
+        initialTab="settings"
         refreshKey={dataRevision}
         onBack={onBack}
         onOpenAccountCenter={onOpenAccountCenter}

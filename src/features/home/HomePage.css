@@ -162,15 +162,128 @@
   gap: var(--space-4);
 }
 
-/* 课表下方指标卡：无固定座时 2 列，持座时一行 3 列；宽屏右侧栏纵向单列 */
+/* 课表下方指标卡：窄桌面与移动端固定舒适 2 列滑动槽位；宽屏右侧栏纵向全展开 */
 .home-metrics {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-4);
+  --metrics-gap: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
-.home-metrics--3col {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+.home-metrics__track {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: var(--metrics-gap);
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scroll-padding-inline: 2px;
+  scroll-behavior: smooth;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  padding: 3px 2px 5px;
+  margin: -3px -2px -5px;
+}
+
+.home-metrics__track::-webkit-scrollbar {
+  display: none;
+}
+
+.home-metrics__track > .metric-card {
+  flex: 0 0 calc((100% - var(--metrics-gap)) / 2);
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+  animation: metricCardEnter 200ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+.home-metrics__track > .metric-card:nth-child(2) {
+  animation-delay: 45ms;
+}
+
+.home-metrics__track > .metric-card:nth-child(3) {
+  animation-delay: 90ms;
+}
+
+.home-metrics__track > .metric-card:nth-child(4) {
+  animation-delay: 135ms;
+}
+
+.home-metrics__controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.home-metrics__arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast),
+    opacity var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+@media (hover: hover) {
+  .home-metrics__arrow:hover:not(:disabled) {
+    background-color: var(--bg-surface);
+    color: var(--ink-primary);
+  }
+}
+
+.home-metrics__arrow:active:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  transform: scale(0.92);
+}
+
+.home-metrics__arrow:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.home-metrics__dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.home-metrics__dot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+}
+
+.home-metrics__dot {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--border-default);
+  transition:
+    width 200ms cubic-bezier(0.2, 0, 0, 1),
+    background-color var(--transition-fast);
+}
+
+@media (hover: hover) {
+  .home-metrics__dot-btn:hover .home-metrics__dot:not(.is-active) {
+    background-color: var(--ink-muted);
+  }
+}
+
+.home-metrics__dot.is-active {
+  width: 18px;
+  background-color: var(--ink-primary);
 }
 
 @media (min-width: 1200px) {
@@ -186,9 +299,24 @@
     top: var(--space-6);
   }
 
-  .home-metrics,
-  .home-metrics--3col {
+  .home-metrics__track {
+    display: grid;
     grid-template-columns: 1fr;
+    overflow: visible;
+    padding: 0;
+    margin: 0;
+    scroll-snap-type: none;
+    scroll-padding-inline: 0;
+  }
+
+  .home-metrics__track > .metric-card {
+    flex: initial;
+    scroll-snap-align: none;
+    scroll-snap-stop: normal;
+  }
+
+  .home-metrics__controls {
+    display: none;
   }
 
   .home-layout__schedule .schedule-board__viewport {
@@ -215,38 +343,7 @@
   }
 
   .home-metrics {
-    gap: var(--space-3);
-  }
-
-  .home-metrics--3col {
-    gap: var(--space-2);
-  }
-
-  .home-metrics--3col .metric-card {
-    min-height: 98px;
-    padding: 12px 10px;
-    gap: var(--space-2);
-  }
-
-  .home-metrics--3col .metric-card__chevron {
-    display: none;
-  }
-
-  .home-metrics--3col .metric-card__label {
-    font-size: var(--text-sm);
-  }
-
-  .home-metrics--3col .metric-card__value {
-    font-size: var(--text-xl);
-  }
-
-  .home-metrics--3col .metric-card__prefix,
-  .home-metrics--3col .metric-card__unit {
-    font-size: var(--text-xs);
-  }
-
-  .home-metrics--3col .metric-card__foot {
-    font-size: var(--text-xs);
+    --metrics-gap: var(--space-3);
   }
 
   .home-urgent-strip__primary {
@@ -268,5 +365,15 @@
   .home-urgent-strip__chip {
     min-height: 36px;
     padding: 0 12px;
+  }
+
+  .home-metrics__arrow {
+    width: 32px;
+    height: 32px;
+  }
+
+  .home-metrics__dot-btn {
+    height: 32px;
+    padding: 0 6px;
   }
 }

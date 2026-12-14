@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
   AlertTriangle,
+  BookOpen,
   ChevronDown,
   ChevronLeft,
   ChevronUp,
   Pencil,
   Plus,
+  RefreshCw,
   Trash2,
 } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import {
   FloatingNotice,
   type FloatingNoticeTone,
@@ -18,25 +22,38 @@ import {
   invalidateMemorySnapshot,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
-import { deleteCourse, getScheduleSettings, getScheduleSnapshot } from "./api";
+import { deleteCourse, getScheduleSnapshot } from "./api";
 import { CourseFormModal } from "./CourseFormModal";
 import { WEEKDAY_SHORT_LABELS, toIsoDate } from "./dateUtils";
-import type { CourseItem, UnscheduledCourseItem } from "./types";
+import {
+  ScheduleSettingsPanel,
+  useScheduleSettings,
+} from "./ScheduleSettingsPanel";
+import type {
+  CourseItem,
+  ScheduleSettings,
+  UnscheduledCourseItem,
+} from "./types";
 import { SCHEDULE_SNAPSHOT_CACHE_KEY } from "./useScheduleEntryStatus";
 import "./ScheduleEditorPage.css";
 
+export type CourseManagerTab = "courses" | "settings";
+
 interface CourseManagerPageProps {
   refreshKey?: number;
+  initialTab?: CourseManagerTab;
   onBack: () => void;
   onOpenAccountCenter: () => void;
 }
 
 export function CourseManagerPage({
   refreshKey = 0,
+  initialTab = "courses",
   onBack,
   onOpenAccountCenter,
 }: CourseManagerPageProps) {
   const viewport = useViewportMode();
+  const [activeTab, setActiveTab] = useState<CourseManagerTab>(initialTab);
   const [courses, setCourses] = useState<CourseItem[]>([]);
   const [unscheduledCourses, setUnscheduledCourses] = useState<
     UnscheduledCourseItem[]
@@ -64,13 +81,25 @@ export function CourseManagerPage({
     };
   }, []);
 
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  const showNotice = useCallback(
+    (message: string, tone: FloatingNoticeTone) => {
+      setFeedbackTone(tone);
+      setFeedback(message);
+    },
+    []
+  );
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
-    const [snapRes, settingsRes] = await Promise.all([
-      getScheduleSnapshot({ view: "week", anchorDate: toIsoDate(new Date()) }),
-      getScheduleSettings(),
-    ]);
+    const snapRes = await getScheduleSnapshot({
+      view: "week",
+      anchorDate: toIsoDate(new Date()),
+    });
     if (!mountedRef.current) return;
     setLoading(false);
 
@@ -81,10 +110,16 @@ export function CourseManagerPage({
     }
 
     if (snapRes.data) {
-      writeMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY, snapRes.data, refreshKey);
+      writeMemorySnapshot(
+        SCHEDULE_SNAPSHOT_CACHE_KEY,
+        snapRes.data,
+        refreshKey
+      );
       setCourses(snapRes.data.courses);
       setUnscheduledCourses(snapRes.data.unscheduledCourses);
-      setTotalSections(snapRes.data.maxSections || 12);
+      if (snapRes.data.maxSections) {
+        setTotalSections(snapRes.data.maxSections);
+      }
       if (snapRes.data.totalWeeks) {
         setTotalWeeks(snapRes.data.totalWeeks);
       }
@@ -92,16 +127,23 @@ export function CourseManagerPage({
       setCourses([]);
       setUnscheduledCourses([]);
     }
-
-    if (settingsRes.ok && settingsRes.data) {
-      setTotalSections(
-        settingsRes.data.morningSections +
-          settingsRes.data.afternoonSections +
-          settingsRes.data.eveningSections
-      );
-      setTotalWeeks(settingsRes.data.totalWeeks);
-    }
   }, [refreshKey]);
+
+  const handleSettingsChange = useCallback((next: ScheduleSettings) => {
+    setTotalSections(
+      next.morningSections + next.afternoonSections + next.eveningSections
+    );
+    setTotalWeeks(next.totalWeeks);
+  }, []);
+
+  const settingsController = useScheduleSettings({
+    refreshKey,
+    onFeedback: showNotice,
+    onSettingsChange: handleSettingsChange,
+    onSynced: () => {
+      void loadData();
+    },
+  });
 
   useEffect(() => {
     void loadData();
@@ -111,8 +153,7 @@ export function CourseManagerPage({
     setFormOpen(false);
     setEditingCourse(null);
     invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
-    setFeedbackTone("info");
-    setFeedback(message);
+    showNotice(message, "info");
     void loadData();
   };
 
@@ -124,8 +165,7 @@ export function CourseManagerPage({
       const res = await deleteCourse(target.id);
       if (!mountedRef.current) return;
       setConfirmDeleteCourse(null);
-      setFeedbackTone(res.ok ? "info" : "error");
-      setFeedback(res.message);
+      showNotice(res.message, res.ok ? "info" : "error");
       if (res.ok) {
         invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
         await loadData();
@@ -138,11 +178,13 @@ export function CourseManagerPage({
   };
 
   const subtitleText =
-    courses.length > 0
-      ? unscheduledCourses.length > 0
-        ? `共 ${courses.length} 门排课 · ${unscheduledCourses.length} 门实践课`
-        : `共 ${courses.length} 门排课`
-      : "教务同步与本地自建课程";
+    activeTab === "settings"
+      ? "配置学期周次与节次时间"
+      : courses.length > 0
+        ? unscheduledCourses.length > 0
+          ? `共 ${courses.length} 门排课 · ${unscheduledCourses.length} 门实践课`
+          : `共 ${courses.length} 门排课`
+        : "教务同步与本地自建课程";
 
   return (
     <div className="schedule-editor" data-testid="course-manager-page">
@@ -160,22 +202,66 @@ export function CourseManagerPage({
         <h1 className="subpage-topbar__title">课程管理</h1>
 
         <div className="subpage-topbar__right">
-          <button
-            type="button"
-            className="subpage-topbar__action subpage-topbar__action--primary"
-            onClick={() => {
-              setEditingCourse(null);
-              setFormOpen(true);
-            }}
-            data-testid="course-add-btn"
-          >
-            <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
-            <span>新增</span>
-          </button>
+          {activeTab === "courses" ? (
+            <button
+              type="button"
+              className="subpage-topbar__action subpage-topbar__action--primary"
+              onClick={() => {
+                setEditingCourse(null);
+                setFormOpen(true);
+              }}
+              data-testid="course-add-btn"
+            >
+              <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
+              <span>新增</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="subpage-topbar__action"
+              onClick={() => void settingsController.handleSync()}
+              disabled={
+                settingsController.syncing || settingsController.savingSettings
+              }
+              data-testid="schedule-sync-btn"
+            >
+              <RefreshCw size={14} strokeWidth={1.9} aria-hidden="true" />
+              <span>{settingsController.syncing ? "同步中" : "同步"}</span>
+            </button>
+          )}
         </div>
       </header>
 
-      <p className="subpage-subtitle tabular">{subtitleText}</p>
+      <div className="course-manager-subhead">
+        <p className="subpage-subtitle tabular">{subtitleText}</p>
+        <div
+          className="course-manager-tabs"
+          role="tablist"
+          aria-label="课程管理视图"
+          data-testid="course-manager-tabs"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "courses"}
+            className={`course-manager-tabs__btn${activeTab === "courses" ? " is-active" : ""}`}
+            onClick={() => setActiveTab("courses")}
+            data-testid="course-manager-tab-courses"
+          >
+            课程清单
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "settings"}
+            className={`course-manager-tabs__btn${activeTab === "settings" ? " is-active" : ""}`}
+            onClick={() => setActiveTab("settings")}
+            data-testid="course-manager-tab-settings"
+          >
+            课表设置
+          </button>
+        </div>
+      </div>
 
       <FloatingNotice
         message={feedback}
@@ -183,166 +269,178 @@ export function CourseManagerPage({
         onClose={() => setFeedback(null)}
       />
 
-      {loading && courses.length === 0 ? (
-        <section className="schedule-editor__panel" aria-busy="true">
-          <p className="schedule-editor__empty-title">正在读取课程清单</p>
-          <p className="schedule-editor__empty-desc">正在读取本地课表数据，请稍候</p>
-        </section>
-      ) : loadError && courses.length === 0 ? (
-        <section className="course-manager-error" role="alert">
-          <p className="course-manager-error__title">课程清单读取失败</p>
-          <p className="schedule-editor__empty-desc">{loadError}</p>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => void loadData()}
-          >
-            重试
-          </button>
-        </section>
-      ) : courses.length === 0 ? (
-        <section className="schedule-editor__panel" aria-label="已录入课程列表">
-          <p className="schedule-editor__empty-title">暂无课程记录</p>
-          <p className="schedule-editor__empty-desc">
-            可点击右上角新增本地课程，或前往个人中心授权智慧门户同步教务课表。
-          </p>
-          <div className="course-empty-actions">
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={() => {
-                setEditingCourse(null);
-                setFormOpen(true);
-              }}
-            >
-              新增课程
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={onOpenAccountCenter}
-            >
-              前往授权
-            </button>
-          </div>
-        </section>
-      ) : (
-        <ul
-          className="course-list-card"
-          aria-label="已录入课程列表"
-          data-testid="course-manager-list"
-        >
-          {courses.map((course) => {
-            const weekdayLabel =
-              WEEKDAY_SHORT_LABELS[course.weekday - 1] ?? String(course.weekday);
-            const place = [course.campus, course.location]
-              .filter(Boolean)
-              .join(" ");
-            const metaParts = [
-              `周${weekdayLabel} ${course.startSection}-${course.endSection}节`,
-              course.weeksText || null,
-              place || null,
-            ].filter(Boolean);
-
-            return (
-              <li key={course.id} className="course-row">
-                <div className="course-row__main">
-                  <div className="course-row__name">
-                    {course.courseMark ? `${course.courseMark} ` : ""}
-                    {course.name}
-                  </div>
-                  <div className="course-row__meta tabular">
-                    {metaParts.join(" · ")}
-                  </div>
-                </div>
-                <div className="course-row__actions">
-                  <button
-                    type="button"
-                    className="course-row__icon-btn"
-                    onClick={() => {
-                      setEditingCourse(course);
-                      setFormOpen(true);
-                    }}
-                    aria-label={`编辑 ${course.name}`}
-                    data-testid={`course-edit-btn-${course.id}`}
-                  >
-                    <Pencil size={15} strokeWidth={1.8} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className="course-row__icon-btn"
-                    disabled={deletingCourseId === course.id}
-                    onClick={() => setConfirmDeleteCourse(course)}
-                    aria-label={`删除 ${course.name}`}
-                    data-testid={`course-delete-btn-${course.id}`}
-                  >
-                    <Trash2 size={15} strokeWidth={1.8} aria-hidden="true" />
-                  </button>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-
-      <section
-        className="schedule-editor__panel"
-        aria-label="未排课与实践课程"
-        data-testid="schedule-unscheduled-section"
-      >
-        <button
-          type="button"
-          className="schedule-collapse-head"
-          aria-expanded={unscheduledOpen}
-          onClick={() => setUnscheduledOpen((prev) => !prev)}
-        >
-          <div className="schedule-collapse-head__text">
-            <h2 className="schedule-editor__panel-title">未排课 / 实践课程</h2>
-            <span className="schedule-editor__count tabular">
-              {unscheduledCourses.length > 0
-                ? `${unscheduledCourses.length} 门`
-                : "-- 门"}
-            </span>
-          </div>
-          {unscheduledOpen ? (
-            <ChevronUp size={18} strokeWidth={1.8} aria-hidden="true" />
+      {activeTab === "courses" ? (
+        <div key="courses" className="course-manager-pane">
+          {loading && courses.length === 0 ? (
+            <EmptyStateCard
+              busy
+              icon={<BookOpen size={17} strokeWidth={1.8} />}
+              title="正在读取课程清单"
+              description="正在读取本地课表数据，请稍候"
+            />
+          ) : loadError && courses.length === 0 ? (
+            <EmptyStateCard
+              tone="error"
+              role="alert"
+              icon={<AlertCircle size={17} strokeWidth={1.9} />}
+              title="课程清单读取失败"
+              description={loadError}
+              actions={[
+                {
+                  label: "重试",
+                  onClick: () => void loadData(),
+                  showChevron: false,
+                },
+              ]}
+            />
+          ) : courses.length === 0 ? (
+            <EmptyStateCard
+              icon={<BookOpen size={17} strokeWidth={1.8} />}
+              ariaLabel="已录入课程列表"
+              title="暂无课程记录"
+              description="同步教务课表，或手动添加本地课程"
+              actions={[
+                {
+                  label: "手动新增",
+                  variant: "ghost",
+                  onClick: () => {
+                    setEditingCourse(null);
+                    setFormOpen(true);
+                  },
+                },
+                {
+                  label: "前往授权",
+                  variant: "primary",
+                  onClick: onOpenAccountCenter,
+                },
+              ]}
+            />
           ) : (
-            <ChevronDown size={18} strokeWidth={1.8} aria-hidden="true" />
-          )}
-        </button>
+            <ul
+              className="course-list-card"
+              aria-label="已录入课程列表"
+              data-testid="course-manager-list"
+            >
+              {courses.map((course) => {
+                const weekdayLabel =
+                  WEEKDAY_SHORT_LABELS[course.weekday - 1] ??
+                  String(course.weekday);
+                const place = [course.campus, course.location]
+                  .filter(Boolean)
+                  .join(" ");
+                const metaParts = [
+                  `周${weekdayLabel} ${course.startSection}-${course.endSection}节`,
+                  course.weeksText || null,
+                  place || null,
+                ].filter(Boolean);
 
-        {unscheduledOpen &&
-          (unscheduledCourses.length === 0 ? (
-            <div className="schedule-editor__empty">
-              <p className="schedule-editor__empty-title">暂无未排课或实践课程</p>
-              <p className="schedule-editor__empty-desc">
-                同步教务课表后，无固定星期节次的实践或其它课程会展示在此。
-              </p>
-            </div>
-          ) : (
-            <ul className="schedule-editor__list">
-              {unscheduledCourses.map((item) => (
-                <li key={item.id} className="schedule-editor__item">
-                  <div className="course-row__main">
-                    <div className="course-row__name">{item.name}</div>
-                    <div className="course-row__meta tabular">
-                      {[
-                        item.teacher,
-                        item.weeksText,
-                        item.credits ? `${item.credits} 学分` : null,
-                        item.campus,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ") || "无排课时间说明"}
+                return (
+                  <li key={course.id} className="course-row">
+                    <div className="course-row__main">
+                      <div className="course-row__name">
+                        {course.courseMark ? `${course.courseMark} ` : ""}
+                        {course.name}
+                      </div>
+                      <div className="course-row__meta tabular">
+                        {metaParts.join(" · ")}
+                      </div>
                     </div>
-                  </div>
-                </li>
-              ))}
+                    <div className="course-row__actions">
+                      <button
+                        type="button"
+                        className="course-row__icon-btn"
+                        onClick={() => {
+                          setEditingCourse(course);
+                          setFormOpen(true);
+                        }}
+                        aria-label={`编辑 ${course.name}`}
+                        data-testid={`course-edit-btn-${course.id}`}
+                      >
+                        <Pencil size={15} strokeWidth={1.8} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="course-row__icon-btn"
+                        disabled={deletingCourseId === course.id}
+                        onClick={() => setConfirmDeleteCourse(course)}
+                        aria-label={`删除 ${course.name}`}
+                        data-testid={`course-delete-btn-${course.id}`}
+                      >
+                        <Trash2 size={15} strokeWidth={1.8} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
-          ))}
-      </section>
+          )}
 
-      <p className="schedule-footnote">来源：教务系统课表与本地课程</p>
+          <section
+            className="schedule-editor__panel"
+            aria-label="未排课与实践课程"
+            data-testid="schedule-unscheduled-section"
+          >
+            <button
+              type="button"
+              className="schedule-collapse-head"
+              aria-expanded={unscheduledOpen}
+              onClick={() => setUnscheduledOpen((prev) => !prev)}
+            >
+              <div className="schedule-collapse-head__text">
+                <h2 className="schedule-editor__panel-title">
+                  未排课 / 实践课程
+                </h2>
+                <span className="schedule-editor__count tabular">
+                  {unscheduledCourses.length > 0
+                    ? `${unscheduledCourses.length} 门`
+                    : "-- 门"}
+                </span>
+              </div>
+              {unscheduledOpen ? (
+                <ChevronUp size={18} strokeWidth={1.8} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={18} strokeWidth={1.8} aria-hidden="true" />
+              )}
+            </button>
+
+            {unscheduledOpen &&
+              (unscheduledCourses.length === 0 ? (
+                <EmptyStateCard
+                  tone="inset"
+                  title="暂无未排课或实践课程"
+                  description="同步教务课表后，无固定星期节次的实践或其它课程会展示在此。"
+                />
+              ) : (
+                <ul className="schedule-editor__list">
+                  {unscheduledCourses.map((item) => (
+                    <li key={item.id} className="schedule-editor__item">
+                      <div className="course-row__main">
+                        <div className="course-row__name">{item.name}</div>
+                        <div className="course-row__meta tabular">
+                          {[
+                            item.teacher,
+                            item.weeksText,
+                            item.credits ? `${item.credits} 学分` : null,
+                            item.campus,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || "无排课时间说明"}
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              ))}
+          </section>
+
+          <p className="schedule-footnote">来源：教务系统课表与本地课程</p>
+        </div>
+      ) : (
+        <div key="settings" className="course-manager-pane">
+          <ScheduleSettingsPanel controller={settingsController} />
+          <p className="schedule-footnote">来源：教务系统课表与本地设置</p>
+        </div>
+      )}
 
       <CourseFormModal
         open={formOpen}

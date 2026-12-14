@@ -5,6 +5,7 @@ import {
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
+import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
 import { getElectricitySummary } from "./api";
 import {
   computeElectricityPrediction,
@@ -114,6 +115,23 @@ export function ElectricityMetricCard({
       lastSyncedAt: reportedSyncedAt,
     });
   }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt]);
+
+  const valueMotionKey = (() => {
+    if (prediction.status === "empty") return "empty|--";
+    if (prediction.status === "no_usage") {
+      return `no_usage|${(summary?.remainingKwh ?? 0).toFixed(1)}`;
+    }
+    if (prediction.status === "depleted") {
+      const actualRemaining = summary?.remainingKwh;
+      const isArrears = actualRemaining != null && actualRemaining < 0;
+      return `depleted|${isArrears ? actualRemaining.toFixed(1) : "0"}|${prediction.isExtrapolated ? "est" : "raw"}`;
+    }
+    if (prediction.isExtrapolated && prediction.estimatedRemainingKwh != null) {
+      return `est|${formatEstimatedKwhCompact(prediction.estimatedRemainingKwh)}`;
+    }
+    return `raw|${(summary?.remainingKwh ?? 0).toFixed(1)}`;
+  })();
+  const valueMotion = useMetricValueMotion(valueMotionKey);
 
   const renderValueRow = () => {
     if (prediction.status === "empty") {
@@ -255,7 +273,12 @@ export function ElectricityMetricCard({
         className="metric-card__value-row metric-card__value-row--electricity tabular"
         data-testid="electricity-metric-value"
       >
-        {renderValueRow()}
+        <span
+          key={valueMotion.motionKey}
+          className={`metric-card__value-swap${valueMotion.animate ? " is-animating" : ""}`}
+        >
+          {renderValueRow()}
+        </span>
       </div>
 
       {renderFooter()}

@@ -3,13 +3,10 @@ import type { EntryStatus } from "../../shared/entryStatus";
 import { useElectricityEntryStatus } from "../electricity";
 import { useExamsEntryStatus } from "../exams";
 import { useLibrarySeatEntryStatus } from "../library-seat";
-import {
-  useScheduleEntryStatus,
-  useScheduleSettingsEntryStatus,
-} from "../schedule";
+import { useScheduleEntryStatus } from "../schedule";
 import { useTasksEntryStatus } from "../tasks";
 
-export type ToolboxGroupId = "study" | "life" | "settings";
+export type ToolboxGroupId = "study" | "life";
 
 export interface ToolboxGroupDescriptor {
   id: ToolboxGroupId;
@@ -29,7 +26,6 @@ export interface ToolboxFeatureDescriptor {
 export const TOOLBOX_GROUPS: readonly ToolboxGroupDescriptor[] = [
   { id: "study", label: "学业" },
   { id: "life", label: "生活" },
-  { id: "settings", label: "设置" },
 ];
 
 export const TOOLBOX_FEATURES: readonly ToolboxFeatureDescriptor[] = [
@@ -38,7 +34,7 @@ export const TOOLBOX_FEATURES: readonly ToolboxFeatureDescriptor[] = [
     title: "课程管理",
     group: "study",
     useEntryStatus: useScheduleEntryStatus,
-    description: "查看教务排课、未排课实践课并管理本地自建课程",
+    description: "查看教务排课、未排课实践课、管理本地课程与课表学期设置",
     sourceLabel: "教务系统",
   },
   {
@@ -72,13 +68,5 @@ export const TOOLBOX_FEATURES: readonly ToolboxFeatureDescriptor[] = [
     useEntryStatus: useLibrarySeatEntryStatus,
     description: "固定座位每日考勤守座、分楼层余座查询与预约辅助",
     sourceLabel: "智慧门户图书馆",
-  },
-  {
-    id: "schedule-editor",
-    title: "课表与学期设置",
-    group: "settings",
-    useEntryStatus: useScheduleSettingsEntryStatus,
-    description: "配置开学日期、周次、周末显示、节数与上下课时间",
-    sourceLabel: "教务系统",
   },
 ];

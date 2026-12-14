@@ -9,6 +9,38 @@ import type { ExamsListResponse } from "./types";
 
 export const EXAMS_LIST_CACHE_KEY = "exams.list.default";
 
+let inflightRefreshKey: number | null = null;
+let inflightRequest: Promise<ExamsListResponse | null> | null = null;
+
+/**
+ * 共享考试列表 in-flight 请求，避免同页多个入口/卡片重复发起 IPC。
+ */
+export function fetchSharedExamsList(
+  refreshKey: number
+): Promise<ExamsListResponse | null> {
+  if (inflightRequest && inflightRefreshKey === refreshKey) {
+    return inflightRequest;
+  }
+
+  inflightRefreshKey = refreshKey;
+  const req = listExams({})
+    .then((res) => {
+      if (!res.ok || !res.data) return null;
+      writeMemorySnapshot(EXAMS_LIST_CACHE_KEY, res.data, refreshKey);
+      return res.data;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (inflightRequest === req) {
+        inflightRequest = null;
+        inflightRefreshKey = null;
+      }
+    });
+
+  inflightRequest = req;
+  return req;
+}
+
 function formatShanghaiMonthDay(iso: string): string | null {
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return null;
@@ -32,10 +64,9 @@ export function useExamsEntryStatus(refreshKey = 0): EntryStatus | null {
     }
 
     let active = true;
-    void listExams({}).then((res) => {
-      if (!active || !res.ok || !res.data) return;
-      writeMemorySnapshot(EXAMS_LIST_CACHE_KEY, res.data, refreshKey);
-      setData(res.data);
+    void fetchSharedExamsList(refreshKey).then((res) => {
+      if (!active || !res) return;
+      setData(res);
     });
     return () => {
       active = false;
