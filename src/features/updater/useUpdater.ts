@@ -37,6 +37,7 @@ export function useUpdater(): UpdaterController {
 
   const mountedRef = useRef(true);
   const checkingRef = useRef(false);
+  const updatingRef = useRef(false);
 
   const checkUpdates = useCallback(
     async (options?: { silent?: boolean }) => {
@@ -49,32 +50,40 @@ export function useUpdater(): UpdaterController {
         setFeedback(null);
       }
 
-      const res = await checkForAppUpdate();
+      try {
+        const res = await checkForAppUpdate();
 
-      checkingRef.current = false;
-      if (!mountedRef.current) return;
-      setChecking(false);
+        if (!mountedRef.current) return;
 
-      if (res.data) {
-        setLastCheck(res.data);
+        if (res.data) {
+          setLastCheck(res.data);
 
-        if (res.data.hasUpdate && res.data.latestVersion) {
-          const currentIgnored = getIgnoredUpdateVersion();
-          setIgnoredVersionState(currentIgnored);
+          if (res.data.hasUpdate && res.data.latestVersion) {
+            const currentIgnored = getIgnoredUpdateVersion();
+            setIgnoredVersionState(currentIgnored);
 
-          if (!silent || !isVersionIgnored(res.data.latestVersion, currentIgnored)) {
-            setModalOpen(true);
+            if (
+              !silent ||
+              !isVersionIgnored(res.data.latestVersion, currentIgnored)
+            ) {
+              setModalOpen(true);
+            }
+
+            if (!silent) {
+              setFeedback(res.message);
+            }
+            return;
           }
-
-          if (!silent) {
-            setFeedback(res.message);
-          }
-          return;
         }
-      }
 
-      if (!silent) {
-        setFeedback(res.message);
+        if (!silent) {
+          setFeedback(res.message);
+        }
+      } finally {
+        checkingRef.current = false;
+        if (mountedRef.current) {
+          setChecking(false);
+        }
       }
     },
     []
@@ -82,18 +91,20 @@ export function useUpdater(): UpdaterController {
 
   useEffect(() => {
     mountedRef.current = true;
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     let startupTimer: number | null = null;
 
     void getUpdaterStatus().then((res) => {
-      if (!mountedRef.current || !res.data) return;
+      if (cancelled || !res.data) return;
       setRuntimeStatus(res.data);
     });
 
     void subscribeUpdateProgress((payload) => {
-      if (!mountedRef.current) return;
+      if (cancelled) return;
       setProgress(payload);
       if (payload.stage === "error") {
+        updatingRef.current = false;
         setUpdating(false);
         setFeedback(payload.message);
       } else if (
@@ -102,11 +113,17 @@ export function useUpdater(): UpdaterController {
         payload.stage === "opened_installer" ||
         payload.stage === "permission_required"
       ) {
+        updatingRef.current = false;
         setUpdating(false);
         setFeedback(payload.message);
+        // 下载（可能已在后台完成）进入可重启状态时重新弹出更新弹窗提示重启；
+        // UpdateModal 在没有可展示的新版本信息时会自行返回 null，重开不会产生空弹窗。
+        if (payload.stage === "ready") {
+          setModalOpen(true);
+        }
       }
     }).then((dispose) => {
-      if (!mountedRef.current) {
+      if (cancelled) {
         dispose();
       } else {
         unlisten = dispose;
@@ -116,11 +133,14 @@ export function useUpdater(): UpdaterController {
     // 仅在真实 Tauri 客户端中延迟执行启动静默检查，避免影响首屏渲染或单元测试
     if (isTauriRuntime()) {
       startupTimer = window.setTimeout(() => {
-        void checkUpdates({ silent: true });
+        if (!cancelled) {
+          void checkUpdates({ silent: true });
+        }
       }, STARTUP_SILENT_CHECK_DELAY_MS);
     }
 
     return () => {
+      cancelled = true;
       mountedRef.current = false;
       if (startupTimer !== null) {
         window.clearTimeout(startupTimer);
@@ -132,7 +152,8 @@ export function useUpdater(): UpdaterController {
   }, [checkUpdates]);
 
   const startUpdate = useCallback(async () => {
-    if (updating) return;
+    if (updatingRef.current) return;
+    updatingRef.current = true;
     setUpdating(true);
     setFeedback(null);
 
@@ -141,22 +162,22 @@ export function useUpdater(): UpdaterController {
       setIgnoredVersionState(null);
     }
 
-    const res = await installOrOpenUpdate();
-    if (!mountedRef.current) return;
+    try {
+      const res = await installOrOpenUpdate();
+      if (!mountedRef.current) return;
 
-    if (res.data) {
-      setProgress(res.data);
-    }
+      if (res.data) {
+        setProgress(res.data);
+      }
 
-    if (!res.ok) {
-      setUpdating(false);
       setFeedback(res.message);
-      return;
+    } finally {
+      updatingRef.current = false;
+      if (mountedRef.current) {
+        setUpdating(false);
+      }
     }
-
-    setUpdating(false);
-    setFeedback(res.message);
-  }, [lastCheck, updating]);
+  }, [lastCheck]);
 
   const relaunch = useCallback(async () => {
     const res = await relaunchApp();

@@ -1,3 +1,4 @@
+import { formatShanghaiMonthDayTime } from "../../shared/time";
 import type { TaskEventType, TaskItem, TaskStatus } from "./types";
 
 const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
@@ -13,17 +14,10 @@ export type TaskUrgencyLevel =
   | "completed";
 
 /**
- * 格式化绝对截止时间为 `MM-DD HH:mm`（如 `12-07 23:00`）。
+ * 格式化绝对截止时间为东八区 `MM-DD HH:mm`（如 `12-07 23:00`）。
  */
 export function formatShortDeadline(dueAt: string | null): string | null {
-  if (!dueAt) return null;
-  const date = new Date(dueAt);
-  if (Number.isNaN(date.getTime())) return null;
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  const hours = String(date.getHours()).padStart(2, "0");
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-  return `${month}-${day} ${hours}:${minutes}`;
+  return formatShanghaiMonthDayTime(dueAt);
 }
 
 /**
@@ -141,9 +135,13 @@ export function isNearCacheStale(
 ): boolean {
   if (!cacheGenerateTime) return false;
   const normalized = cacheGenerateTime.trim().replace(" ", "T");
-  const withTz = /([zZ]|[+-]\d{2}:\d{2})$/.test(normalized)
+  const hasTz = /([zZ]|[+-]\d{2}:\d{2})$/.test(normalized);
+  const hasSeconds = /T\d{1,2}:\d{2}:\d{2}/.test(normalized);
+  const withTz = hasTz
     ? normalized
-    : `${normalized}:00+08:00`;
+    : hasSeconds
+      ? `${normalized}+08:00`
+      : `${normalized}:00+08:00`;
   const generatedMs = Date.parse(withTz);
   if (Number.isNaN(generatedMs)) return false;
   return nowMs - generatedMs > FOUR_HOURS_MS;

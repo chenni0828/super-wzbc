@@ -1,9 +1,21 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
-import { getTasksSummary } from "./api";
+import {
+  readMemorySnapshot,
+  writeMemorySnapshot,
+} from "../../shared/snapshotCache";
+import { useLiveClock } from "../../shared/useLiveClock";
+import { getTasksSummary, listTasks } from "./api";
+import {
+  TASKS_SNAPSHOT_CACHE_KEY,
+  countTaskViewStatuses,
+  normalizeTasksSnapshot,
+} from "./taskViewUtils";
 import { formatLiveCountdown, formatShortDeadline } from "./timeUtils";
-import type { TasksSummary } from "./types";
-import "../electricity/electricity.css";
+import type { TasksListResponse, TasksSummary } from "./types";
+import "../../shared/metricCard.css";
+
+const TASKS_SUMMARY_CACHE_KEY = "tasks.summary";
 
 interface TasksMetricCardProps {
   refreshKey?: number;
@@ -17,36 +29,107 @@ export function TasksMetricCard({
   onOpenDetail,
   summaryOverride,
 }: TasksMetricCardProps) {
-  const [fetchedSummary, setFetchedSummary] = useState<TasksSummary | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [fetchedSummary, setFetchedSummary] = useState<TasksSummary | null>(
+    () =>
+      summaryOverride !== undefined
+        ? null
+        : readMemorySnapshot<TasksSummary>(TASKS_SUMMARY_CACHE_KEY, refreshKey)
+  );
 
   useEffect(() => {
     if (summaryOverride !== undefined) return;
     let active = true;
     void getTasksSummary().then((res) => {
-      if (!active) return;
+      if (!active || !res.ok) return;
       setFetchedSummary(res.data);
+      if (res.data) {
+        writeMemorySnapshot(TASKS_SUMMARY_CACHE_KEY, res.data, refreshKey);
+      }
     });
     return () => {
       active = false;
     };
   }, [summaryOverride, refreshKey]);
 
+  // 主数字与详情页同源：优先读详情页写入的内存快照，没有可用快照时自行读取全量列表并回写快照
+  const [fetchedList, setFetchedList] = useState<{
+    revision: number;
+    data: TasksListResponse;
+  } | null>(null);
+
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
+    if (summaryOverride !== undefined) return;
+    if (
+      readMemorySnapshot<TasksListResponse>(
+        TASKS_SNAPSHOT_CACHE_KEY,
+        refreshKey
+      )
+    ) {
+      return;
+    }
+    let active = true;
+    void listTasks({ filter: "all_including_ignored" }).then((res) => {
+      if (!active || !res.ok || !res.data) return;
+      const next = normalizeTasksSnapshot(res.data);
+      setFetchedList({ revision: refreshKey, data: next });
+      writeMemorySnapshot(TASKS_SNAPSHOT_CACHE_KEY, next, refreshKey);
+    });
+    return () => {
+      active = false;
+    };
+  }, [summaryOverride, refreshKey]);
+
+  const cachedRaw =
+    summaryOverride !== undefined
+      ? null
+      : readMemorySnapshot<TasksListResponse>(
+          TASKS_SNAPSHOT_CACHE_KEY,
+          refreshKey
+        );
+  // 快照可能来自测试或旧版本写入的半结构数据，统一补齐后再参与计数
+  const cachedList = useMemo(
+    () => (cachedRaw ? normalizeTasksSnapshot(cachedRaw) : null),
+    [cachedRaw]
+  );
+  const listSnapshot =
+    cachedList ??
+    (fetchedList?.revision === refreshKey ? fetchedList.data : null);
 
   const summary = summaryOverride !== undefined ? summaryOverride : fetchedSummary;
+  const hasTimedActiveTasks =
+    listSnapshot?.items.some(
+      (item) =>
+        !item.ignored && item.status !== "completed" && Boolean(item.dueAt)
+    ) ?? false;
+  const nowMs = useLiveClock({
+    intervalMs: 60_000,
+    enabled: Boolean(summary?.nearestPendingDueAt) || hasTimedActiveTasks,
+  });
 
   const hasCount =
     summary != null &&
     (summary.pendingCount != null || summary.overdueCount != null);
 
-  // 主数字展示 pendingCount + overdueCount，保持两字段严格拆分语义
-  const totalActionable = hasCount
+  // 外部注入摘要（确定性验证）时保持 pendingCount + overdueCount 严格拆分语义
+  const summaryActionable = hasCount
     ? (summary.pendingCount ?? 0) + (summary.overdueCount ?? 0)
     : null;
+
+  // 与详情页 Tab 计数共用纯函数：不含已忽略，含 60 秒宽限期内的刚逾期条目；尚未同步过时显示 "--"
+  const listActionable = useMemo(() => {
+    if (!listSnapshot) return null;
+    if (listSnapshot.lastSyncedAt === null && listSnapshot.syncScope === null) {
+      return null;
+    }
+    const counts = countTaskViewStatuses(listSnapshot.items, nowMs);
+    return counts.pending + counts.overdue;
+  }, [listSnapshot, nowMs]);
+
+  // 列表尚未返回或读取失败时回落到摘要计数，避免首帧闪「--」；列表就绪后以同源口径为准
+  const totalActionable =
+    summaryOverride !== undefined
+      ? summaryActionable
+      : (listActionable ?? summaryActionable);
 
   const titleLabel = summary?.syncScope === "full" ? "全部待办" : "临近待办";
 

@@ -1,6 +1,19 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { ChevronLeft, ChevronRight, Clock } from "lucide-react";
 import type { ViewportMode } from "../../platform/viewport";
+import {
+  readMemorySnapshot,
+  writeMemorySnapshot,
+} from "../../shared/snapshotCache";
+import { useLiveClock } from "../../shared/useLiveClock";
 import { getScheduleSnapshot } from "./api";
 import { CourseDetailSheet } from "./CourseDetailSheet";
 import {
@@ -75,6 +88,8 @@ function getCourseMarkTone(courseMark: string | null): "lecture" | "lab" | "othe
   return "other";
 }
 
+const EMPTY_DETAIL_ITEMS: DecoratedCourse[] = [];
+
 export function ScheduleBoard({
   viewport,
   refreshKey = 0,
@@ -87,8 +102,11 @@ export function ScheduleBoard({
   const [viewMode, setViewMode] = useState<ScheduleViewMode>(() =>
     viewport === "desktop" ? "week" : "day"
   );
-  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
-  const effectiveNowMs = nowMsOverride ?? clockNowMs;
+  const [clockInterval, setClockInterval] = useState<number | "midnight">("midnight");
+  const effectiveNowMs = useLiveClock({
+    intervalMs: clockInterval,
+    overrideMs: nowMsOverride,
+  });
   const todayDayKey = toIsoDate(
     initialDateOverride ?? new Date(effectiveNowMs)
   );
@@ -103,13 +121,32 @@ export function ScheduleBoard({
   const [selectedDate, setSelectedDate] = useState<Date>(() =>
     normalizeDate(initialDateOverride ?? new Date(effectiveNowMs))
   );
+  const previousToday = useRef(today);
+  useEffect(() => {
+    const prev = previousToday.current;
+    previousToday.current = today;
+    setSelectedDate((selected) => isSameDay(selected, prev) ? today : selected);
+  }, [today]);
+
   const [fetchedSnapshot, setFetchedSnapshot] = useState<ScheduleSnapshot | null>(
-    null
+    () =>
+      snapshotOverride !== undefined
+        ? null
+        : readMemorySnapshot<ScheduleSnapshot>("schedule.snapshot", refreshKey)
   );
-  const [loading, setLoading] = useState(() => snapshotOverride === undefined);
+  const [loading, setLoading] = useState(
+    () =>
+      snapshotOverride === undefined &&
+      readMemorySnapshot<ScheduleSnapshot>("schedule.snapshot", refreshKey) === null
+  );
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // 读取失败信息独立于提示条保存：关闭提示条不会把失败态退回「暂无课表数据」空态
+  const [loadFailure, setLoadFailure] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [detailItems, setDetailItems] = useState<DecoratedCourse[] | null>(null);
 
   const dateStripRef = useRef<HTMLDivElement | null>(null);
+  const hasSnapshotRef = useRef(fetchedSnapshot !== null);
 
   useEffect(() => {
     setViewMode(viewport === "desktop" ? "week" : "day");
@@ -120,21 +157,37 @@ export function ScheduleBoard({
   useEffect(() => {
     if (snapshotOverride !== undefined) {
       setLoading(false);
+      setLoadError(null);
+      setLoadFailure(null);
       return;
     }
     let active = true;
-    setLoading(true);
+    // 已有课表快照时不置 loading=true，避免切换日期导致顶部实时状态栏与列表闪灭
+    if (!hasSnapshotRef.current) {
+      setLoading(true);
+    }
     void getScheduleSnapshot({ view: viewMode, anchorDate: anchorIso }).then(
       (res) => {
         if (!active) return;
+        if (!res.ok) {
+          const message = res.message || "读取本地课表快照失败";
+          setLoadError(message);
+          setLoadFailure(message);
+          setLoading(false);
+          return;
+        }
+        setLoadError(null);
+        setLoadFailure(null);
         setFetchedSnapshot(res.data);
+        if (res.data) {
+          writeMemorySnapshot("schedule.snapshot", res.data, refreshKey);
+        }
+        hasSnapshotRef.current = res.data !== null;
         setLoading(false);
       }
     );
-    return () => {
-      active = false;
-    };
-  }, [viewMode, anchorIso, refreshKey, snapshotOverride]);
+    return () => { active = false; };
+  }, [viewMode, anchorIso, refreshKey, snapshotOverride, reloadTick]);
 
   const snapshot =
     snapshotOverride !== undefined ? snapshotOverride : fetchedSnapshot;
@@ -154,6 +207,16 @@ export function ScheduleBoard({
   }, [viewMode, anchorIso]);
 
   const courses = snapshot?.courses ?? [];
+  // 读取失败时是否仍有可展示的课表数据（缓存快照中有课程）
+  const hasScheduleData = courses.length > 0;
+  // 失败且没有任何可展示课表数据：显示独立错误态，替代「暂无课表数据」空态与视图内容
+  const showLoadFailure = loadFailure !== null && !hasScheduleData;
+
+  const handleRetryLoad = useCallback(() => {
+    setLoadError(null);
+    setReloadTick((n) => n + 1);
+  }, []);
+
   const showWeekend = snapshot?.showWeekend ?? true;
   const showNonCurrentWeek = snapshot?.showNonCurrentWeek ?? false;
   const weekStartDay: WeekStartDay = snapshot?.weekStartDay ?? 1;
@@ -294,24 +357,36 @@ export function ScheduleBoard({
     [todayActiveCourses, periodTimeMap, today, effectiveNowMs]
   );
 
+  const nextInterval = liveResult.needsSecondTick
+    ? 1_000
+    : liveResult.state.kind === "between_classes" ? 30_000 : "midnight";
   useEffect(() => {
-    if (nowMsOverride !== undefined) return;
-    const syncClock = () => setClockNowMs(Date.now());
-    const intervalMs = liveResult.needsSecondTick ? 1_000 : 30_000;
-    const timer = window.setInterval(syncClock, intervalMs);
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        syncClock();
-      }
-    };
-    window.addEventListener("focus", syncClock);
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener("focus", syncClock);
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, [nowMsOverride, liveResult.needsSecondTick]);
+    setClockInterval(nextInterval);
+  }, [nextInterval]);
+
+  const liveCourseId =
+    liveResult.state.kind === "in_class" ? liveResult.state.course.id : null;
+
+  const handleSelectDayAndOpenDayView = useCallback((date: Date) => {
+    setSelectedDate(date);
+    setViewMode("day");
+  }, []);
+
+  const handleSelectDateOnly = useCallback((date: Date) => {
+    setSelectedDate(date);
+  }, []);
+
+  const handleOpenDetailItems = useCallback((items: DecoratedCourse[]) => {
+    setDetailItems(items);
+  }, []);
+
+  const handleOpenSingleCourseDetail = useCallback((item: DecoratedCourse) => {
+    setDetailItems([item]);
+  }, []);
+
+  const handleCloseDetail = useCallback(() => {
+    setDetailItems(null);
+  }, []);
 
   const isViewingToday = isSameDay(selectedDate, today);
   const isViewingTodayInClassDay =
@@ -491,77 +566,112 @@ export function ScheduleBoard({
         </div>
       )}
 
+      {loadError && hasScheduleData && (
+        <div className="feedback-banner" role="alert">
+          <span>{loadError}</span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+            <button
+              type="button"
+              className="feedback-banner__close"
+              onClick={handleRetryLoad}
+            >
+              重试
+            </button>
+            <button
+              type="button"
+              className="feedback-banner__close"
+              onClick={() => setLoadError(null)}
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
+
       {showTopLiveBanner && (
         <ScheduleLiveBanner
           state={liveResult.state}
           omitCampusPrefix={omitCampusPrefix}
-          onOpenCourse={(item) => setDetailItems([item])}
+          onOpenCourse={handleOpenSingleCourseDetail}
           onOpenScheduleEditor={onOpenScheduleEditor}
         />
       )}
 
-      <div
-        className="schedule-board__viewport"
-        data-view-mode={viewMode}
-        data-testid="schedule-viewport"
-      >
-        {viewMode === "week" && (
-          <WeekGridView
-            weekDays={weekDays}
-            sections={sections}
-            morningSections={morningSections}
-            afternoonSections={afternoonSections}
-            periodTimeMap={periodTimeMap}
-            courses={visibleDecoratedCourses}
-            hasAnyCourses={courses.length > 0}
-            omitCampusPrefix={omitCampusPrefix}
-            loading={loading}
-            liveState={liveResult.state}
-            todayWeekday={todayWeekday}
-            onSelectDay={(date) => {
-              setSelectedDate(date);
-              setViewMode("day");
-            }}
-            onOpenDetail={(items) => setDetailItems(items)}
-            onOpenAccountCenter={onOpenAccountCenter}
-            onOpenScheduleEditor={onOpenScheduleEditor}
-          />
-        )}
+      {showLoadFailure ? (
+        <div className="schedule-load-failure" role="alert">
+          <div className="schedule-empty-card schedule-empty-card--error">
+            <p className="schedule-empty-card__title">课表读取失败</p>
+            <p className="schedule-empty-card__desc">{loadFailure}</p>
+            <div className="schedule-empty-card__actions">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={loading}
+                onClick={handleRetryLoad}
+              >
+                重试
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div
+          className="schedule-board__viewport"
+          data-view-mode={viewMode}
+          data-testid="schedule-viewport"
+        >
+          {viewMode === "week" && (
+            <WeekGridView
+              weekDays={weekDays}
+              sections={sections}
+              morningSections={morningSections}
+              afternoonSections={afternoonSections}
+              periodTimeMap={periodTimeMap}
+              courses={visibleDecoratedCourses}
+              hasAnyCourses={courses.length > 0}
+              omitCampusPrefix={omitCampusPrefix}
+              loading={loading}
+              liveCourseId={liveCourseId}
+              todayWeekday={todayWeekday}
+              onSelectDay={handleSelectDayAndOpenDayView}
+              onOpenDetail={handleOpenDetailItems}
+              onOpenAccountCenter={onOpenAccountCenter}
+              onOpenScheduleEditor={onOpenScheduleEditor}
+            />
+          )}
 
-        {viewMode === "day" && (
-          <DayListView
-            periodTimeMap={periodTimeMap}
-            courses={dayCourses}
-            upcomingDay={upcomingDay}
-            hasAnyCourses={courses.length > 0}
-            omitCampusPrefix={omitCampusPrefix}
-            loading={loading}
-            isViewingToday={isViewingToday}
-            liveState={liveResult.state}
-            coursePhaseMap={liveResult.coursePhaseMap}
-            onOpenDetail={(item) => setDetailItems([item])}
-            onSelectDate={(date) => setSelectedDate(date)}
-            onOpenAccountCenter={onOpenAccountCenter}
-            onOpenScheduleEditor={onOpenScheduleEditor}
-          />
-        )}
+          {viewMode === "day" && (
+            <DayListView
+              periodTimeMap={periodTimeMap}
+              courses={dayCourses}
+              upcomingDay={upcomingDay}
+              hasAnyCourses={courses.length > 0}
+              omitCampusPrefix={omitCampusPrefix}
+              loading={loading}
+              isViewingToday={isViewingToday}
+              liveState={liveResult.state}
+              coursePhaseMap={liveResult.coursePhaseMap}
+              onOpenDetail={handleOpenSingleCourseDetail}
+              onSelectDate={handleSelectDateOnly}
+              onOpenAccountCenter={onOpenAccountCenter}
+              onOpenScheduleEditor={onOpenScheduleEditor}
+            />
+          )}
 
-        {viewMode === "month" && (
-          <MonthMatrixView
-            monthGrid={monthGrid}
-            weekStartDay={weekStartDay}
-            selectedIso={anchorIso}
-            courses={courses}
-            semesterStartDate={snapshot?.semesterStartDate ?? null}
-            currentWeek={snapshot?.currentWeek ?? null}
-            today={today}
-            onSelectDate={(date) => {
-              setSelectedDate(date);
-              setViewMode("day");
-            }}
-          />
-        )}
-      </div>
+          {viewMode === "month" && (
+            <MonthMatrixView
+              monthGrid={monthGrid}
+              weekStartDay={weekStartDay}
+              selectedIso={anchorIso}
+              courses={courses}
+              semesterStartDate={snapshot?.semesterStartDate ?? null}
+              currentWeek={snapshot?.currentWeek ?? null}
+              today={today}
+              onSelectDate={handleSelectDayAndOpenDayView}
+            />
+          )}
+        </div>
+      )}
 
       <footer className="schedule-board__footer">
         <span className="schedule-board__sync-note tabular" title={footerNote}>
@@ -578,10 +688,10 @@ export function ScheduleBoard({
 
       <CourseDetailSheet
         open={detailItems !== null}
-        items={detailItems ?? []}
+        items={detailItems ?? EMPTY_DETAIL_ITEMS}
         periodTimeMap={periodTimeMap}
         showWeekBadge={displayWeek !== null}
-        onClose={() => setDetailItems(null)}
+        onClose={handleCloseDetail}
       />
     </section>
   );
@@ -750,7 +860,7 @@ interface WeekGridViewProps {
   hasAnyCourses: boolean;
   omitCampusPrefix: boolean;
   loading: boolean;
-  liveState: ScheduleLiveState;
+  liveCourseId: string | null;
   todayWeekday: number;
   onSelectDay: (date: Date) => void;
   onOpenDetail: (items: DecoratedCourse[]) => void;
@@ -770,7 +880,7 @@ function formatCourseTooltip(course: CourseItem): string {
     .join(" / ");
 }
 
-function WeekGridView({
+const WeekGridView = memo(function WeekGridView({
   weekDays,
   sections,
   morningSections,
@@ -780,7 +890,7 @@ function WeekGridView({
   hasAnyCourses,
   omitCampusPrefix,
   loading,
-  liveState,
+  liveCourseId,
   todayWeekday,
   onSelectDay,
   onOpenDetail,
@@ -900,11 +1010,9 @@ function WeekGridView({
               const isSplit = block.laneCount > 1;
               const isLiveBlock =
                 hasTodayInWeek &&
-                liveState.kind === "in_class" &&
+                liveCourseId !== null &&
                 block.weekday === todayWeekday &&
-                block.items.some(
-                  (entry) => entry.course.id === liveState.course.id
-                );
+                block.items.some((entry) => entry.course.id === liveCourseId);
 
               const splitStyle: CSSProperties = isSplit
                 ? {
@@ -1009,7 +1117,7 @@ function WeekGridView({
       </div>
     </div>
   );
-}
+});
 
 interface DayListViewProps {
   periodTimeMap: Map<number, PeriodTimeSlot>;
@@ -1029,7 +1137,7 @@ interface DayListViewProps {
 
 const UPCOMING_PREVIEW_LIMIT = 2;
 
-function DayListView({
+const DayListView = memo(function DayListView({
   periodTimeMap,
   courses,
   upcomingDay,
@@ -1288,7 +1396,7 @@ function DayListView({
         ) : null)}
     </div>
   );
-}
+});
 
 interface MonthMatrixViewProps {
   monthGrid: ReturnType<typeof getMonthGrid>;
@@ -1301,7 +1409,7 @@ interface MonthMatrixViewProps {
   onSelectDate: (date: Date) => void;
 }
 
-function MonthMatrixView({
+const MonthMatrixView = memo(function MonthMatrixView({
   monthGrid,
   weekStartDay,
   selectedIso,
@@ -1354,4 +1462,4 @@ function MonthMatrixView({
       </div>
     </div>
   );
-}
+});

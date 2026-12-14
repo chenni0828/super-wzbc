@@ -1,4 +1,4 @@
-import type { AccountProviderDescriptor } from "./types";
+import type { AccountProviderDescriptor, AccountProviderId } from "./types";
 
 /**
  * 外部账号源注册表。
@@ -37,7 +37,7 @@ export const ACCOUNT_PROVIDERS: readonly AccountProviderDescriptor[] = [
 ];
 
 export function getProviderDescriptor(
-  providerId: string
+  providerId: AccountProviderId
 ): AccountProviderDescriptor | undefined {
   return ACCOUNT_PROVIDERS.find((item) => item.id === providerId);
 }

@@ -1,3 +1,5 @@
+export type AccountProviderId = "portal" | "chaoxing";
+
 export type AccountConnectionStatus =
   | "unauthenticated"
   | "authenticated"
@@ -14,7 +16,7 @@ export interface SubServiceSession {
 }
 
 export interface AccountState {
-  providerId: string;
+  providerId: AccountProviderId;
   status: AccountConnectionStatus;
   /** 学号（教务 xsxx.XH）或脱敏登录账号 */
   accountIdentifier: string | null;
@@ -30,16 +32,16 @@ export interface AccountState {
 }
 
 export interface WebViewLoginInput {
-  providerId: string;
+  providerId: AccountProviderId;
   targetSubService?: string | null;
 }
 
 export interface LogoutAccountInput {
-  providerId: string;
+  providerId: AccountProviderId;
 }
 
 export interface AccountSyncInput {
-  providerId: string;
+  providerId: AccountProviderId;
   stepIds?: string[];
 }
 
@@ -63,7 +65,7 @@ export interface SyncStepProgress {
 
 export interface AccountSyncProgress {
   syncId: string;
-  providerId: string;
+  providerId: AccountProviderId;
   providerName: string;
   status: SyncOverallStatus;
   percent: number;
@@ -85,7 +87,7 @@ export interface AccountSyncController {
 }
 
 export interface AccountProviderDescriptor {
-  id: string;
+  id: AccountProviderId;
   name: string;
   scopeSummary: string;
   loginEntryUrl: string;

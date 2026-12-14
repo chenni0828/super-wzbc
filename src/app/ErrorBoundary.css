@@ -1,0 +1,29 @@
+.app-error {
+  margin: var(--space-6) auto;
+  max-width: 480px;
+  padding: var(--space-6);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.app-error__title {
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
+.app-error__message {
+  font-size: 13px;
+  color: var(--ink-secondary);
+  word-break: break-word;
+}
+
+.app-error__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: var(--space-1);
+}

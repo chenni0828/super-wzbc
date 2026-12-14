@@ -1,0 +1,154 @@
+.shared-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  background-color: var(--bg-scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.shared-modal-backdrop--top {
+  z-index: var(--z-modal-top);
+}
+
+/* 带安全区的遮罩：四边留白，避免面板贴到刘海与手势条 */
+.shared-modal-backdrop--safe {
+  padding: calc(var(--space-4) + var(--safe-top))
+    calc(var(--space-4) + var(--safe-right))
+    calc(var(--space-4) + var(--safe-bottom))
+    calc(var(--space-4) + var(--safe-left));
+  overflow: hidden;
+}
+
+.shared-modal-panel:focus {
+  outline: none;
+}
+
+/* dialog 变体：居中弹窗，头尾固定、中间内容独立滚动 */
+.shared-modal-panel--dialog {
+  width: 100%;
+  max-width: 460px;
+  max-height: 86vh;
+  max-height: calc(100dvh - var(--space-8) - var(--safe-top) - var(--safe-bottom));
+  padding: var(--space-6);
+  border-radius: var(--radius-board);
+  border: 1.5px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  overflow: hidden;
+}
+
+/* sheet 变体：整体滚动的轻量面板 */
+.shared-modal-panel--sheet {
+  width: 100%;
+  max-width: 440px;
+  max-height: 86dvh;
+  padding: var(--space-5);
+  border-radius: var(--radius-board);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  overflow-y: auto;
+}
+
+.shared-modal__head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.shared-modal__head-text {
+  min-width: 0;
+}
+
+.shared-modal__title {
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.shared-modal__subtitle {
+  margin-top: 4px;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+}
+
+.shared-modal__close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-chip);
+  color: var(--ink-secondary);
+}
+
+.shared-modal__close:hover:not(:disabled) {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.shared-modal__close:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.shared-modal__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.shared-modal__actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+@media (max-width: 767px) {
+  .shared-modal-panel--dialog {
+    padding: var(--space-4);
+  }
+
+  /* sheet 变体在窄屏贴底显示：遮罩不留白，面板仅保留上方圆角并避开底部手势区 */
+  .shared-modal-backdrop--sheet {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .shared-modal-panel--sheet {
+    max-width: none;
+    border-radius: var(--radius-board) var(--radius-board) 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding: var(--space-4) calc(var(--space-4) + var(--safe-right))
+      calc(var(--space-5) + var(--safe-bottom))
+      calc(var(--space-4) + var(--safe-left));
+  }
+}
+
+/* 触屏热区：关闭按钮统一最小 44px */
+@media (max-width: 767px), (pointer: coarse) {
+  .shared-modal__close {
+    width: 44px;
+    height: 44px;
+  }
+}

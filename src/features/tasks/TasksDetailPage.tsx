@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -16,6 +17,13 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import { ModalSheet } from "../../shared/ModalSheet";
+import {
+  readMemorySnapshot,
+  writeMemorySnapshot,
+} from "../../shared/snapshotCache";
+import { isSafeChaoxingActionUrl } from "../../shared/time";
+import { useLiveClock } from "../../shared/useLiveClock";
 import { listAccountStates } from "../account/api";
 import type { AccountConnectionStatus } from "../account/types";
 import {
@@ -26,10 +34,20 @@ import {
 } from "./api";
 import {
   applyLocalIgnoreUpdate,
+  countTaskViewStatuses,
+  courseIdsByName,
+  findTaskForIgnoredRule,
   groupPendingByUrgency,
   groupTasksByCourse,
   isCourseIgnoredByRules,
+  isJustOverdueTask,
+  normalizeTasksSnapshot,
   normalizeCourseKey,
+  normalizeMatchText,
+  resolveTasksEmptyView,
+  resolveTaskViewStatus,
+  TASKS_LOADING_EMPTY_VIEW,
+  TASKS_SNAPSHOT_CACHE_KEY,
 } from "./taskViewUtils";
 import {
   formatCompactCountdown,
@@ -77,98 +95,9 @@ const FILTER_OPTIONS: readonly { id: TaskFilterOption; label: string }[] = [
   { id: "ignored", label: "已忽略" },
 ];
 
-export type TasksEmptyStateKind =
-  | "expired"
-  | "unauthenticated"
-  | "unsynced"
-  | "filtered_empty";
-
-export interface TasksEmptyViewModel {
-  kind: TasksEmptyStateKind;
-  title: string;
-  description: string;
-}
-
-export function resolveTasksEmptyView(params: {
-  accountStatus: AccountConnectionStatus;
-  syncScope: TaskSyncScope | null;
-  lastSyncedAt: string | null;
-  filter: TaskFilterOption | "all";
-}): TasksEmptyViewModel {
-  const { accountStatus, syncScope, lastSyncedAt, filter } = params;
-  const hasSynced = lastSyncedAt !== null || syncScope !== null;
-
-  if (accountStatus === "expired") {
-    return {
-      kind: "expired",
-      title: "学习通会话已失效",
-      description:
-        "当前学习通登录凭证已过期，请前往个人中心重新授权登录以继续同步作业与考试。",
-    };
-  }
-
-  if (!hasSynced) {
-    if (accountStatus === "authenticated") {
-      return {
-        kind: "unsynced",
-        title: "已连接学习通，尚未同步任务",
-        description:
-          "账号会话已就绪，点击下方按钮即可快速拉取临近待办，或发起本学期在修课程完整实时同步。",
-      };
-    }
-
-    return {
-      kind: "unauthenticated",
-      title: "暂无学习通任务数据",
-      description:
-        "在个人中心通过 WebView 授权登录学习通后，可获取每 4 小时更新的临近待办或发起本学期在修课程完整实时同步；倒计时均按绝对截止时间本地计算。",
-    };
-  }
-
-  switch (filter) {
-    case "overdue":
-      return {
-        kind: "filtered_empty",
-        title: "暂无已逾期任务",
-        description: "当前没有需要关注的已逾期学习通作业或考试。",
-      };
-    case "pending":
-      return {
-        kind: "filtered_empty",
-        title: "暂无待完成任务",
-        description:
-          syncScope === "near"
-            ? "当前临近待办均已处理完毕；如需核对本学期在修课程，可发起完整同步。"
-            : "当前本学期在修课程下均无待完成的作业或考试。",
-      };
-    case "completed":
-      return {
-        kind: "filtered_empty",
-        title: "暂无已完成任务",
-        description:
-          syncScope === "near"
-            ? "当前为聚合临近口径，仅包含近期未完成项；点击「完整同步」可获取本学期在修课程已完成记录。"
-            : "当前筛选条件下暂无已完成记录。",
-      };
-    case "ignored":
-      return {
-        kind: "filtered_empty",
-        title: "暂无已忽略内容",
-        description:
-          "在任意任务右侧点击「⋯」或在「按课程」视图中，可忽略选做题、调查表或无需处理的整门课程。",
-      };
-    case "all":
-    default:
-      return {
-        kind: "filtered_empty",
-        title: "当前暂无学习通任务",
-        description:
-          syncScope === "near"
-            ? "已完成临近待办同步，当前无临近待处理项；可点击「完整同步」核对本学期在修课程。"
-            : "已完成本学期在修课程实时同步，当前暂无作业或考试任务。",
-      };
-  }
-}
+// 空态解析为纯函数，统一放在 taskViewUtils.ts；此处保留再导出以兼容既有模块入口
+export { resolveTasksEmptyView };
+export type { TasksEmptyStateKind, TasksEmptyViewModel } from "./taskViewUtils";
 
 function readStoredViewMode(): TaskViewMode {
   try {
@@ -192,36 +121,7 @@ interface UndoActionState {
   input: UpdateTaskIgnoreInput;
 }
 
-function createEmptyListResponse(): TasksListResponse {
-  return {
-    syncScope: null,
-    items: [],
-    pendingCount: null,
-    overdueCount: null,
-    completedCount: null,
-    ignoredCount: 0,
-    ignoredCourses: [],
-    ignoredTasks: [],
-    cacheGenerateTime: null,
-    lastSyncedAt: null,
-    failedCourses: 0,
-    syncWarning: null,
-  };
-}
-
-function normalizeSnapshot(
-  raw: TasksListResponse | null | undefined
-): TasksListResponse {
-  if (!raw) return createEmptyListResponse();
-  return {
-    ...raw,
-    items: raw.items ?? [],
-    ignoredCourses: raw.ignoredCourses ?? [],
-    ignoredTasks: raw.ignoredTasks ?? [],
-    failedCourses: raw.failedCourses ?? 0,
-    syncWarning: raw.syncWarning ?? null,
-  };
-}
+const DEFAULT_LOAD_ERROR_MESSAGE = "读取本地任务列表失败";
 
 export function TasksDetailPage({
   refreshKey = 0,
@@ -243,35 +143,62 @@ export function TasksDetailPage({
       accountStatusOverride ??
         (listOverride !== undefined ? "authenticated" : null)
     );
-  const [snapshot, setSnapshot] = useState<TasksListResponse>(() =>
-    normalizeSnapshot(listOverride)
-  );
+  const [snapshot, setSnapshot] = useState<TasksListResponse>(() => {
+    if (listOverride !== undefined) {
+      return normalizeTasksSnapshot(listOverride);
+    }
+    const cached = readMemorySnapshot<TasksListResponse>(
+      TASKS_SNAPSHOT_CACHE_KEY, refreshKey
+    );
+    return normalizeTasksSnapshot(cached);
+  });
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [hasLoadError, setHasLoadError] = useState(false);
+  const [loadErrorMessage, setLoadErrorMessage] = useState<string | null>(null);
+  /** 首次读取本地任务列表是否已有结论（成功或失败）；有内存快照时首帧即为 true，不显示加载态 */
+  const [hasResolvedList, setHasResolvedList] = useState(() => {
+    if (listOverride !== undefined) return true;
+    return (
+      readMemorySnapshot<TasksListResponse>(
+        TASKS_SNAPSHOT_CACHE_KEY,
+        refreshKey
+      ) != null
+    );
+  });
+  const loadErrorRef = useRef<string | null>(null);
+  const { mountedRef, busyMode, beginRead, runAction, reloadTick, reload } =
+    useSnapshotRequests<TaskSyncScope | "ignore">();
   const [undoAction, setUndoAction] = useState<UndoActionState | null>(null);
-  const [busyMode, setBusyMode] = useState<TaskSyncScope | null>(null);
-  const [mutatingIgnore, setMutatingIgnore] = useState(false);
   const [openingTaskId, setOpeningTaskId] = useState<string | null>(null);
   const [menuTask, setMenuTask] = useState<TaskItem | null>(null);
-  const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+  const [popoverDirection, setPopoverDirection] = useState<"down" | "up">(
+    "down"
+  );
   const activePopoverRef = useRef<HTMLDivElement | null>(null);
 
-  const nowMs = nowMsOverride ?? liveNowMs;
+  const updating = busyMode !== null;
+  const hasTimedActiveTasks = useMemo(
+    () =>
+      snapshot.items.some(
+        (item) => !item.ignored && item.status !== "completed" && Boolean(item.dueAt)
+      ) || snapshot.syncScope === "near",
+    [snapshot.items, snapshot.syncScope]
+  );
+
+  const nowMs = useLiveClock({
+    intervalMs: 60_000,
+    enabled: hasTimedActiveTasks,
+    overrideMs: nowMsOverride,
+  });
 
   useEffect(() => {
-    if (nowMsOverride !== undefined) return;
-    const timer = window.setInterval(() => setLiveNowMs(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, [nowMsOverride]);
-
-  useEffect(() => {
-    if (!menuTask) return;
+    if (!menuTask || viewport === "mobile") return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setMenuTask(null);
       }
     };
     const onPointerDown = (event: PointerEvent) => {
-      if (viewport === "mobile") return;
       const target = event.target as Node | null;
       if (
         activePopoverRef.current &&
@@ -311,19 +238,40 @@ export function TasksDetailPage({
 
   useEffect(() => {
     if (listOverride !== undefined) {
-      setSnapshot(normalizeSnapshot(listOverride));
+      setSnapshot(normalizeTasksSnapshot(listOverride));
+      setHasLoadError(false);
+      setLoadErrorMessage(null);
+      loadErrorRef.current = null;
+      setHasResolvedList(true);
       return;
     }
 
-    let active = true;
+    const isCurrent = beginRead();
+    if (!isCurrent) return;
     void listTasks({ filter: "all_including_ignored" }).then((res) => {
-      if (!active) return;
-      setSnapshot(normalizeSnapshot(res.data));
+      if (!isCurrent()) return;
+      setHasResolvedList(true);
+      if (!res.ok) {
+        const message = res.message || DEFAULT_LOAD_ERROR_MESSAGE;
+        loadErrorRef.current = message;
+        setHasLoadError(true);
+        setLoadErrorMessage(message);
+        setUndoAction(null);
+        setFeedback(message);
+        return;
+      }
+      setHasLoadError(false);
+      setLoadErrorMessage(null);
+      // 重试成功后收起上一条读取失败提示，避免残留过期错误
+      if (loadErrorRef.current !== null) {
+        loadErrorRef.current = null;
+        setFeedback(null);
+      }
+      const next = normalizeTasksSnapshot(res.data);
+      setSnapshot(next);
+      writeMemorySnapshot(TASKS_SNAPSHOT_CACHE_KEY, next, refreshKey);
     });
-    return () => {
-      active = false;
-    };
-  }, [refreshKey, listOverride]);
+  }, [refreshKey, listOverride, reloadTick, beginRead]);
 
   const handleChangeViewMode = (mode: TaskViewMode) => {
     setViewMode(mode);
@@ -331,40 +279,61 @@ export function TasksDetailPage({
     setMenuTask(null);
   };
 
-  const handleRefresh = async (mode: TaskSyncScope) => {
-    setBusyMode(mode);
-    setMenuTask(null);
-    const res = await refreshTasks({ mode });
-    setBusyMode(null);
-    if (res.ok) {
-      setAccountStatus("authenticated");
-    } else if (res.code === "SESSION_EXPIRED") {
-      setAccountStatus("expired");
-    } else if (res.code === "UNAUTHENTICATED") {
-      setAccountStatus("unauthenticated");
-    }
-    if (res.data) {
-      setSnapshot(normalizeSnapshot(res.data));
-    }
-    setUndoAction(null);
-    setFeedback(res.message);
+  /** 读取失败结论被后续成功操作覆盖后，同步清空错误态与错误文案 */
+  const clearLoadError = () => {
+    loadErrorRef.current = null;
+    setHasLoadError(false);
+    setLoadErrorMessage(null);
   };
+
+  const handleRefresh = (mode: TaskSyncScope) =>
+    runAction(mode, async () => {
+      setMenuTask(null);
+      const res = await refreshTasks({ mode });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setAccountStatus("authenticated");
+      } else if (res.code === "SESSION_EXPIRED") {
+        setAccountStatus("expired");
+      } else if (res.code === "UNAUTHENTICATED") {
+        setAccountStatus("unauthenticated");
+      }
+      if (res.data) {
+        const next = normalizeTasksSnapshot(res.data);
+        setSnapshot(next);
+        writeMemorySnapshot(TASKS_SNAPSHOT_CACHE_KEY, next, refreshKey);
+      }
+      clearLoadError();
+      setUndoAction(null);
+      setFeedback(res.message);
+    });
 
   const handleOpenAction = async (item: TaskItem) => {
     if (!item.actionUrl) return;
+    if (!isSafeChaoxingActionUrl(item.actionUrl)) {
+      setUndoAction(null);
+      setFeedback("仅允许打开学习通官方域名（https://*.chaoxing.com）的任务链接");
+      return;
+    }
     if (onOpenTaskAction) {
       await onOpenTaskAction(item);
       return;
     }
     setOpeningTaskId(item.id);
-    const res = await openTaskActionUrl({
-      url: item.actionUrl,
-      title: item.title,
-    });
-    setOpeningTaskId(null);
-    if (!res.ok) {
-      setUndoAction(null);
-      setFeedback(res.message);
+    try {
+      const res = await openTaskActionUrl({
+        url: item.actionUrl,
+        title: item.title,
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setUndoAction(null);
+        setFeedback(res.message);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setOpeningTaskId(null);
+      }
     }
   };
 
@@ -385,14 +354,18 @@ export function TasksDetailPage({
       return;
     }
 
-    setMutatingIgnore(true);
-    const res = await updateTaskIgnore(input);
-    setMutatingIgnore(false);
-    if (res.data) {
-      setSnapshot(normalizeSnapshot(res.data));
-    }
-    setFeedback(res.message);
-    setUndoAction(res.ok ? undo : null);
+    await runAction("ignore", async () => {
+      const res = await updateTaskIgnore(input);
+      if (!mountedRef.current) return;
+      if (res.data) {
+        const next = normalizeTasksSnapshot(res.data);
+        setSnapshot(next);
+        writeMemorySnapshot(TASKS_SNAPSHOT_CACHE_KEY, next, refreshKey);
+      }
+      clearLoadError();
+      setFeedback(res.message);
+      setUndoAction(res.ok ? undo : null);
+    });
   };
 
   const handleIgnoreSingleTask = (item: TaskItem) => {
@@ -401,6 +374,7 @@ export function TasksDetailPage({
         action: "ignoreTask",
         taskId: item.id,
         title: item.title,
+        courseId: item.courseId ?? null,
         courseName: item.courseName,
       },
       {
@@ -490,46 +464,56 @@ export function TasksDetailPage({
   const ignoredCourses = snapshot.ignoredCourses ?? [];
   const ignoredTasks = snapshot.ignoredTasks ?? [];
 
+  // 实时时钟跨过绝对截止时间 dueAt 时，即时将待完成任务动态归类至已逾期，确保列表与 Tab 计数一致；
+  // 刚翻转为逾期且在 60 秒宽限期内的条目保持 pending，继续留在「待完成」原位
+  const effectiveItems = useMemo(
+    () =>
+      allItems.map((item) => {
+        const status = resolveTaskViewStatus(item, nowMs);
+        return status === item.status ? item : { ...item, status };
+      }),
+    [allItems, nowMs]
+  );
+
   const cachedById = useMemo(
-    () => new Map(allItems.map((item) => [item.id, item])),
-    [allItems]
+    () => new Map(effectiveItems.map((item) => [item.id, item])),
+    [effectiveItems]
   );
 
   const activePendingItems = useMemo(
-    () => allItems.filter((item) => !item.ignored && item.status === "pending"),
-    [allItems]
+    () =>
+      effectiveItems.filter(
+        (item) => !item.ignored && item.status === "pending"
+      ),
+    [effectiveItems]
   );
   const activeOverdueItems = useMemo(
-    () => allItems.filter((item) => !item.ignored && item.status === "overdue"),
-    [allItems]
+    () =>
+      effectiveItems.filter(
+        (item) => !item.ignored && item.status === "overdue"
+      ),
+    [effectiveItems]
   );
   const activeCompletedItems = useMemo(
     () =>
-      allItems.filter((item) => !item.ignored && item.status === "completed"),
-    [allItems]
+      effectiveItems.filter(
+        (item) => !item.ignored && item.status === "completed"
+      ),
+    [effectiveItems]
   );
 
   const hasSynced = lastSyncedAt !== null || syncScope !== null;
 
+  // Tab 计数与首页任务卡共用同一纯函数口径（不含已忽略，含 60 秒宽限期内的刚逾期条目）
+  const viewCounts = useMemo(
+    () => countTaskViewStatuses(allItems, nowMs),
+    [allItems, nowMs]
+  );
+
   const tabCounts: Record<TaskFilterOption, number | null> = {
-    pending:
-      snapshot.pendingCount != null
-        ? snapshot.pendingCount
-        : hasSynced
-          ? activePendingItems.length
-          : null,
-    overdue:
-      snapshot.overdueCount != null
-        ? snapshot.overdueCount
-        : hasSynced
-          ? activeOverdueItems.length
-          : null,
-    completed:
-      snapshot.completedCount != null
-        ? snapshot.completedCount
-        : hasSynced
-          ? activeCompletedItems.length
-          : null,
+    pending: hasSynced || snapshot.pendingCount != null ? viewCounts.pending : null,
+    overdue: hasSynced || snapshot.overdueCount != null ? viewCounts.overdue : null,
+    completed: hasSynced || snapshot.completedCount != null ? viewCounts.completed : null,
     ignored:
       snapshot.ignoredCount != null
         ? snapshot.ignoredCount
@@ -557,19 +541,26 @@ export function TasksDetailPage({
     [filter, viewMode, activePendingItems, nowMs]
   );
 
+  const courseIds = useMemo(
+    () => courseIdsByName([...allItems, ...(snapshot.ignoredCourses ?? [])]),
+    [allItems, snapshot.ignoredCourses]
+  );
+  const canIgnoreCourse = (item: TaskItem) =>
+    Boolean(item.courseId || (item.courseName && courseIds.get(normalizeMatchText(item.courseName)) !== null));
+
   const courseGroups = useMemo(
     () =>
       filter !== "ignored" && viewMode === "course"
-        ? groupTasksByCourse(currentTabItems)
+        ? groupTasksByCourse(currentTabItems, courseIds)
         : [],
-    [filter, viewMode, currentTabItems]
+    [filter, viewMode, currentTabItems, courseIds]
   );
 
   const hiddenCountByCourseKey = useMemo(() => {
     const counts = new Map<string, number>();
     for (const rule of ignoredCourses) {
       const matchedCount = allItems.filter((item) =>
-        isCourseIgnoredByRules(item.courseId, item.courseName, [rule])
+        item.ignoredByCourse && isCourseIgnoredByRules(item.courseId, item.courseName, [rule])
       ).length;
       counts.set(rule.key, matchedCount);
     }
@@ -591,12 +582,17 @@ export function TasksDetailPage({
   const isUnauthenticated = accountStatus === "unauthenticated";
   const canSync = accountStatus === "authenticated" || accountStatus === "error";
 
-  const emptyView = resolveTasksEmptyView({
-    accountStatus: effectiveAccountStatus,
-    syncScope,
-    lastSyncedAt,
-    filter,
-  });
+  // 首次读取完成前展示加载态；读取失败且当前视图为空时展示独立错误态
+  const emptyView = !hasResolvedList
+    ? TASKS_LOADING_EMPTY_VIEW
+    : resolveTasksEmptyView({
+        accountStatus: effectiveAccountStatus,
+        syncScope,
+        lastSyncedAt,
+        filter,
+        hasLoadError,
+        loadErrorMessage,
+      });
 
   const subtitleText =
     syncScope === "full"
@@ -609,6 +605,7 @@ export function TasksDetailPage({
     ignoredCourses.length > 0 || ignoredTasks.length > 0;
   const isCurrentViewEmpty =
     filter === "ignored" ? !hasIgnoredRules : currentTabItems.length === 0;
+  const showEmptyState = !hasResolvedList || isCurrentViewEmpty;
 
   const renderTaskRow = (item: TaskItem, hideCourseName: boolean) => {
     const shortDue = formatShortDeadline(item.dueAt);
@@ -618,20 +615,19 @@ export function TasksDetailPage({
       nowMs
     );
     const urgency = getTaskUrgency(item, nowMs);
+    const justOverdue = isJustOverdueTask(item, nowMs);
     const showRemainHint =
       !shortDue && item.status !== "completed" && Boolean(item.remainHint);
     const actionLabel = item.status === "completed" ? "查看" : "去完成";
-    const canIgnoreCourse = Boolean(
-      normalizeCourseKey(item.courseId, item.courseName)
-    );
     const menuOpen = menuTask?.id === item.id;
 
     return (
       <li
         key={item.id}
-        className={`tasks-row tasks-row--${item.status}`}
+        className={`tasks-row tasks-row--${item.status}${justOverdue ? " tasks-row--just-overdue" : ""}`}
         data-testid={`task-row-${item.id}`}
         data-urgency={urgency}
+        data-just-overdue={justOverdue ? "true" : undefined}
       >
         <div className="tasks-row__main">
           <div className="tasks-row__title-row">
@@ -644,25 +640,34 @@ export function TasksDetailPage({
           <div className="tasks-row__meta tabular">
             {!hideCourseName && <span>{item.courseName ?? "未分类课程"}</span>}
             <span>
-              {shortDue
-                ? `${shortDue} 截止`
-                : showRemainHint
-                  ? `参考：${item.remainHint}（以页面为准）`
-                  : "无截止时间"}
+              {justOverdue
+                ? "已到截止时间"
+                : shortDue
+                  ? `${shortDue} 截止`
+                  : showRemainHint
+                    ? `参考：${item.remainHint}（以页面为准）`
+                    : "无截止时间"}
             </span>
             {item.questionNum != null && <span>{item.questionNum} 题</span>}
           </div>
         </div>
 
         <div className="tasks-row__side">
-          {compactCountdown && (
+          {justOverdue ? (
+            <span
+              className="tasks-urgency tasks-urgency--just-overdue tabular"
+              data-testid={`task-urgency-${item.id}`}
+            >
+              刚刚逾期
+            </span>
+          ) : compactCountdown ? (
             <span
               className={`tasks-urgency tasks-urgency--${urgency} tabular`}
               data-testid={`task-urgency-${item.id}`}
             >
               {compactCountdown}
             </span>
-          )}
+          ) : null}
 
           <div className="tasks-row__actions">
             {item.actionUrl && (
@@ -688,16 +693,30 @@ export function TasksDetailPage({
                 aria-label={`更多操作：${item.title}`}
                 aria-haspopup="menu"
                 aria-expanded={menuOpen}
-                disabled={mutatingIgnore}
+                disabled={updating}
                 data-testid={`task-more-btn-${item.id}`}
-                onClick={() => setMenuTask(menuOpen ? null : item)}
+                onClick={(event) => {
+                  if (menuOpen) {
+                    setMenuTask(null);
+                    return;
+                  }
+                  if (viewport === "desktop" && typeof window !== "undefined") {
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    setPopoverDirection(
+                      window.innerHeight - rect.bottom < 140 ? "up" : "down"
+                    );
+                  } else {
+                    setPopoverDirection("down");
+                  }
+                  setMenuTask(item);
+                }}
               >
                 <MoreHorizontal size={16} strokeWidth={1.9} aria-hidden="true" />
               </button>
 
               {menuOpen && viewport === "desktop" && (
                 <div
-                  className="tasks-popover"
+                  className={`tasks-popover${popoverDirection === "up" ? " tasks-popover--up" : ""}`}
                   role="menu"
                   data-testid={`task-menu-${item.id}`}
                 >
@@ -705,6 +724,7 @@ export function TasksDetailPage({
                     type="button"
                     role="menuitem"
                     className="tasks-popover__item"
+                    disabled={updating}
                     data-testid={`task-ignore-one-${item.id}`}
                     onClick={() => handleIgnoreSingleTask(item)}
                   >
@@ -712,11 +732,12 @@ export function TasksDetailPage({
                     <span>忽略此任务</span>
                   </button>
 
-                  {canIgnoreCourse && (
+                  {canIgnoreCourse(item) && (
                     <button
                       type="button"
                       role="menuitem"
                       className="tasks-popover__item"
+                      disabled={updating}
                       data-testid={`task-ignore-course-${item.id}`}
                       onClick={() =>
                         handleIgnoreCourse({
@@ -755,7 +776,7 @@ export function TasksDetailPage({
                 type="button"
                 className="btn-secondary"
                 onClick={() => handleRefresh("near")}
-                disabled={busyMode !== null}
+                disabled={updating}
                 data-testid="tasks-refresh-near"
               >
                 <RefreshCw size={15} strokeWidth={1.8} aria-hidden="true" />
@@ -766,7 +787,7 @@ export function TasksDetailPage({
                 type="button"
                 className="btn-primary"
                 onClick={() => handleRefresh("full")}
-                disabled={busyMode !== null}
+                disabled={updating}
                 data-testid="tasks-refresh-full"
               >
                 <Layers size={15} strokeWidth={1.8} aria-hidden="true" />
@@ -842,7 +863,7 @@ export function TasksDetailPage({
             <button
               type="button"
               className="tasks-warning-banner__retry"
-              disabled={busyMode !== null}
+              disabled={updating}
               onClick={() => handleRefresh("full")}
             >
               重新同步
@@ -852,14 +873,29 @@ export function TasksDetailPage({
       )}
 
       {feedback && (
-        <div className="feedback-banner" role="status">
+        <div
+          className="feedback-banner"
+          role={hasLoadError ? "alert" : "status"}
+        >
           <span>{feedback}</span>
           <div className="tasks-feedback-actions">
+            {hasLoadError && (
+              <button
+                type="button"
+                className="tasks-feedback-undo"
+                onClick={() => {
+                  setFeedback(null);
+                  reload();
+                }}
+              >
+                重试
+              </button>
+            )}
             {undoAction && (
               <button
                 type="button"
                 className="tasks-feedback-undo"
-                disabled={mutatingIgnore}
+                disabled={updating}
                 data-testid="tasks-feedback-undo"
                 onClick={() => void handleIgnoreMutation(undoAction.input, null)}
               >
@@ -946,7 +982,7 @@ export function TasksDetailPage({
       </div>
 
       <section className="tasks-content" aria-label="任务清单">
-        {isCurrentViewEmpty ? (
+        {showEmptyState ? (
           <div
             className="tasks-empty"
             data-testid="tasks-empty-state"
@@ -954,6 +990,16 @@ export function TasksDetailPage({
           >
             <p className="tasks-empty__title">{emptyView.title}</p>
             <p className="tasks-empty__desc">{emptyView.description}</p>
+            {emptyView.kind === "load_error" && (
+              <button
+                type="button"
+                className="btn-primary"
+                data-testid="tasks-empty-retry"
+                onClick={() => reload()}
+              >
+                重试
+              </button>
+            )}
             {emptyView.kind === "unauthenticated" && (
               <button
                 type="button"
@@ -968,7 +1014,7 @@ export function TasksDetailPage({
                 <button
                   type="button"
                   className="btn-secondary"
-                  disabled={busyMode !== null}
+                  disabled={updating}
                   onClick={() => handleRefresh("near")}
                 >
                   快捷刷新
@@ -976,7 +1022,7 @@ export function TasksDetailPage({
                 <button
                   type="button"
                   className="btn-primary"
-                  disabled={busyMode !== null}
+                  disabled={updating}
                   onClick={() => handleRefresh("full")}
                 >
                   完整同步
@@ -1016,7 +1062,7 @@ export function TasksDetailPage({
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={busyMode !== null}
+                    disabled={updating}
                     onClick={() => handleRefresh("full")}
                   >
                     发起完整同步
@@ -1072,7 +1118,7 @@ export function TasksDetailPage({
                           <button
                             type="button"
                             className="tasks-restore-btn"
-                            disabled={mutatingIgnore}
+                            disabled={updating}
                             data-testid={`restore-course-btn-${rule.key}`}
                             onClick={() => handleRestoreCourse(rule)}
                           >
@@ -1107,14 +1153,18 @@ export function TasksDetailPage({
 
                 <ul className="tasks-group__card">
                   {ignoredTasks.map((rule) => {
-                    const cached = cachedById.get(rule.taskId);
+                    const cached = findTaskForIgnoredRule(
+                      rule,
+                      effectiveItems,
+                      cachedById
+                    );
                     const shortDue = cached
                       ? formatShortDeadline(cached.dueAt)
                       : null;
                     const courseAlsoIgnored = cached
                       ? Boolean(cached.ignoredByCourse)
                       : isCourseIgnoredByRules(
-                          null,
+                          rule.courseId ?? null,
                           rule.courseName,
                           ignoredCourses
                         );
@@ -1156,7 +1206,7 @@ export function TasksDetailPage({
                           <button
                             type="button"
                             className="tasks-restore-btn"
-                            disabled={mutatingIgnore}
+                            disabled={updating}
                             data-testid={`restore-task-btn-${rule.taskId}`}
                             onClick={() => handleRestoreTask(rule)}
                           >
@@ -1185,7 +1235,7 @@ export function TasksDetailPage({
                 <button
                   type="button"
                   className="tasks-overdue-bar__btn"
-                  disabled={mutatingIgnore}
+                  disabled={updating}
                   data-testid="tasks-ignore-all-overdue"
                   onClick={() => handleIgnoreAllOverdue(activeOverdueItems)}
                 >
@@ -1214,7 +1264,7 @@ export function TasksDetailPage({
                       <button
                         type="button"
                         className="tasks-group__action"
-                        disabled={mutatingIgnore}
+                        disabled={updating}
                         data-testid={`ignore-course-btn-${group.key}`}
                         onClick={() =>
                           handleIgnoreCourse({
@@ -1303,20 +1353,17 @@ export function TasksDetailPage({
         )}
       </section>
 
-      {menuTask && viewport === "mobile" && (
-        <div
-          className="tasks-sheet-backdrop"
-          role="presentation"
-          onClick={() => setMenuTask(null)}
-        >
-          <div
-            className="tasks-sheet"
-            role="dialog"
-            aria-modal="true"
-            aria-label="任务操作菜单"
-            data-testid="tasks-mobile-sheet"
-            onClick={(event) => event.stopPropagation()}
-          >
+      <ModalSheet
+        open={Boolean(menuTask && viewport === "mobile")}
+        onClose={() => setMenuTask(null)}
+        disableDismiss={busyMode === "ignore"}
+        ariaLabel="任务操作菜单"
+        backdropClassName="tasks-sheet-backdrop"
+        panelClassName="tasks-sheet"
+        panelTestId="tasks-mobile-sheet"
+      >
+        {menuTask && (
+          <>
             <div className="tasks-sheet__head">
               <p className="tasks-sheet__title">{menuTask.title}</p>
               {menuTask.courseName && (
@@ -1328,6 +1375,7 @@ export function TasksDetailPage({
               <button
                 type="button"
                 className="tasks-sheet__btn"
+                disabled={updating}
                 data-testid={`task-ignore-one-${menuTask.id}`}
                 onClick={() => handleIgnoreSingleTask(menuTask)}
               >
@@ -1335,12 +1383,11 @@ export function TasksDetailPage({
                 <span>忽略此任务</span>
               </button>
 
-              {Boolean(
-                normalizeCourseKey(menuTask.courseId, menuTask.courseName)
-              ) && (
+              {canIgnoreCourse(menuTask) && (
                 <button
                   type="button"
                   className="tasks-sheet__btn"
+                  disabled={updating}
                   data-testid={`task-ignore-course-${menuTask.id}`}
                   onClick={() =>
                     handleIgnoreCourse({
@@ -1359,14 +1406,15 @@ export function TasksDetailPage({
               <button
                 type="button"
                 className="tasks-sheet__cancel"
+                disabled={updating}
                 onClick={() => setMenuTask(null)}
               >
                 取消
               </button>
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </ModalSheet>
     </div>
   );
 }

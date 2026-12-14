@@ -1,10 +1,16 @@
 import { useEffect, useState } from "react";
+import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
 import { ArrowLeft, RefreshCw } from "lucide-react";
+import {
+  formatShanghaiDateTimeRange,
+  getShanghaiCurrentYear,
+} from "../../shared/time";
+import { useLiveClock } from "../../shared/useLiveClock";
 import { listAccountStates } from "../account/api";
 import type { AccountConnectionStatus } from "../account/types";
 import { TERM_CODE_OPTIONS, type AcademicTermCode } from "../schedule/types";
 import { listExams, refreshExams } from "./api";
-import type { ExamItem } from "./types";
+import type { ExamsListResponse } from "./types";
 import "./exams.css";
 
 interface ExamsDetailPageProps {
@@ -14,15 +20,7 @@ interface ExamsDetailPageProps {
 }
 
 function formatExamWindow(startsAt: string, endsAt: string): string {
-  const start = new Date(startsAt);
-  const end = new Date(endsAt);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
-    return `${startsAt} - ${endsAt}`;
-  }
-  const datePart = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, "0")}-${String(start.getDate()).padStart(2, "0")}`;
-  const startTime = `${String(start.getHours()).padStart(2, "0")}:${String(start.getMinutes()).padStart(2, "0")}`;
-  const endTime = `${String(end.getHours()).padStart(2, "0")}:${String(end.getMinutes()).padStart(2, "0")}`;
-  return `${datePart}  ${startTime}-${endTime}`;
+  return formatShanghaiDateTimeRange(startsAt, endsAt);
 }
 
 function formatExamStatusBadge(startsAt: string, endsAt: string, nowMs: number): {
@@ -62,14 +60,23 @@ export function ExamsDetailPage({
   const [termCode, setTermCode] = useState<"" | AcademicTermCode>("");
   const [jwxtStatus, setJwxtStatus] =
     useState<AccountConnectionStatus>("unauthenticated");
-  const [semesterLabel, setSemesterLabel] = useState<string | null>(null);
-  const [items, setItems] = useState<ExamItem[]>([]);
-  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [result, setResult] = useState<ExamsListResponse | null>(null);
+  const { items = [], semesterLabel = null, lastSyncedAt = null } = result ?? {};
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [hasLoadError, setHasLoadError] = useState(false);
+  // 首屏即读取中：避免读取完成前闪现「尚未同步」空态
+  const [isLoading, setIsLoading] = useState(true);
+  // 读取失败信息独立于提示条保存，关闭提示条后错误态仍可重试
+  const [loadErrorMessage, setLoadErrorMessage] = useState<string | null>(null);
+  const { mountedRef, busyMode, beginRead, runAction, reloadTick, reload } =
+    useSnapshotRequests();
+  const busy = busyMode !== null;
 
-  const nowMs = Date.now();
-  const currentYear = new Date().getFullYear();
+  const nowMs = useLiveClock({
+    intervalMs: 60_000,
+    enabled: items.length > 0,
+  });
+  const currentYear = getShanghaiCurrentYear(nowMs);
   const yearOptions = [currentYear + 1, currentYear, currentYear - 1, currentYear - 2];
 
   useEffect(() => {
@@ -90,41 +97,54 @@ export function ExamsDetailPage({
   }, [refreshKey]);
 
   useEffect(() => {
-    let active = true;
+    const isCurrent = beginRead();
+    if (!isCurrent) return;
+    setIsLoading(true);
     void listExams({
       academicYear: academicYear || null,
       termCode: termCode || null,
     }).then((res) => {
-      if (!active) return;
-      setItems(res.data?.items ?? []);
-      setSemesterLabel(res.data?.semesterLabel ?? null);
-      setLastSyncedAt(res.data?.lastSyncedAt ?? null);
+      if (!isCurrent()) return;
+      setIsLoading(false);
+      if (!res.ok) {
+        const message = res.message || "读取本地考试安排失败";
+        setHasLoadError(true);
+        setLoadErrorMessage(message);
+        setFeedback(message);
+        return;
+      }
+      setHasLoadError(false);
+      setLoadErrorMessage(null);
+      setResult(res.data);
     });
-    return () => {
-      active = false;
-    };
-  }, [academicYear, termCode, refreshKey]);
+  }, [academicYear, termCode, refreshKey, reloadTick, beginRead]);
 
-  const handleRefresh = async () => {
-    setBusy(true);
-    const res = await refreshExams({
-      academicYear: academicYear || null,
-      termCode: termCode || null,
+  const handleRefresh = () =>
+    runAction("refresh", async () => {
+      const res = await refreshExams({
+        academicYear: academicYear || null,
+        termCode: termCode || null,
+      });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setJwxtStatus("authenticated");
+      } else if (res.code === "SESSION_EXPIRED") {
+        setJwxtStatus("expired");
+      } else if (res.code === "UNAUTHENTICATED") {
+        setJwxtStatus("unauthenticated");
+      }
+      if (res.data) setResult(res.data);
+      setHasLoadError(false);
+      setLoadErrorMessage(null);
+      // 同步期间若读取被取代（失效的读取不会再回来），由同步结果收尾加载态
+      setIsLoading(false);
+      setFeedback(res.message);
     });
-    setBusy(false);
-    if (res.ok) {
-      setJwxtStatus("authenticated");
-    } else if (res.code === "SESSION_EXPIRED") {
-      setJwxtStatus("expired");
-    } else if (res.code === "UNAUTHENTICATED") {
-      setJwxtStatus("unauthenticated");
-    }
-    if (res.data) {
-      setItems(res.data.items);
-      setSemesterLabel(res.data.semesterLabel);
-      setLastSyncedAt(res.data.lastSyncedAt);
-    }
-    setFeedback(res.message);
+
+  const handleRetryLoad = () => {
+    setFeedback(null);
+    setIsLoading(true);
+    reload();
   };
 
   const hasSynced = lastSyncedAt !== null;
@@ -160,15 +180,26 @@ export function ExamsDetailPage({
       </header>
 
       {feedback && (
-        <div className="feedback-banner" role="status">
+        <div className="feedback-banner" role={hasLoadError ? "alert" : "status"}>
           <span>{feedback}</span>
-          <button
-            type="button"
-            className="feedback-banner__close"
-            onClick={() => setFeedback(null)}
-          >
-            关闭
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+            {hasLoadError && (
+              <button
+                type="button"
+                className="feedback-banner__close"
+                onClick={handleRetryLoad}
+              >
+                重试
+              </button>
+            )}
+            <button
+              type="button"
+              className="feedback-banner__close"
+              onClick={() => setFeedback(null)}
+            >
+              关闭
+            </button>
+          </div>
         </div>
       )}
 
@@ -178,7 +209,15 @@ export function ExamsDetailPage({
           <select
             className="exams-toolbar__select tabular"
             value={academicYear}
-            onChange={(e) => setAcademicYear(e.target.value)}
+            disabled={busy}
+            onChange={(e) => {
+              setResult(null);
+              setFeedback(null);
+              setHasLoadError(false);
+              setLoadErrorMessage(null);
+              setIsLoading(true);
+              setAcademicYear(e.target.value);
+            }}
           >
             <option value="">默认当前学年</option>
             {yearOptions.map((y) => (
@@ -194,7 +233,15 @@ export function ExamsDetailPage({
           <select
             className="exams-toolbar__select"
             value={termCode}
-            onChange={(e) => setTermCode(e.target.value as "" | AcademicTermCode)}
+            disabled={busy}
+            onChange={(e) => {
+              setResult(null);
+              setFeedback(null);
+              setHasLoadError(false);
+              setLoadErrorMessage(null);
+              setIsLoading(true);
+              setTermCode(e.target.value as "" | AcademicTermCode);
+            }}
           >
             <option value="">默认当前学期</option>
             {TERM_CODE_OPTIONS.map((term) => (
@@ -206,10 +253,35 @@ export function ExamsDetailPage({
         </label>
       </section>
 
-      <section className="exams-panel" aria-label="考试日程列表">
+      <section
+        className="exams-panel"
+        aria-label="考试日程列表"
+        aria-busy={isLoading}
+      >
         {items.length === 0 ? (
           <div className="exams-empty">
-            {jwxtStatus === "expired" ? (
+            {isLoading ? (
+              <>
+                <p className="exams-empty__title">正在读取考试安排</p>
+                <p className="exams-empty__desc">
+                  正在读取本地考试数据，请稍候
+                </p>
+              </>
+            ) : hasLoadError ? (
+              <>
+                <p className="exams-empty__title">考试安排读取失败</p>
+                <p className="exams-empty__desc">
+                  {loadErrorMessage ?? "读取本地考试安排失败"}
+                </p>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={handleRetryLoad}
+                >
+                  重试
+                </button>
+              </>
+            ) : jwxtStatus === "expired" ? (
               <>
                 <p className="exams-empty__title">教务会话已失效</p>
                 <p className="exams-empty__desc">

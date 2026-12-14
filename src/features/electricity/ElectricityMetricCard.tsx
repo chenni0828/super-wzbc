@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
+import {
+  readMemorySnapshot,
+  writeMemorySnapshot,
+} from "../../shared/snapshotCache";
+import { useLiveClock } from "../../shared/useLiveClock";
 import { getElectricitySummary } from "./api";
 import {
   computeElectricityPrediction,
@@ -7,7 +12,9 @@ import {
   formatEstimatedKwhCompact,
 } from "./predictionUtils";
 import type { ElectricitySummary } from "./types";
-import "./electricity.css";
+import "../../shared/metricCard.css";
+
+const ELECTRICITY_SUMMARY_CACHE_KEY = "electricity.summary";
 
 interface ElectricityMetricCardProps {
   refreshKey?: number;
@@ -25,42 +32,44 @@ export function ElectricityMetricCard({
   nowMsOverride,
 }: ElectricityMetricCardProps) {
   const [fetchedSummary, setFetchedSummary] =
-    useState<ElectricitySummary | null>(null);
-  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
+    useState<ElectricitySummary | null>(() =>
+      summaryOverride !== undefined
+        ? null
+        : readMemorySnapshot<ElectricitySummary>(ELECTRICITY_SUMMARY_CACHE_KEY, refreshKey)
+    );
 
   useEffect(() => {
     if (summaryOverride !== undefined) return;
     let active = true;
     void getElectricitySummary().then((res) => {
-      if (!active) return;
+      if (!active || !res.ok) return;
       setFetchedSummary(res.data);
+      if (res.data) {
+        writeMemorySnapshot(
+          ELECTRICITY_SUMMARY_CACHE_KEY,
+          res.data,
+          refreshKey
+        );
+      }
     });
     return () => {
       active = false;
     };
   }, [refreshKey, summaryOverride]);
 
-  useEffect(() => {
-    if (nowMsOverride !== undefined) return;
-    const syncClock = () => setClockNowMs(Date.now());
-    const timer = window.setInterval(syncClock, 60_000);
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        syncClock();
-      }
-    };
-    window.addEventListener("focus", syncClock);
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener("focus", syncClock);
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, [nowMsOverride]);
-
   const summary =
     summaryOverride !== undefined ? summaryOverride : fetchedSummary;
-  const effectiveNowMs = nowMsOverride ?? clockNowMs;
+  const needsLiveTick = Boolean(
+    summary?.remainingKwh != null &&
+      summary.remainingKwh > 0 &&
+      summary.avgDailyKwh != null &&
+      summary.avgDailyKwh > 0
+  );
+  const effectiveNowMs = useLiveClock({
+    intervalMs: 60_000,
+    enabled: needsLiveTick,
+    overrideMs: nowMsOverride,
+  });
 
   const prediction = useMemo(
     () => computeElectricityPrediction(summary, effectiveNowMs),
@@ -93,12 +102,16 @@ export function ElectricityMetricCard({
     }
 
     if (prediction.status === "depleted") {
+      const actualRemaining = summary?.remainingKwh;
+      const isArrears = actualRemaining != null && actualRemaining < 0;
       return (
         <>
-          {prediction.isExtrapolated && (
+          {!isArrears && prediction.isExtrapolated && (
             <span className="metric-card__prefix">约</span>
           )}
-          <span className="metric-card__value">0</span>
+          <span className="metric-card__value">
+            {isArrears ? actualRemaining.toFixed(1) : "0"}
+          </span>
           <span className="metric-card__unit">度</span>
         </>
       );
@@ -144,13 +157,15 @@ export function ElectricityMetricCard({
     }
 
     if (prediction.status === "depleted") {
+      const isArrears =
+        summary?.remainingKwh != null && summary.remainingKwh < 0;
       return (
         <div className="metric-card__foot metric-card__foot--meta metric-card__foot--urgent tabular">
-          <span>预计已用完</span>
+          <span>{isArrears ? "当前已欠费" : "预计已用完"}</span>
           <span className="metric-card__foot-sep" aria-hidden="true">
             ·
           </span>
-          <span>请联网核对</span>
+          <span>{isArrears ? "请及时充值" : "请联网核对"}</span>
         </div>
       );
     }
@@ -191,6 +206,10 @@ export function ElectricityMetricCard({
       return `宿舍电费，剩余 ${kwh} 度，${reason}`;
     }
     if (prediction.status === "depleted") {
+      const actualRemaining = summary?.remainingKwh;
+      if (actualRemaining != null && actualRemaining < 0) {
+        return `宿舍电费，当前欠费 ${Math.abs(actualRemaining).toFixed(1)} 度，请及时充值`;
+      }
       return `宿舍电费，${prediction.isExtrapolated ? "估算剩余" : "剩余"} 0 度，预计已用完`;
     }
     const kwhText =

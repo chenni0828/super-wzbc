@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ChevronDown,
   ChevronRight,
@@ -7,6 +8,7 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
+import { ModalSheet } from "../../shared/ModalSheet";
 import {
   createDefaultScheduleSettings,
   deleteCourse,
@@ -80,30 +82,27 @@ const COURSE_MARK_OPTIONS = [
   { value: "◆", label: "◆ 上机" },
 ] as const;
 
-function parseWeeksExpression(raw: string): number[] {
+export function parseWeeksExpression(raw: string): number[] {
   const result = new Set<number>();
-  for (const segment of raw.split(/[,，\s]+/)) {
-    const token = segment.trim();
+  const normalized = raw
+    .replace(/（/g, "(")
+    .replace(/）/g, ")")
+    .replace(/\s*[-—–～~]\s*/g, "-")
+    .replace(/\s+周/g, "周")
+    .replace(/\s*\(\s*([单双])周?\s*\)/g, "$1")
+    .replace(/\s+([单双])周?/g, "$1");
+
+  for (const token of normalized.split(/[,，、;；\s]+/)) {
     if (!token) continue;
-    if (token.includes("-")) {
-      const [startStr, endStr] = token.split("-");
-      const start = Number(startStr);
-      const end = Number(endStr);
-      if (
-        Number.isInteger(start) &&
-        Number.isInteger(end) &&
-        start > 0 &&
-        end >= start
-      ) {
-        for (let week = start; week <= Math.min(end, 30); week += 1) {
-          result.add(week);
-        }
-      }
-    } else {
-      const num = Number(token);
-      if (Number.isInteger(num) && num > 0 && num <= 30) {
-        result.add(num);
-      }
+    const match = /^第?(\d+)(?:-(\d+))?周?(?:([单双])周?)?$/.exec(token);
+    if (!match) return [];
+    const start = Number(match[1]);
+    const end = Number(match[2] ?? match[1]);
+    if (start < 1 || end < start || end > 30) return [];
+    for (let week = start; week <= end; week++) {
+      if (match[3] === "单" && week % 2 === 0) continue;
+      if (match[3] === "双" && week % 2 !== 0) continue;
+      result.add(week);
     }
   }
   return Array.from(result).sort((a, b) => a - b);
@@ -136,7 +135,22 @@ export function ScheduleEditorPage({
   const [form, setForm] = useState<CourseFormState>(INITIAL_FORM);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [deletingCourseId, setDeletingCourseId] = useState<string | null>(null);
+  const [confirmDeleteCourse, setConfirmDeleteCourse] =
+    useState<CourseItem | null>(null);
   const [syncing, setSyncing] = useState(false);
+
+  const mountedRef = useRef(true);
+  const saveQueue = useRef(Promise.resolve());
+  const settingsSeqRef = useRef(0);
+  const confirmedSettingsRef = useRef<ScheduleSettings>(settings);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const today = useMemo(() => normalizeDate(new Date()), []);
 
@@ -145,6 +159,11 @@ export function ScheduleEditorPage({
       view: "week",
       anchorDate: toIsoDate(new Date()),
     });
+    if (!mountedRef.current) return;
+    if (!snapRes.ok) {
+      setFeedback(snapRes.message || "刷新本地课表失败");
+      return;
+    }
     setCourses(snapRes.data?.courses ?? []);
     setUnscheduledCourses(snapRes.data?.unscheduledCourses ?? []);
   };
@@ -156,10 +175,17 @@ export function ScheduleEditorPage({
       getScheduleSettings(),
     ]).then(([snapRes, settingsRes]) => {
       if (!active) return;
-      setCourses(snapRes.data?.courses ?? []);
-      setUnscheduledCourses(snapRes.data?.unscheduledCourses ?? []);
-      if (settingsRes.data) {
+      if (!snapRes.ok) {
+        setFeedback(snapRes.message || "读取课表数据失败");
+      } else {
+        setCourses(snapRes.data?.courses ?? []);
+        setUnscheduledCourses(snapRes.data?.unscheduledCourses ?? []);
+      }
+      if (!settingsRes.ok) {
+        setFeedback(settingsRes.message || "读取课表设置失败");
+      } else if (settingsRes.data && settingsSeqRef.current === 0) {
         setSettings(settingsRes.data);
+        confirmedSettingsRef.current = settingsRes.data;
       }
     });
     return () => {
@@ -178,15 +204,26 @@ export function ScheduleEditorPage({
           : null,
     };
 
+    const seq = ++settingsSeqRef.current;
     setSettings(normalized);
     setSavingSettings(true);
-    const res = await saveScheduleSettings(normalized);
-    setSavingSettings(false);
-    if (res.ok && res.data) {
-      setSettings(res.data);
-      await reloadSchedule();
+    // 请求按用户操作顺序落盘。中间成功的保存也要作为后续失败的回滚点。
+    const save = async () => {
+      const res = await saveScheduleSettings(normalized);
+      if (res.ok && res.data) confirmedSettingsRef.current = res.data;
+      if (!mountedRef.current || seq !== settingsSeqRef.current) return;
+      setSettings(confirmedSettingsRef.current);
+      setFeedback(res.message);
+      if (res.ok) await reloadSchedule();
+    };
+    saveQueue.current = saveQueue.current.then(save, save);
+    try {
+      await saveQueue.current;
+    } finally {
+      if (mountedRef.current && seq === settingsSeqRef.current) {
+        setSavingSettings(false);
+      }
     }
-    setFeedback(res.message);
   };
 
   const handleSubmitCourse = async (event: FormEvent) => {
@@ -200,49 +237,82 @@ export function ScheduleEditorPage({
       return;
     }
 
-    setSubmitting(true);
     const weeks = parseWeeksExpression(form.weeksText);
-    const res = await upsertCourse({
-      id: form.id,
-      name: form.name.trim(),
-      weekday: form.weekday,
-      startSection: form.startSection,
-      endSection: form.endSection,
-      campus: form.campus.trim() || null,
-      location: form.location.trim() || null,
-      teacher: form.teacher.trim() || null,
-      courseMark: form.courseMark || null,
-      weeks: weeks.length > 0 ? weeks : [1],
-      note: form.note.trim() || null,
-    });
-    setSubmitting(false);
-    if (res.ok) {
-      setForm(INITIAL_FORM);
-      await reloadSchedule();
+    if (weeks.length === 0) {
+      setFeedback("请输入有效的上课周次（如 1-16、1-16周(单) 或 1,3,5）。");
+      return;
     }
-    setFeedback(res.message);
+
+    setSubmitting(true);
+    try {
+      const res = await upsertCourse({
+        id: form.id,
+        name: form.name.trim(),
+        weekday: form.weekday,
+        startSection: form.startSection,
+        endSection: form.endSection,
+        campus: form.campus.trim() || null,
+        location: form.location.trim() || null,
+        teacher: form.teacher.trim() || null,
+        courseMark: form.courseMark || null,
+        weeks,
+        note: form.note.trim() || null,
+      });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setForm(INITIAL_FORM);
+        await reloadSchedule();
+      }
+      setFeedback(res.message);
+    } finally {
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
+    }
   };
 
-  const handleDelete = async (courseId: string) => {
-    const res = await deleteCourse(courseId);
-    if (res.ok) {
-      await reloadSchedule();
+  const handleConfirmDelete = async () => {
+    const target = confirmDeleteCourse;
+    if (!target || deletingCourseId) return;
+    setDeletingCourseId(target.id);
+    try {
+      const res = await deleteCourse(target.id);
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        if (form.id === target.id) {
+          setForm(INITIAL_FORM);
+        }
+        setConfirmDeleteCourse(null);
+        await reloadSchedule();
+      } else {
+        setConfirmDeleteCourse(null);
+      }
+      setFeedback(res.message);
+    } finally {
+      if (mountedRef.current) {
+        setDeletingCourseId(null);
+      }
     }
-    setFeedback(res.message);
   };
 
   const handleSync = async () => {
     setSyncing(true);
-    const res = await syncSchedule({
-      academicYear: settings.academicYear,
-      termCode: settings.termCode,
-    });
-    setSyncing(false);
-    if (res.data) {
-      setCourses(res.data.courses);
-      setUnscheduledCourses(res.data.unscheduledCourses);
+    try {
+      const res = await syncSchedule({
+        academicYear: settings.academicYear,
+        termCode: settings.termCode,
+      });
+      if (!mountedRef.current) return;
+      if (res.data) {
+        setCourses(res.data.courses);
+        setUnscheduledCourses(res.data.unscheduledCourses);
+      }
+      setFeedback(res.message);
+    } finally {
+      if (mountedRef.current) {
+        setSyncing(false);
+      }
     }
-    setFeedback(res.message);
   };
 
   const computedAutoWeek = useMemo(
@@ -304,7 +374,7 @@ export function ScheduleEditorPage({
           type="button"
           className="btn-secondary"
           onClick={handleSync}
-          disabled={syncing}
+          disabled={syncing || savingSettings}
         >
           <RefreshCw size={15} strokeWidth={1.8} aria-hidden="true" />
           <span>{syncing ? "同步中" : "同步教务课表"}</span>
@@ -646,7 +716,8 @@ export function ScheduleEditorPage({
                     <button
                       type="button"
                       className="btn-ghost"
-                      onClick={() => handleDelete(course.id)}
+                      disabled={deletingCourseId === course.id}
+                      onClick={() => setConfirmDeleteCourse(course)}
                       aria-label={`删除 ${course.name}`}
                     >
                       <Trash2 size={15} strokeWidth={1.8} />
@@ -1026,6 +1097,43 @@ export function ScheduleEditorPage({
           });
         }}
       />
+      <ModalSheet
+        open={Boolean(confirmDeleteCourse)}
+        onClose={() => {
+          if (!deletingCourseId) setConfirmDeleteCourse(null);
+        }}
+        disableDismiss={Boolean(deletingCourseId)}
+        ariaLabel="确认删除课程"
+        panelTestId="schedule-delete-confirm-modal"
+        variant="sheet"
+      >
+        <h2 className="schedule-sheet__title">删除课程</h2>
+        <p className="schedule-sheet__hint">
+          {confirmDeleteCourse
+            ? `确定要从本地课表中删除「${confirmDeleteCourse.name}」吗？此操作无法撤销。`
+            : ""}
+        </p>
+        <div className="schedule-sheet__actions">
+          <button
+            type="button"
+            className="schedule-sheet__btn schedule-sheet__btn--cancel"
+            disabled={Boolean(deletingCourseId)}
+            onClick={() => setConfirmDeleteCourse(null)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="schedule-sheet__btn schedule-sheet__btn--danger"
+            disabled={Boolean(deletingCourseId)}
+            data-testid="schedule-delete-confirm-btn"
+            onClick={() => void handleConfirmDelete()}
+          >
+            <AlertTriangle size={16} strokeWidth={1.9} aria-hidden="true" />
+            {deletingCourseId ? "删除中..." : "确认删除"}
+          </button>
+        </div>
+      </ModalSheet>
     </div>
   );
 }

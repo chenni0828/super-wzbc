@@ -1,15 +1,54 @@
 import { useEffect, useMemo, useState } from "react";
+import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
 import { ArrowLeft, RefreshCw } from "lucide-react";
+import {
+  readMemorySnapshot,
+  writeMemorySnapshot,
+} from "../../shared/snapshotCache";
+import { useLiveClock } from "../../shared/useLiveClock";
 import { listAccountStates } from "../account/api";
 import type { AccountConnectionStatus } from "../account/types";
 import { getElectricityDetail, refreshElectricity } from "./api";
+import { buildDailyElectricitySeries } from "./chartUtils";
 import { ElectricityTrendChart } from "./ElectricityTrendChart";
 import {
   computeElectricityPrediction,
   formatElectricityCountdownText,
 } from "./predictionUtils";
-import type { ElectricityDetail } from "./types";
+import type {
+  ElectricityDetail,
+  ElectricityRechargeRecord,
+  ElectricityUsageRecord,
+} from "./types";
 import "./electricity.css";
+
+const ELECTRICITY_DETAIL_CACHE_KEY = "electricity.detail";
+const EMPTY_USAGE_RECORDS: readonly ElectricityUsageRecord[] = [];
+const EMPTY_RECHARGE_RECORDS: readonly ElectricityRechargeRecord[] = [];
+const LOAD_ERROR_FALLBACK_MESSAGE = "读取本地电费缓存失败";
+
+/**
+ * 判断是否有可展示的电费数据（任何一条明细或任一核心摘要字段有值）。
+ * 读取失败时：有可展示数据只显示提示条；没有则显示独立错误态，避免被误认为「尚未同步」。
+ */
+function hasDisplayableElectricityData(
+  detail: ElectricityDetail | null
+): boolean {
+  if (!detail) return false;
+  if (detail.usageRecords.length > 0 || detail.rechargeRecords.length > 0) {
+    return true;
+  }
+  const summary = detail.summary;
+  return Boolean(
+    summary.roomLabel ||
+      summary.remainingKwh != null ||
+      summary.avgDailyKwh != null ||
+      summary.totalUsedKwh != null ||
+      summary.totalRechargedKwh != null ||
+      summary.latestReadingDate ||
+      summary.lastSyncedAt
+  );
+}
 
 interface ElectricityDetailPageProps {
   refreshKey?: number;
@@ -31,32 +70,20 @@ export function ElectricityDetailPage({
   nowMsOverride,
 }: ElectricityDetailPageProps) {
   const [fetchedDetail, setFetchedDetail] = useState<ElectricityDetail | null>(
-    null
+    () =>
+      detailOverride !== undefined
+        ? null
+        : readMemorySnapshot<ElectricityDetail>(ELECTRICITY_DETAIL_CACHE_KEY, refreshKey)
   );
   const [elecStatus, setElecStatus] =
     useState<AccountConnectionStatus>("unauthenticated");
   const [recordTab, setRecordTab] = useState<RecordTab>("usage");
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (nowMsOverride !== undefined) return;
-    const syncClock = () => setClockNowMs(Date.now());
-    const timer = window.setInterval(syncClock, 60_000);
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        syncClock();
-      }
-    };
-    window.addEventListener("focus", syncClock);
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener("focus", syncClock);
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, [nowMsOverride]);
+  /** 最近一次读取本地电费数据失败时的后端错误信息；读取成功或刷新完成后清空 */
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const { mountedRef, busyMode, beginRead, runAction, reloadTick, reload } =
+    useSnapshotRequests();
+  const busy = busyMode !== null;
 
   useEffect(() => {
     if (detailOverride !== undefined) return;
@@ -76,38 +103,75 @@ export function ElectricityDetailPage({
 
   useEffect(() => {
     if (detailOverride !== undefined) return;
-    let active = true;
+    const isCurrent = beginRead();
+    if (!isCurrent) return;
     void getElectricityDetail().then((res) => {
-      if (!active) return;
+      if (!isCurrent()) return;
+      if (!res.ok) {
+        // 读取失败：记录后端错误信息，由提示条（有缓存数据）或独立错误态（无可展示数据）渲染
+        setLoadError(res.message || LOAD_ERROR_FALLBACK_MESSAGE);
+        setFeedback(null);
+        return;
+      }
+      setLoadError(null);
       setFetchedDetail(res.data);
+      if (res.data) {
+        writeMemorySnapshot(
+          ELECTRICITY_DETAIL_CACHE_KEY,
+          res.data,
+          refreshKey
+        );
+      }
     });
-    return () => {
-      active = false;
-    };
-  }, [refreshKey, detailOverride]);
+  }, [refreshKey, detailOverride, reloadTick, beginRead]);
 
-  const handleRefresh = async () => {
-    setBusy(true);
-    const res = await refreshElectricity();
-    setBusy(false);
-    if (res.ok) {
-      setElecStatus("authenticated");
-    } else if (res.code === "SESSION_EXPIRED") {
-      setElecStatus("expired");
-    } else if (res.code === "UNAUTHENTICATED") {
-      setElecStatus("unauthenticated");
-    }
-    if (res.data) {
-      setFetchedDetail(res.data);
-    }
-    setFeedback(res.message);
+  const handleRefresh = () =>
+    runAction("refresh", async () => {
+      const res = await refreshElectricity();
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setElecStatus("authenticated");
+      } else if (res.code === "SESSION_EXPIRED") {
+        setElecStatus("expired");
+      } else if (res.code === "UNAUTHENTICATED") {
+        setElecStatus("unauthenticated");
+      }
+      if (res.data) {
+        setFetchedDetail(res.data);
+        writeMemorySnapshot(
+          ELECTRICITY_DETAIL_CACHE_KEY,
+          res.data,
+          refreshKey
+        );
+      }
+      setLoadError(null);
+      setFeedback(res.message);
+    });
+
+  const handleRetryRead = () => {
+    setFeedback(null);
+    reload();
   };
 
   const detail = detailOverride !== undefined ? detailOverride : fetchedDetail;
-  const effectiveNowMs = nowMsOverride ?? clockNowMs;
   const summary = detail?.summary ?? null;
-  const usageRecords = detail?.usageRecords ?? [];
-  const rechargeRecords = detail?.rechargeRecords ?? [];
+  const usageRecords = detail?.usageRecords ?? EMPTY_USAGE_RECORDS;
+  const rechargeRecords = detail?.rechargeRecords ?? EMPTY_RECHARGE_RECORDS;
+  const showLoadErrorState =
+    loadError != null && !hasDisplayableElectricityData(detail);
+  /** 读取失败时提示条优先展示读取错误信息（role=alert），否则展示刷新等操作反馈 */
+  const bannerMessage = loadError ?? feedback;
+  const needsLiveTick = Boolean(
+    summary?.remainingKwh != null &&
+      summary.remainingKwh > 0 &&
+      summary.avgDailyKwh != null &&
+      summary.avgDailyKwh > 0
+  );
+  const effectiveNowMs = useLiveClock({
+    intervalMs: 60_000,
+    enabled: needsLiveTick,
+    overrideMs: nowMsOverride,
+  });
 
   const prediction = useMemo(
     () => computeElectricityPrediction(summary, effectiveNowMs),
@@ -115,11 +179,11 @@ export function ElectricityDetailPage({
   );
 
   const latestDayUsageKwh = useMemo(() => {
-    const latestUsage = usageRecords.find((rec) => rec.kind === "usage");
-    if (!latestUsage || !Number.isFinite(latestUsage.deltaKwh)) {
+    const series = buildDailyElectricitySeries(usageRecords);
+    if (series.length === 0) {
       return null;
     }
-    return Math.max(0, -latestUsage.deltaKwh);
+    return series[series.length - 1].usedKwh;
   }, [usageRecords]);
 
   const remainingSubText = (() => {
@@ -150,7 +214,9 @@ export function ElectricityDetailPage({
           : "按近 7 日均耗推算";
       }
       case "depleted":
-        return "请联网刷新核对";
+        return summary?.remainingKwh != null && summary.remainingKwh < 0
+          ? "当前已欠费，请及时充值"
+          : "请联网刷新核对";
       case "no_usage":
         return summary?.avgDailyKwh === 0 ? "近 7 日零耗电" : "暂无均耗数据";
       case "empty":
@@ -167,6 +233,55 @@ export function ElectricityDetailPage({
     }
     return "同步后自动计算";
   })();
+
+  // 读取失败且没有可展示数据：独立错误态，「重试」重新读取本地数据，顶栏仍可发起同步刷新；不出现授权/登录类 CTA
+  if (showLoadErrorState) {
+    return (
+      <div className="electricity-detail">
+        <div className="subpage-topbar">
+          <button type="button" className="subpage-topbar__back" onClick={onBack}>
+            <ArrowLeft size={18} strokeWidth={1.9} aria-hidden="true" />
+            <span>返回功能</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={handleRefresh}
+            disabled={busy}
+          >
+            <RefreshCw size={15} strokeWidth={1.8} aria-hidden="true" />
+            <span>{busy ? "刷新中" : "刷新电费"}</span>
+          </button>
+        </div>
+
+        <header className="page-header electricity-page-header">
+          <div className="electricity-page-header__body">
+            <div className="electricity-page-header__row">
+              <h1 className="page-header__title">宿舍电费</h1>
+            </div>
+          </div>
+        </header>
+
+        <section
+          className="electricity-error"
+          role="alert"
+          data-testid="electricity-load-error"
+        >
+          <p className="electricity-error__title">电费数据读取失败</p>
+          <p className="electricity-error__desc">{loadError}</p>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={handleRetryRead}
+            data-testid="electricity-load-retry"
+          >
+            重试
+          </button>
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="electricity-detail">
@@ -208,16 +323,33 @@ export function ElectricityDetailPage({
         </div>
       </header>
 
-      {feedback && (
-        <div className="feedback-banner" role="status">
-          <span>{feedback}</span>
-          <button
-            type="button"
-            className="feedback-banner__close"
-            onClick={() => setFeedback(null)}
-          >
-            关闭
-          </button>
+      {bannerMessage && (
+        <div
+          className="feedback-banner"
+          role={loadError != null ? "alert" : "status"}
+        >
+          <span>{bannerMessage}</span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+            {loadError != null && (
+              <button
+                type="button"
+                className="feedback-banner__close"
+                onClick={handleRetryRead}
+              >
+                重试
+              </button>
+            )}
+            <button
+              type="button"
+              className="feedback-banner__close"
+              onClick={() => {
+                setFeedback(null);
+                setLoadError(null);
+              }}
+            >
+              关闭
+            </button>
+          </div>
         </div>
       )}
 

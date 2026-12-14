@@ -22,8 +22,12 @@ export interface IgnoredCourseRule {
 
 export interface IgnoredTaskRule {
   taskId: string;
+  aggregateId?: boolean | null;
   title: string;
   courseName?: string | null;
+  courseId?: string | null;
+  eventType?: TaskEventType | null;
+  dueAt?: string | null;
   ignoredAt: string;
 }
 

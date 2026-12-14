@@ -1,10 +1,12 @@
 import {
+  memo,
+  useEffect,
   useId,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
@@ -19,6 +21,7 @@ import {
   getPointMetricValue,
   pickXAxisLabelIndices,
   resolveDefaultChartRange,
+  resolveVisibleYAxisTickLabels,
   sliceElectricitySeries,
   type ElectricityChartMetric,
   type ElectricityChartRange,
@@ -37,22 +40,26 @@ const PAD_RIGHT = 12;
 const PAD_TOP = 16;
 const PAD_BOTTOM = 26;
 
-export function ElectricityTrendChart({
+export const ElectricityTrendChart = memo(function ElectricityTrendChart({
   usageRecords,
   avgDailyKwh = null,
   hasSynced = false,
 }: ElectricityTrendChartProps) {
   const gradientId = useId();
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const svgRectRef = useRef<{ left: number; width: number } | null>(null);
   const draggingRef = useRef(false);
   const pointerDownXRef = useRef<number | null>(null);
   const pointerMovedRef = useRef(false);
+  const lastPointerHandledAtRef = useRef(0);
 
   const [metric, setMetric] = useState<ElectricityChartMetric>("usage");
   const [selectedRange, setSelectedRange] =
     useState<ElectricityChartRange | null>(null);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [pinned, setPinned] = useState(false);
+  /** SVG 实际渲染宽度（CSS px）；测量不到（jsdom 返回 0）时保持 0 */
+  const [renderedWidth, setRenderedWidth] = useState(0);
 
   const dailySeries = useMemo(
     () => buildDailyElectricitySeries(usageRecords),
@@ -127,17 +134,67 @@ export function ElectricityTrendChart({
       .join(" ");
   }, [coords]);
 
+  // 面积基线：坐标轴跨零（min < 0 < max）时取 0 线高度，使零线以下与以上分别填充；不跨零时保持绘图区底边
+  const areaBaselineY = useMemo(
+    () =>
+      yAxis.min < 0 && yAxis.max > 0
+        ? computePointY(0, yAxis, PAD_TOP, plotHeight)
+        : baselineY,
+    [yAxis, plotHeight, baselineY]
+  );
+
   const areaPath = useMemo(() => {
     if (coords.length < 2) return "";
     const first = coords[0];
     const last = coords[coords.length - 1];
-    return `${linePath} L ${last.x} ${baselineY} L ${first.x} ${baselineY} Z`;
-  }, [coords, linePath, baselineY]);
+    return `${linePath} L ${last.x} ${areaBaselineY} L ${first.x} ${areaBaselineY} Z`;
+  }, [coords, linePath, areaBaselineY]);
 
   const avgRefY = useMemo(() => {
     if (!showAvgRefLine || avgDailyKwh == null) return null;
     return computePointY(avgDailyKwh, yAxis, PAD_TOP, plotHeight);
   }, [showAvgRefLine, avgDailyKwh, yAxis, plotHeight]);
+
+  const hasChart = points.length > 0;
+
+  // 用 ResizeObserver 测量 SVG 实际渲染宽度，供刻度与参考线字号做缩放补偿
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const width = svg.getBoundingClientRect().width;
+      setRenderedWidth((prev) => (prev === width ? prev : width));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(svg);
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasChart]);
+
+  // viewBox 固定 420 宽，窄屏 SVG 实际更窄（如 286px），10 个用户单位的文字会被等比缩到约 7px。
+  // 按 scale = 实际宽度 / 420 反推用户单位字号 = clamp(11 / scale, 10, 18)，桌面端 scale >= 1.1 时仍为 10。
+  const tickFontSize = useMemo(() => {
+    if (!(renderedWidth > 0)) return 10;
+    const scale = renderedWidth / VIEW_WIDTH;
+    const raw = Math.min(18, Math.max(10, 11 / scale));
+    return Math.round(raw * 100) / 100;
+  }, [renderedWidth]);
+
+  // 网格线照常绘制，仅刻度文字按像素去重（正负混合且 |下界| 很小时 0 与最小刻度会重叠）；
+  // 最小间距随字号放大，避免窄屏放大后的相邻标签仍相互压叠
+  const visibleTickLabels = useMemo(
+    () =>
+      resolveVisibleYAxisTickLabels(
+        yAxis.ticks,
+        yAxis,
+        PAD_TOP,
+        plotHeight,
+        Math.max(12, tickFontSize * 1.2)
+      ),
+    [yAxis, plotHeight, tickFontSize]
+  );
 
   const xLabelIndices = useMemo(
     () => pickXAxisLabelIndices(points.length),
@@ -155,11 +212,23 @@ export function ElectricityTrendChart({
   const hasRechargeInWindow = stats.rechargeDays > 0;
   const showAllDots = points.length <= 16;
 
-  const resolveIndexFromPointer = (clientX: number): number | null => {
+  const readSvgRect = (): { left: number; width: number } | null => {
+    if (svgRectRef.current && svgRectRef.current.width > 0) {
+      return svgRectRef.current;
+    }
     const svg = svgRef.current;
-    if (!svg || points.length === 0) return null;
+    if (!svg) return null;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0) return null;
+    const cached = { left: rect.left, width: rect.width };
+    svgRectRef.current = cached;
+    return cached;
+  };
+
+  const resolveIndexFromPointer = (clientX: number): number | null => {
+    if (points.length === 0) return null;
+    const rect = readSvgRect();
+    if (!rect) return null;
     return findNearestPointIndex({
       clientX,
       rectLeft: rect.left,
@@ -169,6 +238,22 @@ export function ElectricityTrendChart({
       plotWidth,
       count: points.length,
     });
+  };
+
+  const resetPointerGesture = (
+    event?: ReactPointerEvent<SVGSVGElement>
+  ) => {
+    draggingRef.current = false;
+    pointerDownXRef.current = null;
+    pointerMovedRef.current = false;
+    svgRectRef.current = null;
+    if (
+      event &&
+      typeof event.currentTarget.hasPointerCapture === "function" &&
+      event.currentTarget.hasPointerCapture(event.pointerId)
+    ) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
   };
 
   const handleMetricChange = (next: ElectricityChartMetric) => {
@@ -193,9 +278,20 @@ export function ElectricityTrendChart({
 
   const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
     if (points.length === 0) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    svgRectRef.current =
+      rect.width > 0 ? { left: rect.left, width: rect.width } : null;
     draggingRef.current = true;
     pointerDownXRef.current = event.clientX;
     pointerMovedRef.current = false;
+    if (typeof event.currentTarget.setPointerCapture === "function") {
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // 忽略受限环境或已失效 pointerId
+      }
+    }
   };
 
   const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
@@ -221,28 +317,30 @@ export function ElectricityTrendChart({
     }
   };
 
-  const handlePointerUp = () => {
-    draggingRef.current = false;
-    pointerDownXRef.current = null;
+  const handlePointerUp = (event: ReactPointerEvent<SVGSVGElement>) => {
+    const wasDragging = draggingRef.current;
+    const hadMoved = pointerMovedRef.current;
+    const tapIdx =
+      wasDragging && !hadMoved ? resolveIndexFromPointer(event.clientX) : null;
+    resetPointerGesture(event);
+    if (wasDragging) {
+      lastPointerHandledAtRef.current = Date.now();
+    }
+    if (tapIdx != null) {
+      togglePinAtIndex(tapIdx);
+    }
+  };
+
+  const handlePointerCancel = (event: ReactPointerEvent<SVGSVGElement>) => {
+    resetPointerGesture(event);
   };
 
   const handlePointerLeave = (event: ReactPointerEvent<SVGSVGElement>) => {
-    draggingRef.current = false;
-    pointerDownXRef.current = null;
-    if (event.pointerType === "mouse" && !pinned) {
+    if (!draggingRef.current) {
+      svgRectRef.current = null;
+    }
+    if (event.pointerType === "mouse" && !pinned && !draggingRef.current) {
       setActiveIndex(null);
-    }
-  };
-
-  const handleSvgClick = (event: ReactMouseEvent<SVGSVGElement>) => {
-    if (points.length === 0) return;
-    if (pointerMovedRef.current) {
-      pointerMovedRef.current = false;
-      return;
-    }
-    const idx = resolveIndexFromPointer(event.clientX);
-    if (idx != null) {
-      togglePinAtIndex(idx);
     }
   };
 
@@ -420,6 +518,11 @@ export function ElectricityTrendChart({
             <svg
               ref={svgRef}
               className="electricity-chart__svg"
+              style={
+                {
+                  "--electricity-chart-tick-size": `${tickFontSize}px`,
+                } as CSSProperties
+              }
               viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
               role="img"
               tabIndex={0}
@@ -431,9 +534,8 @@ export function ElectricityTrendChart({
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
-              onPointerCancel={handlePointerUp}
+              onPointerCancel={handlePointerCancel}
               onPointerLeave={handlePointerLeave}
-              onClick={handleSvgClick}
               onKeyDown={handleKeyDown}
               data-testid="electricity-chart-svg"
             >
@@ -461,14 +563,16 @@ export function ElectricityTrendChart({
                           : "electricity-chart__grid-line"
                       }
                     />
-                    <text
-                      x={padLeft - 6}
-                      y={y + 3.5}
-                      textAnchor="end"
-                      className="electricity-chart__tick tabular"
-                    >
-                      {formatAxisTickValue(tick)}
-                    </text>
+                    {visibleTickLabels[idx] && (
+                      <text
+                        x={padLeft - 6}
+                        y={y + tickFontSize * 0.35}
+                        textAnchor="end"
+                        className="electricity-chart__tick tabular"
+                      >
+                        {formatAxisTickValue(tick)}
+                      </text>
+                    )}
                   </g>
                 );
               })}
@@ -485,7 +589,11 @@ export function ElectricityTrendChart({
                   />
                   <text
                     x={VIEW_WIDTH - PAD_RIGHT}
-                    y={avgRefY < PAD_TOP + 13 ? avgRefY + 11 : avgRefY - 4}
+                    y={
+                      avgRefY < PAD_TOP + tickFontSize + 3
+                        ? avgRefY + tickFontSize + 1
+                        : avgRefY - 4
+                    }
                     textAnchor="end"
                     className="electricity-chart__ref-label tabular"
                   >
@@ -522,7 +630,7 @@ export function ElectricityTrendChart({
                 />
               )}
 
-              {/* 数据节点与点击靶点 */}
+              {/* 数据节点：交互统一由 SVG 级 pointer 事件 + findNearestPointIndex 接管，避免 30 日密集点互相遮挡 */}
               {coords.map(({ point, x, y }, idx) => {
                 const isActive = safeActiveIndex === idx;
                 const isRecharge = point.rechargedKwh > 0;
@@ -534,22 +642,13 @@ export function ElectricityTrendChart({
                     key={point.date}
                     className="electricity-chart__point-group"
                     data-testid={`electricity-chart-point-${point.date}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (pointerMovedRef.current) {
-                        pointerMovedRef.current = false;
+                    onClick={() => {
+                      if (Date.now() - lastPointerHandledAtRef.current < 350) {
                         return;
                       }
                       togglePinAtIndex(idx);
                     }}
                   >
-                    <circle
-                      cx={x}
-                      cy={y}
-                      r={10}
-                      fill="transparent"
-                      className="electricity-chart__hit"
-                    />
                     {visibleDot && (
                       <circle
                         cx={x}
@@ -645,4 +744,4 @@ export function ElectricityTrendChart({
       )}
     </section>
   );
-}
+});

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   CalendarCog,
   ChevronRight,
@@ -20,18 +21,62 @@ interface ToolboxPageProps {
   onOpenAccountCenter: () => void;
 }
 
-function renderFeatureIcon(id: ToolboxFeatureId) {
-  switch (id) {
-    case "schedule-editor":
-      return <CalendarCog size={20} strokeWidth={1.8} aria-hidden="true" />;
-    case "exams":
-      return <ClipboardCheck size={20} strokeWidth={1.8} aria-hidden="true" />;
-    case "electricity":
-      return <Zap size={20} strokeWidth={1.8} aria-hidden="true" />;
-    case "tasks":
-      return <ListChecks size={20} strokeWidth={1.8} aria-hidden="true" />;
-  }
+interface ToolboxFeatureBinding {
+  renderIcon: () => ReactNode;
+  renderPage: (ctx: {
+    dataRevision: number;
+    onBack: () => void;
+    onOpenAccountCenter: () => void;
+  }) => ReactNode;
 }
+
+const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> = {
+  "schedule-editor": {
+    renderIcon: () => (
+      <CalendarCog size={20} strokeWidth={1.8} aria-hidden="true" />
+    ),
+    renderPage: ({ onBack, onOpenAccountCenter }) => (
+      <ScheduleEditorPage
+        onBack={onBack}
+        onOpenAccountCenter={onOpenAccountCenter}
+      />
+    ),
+  },
+  exams: {
+    renderIcon: () => (
+      <ClipboardCheck size={20} strokeWidth={1.8} aria-hidden="true" />
+    ),
+    renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
+      <ExamsDetailPage
+        refreshKey={dataRevision}
+        onBack={onBack}
+        onOpenAccountCenter={onOpenAccountCenter}
+      />
+    ),
+  },
+  electricity: {
+    renderIcon: () => <Zap size={20} strokeWidth={1.8} aria-hidden="true" />,
+    renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
+      <ElectricityDetailPage
+        refreshKey={dataRevision}
+        onBack={onBack}
+        onOpenAccountCenter={onOpenAccountCenter}
+      />
+    ),
+  },
+  tasks: {
+    renderIcon: () => (
+      <ListChecks size={20} strokeWidth={1.8} aria-hidden="true" />
+    ),
+    renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
+      <TasksDetailPage
+        refreshKey={dataRevision}
+        onBack={onBack}
+        onOpenAccountCenter={onOpenAccountCenter}
+      />
+    ),
+  },
+};
 
 export function ToolboxPage({
   activeFeature,
@@ -39,42 +84,16 @@ export function ToolboxPage({
   onSelectFeature,
   onOpenAccountCenter,
 }: ToolboxPageProps) {
-  if (activeFeature === "schedule-editor") {
+  if (activeFeature) {
+    const binding = TOOLBOX_FEATURE_BINDINGS[activeFeature];
     return (
-      <ScheduleEditorPage
-        onBack={() => onSelectFeature(null)}
-        onOpenAccountCenter={onOpenAccountCenter}
-      />
-    );
-  }
-
-  if (activeFeature === "exams") {
-    return (
-      <ExamsDetailPage
-        refreshKey={dataRevision}
-        onBack={() => onSelectFeature(null)}
-        onOpenAccountCenter={onOpenAccountCenter}
-      />
-    );
-  }
-
-  if (activeFeature === "electricity") {
-    return (
-      <ElectricityDetailPage
-        refreshKey={dataRevision}
-        onBack={() => onSelectFeature(null)}
-        onOpenAccountCenter={onOpenAccountCenter}
-      />
-    );
-  }
-
-  if (activeFeature === "tasks") {
-    return (
-      <TasksDetailPage
-        refreshKey={dataRevision}
-        onBack={() => onSelectFeature(null)}
-        onOpenAccountCenter={onOpenAccountCenter}
-      />
+      <>
+        {binding.renderPage({
+          dataRevision,
+          onBack: () => onSelectFeature(null),
+          onOpenAccountCenter,
+        })}
+      </>
     );
   }
 
@@ -98,22 +117,22 @@ export function ToolboxPage({
             data-testid={`toolbox-tile-${item.id}`}
             onClick={() => onSelectFeature(item.id)}
           >
-            <div className="toolbox-tile__top">
+            <span className="toolbox-tile__top">
               <span className="toolbox-tile__icon">
-                {renderFeatureIcon(item.id)}
+                {TOOLBOX_FEATURE_BINDINGS[item.id].renderIcon()}
               </span>
               <span className="toolbox-tile__source">{item.sourceLabel}</span>
-            </div>
+            </span>
 
-            <div className="toolbox-tile__body">
-              <h2 className="toolbox-tile__title">{item.title}</h2>
-              <p className="toolbox-tile__desc">{item.description}</p>
-            </div>
+            <span className="toolbox-tile__body">
+              <span className="toolbox-tile__title">{item.title}</span>
+              <span className="toolbox-tile__desc">{item.description}</span>
+            </span>
 
-            <div className="toolbox-tile__foot">
+            <span className="toolbox-tile__foot">
               <span>进入详情</span>
               <ChevronRight size={15} strokeWidth={1.8} aria-hidden="true" />
-            </div>
+            </span>
           </button>
         ))}
       </section>

@@ -4,10 +4,11 @@
   --bg-surface: #f5f5f5;
   --bg-surface-hover: #ebebeb;
   --bg-inverted: #000000;
+  --bg-scrim: rgba(0, 0, 0, 0.48);
 
   --ink-primary: #000000;
   --ink-secondary: #595959;
-  --ink-muted: #8a8a8a;
+  --ink-muted: #6b6b6b;
   --ink-inverted: #ffffff;
 
   --border-subtle: #e6e6e6;
@@ -22,10 +23,11 @@
   --bg-surface: #121212;
   --bg-surface-hover: #1e1e1e;
   --bg-inverted: #ffffff;
+  --bg-scrim: rgba(0, 0, 0, 0.64);
 
   --ink-primary: #ffffff;
   --ink-secondary: #a6a6a6;
-  --ink-muted: #737373;
+  --ink-muted: #808080;
   --ink-inverted: #000000;
 
   --border-subtle: #242424;
@@ -40,6 +42,26 @@
     "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans SC",
     "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, -apple-system,
     sans-serif;
+  --font-mono:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+
+  /* 阶梯字号令牌（供新增与共享组件统一引用） */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 17px;
+  --text-xl: 20px;
+  --text-2xl: 26px;
+
+  /* 统一层级栈（消除局部弹窗遮挡全局更新弹窗的层级倒挂） */
+  --z-sticky: 20;
+  --z-popover: 30;
+  --z-nav: 40;
+  --z-toast: 50;
+  --z-modal: 60;
+  --z-modal-top: 80;
 
   /* 按容器层级区分圆角，避免所有元素单一圆角 */
   --radius-board: 24px;
@@ -83,7 +105,7 @@ body,
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: var(--text-base);
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -140,7 +162,7 @@ p {
   background-color: var(--bg-inverted);
   color: var(--ink-inverted);
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--text-base);
   transition: opacity var(--transition-fast);
 }
 
@@ -165,7 +187,7 @@ p {
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
   font-weight: 500;
-  font-size: 14px;
+  font-size: var(--text-base);
   transition:
     background-color var(--transition-fast),
     border-color var(--transition-fast);
@@ -220,7 +242,7 @@ p {
 .feedback-banner__close {
   flex-shrink: 0;
   color: var(--ink-secondary);
-  font-size: 12px;
+  font-size: var(--text-sm);
   padding: 2px 6px;
   border-radius: var(--radius-chip);
 }
@@ -240,7 +262,7 @@ p {
 }
 
 .page-header__title {
-  font-size: 26px;
+  font-size: var(--text-2xl);
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.2;
@@ -270,7 +292,7 @@ p {
   border-radius: var(--radius-control);
   color: var(--ink-primary);
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--text-base);
   transition: background-color var(--transition-fast);
 }
 
@@ -304,5 +326,21 @@ p {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* 触屏热区：窄屏与粗指针设备下通用按钮统一最小 44px */
+@media (max-width: 767px), (pointer: coarse) {
+  .btn-primary,
+  .btn-secondary,
+  .btn-ghost,
+  .subpage-topbar__back {
+    min-height: 44px;
+  }
+
+  .feedback-banner__close {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 var(--space-3);
   }
 }

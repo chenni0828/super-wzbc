@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, ChevronRight, Minus, Plus, X } from "lucide-react";
+import { ModalSheet } from "../../shared/ModalSheet";
 import {
   addMinutesToTime,
   buildPresetPeriodTimes,
@@ -59,22 +60,14 @@ export function SectionCountModal({
   ];
 
   return (
-    <div
-      className="schedule-modal-backdrop"
-      role="presentation"
-      onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onCancel();
-      }}
+    <ModalSheet
+      open={open}
+      onClose={onCancel}
+      ariaLabel="课表节数设置"
+      panelTestId="section-count-modal"
+      variant="sheet"
     >
-      <div
-        className="schedule-sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label="课表节数设置"
-        data-testid="section-count-modal"
-      >
-        <div className="schedule-sheet__handle" aria-hidden="true" />
-        <h2 className="schedule-sheet__title">课表节数设置</h2>
+      <h2 className="schedule-sheet__title">课表节数设置</h2>
         <p className="schedule-sheet__hint tabular">
           当前合计 {total} 节（范围 1-20 节）
         </p>
@@ -138,8 +131,7 @@ export function SectionCountModal({
             确定
           </button>
         </div>
-      </div>
-    </div>
+    </ModalSheet>
   );
 }
 
@@ -300,8 +292,8 @@ export function PeriodTimesModal({
         setEditingSection(sec);
         return;
       }
-      if (slot.endTime < slot.startTime) {
-        setErrorMsg(`${formatChineseSectionLabel(sec)}下课时间不能早于上课时间`);
+      if (slot.endTime <= slot.startTime) {
+        setErrorMsg(`${formatChineseSectionLabel(sec)}下课时间必须晚于上课时间`);
         setEditingSection(sec);
         return;
       }
@@ -319,21 +311,15 @@ export function PeriodTimesModal({
   };
 
   return (
-    <div
-      className="schedule-modal-backdrop schedule-modal-backdrop--fullscreen"
-      role="presentation"
-      onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onCancel();
-      }}
+    <ModalSheet
+      open={open}
+      onClose={onCancel}
+      ariaLabel="课程时间设置"
+      backdropClassName="schedule-modal-backdrop schedule-modal-backdrop--fullscreen"
+      panelClassName="period-modal"
+      panelTestId="period-times-modal"
     >
-      <div
-        className="period-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label="课程时间设置"
-        data-testid="period-times-modal"
-      >
-        <div className="period-modal__topbar">
+      <div className="period-modal__topbar">
           <button
             type="button"
             className="period-modal__icon-btn"
@@ -548,8 +534,7 @@ export function PeriodTimesModal({
             ))}
           </div>
         </div>
-      </div>
-    </div>
+    </ModalSheet>
   );
 }
 
@@ -593,21 +578,13 @@ export function NumberSelectModal({
   const numbers = Array.from({ length: max - min + 1 }, (_, i) => min + i);
 
   return (
-    <div
-      className="schedule-modal-backdrop"
-      role="presentation"
-      onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onCancel();
-      }}
+    <ModalSheet
+      open={open}
+      onClose={onCancel}
+      ariaLabel={title}
+      variant="sheet"
     >
-      <div
-        className="schedule-sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-      >
-        <div className="schedule-sheet__handle" aria-hidden="true" />
-        <h2 className="schedule-sheet__title">{title}</h2>
+      <h2 className="schedule-sheet__title">{title}</h2>
         <p className="schedule-sheet__hint">{description}</p>
 
         {allowAuto && (
@@ -655,8 +632,7 @@ export function NumberSelectModal({
             确定
           </button>
         </div>
-      </div>
-    </div>
+    </ModalSheet>
   );
 }
 
@@ -684,21 +660,13 @@ export function StartDateModal({
   if (!open) return null;
 
   return (
-    <div
-      className="schedule-modal-backdrop"
-      role="presentation"
-      onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onCancel();
-      }}
+    <ModalSheet
+      open={open}
+      onClose={onCancel}
+      ariaLabel="开始上课时间"
+      variant="sheet"
     >
-      <div
-        className="schedule-sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label="开始上课时间"
-      >
-        <div className="schedule-sheet__handle" aria-hidden="true" />
-        <h2 className="schedule-sheet__title">开始上课时间</h2>
+      <h2 className="schedule-sheet__title">开始上课时间</h2>
         <p className="schedule-sheet__hint">
           课表开始的第一天，不是开学时间；用于自动换算每周周次
         </p>
@@ -738,7 +706,6 @@ export function StartDateModal({
             确定
           </button>
         </div>
-      </div>
-    </div>
+    </ModalSheet>
   );
 }

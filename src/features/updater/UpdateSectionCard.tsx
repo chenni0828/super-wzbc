@@ -155,10 +155,24 @@ export function UpdateSectionCard({ updater }: UpdateSectionCardProps) {
                   : ""}
             </span>
           </div>
-          <div className="updater-progress__track" role="progressbar" aria-valuenow={progress.percent ?? undefined} aria-valuemin={0} aria-valuemax={100}>
+          <div
+            className="updater-progress__track"
+            role="progressbar"
+            aria-valuenow={
+              progress.percent != null
+                ? Math.max(0, Math.min(100, progress.percent))
+                : undefined
+            }
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
             <div
-              className="updater-progress__fill"
-              style={{ width: `${progress.percent ?? 100}%` }}
+              className={`updater-progress__fill${progress.percent == null ? " updater-progress__fill--indeterminate" : ""}`}
+              style={
+                progress.percent != null
+                  ? { width: `${Math.max(0, Math.min(100, progress.percent))}%` }
+                  : undefined
+              }
             />
           </div>
         </div>

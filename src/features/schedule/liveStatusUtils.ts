@@ -277,14 +277,17 @@ export function computeScheduleLiveStatus(params: {
   if (nextSegment) {
     coursePhaseMap.set(nextSegment.course.id, "next");
     const finishedSegments = allSegments.filter((seg) => seg.endMs <= nowMs);
-    const lastFinished =
-      finishedSegments.length > 0
-        ? finishedSegments[finishedSegments.length - 1]
-        : null;
-    const isIntermission = lastFinished !== null;
+    const isIntermission = finishedSegments.length > 0;
+    const maxFinishedEndMs = isIntermission
+      ? finishedSegments.reduce((max, seg) => Math.max(max, seg.endMs), -Infinity)
+      : null;
     const isSameCourseBreak =
-      lastFinished !== null &&
-      lastFinished.course.id === nextSegment.course.id;
+      maxFinishedEndMs !== null &&
+      finishedSegments.some(
+        (seg) =>
+          seg.endMs === maxFinishedEndMs &&
+          seg.course.id === nextSegment.course.id
+      );
     const remainingMs = Math.max(0, nextSegment.startMs - nowMs);
 
     return {

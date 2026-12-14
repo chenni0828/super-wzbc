@@ -3,6 +3,7 @@ import type { ApiResponse } from "../../platform/contracts";
 import { invokeBackend, isTauriRuntime } from "../../platform/tauriBridge";
 import { ACCOUNT_PROVIDERS } from "./providers";
 import type {
+  AccountProviderId,
   AccountState,
   AccountSyncInput,
   AccountSyncProgress,
@@ -12,7 +13,9 @@ import type {
 
 export const ACCOUNT_SYNC_PROGRESS_EVENT = "account://sync-progress";
 
-export function createDefaultAccountState(providerId: string): AccountState {
+export function createDefaultAccountState(
+  providerId: AccountProviderId
+): AccountState {
   const descriptor = ACCOUNT_PROVIDERS.find((item) => item.id === providerId);
   return {
     providerId,
@@ -71,7 +74,7 @@ export function logoutAccount(
 }
 
 export function checkAccountSession(
-  providerId: string
+  providerId: AccountProviderId
 ): Promise<ApiResponse<AccountState>> {
   return invokeBackend<AccountState>(
     "account_check_session",

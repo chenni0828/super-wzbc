@@ -8,6 +8,11 @@ function detectViewportMode(): ViewportMode {
   if (typeof window === "undefined") {
     return "desktop";
   }
+  if (typeof window.matchMedia === "function") {
+    return window.matchMedia(`(min-width: ${DESKTOP_BREAKPOINT_PX}px)`).matches
+      ? "desktop"
+      : "mobile";
+  }
   return window.innerWidth >= DESKTOP_BREAKPOINT_PX ? "desktop" : "mobile";
 }
 
@@ -20,7 +25,7 @@ export function useViewportMode(): ViewportMode {
   const [mode, setMode] = useState<ViewportMode>(detectViewportMode);
 
   useEffect(() => {
-    if (typeof window === "undefined") {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return;
     }
 
@@ -31,11 +36,9 @@ export function useViewportMode(): ViewportMode {
 
     syncMode();
     query.addEventListener("change", syncMode);
-    window.addEventListener("resize", syncMode);
 
     return () => {
       query.removeEventListener("change", syncMode);
-      window.removeEventListener("resize", syncMode);
     };
   }, []);
 

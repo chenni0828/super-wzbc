@@ -21,7 +21,7 @@
   flex-direction: column;
   gap: 6px;
   min-width: 170px;
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 600;
   color: var(--ink-secondary);
 }
@@ -60,7 +60,7 @@
 }
 
 .exams-empty__title {
-  font-size: 15px;
+  font-size: var(--text-md);
   font-weight: 600;
 }
 
@@ -116,7 +116,7 @@
 }
 
 .exams-card__batch {
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--ink-secondary);
   padding: 2px 8px;
   border-radius: var(--radius-pill);
@@ -124,7 +124,7 @@
 }
 
 .exams-card__status {
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 600;
   padding: 4px 10px;
   border-radius: var(--radius-pill);
@@ -138,7 +138,7 @@
 }
 
 .exams-card__time {
-  font-size: 15px;
+  font-size: var(--text-md);
   font-weight: 700;
   letter-spacing: -0.015em;
 }
@@ -154,7 +154,7 @@
 }
 
 .exams-card__meta dt {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--ink-muted);
 }
 
@@ -165,7 +165,7 @@
 }
 
 .exams-card__note {
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--ink-secondary);
 }
 
@@ -176,5 +176,12 @@
 
   .exams-card__meta {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* 触屏热区：窄屏与粗指针设备下，小于 44px 的可交互控件统一提到 44px */
+@media (max-width: 767px), (pointer: coarse) {
+  .exams-toolbar__select {
+    min-height: 44px;
   }
 }

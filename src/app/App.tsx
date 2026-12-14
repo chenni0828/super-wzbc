@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   AccountPage,
   SyncProgressToast,
@@ -8,9 +8,28 @@ import { HomePage } from "../features/home";
 import { ToolboxPage } from "../features/toolbox";
 import { UpdateModal, useUpdater } from "../features/updater";
 import { useViewportMode } from "../platform/viewport";
+import { setRouteBackHandler, setRouteHistory } from "../shared/backStack";
 import { AppShell } from "./AppShell";
+import { ErrorBoundary } from "./ErrorBoundary";
 import type { AppRoute, NavTabId, ToolboxFeatureId } from "./navigation";
 import { useThemePreference } from "./theme";
+
+function scrollMainToTop() {
+  if (typeof document === "undefined") return;
+  const main = document.querySelector<HTMLElement>(".app-shell__main");
+  if (main) {
+    main.scrollTop = 0;
+  }
+  document.documentElement.scrollTop = 0;
+  document.body.scrollTop = 0;
+  if (
+    typeof window !== "undefined" &&
+    typeof window.scrollTo === "function" &&
+    !/jsdom/i.test(window.navigator?.userAgent ?? "")
+  ) {
+    window.scrollTo({ top: 0 });
+  }
+}
 
 export function App() {
   const viewport = useViewportMode();
@@ -19,32 +38,42 @@ export function App() {
   const updater = useUpdater();
   const accountSync = useAccountSync();
 
+  const [sessionRevision, setSessionRevision] = useState(0);
+  const dataRevision = accountSync.dataRevision + sessionRevision;
   const [route, setRoute] = useState<AppRoute>({
     tab: "home",
     toolboxFeature: null,
   });
+  const showRoute = useCallback((next: AppRoute) => {
+    setRoute(next);
+    scrollMainToTop();
+  }, []);
 
-  const handleSelectTab = (tab: NavTabId) => {
-    setRoute((prev) => ({
-      tab,
-      // 再次点击「功能」主导航时回到功能箱总览，其余切页保持简洁
-      toolboxFeature: tab === "toolbox" ? (prev.tab === "toolbox" ? null : prev.toolboxFeature) : null,
-    }));
-  };
+  useEffect(() => setRouteBackHandler(showRoute), [showRoute]);
 
-  const handleOpenToolboxFeature = (featureId: ToolboxFeatureId) => {
-    setRoute({
-      tab: "toolbox",
-      toolboxFeature: featureId,
-    });
-  };
+  const navigate = useCallback((next: AppRoute, fromToolbox = false) => {
+    setRouteHistory(next, fromToolbox);
+    showRoute(next);
+  }, [showRoute]);
 
-  const handleOpenAccountCenter = () => {
-    setRoute({
-      tab: "account",
-      toolboxFeature: null,
-    });
-  };
+  const handleSelectTab = useCallback((tab: NavTabId) => {
+    navigate({ tab, toolboxFeature: null });
+  }, [navigate]);
+
+  const handleOpenToolboxFeature = useCallback((feature: ToolboxFeatureId) => {
+    navigate({ tab: "toolbox", toolboxFeature: feature });
+  }, [navigate]);
+
+  const handleSelectToolboxFeature = useCallback(
+    (feature: ToolboxFeatureId | null) => {
+      navigate({ tab: "toolbox", toolboxFeature: feature }, true);
+    },
+    [navigate]
+  );
+
+  const handleOpenAccountCenter = useCallback(() => {
+    handleSelectTab("account");
+  }, [handleSelectTab]);
 
   return (
     <>
@@ -55,35 +84,41 @@ export function App() {
         onSelectTab={handleSelectTab}
         onToggleTheme={toggleTheme}
       >
-        {route.tab === "home" && (
-          <HomePage
-            viewport={viewport}
-            dataRevision={accountSync.dataRevision}
-            onOpenToolboxFeature={handleOpenToolboxFeature}
-            onOpenAccountCenter={handleOpenAccountCenter}
-          />
-        )}
+        <ErrorBoundary
+          resetKey={`${route.tab}:${route.toolboxFeature ?? ""}`}
+          onResetToHome={() => handleSelectTab("home")}
+        >
+          {route.tab === "home" && (
+            <HomePage
+              key={sessionRevision}
+              viewport={viewport}
+              dataRevision={dataRevision}
+              onOpenToolboxFeature={handleOpenToolboxFeature}
+              onOpenAccountCenter={handleOpenAccountCenter}
+            />
+          )}
 
-        {route.tab === "toolbox" && (
-          <ToolboxPage
-            activeFeature={route.toolboxFeature}
-            dataRevision={accountSync.dataRevision}
-            onSelectFeature={(feature) =>
-              setRoute({ tab: "toolbox", toolboxFeature: feature })
-            }
-            onOpenAccountCenter={handleOpenAccountCenter}
-          />
-        )}
+          {route.tab === "toolbox" && (
+            <ToolboxPage
+              key={sessionRevision}
+              activeFeature={route.toolboxFeature}
+              dataRevision={dataRevision}
+              onSelectFeature={handleSelectToolboxFeature}
+              onOpenAccountCenter={handleOpenAccountCenter}
+            />
+          )}
 
-        {route.tab === "account" && (
-          <AccountPage
-            themePreference={preference}
-            onChangeThemePreference={setPreference}
-            updater={updater}
-            dataRevision={accountSync.dataRevision}
-            onStartDataSync={accountSync.startSync}
-          />
-        )}
+          {route.tab === "account" && (
+            <AccountPage
+              themePreference={preference}
+              onChangeThemePreference={setPreference}
+              updater={updater}
+              dataRevision={dataRevision}
+              onStartDataSync={accountSync.startSync}
+              onSessionChange={() => setSessionRevision((value) => value + 1)}
+            />
+          )}
+        </ErrorBoundary>
       </AppShell>
 
       <SyncProgressToast viewport={viewport} controller={accountSync} />

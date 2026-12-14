@@ -48,6 +48,13 @@ export function useThemePreference() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", resolvedTheme);
+    const themeColor = resolvedTheme === "dark" ? "#000000" : "#ffffff";
+    const meta = document.querySelector<HTMLMetaElement>(
+      'meta[name="theme-color"]'
+    );
+    if (meta) {
+      meta.setAttribute("content", themeColor);
+    }
     try {
       window.localStorage.setItem(STORAGE_KEY, preference);
     } catch {

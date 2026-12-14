@@ -501,9 +501,23 @@ export function buildWeekCourseBlocks(
             assignedLane = laneEndTimes.length;
             laneEndTimes.push(slot.endSection);
           } else {
-            // 超过 2 列时并入当前结束最早且与该块有交集的已有块，避免产生过窄的 3 列碎片
-            const target = placed[placed.length - 1];
+            // 超过 2 列时并入与当前块有交集且结束最早的已有块，并重排本周优先，避免非本周课遮挡本周课
+            const overlapping = placed.filter(
+              (entry) =>
+                entry.slot.startSection <= slot.endSection &&
+                entry.slot.endSection >= slot.startSection
+            );
+            const candidates = overlapping.length > 0 ? overlapping : placed;
+            const target = candidates.reduce((best, cur) =>
+              cur.slot.endSection < best.slot.endSection ? cur : best
+            );
             target.slot.items.push(...slot.items);
+            target.slot.items.sort((a, b) => {
+              if (a.isCurrentWeek !== b.isCurrentWeek) {
+                return a.isCurrentWeek ? -1 : 1;
+              }
+              return a.course.name.localeCompare(b.course.name, "zh-CN");
+            });
             target.slot.endSection = Math.max(target.slot.endSection, slot.endSection);
             laneEndTimes[target.laneIndex] = Math.max(
               laneEndTimes[target.laneIndex],

@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import {
   ArrowRight,
   Download,
@@ -6,6 +7,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { ModalSheet } from "../../shared/ModalSheet";
 import { formatBytes } from "./UpdateSectionCard";
 import { parseReleaseNotes } from "./notesParser";
 import type { UpdateCheckResult, UpdateProgressPayload } from "./types";
@@ -44,6 +46,11 @@ export function UpdateModal({
   onIgnoreVersion,
   onClose,
 }: UpdateModalProps) {
+  const noteBlocks = useMemo(
+    () => parseReleaseNotes(updateInfo?.notes ?? null),
+    [updateInfo?.notes]
+  );
+
   if (!open || !updateInfo || !updateInfo.hasUpdate || !updateInfo.latestVersion) {
     return null;
   }
@@ -51,46 +58,58 @@ export function UpdateModal({
   const isAndroidInApp = updateInfo.installStrategy === "androidApkInstaller";
   const isAndroidBrowser = updateInfo.installStrategy === "externalBrowser";
   const showAndroidHint = isAndroidInApp || isAndroidBrowser;
-  const isInProgress =
-    updating ||
-    progress?.stage === "downloading" ||
-    progress?.stage === "installing";
+  const isDownloading = progress?.stage === "downloading";
+  const isInstalling = progress?.stage === "installing";
+  const isInProgress = updating || isDownloading || isInstalling;
+  // 下载阶段允许关闭弹窗（下载在后台继续，进度由「应用版本与更新」卡片展示）；
+  // 仅安装阶段保持锁定（时间很短）。ESC、遮罩点击与关闭按钮在下载阶段同样只关闭弹窗。
+  const isDismissLocked = isInstalling;
+  const canBackgroundDownload = isDownloading;
   const isReadyToRestart = progress?.stage === "ready";
   const needsInstallPermission = progress?.stage === "permission_required";
   const installerOpened = progress?.stage === "opened_installer";
   const pubDateLabel = formatPubDate(updateInfo.pubDate);
-  const noteBlocks = parseReleaseNotes(updateInfo.notes);
+  const clampedPercent =
+    progress?.percent != null
+      ? Math.max(0, Math.min(100, progress.percent))
+      : null;
 
   return (
-    <div
-      className="updater-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="updater-modal-title"
-      data-testid="updater-modal"
+    <ModalSheet
+      open={true}
+      onClose={onClose}
+      disableDismiss={isDismissLocked}
+      labelledBy="updater-modal-title"
+      panelTestId="updater-modal"
+      zIndex="top"
+      variant="dialog"
     >
-      <div className="updater-modal">
-        <div className="updater-modal__head">
-          <div className="updater-modal__head-text">
-            <h2 id="updater-modal-title" className="updater-modal__title">
+        <div className="shared-modal__head">
+          <div className="shared-modal__head-text">
+            <h2 id="updater-modal-title" className="shared-modal__title">
               发现新版本
             </h2>
-            <p className="updater-modal__subtitle">
+            <p className="shared-modal__subtitle">
               通过 CrabNebula Cloud 分发通道检测到可用更新
             </p>
           </div>
           <button
             type="button"
-            className="updater-modal__close"
+            className={`shared-modal__close${canBackgroundDownload ? " updater-modal__close--background" : ""}`}
             onClick={onClose}
-            disabled={isInProgress}
-            aria-label="关闭更新弹窗"
+            disabled={isDismissLocked}
+            aria-label={
+              canBackgroundDownload ? "后台下载并关闭弹窗" : "关闭更新弹窗"
+            }
           >
-            <X size={18} strokeWidth={1.9} />
+            {canBackgroundDownload && (
+              <span className="updater-modal__close-label">后台下载</span>
+            )}
+            <X size={18} strokeWidth={1.9} aria-hidden="true" />
           </button>
         </div>
 
-        <div className="updater-modal__scroll">
+        <div className="shared-modal__scroll">
           <div className="updater-modal__version-bar">
             <span className="updater-badge tabular">
               v{updateInfo.currentVersion || "--"}
@@ -199,13 +218,17 @@ export function UpdateModal({
                 <div
                   className="updater-progress__track"
                   role="progressbar"
-                  aria-valuenow={progress.percent ?? undefined}
+                  aria-valuenow={clampedPercent ?? undefined}
                   aria-valuemin={0}
                   aria-valuemax={100}
                 >
                   <div
-                    className="updater-progress__fill"
-                    style={{ width: `${progress.percent ?? 100}%` }}
+                    className={`updater-progress__fill${clampedPercent == null ? " updater-progress__fill--indeterminate" : ""}`}
+                    style={
+                      clampedPercent != null
+                        ? { width: `${clampedPercent}%` }
+                        : undefined
+                    }
                   />
                 </div>
               )}
@@ -227,10 +250,13 @@ export function UpdateModal({
             <button
               type="button"
               className="btn-ghost"
-              disabled={isInProgress}
+              disabled={isDismissLocked}
+              aria-label={
+                canBackgroundDownload ? "后台下载并关闭弹窗" : undefined
+              }
               onClick={onClose}
             >
-              稍后提醒
+              {canBackgroundDownload ? "后台下载" : "稍后提醒"}
             </button>
           </div>
 
@@ -279,7 +305,6 @@ export function UpdateModal({
             </button>
           )}
         </div>
-      </div>
-    </div>
+    </ModalSheet>
   );
 }

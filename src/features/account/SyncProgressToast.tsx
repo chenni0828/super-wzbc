@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -22,6 +23,9 @@ interface SyncProgressToastProps {
   viewport: ViewportMode;
   controller: AccountSyncController;
 }
+
+/** 重开的提示在全部步骤成功后沿用与 useAccountSync 一致的自动消失时机 */
+const REOPEN_AUTO_DISMISS_DELAY_MS = 8000;
 
 function renderOverallIcon(status: SyncOverallStatus) {
   switch (status) {
@@ -89,7 +93,30 @@ export function SyncProgressToast({
     dismiss,
   } = controller;
 
-  if (!visible || !progress) {
+  // 控制器对同一轮同步保持隐藏（dismiss 会标记本轮不再弹出），
+  // 因此「重开入口」与重开后的展开态由本组件维护。
+  const [reopened, setReopened] = useState(false);
+
+  useEffect(() => {
+    if (visible) {
+      setReopened(false);
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    if (!reopened || visible || !progress) return;
+    // 失败态不自动收起：仅全部步骤成功完成时自动消失
+    const allCleanSucceeded =
+      progress.status === "completed" &&
+      progress.steps.every((step) => step.status === "succeeded");
+    if (!allCleanSucceeded) return;
+    const timer = window.setTimeout(() => {
+      setReopened(false);
+    }, REOPEN_AUTO_DISMISS_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [reopened, visible, progress]);
+
+  if (!progress) {
     return null;
   }
 
@@ -97,6 +124,37 @@ export function SyncProgressToast({
     (step) => step.status === "failed"
   ).length;
   const percent = Math.max(0, Math.min(100, Math.round(progress.percent)));
+  const isSyncRunning = progress.status === "running" || syncing;
+
+  // 同步进行中被隐藏：保留角落小入口，点击展开完整提示；
+  // 同步结束后入口随提示一起消失（失败态不自动收起）。
+  if (!visible && !reopened) {
+    if (!isSyncRunning) {
+      return null;
+    }
+    return (
+      <button
+        type="button"
+        className={`sync-toast-pill sync-toast-pill--${viewport}`}
+        onClick={() => setReopened(true)}
+        aria-label={`展开同步进度提示（同步中 ${percent}%）`}
+        data-testid="sync-progress-reopen"
+      >
+        <Loader2
+          size={14}
+          strokeWidth={2}
+          className="sync-toast__spin"
+          aria-hidden="true"
+        />
+        <span className="tabular">同步中 {percent}%</span>
+      </button>
+    );
+  }
+
+  const handleHide = () => {
+    setReopened(false);
+    dismiss();
+  };
 
   return (
     <aside
@@ -150,11 +208,13 @@ export function SyncProgressToast({
           <button
             type="button"
             className="sync-toast__icon-btn"
-            onClick={dismiss}
-            aria-label="关闭同步进度提示"
+            onClick={handleHide}
+            aria-label={
+              isSyncRunning ? "隐藏提示（同步继续）" : "关闭同步进度提示"
+            }
             data-testid="sync-progress-close"
           >
-            <X size={15} strokeWidth={1.9} />
+            <X size={15} strokeWidth={1.9} aria-hidden="true" />
           </button>
         </div>
       </div>

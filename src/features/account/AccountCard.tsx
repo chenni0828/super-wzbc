@@ -12,6 +12,7 @@ import { formatVerifiedTime } from "./formatUtils";
 import type {
   AccountConnectionStatus,
   AccountProviderDescriptor,
+  AccountProviderId,
   AccountState,
 } from "./types";
 import "./account.css";
@@ -21,9 +22,12 @@ interface AccountCardProps {
   state: AccountState;
   busy: boolean;
   onRequestLogin: (provider: AccountProviderDescriptor) => void;
-  onRequestSubServiceAuth?: (providerId: string, serviceId: string) => void;
-  onRequestLogout: (providerId: string) => void;
-  onRequestCheck: (providerId: string) => void;
+  onRequestSubServiceAuth?: (
+    providerId: AccountProviderId,
+    serviceId: string
+  ) => void;
+  onRequestLogout: (providerId: AccountProviderId) => void;
+  onRequestCheck: (providerId: AccountProviderId) => void;
   /** 可选覆盖当前时间戳（毫秒），便于确定性格式化测试 */
   nowMsOverride?: number;
 }
@@ -193,10 +197,10 @@ export function AccountCard({
         onClick={handleToggle}
         data-testid={`account-card-toggle-${provider.id}`}
       >
-        <div className="account-card__head-row">
-          <h2 className="account-card__name">{provider.name}</h2>
+        <span className="account-card__head-row">
+          <span className="account-card__name">{provider.name}</span>
 
-          <div className="account-card__head-right">
+          <span className="account-card__head-right">
             <span
               className={`account-status-badge account-status-badge--${state.status}`}
             >
@@ -209,8 +213,8 @@ export function AccountCard({
               className={`account-card__chevron${expanded ? " is-open" : ""}`}
               aria-hidden="true"
             />
-          </div>
-        </div>
+          </span>
+        </span>
 
         {!expanded && (
           <div
@@ -435,10 +439,11 @@ export function AccountCard({
               <div className="account-card__confirm-actions">
                 <button
                   type="button"
-                  className="btn-primary account-card__btn"
+                  className="account-card__btn account-card__btn--danger-outline"
                   onClick={handleConfirmLogout}
                 >
-                  确认退出
+                  <LogOut size={14} strokeWidth={1.8} aria-hidden="true" />
+                  <span>确认退出</span>
                 </button>
                 <button
                   type="button"

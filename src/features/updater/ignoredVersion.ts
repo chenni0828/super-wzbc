@@ -1,6 +1,7 @@
 export const IGNORED_VERSION_STORAGE_KEY = "superwzbc.updater.ignoredVersion";
 
 let memoryFallbackVersion: string | null = null;
+let storageWriteFailed = false;
 
 function getUsableStorage(): Storage | null {
   if (typeof window === "undefined") {
@@ -23,6 +24,7 @@ function getUsableStorage(): Storage | null {
 }
 
 export function getIgnoredUpdateVersion(): string | null {
+  if (storageWriteFailed) return memoryFallbackVersion;
   const storage = getUsableStorage();
   if (storage) {
     try {
@@ -47,18 +49,23 @@ export function setIgnoredUpdateVersion(version: string): void {
   if (storage) {
     try {
       storage.setItem(IGNORED_VERSION_STORAGE_KEY, trimmed);
+      storageWriteFailed = false;
+      return;
     } catch {
-      // 本地存储受限时已由会话内存兜底
+      // 本地存储受限时由会话内存兜底
     }
   }
+  storageWriteFailed = true;
 }
 
 export function clearIgnoredUpdateVersion(): void {
   memoryFallbackVersion = null;
+  storageWriteFailed = true;
   const storage = getUsableStorage();
   if (storage) {
     try {
       storage.removeItem(IGNORED_VERSION_STORAGE_KEY);
+      storageWriteFailed = false;
     } catch {
       // 忽略存储异常
     }

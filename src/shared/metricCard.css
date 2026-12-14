@@ -1,0 +1,133 @@
+/* 首页双栏重要指标卡片共享样式（电费与任务复用同一纯粹黑白卡片体系） */
+.metric-card {
+  width: 100%;
+  min-height: 126px;
+  padding: var(--space-5);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-3);
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+
+.metric-card:hover {
+  border-color: var(--border-strong);
+  background-color: var(--bg-canvas);
+}
+
+.metric-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.metric-card__label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.metric-card__chevron {
+  color: var(--ink-muted);
+  transition: transform var(--transition-fast);
+}
+
+.metric-card:hover .metric-card__chevron {
+  color: var(--ink-primary);
+  transform: translateX(2px);
+}
+
+.metric-card__value-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.metric-card__value-row--electricity {
+  flex-wrap: nowrap;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.metric-card__value {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+}
+
+.metric-card__prefix,
+.metric-card__unit {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.metric-card__foot {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 首页双段副文案：桌面端单行展示预计可用与耗尽日期，移动端仅保留核心提示防拥挤 */
+.metric-card__foot--meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 5px;
+  row-gap: 2px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.35;
+}
+
+.metric-card__foot--urgent {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.metric-card__foot-extra {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.metric-card__foot-sep {
+  color: var(--border-default);
+}
+
+@media (max-width: 767px) {
+  .metric-card {
+    min-height: 114px;
+    padding: var(--space-4);
+  }
+
+  .metric-card__value {
+    font-size: 24px;
+  }
+
+  .metric-card__prefix,
+  .metric-card__unit {
+    font-size: var(--text-sm);
+  }
+
+  .metric-card__foot--meta {
+    font-size: var(--text-xs);
+    column-gap: 4px;
+  }
+
+  .metric-card__foot-extra {
+    display: none;
+  }
+}
