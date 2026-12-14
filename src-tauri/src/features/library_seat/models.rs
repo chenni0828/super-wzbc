@@ -126,6 +126,20 @@ pub struct LibrarySeatSnapshot {
     pub last_synced_at: Option<String>,
 }
 
+/// 全 6 区批量刷新实时进度事件负载（边扫边回传单区余座汇总）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibrarySeatSyncProgress {
+    /// "running" | "completed" | "failed"
+    pub phase: String,
+    pub completed_zones: u32,
+    pub total_zones: u32,
+    pub current_zone: Option<String>,
+    pub percent: u8,
+    pub message: String,
+    pub latest_zone: Option<ZoneSummary>,
+}
+
 /// 本地落盘缓存结构（按区域缓存已拉取的座位快照，便于断网与切页瞬开）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,16 +172,7 @@ pub struct OpenOfficialPageInput {
     pub use_sso_entry: bool,
 }
 
-/// 受控半自动辅助触发模式（严格只读监控与准点校时，绝不自动代提交写请求）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AutoAssistTrigger {
-    /// 前台拾漏监控（≥ 5s 节流低频轮询）
-    Watch,
-    /// 准点放号辅助（校时倒计时 + 期间定时验活 + 到点刷新筛选）
-    Scheduled,
-}
-
+/// 空位提醒运行阶段（严格只读监控与可选定时开查，绝不自动代提交预约）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AutoAssistPhase {
@@ -183,19 +188,16 @@ pub enum AutoAssistPhase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoAssistStartInput {
-    pub trigger: AutoAssistTrigger,
-    /// 目标有效区域（必须为 6 个有效区域之一，禁止测试区）
+    /// 为 true 时轮询全部 6 个有效楼层；为 false 时仅监控 `target_zone`
+    #[serde(default)]
+    pub watch_all_zones: bool,
+    /// 目标有效楼层（`watch_all_zones == false` 时必填，已排除测试区）
+    #[serde(default)]
     pub target_zone: String,
-    /// 可选偏好分区白名单（如 ["T4"]），为空表示匹配该区域全部有效分区
+    /// 可选分区白名单（仅单楼层且存在多分区时生效，如 `["G4"]`），为空表示全楼不限
     #[serde(default)]
     pub preferred_subareas: Vec<String>,
-    /// 可选偏好桌号或座位号关键词（如 ["12", "001"]），为空不限
-    #[serde(default)]
-    pub preferred_keywords: Vec<String>,
-    /// 轮询间隔秒数（后端强制钳位 5..=120，默认 10 秒）
-    #[serde(default)]
-    pub poll_interval_secs: Option<u64>,
-    /// 准点触发目标时间（ISO 8601，如 `2026-12-15T09:00:00+08:00`），Scheduled 模式必填
+    /// 可选定时开始时间（ISO 8601，如 `2026-12-15T07:00:00+08:00`）；为空表示立即开始
     #[serde(default)]
     pub scheduled_at_iso: Option<String>,
 }
@@ -212,20 +214,20 @@ pub struct AutoAssistLogEntry {
 pub struct AutoAssistStatus {
     pub running: bool,
     pub phase: AutoAssistPhase,
-    pub trigger: Option<AutoAssistTrigger>,
+    pub watch_all_zones: bool,
     pub target_zone: Option<String>,
     pub poll_interval_secs: u64,
     pub scheduled_at_iso: Option<String>,
-    /// 校方服务器时间与本机时钟参考偏移（`server_ms - local_mid_ms`，HTTP Date 秒级精度）
+    /// 校方服务器时间与本机时钟参考偏移（`server_ms - local_mid_ms`，仅内部倒计时对齐用）
     pub server_offset_ms: Option<i64>,
     /// 最近一次采用校时样本对应的往返 RTT（毫秒）
     pub server_offset_rtt_ms: Option<i64>,
     pub poll_count: u32,
-    /// 最近一次监控拉取的目标区域可预约座位数（供前端避免无变化时重复读盘）
+    /// 最近一次检查时的可预约座位数（供前端避免无变化时重复读盘）
     pub last_zone_available_count: Option<u32>,
     pub last_checked_at: Option<String>,
     pub last_session_verified_at: Option<String>,
-    /// 命中的可预约候选座位（按偏好与桌座号升序，最多 6 个），由用户一键确认提交
+    /// 命中的可预约候选座位（按楼层与桌座号升序，最多 6 个），由用户点击确认提交
     pub candidates: Vec<SeatItem>,
     pub summary: String,
     pub logs: Vec<AutoAssistLogEntry>,
@@ -236,7 +238,7 @@ impl Default for AutoAssistStatus {
         Self {
             running: false,
             phase: AutoAssistPhase::Idle,
-            trigger: None,
+            watch_all_zones: false,
             target_zone: None,
             poll_interval_secs: 10,
             scheduled_at_iso: None,
@@ -247,7 +249,7 @@ impl Default for AutoAssistStatus {
             last_checked_at: None,
             last_session_verified_at: None,
             candidates: Vec::new(),
-            summary: "辅助监控未启动".to_string(),
+            summary: "空位提醒未启动".to_string(),
             logs: Vec::new(),
         }
     }

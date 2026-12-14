@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ExternalLink, RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ExternalLink, RefreshCw } from "lucide-react";
 import {
   FloatingNotice,
   type FloatingNoticeTone,
@@ -11,7 +11,6 @@ import {
 } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
 import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
-import { computeShanghaiServiceWindow } from "./seatViewUtils";
 import { listAccountStates } from "../account/api";
 import type { AccountConnectionStatus } from "../account/types";
 import {
@@ -28,23 +27,52 @@ import {
   startAutoAssist,
   stopAutoAssist,
   subscribeAutoAssistStatus,
+  subscribeLibrarySeatSyncProgress,
   VALID_LIBRARY_ZONE_CATALOG,
 } from "./api";
-import { AutoAssistPanel } from "./AutoAssistPanel";
 import { LIBRARY_SEAT_SNAPSHOT_CACHE_KEY } from "./LibrarySeatMetricCard";
 import { MySeatBanner } from "./MySeatBanner";
 import {
   SeatActionModal,
   type PendingSeatModalAction,
 } from "./SeatActionModal";
+import { SeatGuideModal } from "./SeatGuideModal";
+import { SeatWatchModal } from "./SeatWatchModal";
+import { SeatWatchStatusBar } from "./SeatWatchStatusBar";
+import {
+  computeShanghaiServiceWindow,
+  hasReadSeatGuide,
+  markSeatGuideRead,
+} from "./seatViewUtils";
 import type {
   AutoAssistStartInput,
   AutoAssistStatus,
   LibrarySeatSnapshot,
+  LibrarySeatSyncProgress,
   SeatItem,
+  ZoneSummary,
 } from "./types";
 import { ZoneSeatExplorer } from "./ZoneSeatExplorer";
 import "./librarySeat.css";
+
+/** 进入座位页时本地缓存超过该新鲜期（2 分钟）则自动刷新 */
+const AUTO_REFRESH_STALE_MS = 2 * 60_000;
+
+function isTimestampStale(iso: string | null | undefined): boolean {
+  if (!iso) return true;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return true;
+  return Date.now() - ms > AUTO_REFRESH_STALE_MS;
+}
+
+function shouldAutoRefreshSixZones(snapshot: LibrarySeatSnapshot | null): boolean {
+  if (!snapshot) return true;
+  if (snapshot.zones.length < VALID_LIBRARY_ZONE_CATALOG.length) return true;
+  if (snapshot.zones.some((z) => z.availableCount == null || z.totalCount == null)) {
+    return true;
+  }
+  return isTimestampStale(snapshot.lastSyncedAt);
+}
 
 interface LibrarySeatDetailPageProps {
   refreshKey?: number;
@@ -52,7 +80,7 @@ interface LibrarySeatDetailPageProps {
   onOpenAccountCenter: () => void;
   /** 可选外部注入快照，便于确定性冒烟测试 */
   snapshotOverride?: LibrarySeatSnapshot | null;
-  /** 可选外部注入半自动辅助状态，便于确定性冒烟测试 */
+  /** 可选外部注入空位提醒状态，便于确定性冒烟测试 */
   autoStatusOverride?: AutoAssistStatus | null;
 }
 
@@ -83,11 +111,27 @@ export function LibrarySeatDetailPage({
   const [autoStatus, setAutoStatus] = useState<AutoAssistStatus>(
     () => autoStatusOverride ?? createIdleAutoAssistStatus()
   );
+  const [guideOpen, setGuideOpen] = useState<boolean>(
+    () => snapshotOverride === undefined && !hasReadSeatGuide()
+  );
+  const [watchModalOpen, setWatchModalOpen] = useState(false);
   const [pendingModal, setPendingModal] =
     useState<PendingSeatModalAction | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [initialSnapshotResolved, setInitialSnapshotResolved] = useState(
+    () => snapshotOverride !== undefined
+  );
+  const [syncProgress, setSyncProgress] =
+    useState<LibrarySeatSyncProgress | null>(null);
+  const [liveZoneOverrides, setLiveZoneOverrides] = useState<
+    Record<string, ZoneSummary>
+  >({});
+  const autoRefreshedKeyRef = useRef<number | null>(null);
+  const selectedZoneRef = useRef(selectedZone);
+  selectedZoneRef.current = selectedZone;
+
   const lastAssistEventRef = useRef<{
     phase: AutoAssistStatus["phase"] | null;
     zone: string | null;
@@ -111,6 +155,11 @@ export function LibrarySeatDetailPage({
     >();
   const busy = busyMode !== null;
 
+  const handleCloseGuide = () => {
+    markSeatGuideRead();
+    setGuideOpen(false);
+  };
+
   useEffect(() => {
     if (snapshotOverride !== undefined) return;
     let active = true;
@@ -133,6 +182,7 @@ export function LibrarySeatDetailPage({
     if (!isCurrent) return;
     void getLibrarySeatSnapshot().then((res) => {
       if (!isCurrent()) return;
+      setInitialSnapshotResolved(true);
       if (!res.ok) {
         setLoadError(res.message || "读取本地图书馆座位缓存失败");
         return;
@@ -153,6 +203,42 @@ export function LibrarySeatDetailPage({
       }
     });
   }, [refreshKey, snapshotOverride, reloadTick, beginRead]);
+
+  // 订阅全 6 区扫描实时进度：每扫完一个楼层即刻更新对应余座数字
+  useEffect(() => {
+    if (snapshotOverride !== undefined) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    void subscribeLibrarySeatSyncProgress((payload) => {
+      if (cancelled) return;
+      if (payload.phase === "running") {
+        setSyncProgress(payload);
+        const latest = payload.latestZone;
+        if (latest) {
+          setLiveZoneOverrides((prev) => ({
+            ...prev,
+            [latest.zone]: latest,
+          }));
+        }
+      } else {
+        setSyncProgress(null);
+      }
+    }).then((dispose) => {
+      if (cancelled) {
+        dispose();
+      } else {
+        unlisten = dispose;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [snapshotOverride]);
 
   useEffect(() => {
     if (autoStatusOverride !== undefined) return;
@@ -181,7 +267,6 @@ export function LibrarySeatDetailPage({
         avail: payload.lastZoneAvailableCount,
       };
 
-      // 仅在命中候选、状态发生切换（如停止/刚进入轮询）或目标区余座数真实变化时才重读缓存，避免每 10s 冗余读盘
       const shouldReloadSnapshot =
         payload.phase === "candidateFound" ||
         (phaseChanged &&
@@ -190,7 +275,11 @@ export function LibrarySeatDetailPage({
         availChanged;
 
       if (shouldReloadSnapshot) {
-        void getLibrarySeatSnapshot(payload.targetZone).then((res) => {
+        const reloadZone =
+          payload.candidates[0]?.zone ??
+          payload.targetZone ??
+          selectedZoneRef.current;
+        void getLibrarySeatSnapshot(reloadZone).then((res) => {
           if (!cancelled && res.ok && res.data) {
             setFetchedSnapshot(res.data);
             writeMemorySnapshot(
@@ -255,11 +344,22 @@ export function LibrarySeatDetailPage({
     setFeedback(res.message);
   };
 
-  const handleRefreshMySeat = () =>
+  const handleRefreshMySeatSilent = () =>
     runAction("refresh-my-seat", async () => {
       const res = await refreshMyLibrarySeat();
       if (!mountedRef.current) return;
-      applySnapshotResult(res);
+      if (res.ok && res.data) {
+        setSessionStatus("authenticated");
+        setFetchedSnapshot(res.data);
+        writeMemorySnapshot(
+          LIBRARY_SEAT_SNAPSHOT_CACHE_KEY,
+          res.data,
+          refreshKey
+        );
+        setLoadError(null);
+      } else {
+        applySnapshotResult(res);
+      }
     });
 
   const handleRefreshZone = (zoneName: string) =>
@@ -269,12 +369,72 @@ export function LibrarySeatDetailPage({
       applySnapshotResult(res, zoneName);
     });
 
-  const handleRefreshAllZones = () =>
+  const handleRefreshAllZones = (silentAuto = false) =>
     runAction("refresh-all", async () => {
-      const res = await refreshAllLibrarySeatZones(selectedZone);
-      if (!mountedRef.current) return;
-      applySnapshotResult(res, selectedZone);
+      setLiveZoneOverrides({});
+      setSyncProgress({
+        phase: "running",
+        completedZones: 0,
+        totalZones: VALID_LIBRARY_ZONE_CATALOG.length,
+        currentZone: null,
+        percent: 5,
+        message: "正在刷新全部 6 个楼层余座…",
+        latestZone: null,
+      });
+      try {
+        const res = await refreshAllLibrarySeatZones(selectedZone);
+        if (!mountedRef.current) return;
+        setLiveZoneOverrides({});
+        if (silentAuto && res.ok) {
+          setSessionStatus("authenticated");
+          if (res.data) {
+            setFetchedSnapshot(res.data);
+            writeMemorySnapshot(
+              LIBRARY_SEAT_SNAPSHOT_CACHE_KEY,
+              res.data,
+              refreshKey
+            );
+          }
+          setLoadError(null);
+        } else {
+          applySnapshotResult(res, selectedZone);
+        }
+      } finally {
+        if (mountedRef.current) {
+          setSyncProgress(null);
+        }
+      }
     });
+
+  // 已授权进入页面时：无座默认自动刷全 6 区；持座仅轻量刷「我的座位」考勤状态
+  useEffect(() => {
+    if (
+      snapshotOverride !== undefined ||
+      !initialSnapshotResolved ||
+      sessionStatus !== "authenticated" ||
+      busy ||
+      autoRefreshedKeyRef.current === refreshKey
+    ) {
+      return;
+    }
+    autoRefreshedKeyRef.current = refreshKey;
+    if (fetchedSnapshot?.mySeat.hasSeat) {
+      if (isTimestampStale(fetchedSnapshot.mySeat.lastSyncedAt)) {
+        void handleRefreshMySeatSilent();
+      }
+      return;
+    }
+    if (shouldAutoRefreshSixZones(fetchedSnapshot)) {
+      void handleRefreshAllZones(true);
+    }
+  }, [
+    snapshotOverride,
+    initialSnapshotResolved,
+    sessionStatus,
+    busy,
+    refreshKey,
+    fetchedSnapshot,
+  ]);
 
   const handleSelectZone = (zoneName: string) => {
     setSelectedZone(zoneName);
@@ -287,7 +447,6 @@ export function LibrarySeatDetailPage({
         res.data,
         refreshKey
       );
-      // 若该区域尚无缓存且已登录，点击即自动拉取单区最新余座
       if (!res.data.activeZone && sessionStatus === "authenticated" && !busy) {
         void handleRefreshZone(zoneName);
       }
@@ -308,6 +467,9 @@ export function LibrarySeatDetailPage({
       if (!mountedRef.current) return;
       if (res.data) {
         setAutoStatus(res.data);
+      }
+      if (res.ok) {
+        setWatchModalOpen(false);
       }
       if (res.code === "SESSION_EXPIRED") {
         setSessionStatus("expired");
@@ -387,47 +549,63 @@ export function LibrarySeatDetailPage({
       ? autoStatusOverride ?? createIdleAutoAssistStatus()
       : autoStatus;
 
+  const liveZones = useMemo(() => {
+    if (Object.keys(liveZoneOverrides).length === 0) {
+      return effectiveSnapshot.zones;
+    }
+    return effectiveSnapshot.zones.map(
+      (item) => liveZoneOverrides[item.zone] ?? item
+    );
+  }, [effectiveSnapshot.zones, liveZoneOverrides]);
+
+  const effectiveSyncProgress: LibrarySeatSyncProgress | null =
+    syncProgress ??
+    (busyMode === "refresh-zone"
+      ? {
+          phase: "running",
+          completedZones: 0,
+          totalZones: 1,
+          currentZone: selectedZone,
+          percent: 35,
+          message: `正在刷新 ${selectedZone} 座位图…`,
+          latestZone: null,
+        }
+      : null);
+
   const bannerMessage = loadError ?? feedback;
 
   return (
     <div className="library-seat-detail" data-testid="library-seat-detail-page">
-      <div className="subpage-topbar">
-        <button type="button" className="subpage-topbar__back" onClick={onBack}>
-          <ArrowLeft size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>返回功能</span>
+      <header className="subpage-topbar">
+        <button
+          type="button"
+          className="subpage-topbar__back"
+          onClick={onBack}
+          data-testid="subpage-back-btn"
+        >
+          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+          <span>功能</span>
         </button>
 
-        <div className="seat-topbar-actions">
-          <button
-            type="button"
-            className="btn-ghost"
-            disabled={busy}
-            onClick={handleOpenOfficial}
-            data-testid="library-open-official-btn"
-          >
-            <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
-            <span>官方预约页</span>
-          </button>
+        <h1 className="subpage-topbar__title">图书馆座位</h1>
 
+        <div className="subpage-topbar__right">
           <button
             type="button"
-            className="btn-secondary"
+            className="subpage-topbar__action"
             disabled={busy}
-            onClick={() => handleRefreshZone(selectedZone)}
+            onClick={() => handleRefreshAllZones(false)}
+            aria-label="刷新全部 6 个楼层与我的座位"
             data-testid="library-topbar-refresh-btn"
           >
-            <RefreshCw size={15} strokeWidth={1.8} aria-hidden="true" />
-            <span>{busy ? "处理中" : "刷新座位"}</span>
+            <RefreshCw
+              size={14}
+              strokeWidth={1.9}
+              className={busyMode === "refresh-all" ? "seat-spin" : undefined}
+              aria-hidden="true"
+            />
+            <span>{busyMode === "refresh-all" ? "刷新中" : "刷新"}</span>
           </button>
-        </div>
-      </div>
-
-      <header className="page-header seat-page-header">
-        <div>
-          <h1 className="page-header__title">图书馆座位</h1>
-          <p className="page-header__subtitle">
-            固定专有座位考勤守座、分楼层实时余座与受控半自动辅助
-          </p>
         </div>
       </header>
 
@@ -460,63 +638,64 @@ export function LibrarySeatDetailPage({
         sessionStatus={sessionStatus}
         busy={busy}
         onRequestCancel={handleRequestCancelFromBanner}
-        onRefreshMySeat={handleRefreshMySeat}
+        onOpenGuide={() => setGuideOpen(true)}
         onOpenAccountCenter={onOpenAccountCenter}
       />
 
-      <AutoAssistPanel
-        status={effectiveAutoStatus}
-        activeZone={effectiveSnapshot.activeZone}
-        hasMySeat={effectiveSnapshot.mySeat.hasSeat}
-        busy={busy}
-        onStart={handleStartAssist}
-        onStop={handleStopAssist}
-        onSelectCandidate={(seat) => setPendingModal({ kind: "reserve", seat })}
-        onOpenAccountCenter={onOpenAccountCenter}
-      />
+      {!effectiveSnapshot.mySeat.hasSeat && (
+        <SeatWatchStatusBar
+          status={effectiveAutoStatus}
+          hasMySeat={effectiveSnapshot.mySeat.hasSeat}
+          busy={busy}
+          onStop={handleStopAssist}
+          onSelectCandidate={(seat) =>
+            setPendingModal({ kind: "reserve", seat })
+          }
+          onOpenAccountCenter={onOpenAccountCenter}
+        />
+      )}
 
       <ZoneSeatExplorer
-        zones={effectiveSnapshot.zones}
+        zones={liveZones}
         selectedZoneName={selectedZone}
         activeZone={effectiveSnapshot.activeZone}
         hasMySeat={effectiveSnapshot.mySeat.hasSeat}
+        isWatchRunning={effectiveAutoStatus.running}
         busy={busy}
+        refreshingZone={busyMode === "refresh-zone"}
+        syncProgress={effectiveSyncProgress}
         onSelectZone={handleSelectZone}
         onRefreshZone={handleRefreshZone}
-        onRefreshAllZones={handleRefreshAllZones}
+        onOpenWatchModal={() => setWatchModalOpen(true)}
         onClickSeat={handleClickSeat}
       />
 
-      <details className="seat-guide" data-testid="library-seat-guide">
-        <summary className="seat-guide__summary">
-          座位预约系统使用指南与考勤规则（v2.0）
-        </summary>
-        <div className="seat-guide__content">
-          <div className="seat-guide__group">
-            <strong>一、考勤二维码所在地（跨区域无法签到）</strong>
-            <ul>
-              <li>图书馆：图书馆一楼大厅</li>
-              <li>博闻楼：博闻楼 3 楼出 1、2 号电梯右转</li>
-              <li>经世楼：经世楼 2 楼 212 教室</li>
-            </ul>
-          </div>
-          <div className="seat-guide__group">
-            <strong>二、预约与考勤周期</strong>
-            <ul>
-              <li>每日预约及考勤开放时段为 07:00 ~ 21:00；每日限制仅能成功预约 1 次（预约失败不算）；当天主动取消的座位当日无法再次预约该座。</li>
-              <li>一次预约使用周期为 30 天（节假日也计算考勤），出勤满 22 天自动续期至学期末；每天仅记录 1 次签到，暂不用签退。</li>
-              <li>使用周期内累计缺勤达 9 天即刻自动取消资格（不接受申诉）；擅自撕毁座位标签将取消本学期固定预约资格。</li>
-            </ul>
-          </div>
-          <div className="seat-guide__group">
-            <strong>三、个人资料管理与问题反馈</strong>
-            <ul>
-              <li>贵重物品离开时请随身带走；取消资格或自行退出请尽早带走个人资料，工作人员将定期清理未带走资料。</li>
-              <li>系统问题可反馈图书馆：lib@wzbc.edu.cn。本应用不提供任何远程代签到功能。</li>
-            </ul>
-          </div>
-        </div>
-      </details>
+      <div className="seat-footer-bar">
+        <span className="seat-footnote">来源：温州商学院图书馆固定座位系统</span>
+        <button
+          type="button"
+          className="btn-ghost seat-official-link"
+          disabled={busy}
+          onClick={handleOpenOfficial}
+          data-testid="library-open-official-btn"
+        >
+          <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
+          <span>官方预约页</span>
+        </button>
+      </div>
+
+      <SeatGuideModal open={guideOpen} onClose={handleCloseGuide} />
+
+      <SeatWatchModal
+        open={watchModalOpen}
+        zones={liveZones}
+        activeZone={effectiveSnapshot.activeZone}
+        defaultZone={selectedZone}
+        isWindowOpen={effectiveOpenWindow.isOpen}
+        submitting={busyMode === "assist-start"}
+        onSubmit={handleStartAssist}
+        onClose={() => setWatchModalOpen(false)}
+      />
 
       <SeatActionModal
         action={pendingModal}

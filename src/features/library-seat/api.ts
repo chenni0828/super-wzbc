@@ -5,11 +5,13 @@ import type {
   AutoAssistStartInput,
   AutoAssistStatus,
   LibrarySeatSnapshot,
+  LibrarySeatSyncProgress,
   OpenOfficialPageInput,
   SeatActionInput,
 } from "./types";
 
 export const LIBRARY_SEAT_AUTO_STATUS_EVENT = "library-seat://auto-status";
+export const LIBRARY_SEAT_SYNC_PROGRESS_EVENT = "library-seat://sync-progress";
 
 export const VALID_LIBRARY_ZONE_CATALOG: readonly {
   zone: string;
@@ -65,7 +67,7 @@ export function createIdleAutoAssistStatus(): AutoAssistStatus {
   return {
     running: false,
     phase: "idle",
-    trigger: null,
+    watchAllZones: false,
     targetZone: null,
     pollIntervalSecs: 10,
     scheduledAtIso: null,
@@ -76,7 +78,7 @@ export function createIdleAutoAssistStatus(): AutoAssistStatus {
     lastCheckedAt: null,
     lastSessionVerifiedAt: null,
     candidates: [],
-    summary: "半自动辅助监控未启动",
+    summary: "空位提醒未启动",
     logs: [],
   };
 }
@@ -178,7 +180,7 @@ export function getAutoAssistStatus(): Promise<ApiResponse<AutoAssistStatus>> {
     () => ({
       ok: true,
       code: "OK",
-      message: "半自动辅助监控未启动",
+      message: "空位提醒未启动",
       data: createIdleAutoAssistStatus(),
     })
   );
@@ -193,7 +195,7 @@ export function startAutoAssist(
     () => ({
       ok: false,
       code: "NOT_IMPLEMENTED",
-      message: "纯浏览器预览环境暂不支持启动半自动辅助监控",
+      message: "纯浏览器预览环境暂不支持开启空位提醒",
       data: null,
     })
   );
@@ -206,7 +208,7 @@ export function stopAutoAssist(): Promise<ApiResponse<AutoAssistStatus>> {
     () => ({
       ok: true,
       code: "OK",
-      message: "半自动辅助监控已停止",
+      message: "空位提醒已停止",
       data: createIdleAutoAssistStatus(),
     })
   );
@@ -237,6 +239,25 @@ export async function subscribeAutoAssistStatus(
   try {
     return await listen<AutoAssistStatus>(
       LIBRARY_SEAT_AUTO_STATUS_EVENT,
+      (event) => {
+        handler(event.payload);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function subscribeLibrarySeatSyncProgress(
+  handler: (payload: LibrarySeatSyncProgress) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+
+  try {
+    return await listen<LibrarySeatSyncProgress>(
+      LIBRARY_SEAT_SYNC_PROGRESS_EVENT,
       (event) => {
         handler(event.payload);
       }

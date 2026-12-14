@@ -44,13 +44,18 @@ pub async fn library_seat_refresh_zone(
     Ok(service::refresh_zone(&state, &input.zone).await)
 }
 
-/// 温和串行刷新全部 6 个有效区域的实时余座统计。
+/// 温和串行刷新全部 6 个有效区域的实时余座统计，并逐区推送 `library-seat://sync-progress` 进度事件。
 #[tauri::command]
 pub async fn library_seat_refresh_all_zones(
+    app: AppHandle,
     state: State<'_, AppState>,
     zone: Option<String>,
 ) -> Result<ApiResponse<LibrarySeatSnapshot>, String> {
-    Ok(service::refresh_all_zones(&state, zone.as_deref()).await)
+    let app_clone = app.clone();
+    let on_progress = Arc::new(move |progress| {
+        let _ = app_clone.emit(service::LIBRARY_SEAT_SYNC_PROGRESS_EVENT, progress);
+    });
+    Ok(service::refresh_all_zones_with_progress(&state, zone.as_deref(), on_progress).await)
 }
 
 /// 预约指定座位（开放时段硬拦截、进程内互斥 + 5s 去重、单次无重试 POST；成功后自动停止运行中的监控）。
@@ -68,7 +73,7 @@ pub async fn library_seat_reserve(
             let _ = app_clone.emit(LIBRARY_SEAT_AUTO_STATUS_EVENT, status);
         });
         auto_manager.stop(
-            "已成功预约固定座位，半自动辅助监控已自动停止",
+            "已成功预约固定座位，空位提醒已自动停止",
             Some(emitter),
         );
     }
@@ -84,18 +89,18 @@ pub async fn library_seat_cancel(
     Ok(service::cancel_seat(&state, &input.seat_id, input.zone.as_deref()).await)
 }
 
-/// 获取受控半自动辅助监控（拾漏 / 准点校时）的实时状态。
+/// 获取空位提醒实时状态。
 #[tauri::command]
 pub async fn library_seat_auto_get_status(
     auto_manager: State<'_, AutoSeatManager>,
 ) -> Result<ApiResponse<AutoAssistStatus>, String> {
     Ok(ApiResponse::ok(
         auto_manager.get_status(),
-        "已读取半自动辅助状态",
+        "已读取空位提醒状态",
     ))
 }
 
-/// 启动受控半自动辅助任务（严格只读监控、准点校时与定时验活，绝不自动代提交预约）。
+/// 启动空位提醒任务（只读监控与可选定时开查，绝不自动代提交预约）。
 #[tauri::command]
 pub async fn library_seat_auto_start(
     app: AppHandle,
@@ -112,7 +117,7 @@ pub async fn library_seat_auto_start(
         .await)
 }
 
-/// 停止当前运行中的半自动辅助任务。
+/// 停止当前运行中的空位提醒任务。
 #[tauri::command]
 pub async fn library_seat_auto_stop(
     app: AppHandle,
@@ -122,8 +127,8 @@ pub async fn library_seat_auto_stop(
     let emitter: Arc<dyn Fn(&AutoAssistStatus) + Send + Sync> = Arc::new(move |status| {
         let _ = app_clone.emit(LIBRARY_SEAT_AUTO_STATUS_EVENT, status);
     });
-    let snap = auto_manager.stop("已手动停止半自动辅助监控", Some(emitter));
-    Ok(ApiResponse::ok(snap, "已停止半自动辅助监控"))
+    let snap = auto_manager.stop("已手动停止空位提醒", Some(emitter));
+    Ok(ApiResponse::ok(snap, "已停止空位提醒"))
 }
 
 /// 在应用内 WebView 免登打开官方图书馆座位预约页（复用智慧门户会话，Windows / Android 双端适配）。

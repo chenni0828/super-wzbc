@@ -72,12 +72,11 @@ pub fn compute_service_window(now: DateTime<FixedOffset>) -> ServiceWindowStatus
     let is_open = (7 * 3600..=21 * 3600).contains(&secs);
     let current_time_shanghai = now.format("%H:%M").to_string();
     let hint = if is_open {
-        "当前处于预约与考勤开放时段（07:00 ~ 21:00），有座同学请记得在对应区域现场扫码签到（节假日也计算考勤，暂不用签退）"
-            .to_string()
+        "每日 07:00 ~ 21:00 开放预约与现场扫码考勤".to_string()
     } else if secs < 7 * 3600 {
-        "当前尚未开窗，每日 07:00 起开放座位预约与现场扫码考勤".to_string()
+        "当前尚未开放，每日 07:00 起开放预约与现场扫码考勤".to_string()
     } else {
-        "今日 21:00 预约与考勤窗口已关闭（闭馆延至 22:30，系统操作次日 07:00 恢复）".to_string()
+        "今日 21:00 已结束预约与考勤，次日 07:00 恢复开放".to_string()
     };
 
     ServiceWindowStatus {

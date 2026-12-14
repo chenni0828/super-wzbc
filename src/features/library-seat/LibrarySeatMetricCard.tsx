@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Armchair, ChevronRight } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import {
   readMemorySnapshot,
   writeMemorySnapshot,
@@ -11,13 +11,14 @@ import {
   evaluateAttendanceGuard,
 } from "./seatViewUtils";
 import type { LibrarySeatSnapshot } from "./types";
-import "./librarySeat.css";
+import "../../shared/metricCard.css";
 
 export const LIBRARY_SEAT_SNAPSHOT_CACHE_KEY = "librarySeat.snapshot";
 
 export interface LibrarySeatCardStatusReport {
   urgent: { title: string; detail: string } | null;
   lastSyncedAt: string | null;
+  hasSeat: boolean;
 }
 
 interface LibrarySeatMetricCardProps {
@@ -25,14 +26,14 @@ interface LibrarySeatMetricCardProps {
   onOpenDetail: () => void;
   /** 可选外部注入快照，便于确定性冒烟测试 */
   snapshotOverride?: LibrarySeatSnapshot | null;
-  /** 可选向首页上报守座告警与同步时间，避免首页重复请求 */
+  /** 可选向首页上报守座告警、同步时间与持座状态，避免首页重复请求 */
   onStatusChange?: (report: LibrarySeatCardStatusReport) => void;
 }
 
 /**
- * 首页「固定专座守座卡」：
- * - 仅当用户当前持有固定座位（`mySeat.hasSeat === true`）时展示，无座时不占用首页空间；
- * - 突出「今日是否已现场扫码签到」「缺勤容错余量」「22 天达标进度」，解决“抢到后守不住”的日常痛点。
+ * 首页「固定座位」指标卡（统一复用 .metric-card 体系）：
+ * - 仅当用户当前持有固定座位（`mySeat.hasSeat === true`）时展示，无座时返回 null 让首页自动回落为 2 列；
+ * - 主值展示考勤状态（已签到 / 待签到 / 已预约），副文案 ≤12 字（如 思源楼3F / 缺勤余 2 天）。
  */
 export function LibrarySeatMetricCard({
   refreshKey = 0,
@@ -84,22 +85,19 @@ export function LibrarySeatMetricCard({
       ? evaluateAttendanceGuard(mySeat, effectiveWindow)
       : null;
 
-  const isAlert = Boolean(
-    hasSeat && guard && (guard.needsCheckInNow || guard.isAbsenceUrgent)
-  );
+  // 严格按 §2.1.1 三档严重度：缺勤容错极低属紧急（红）；仅今日待签到属注意（反色胶囊）
+  const isAbsenceAlert = Boolean(hasSeat && guard && guard.isAbsenceUrgent);
+  const isCheckInNotice = Boolean(hasSeat && guard && guard.needsCheckInNow);
   const seatLabel = mySeat?.seatLabel ?? "已分配固定座位";
-  const urgentTitle = (() => {
-    if (!isAlert || !guard || !mySeat) return null;
-    if (guard.needsCheckInNow) return "固定座位今日待签到";
-    return `固定座位缺勤容错仅余 ${mySeat.remainingAbsenceQuota ?? 0} 天`;
-  })();
+  const shortPlace = mySeat?.zone ?? mySeat?.seatLabel ?? "固定座位";
+  const urgentTitle =
+    isAbsenceAlert && mySeat
+      ? `固定座位缺勤容错仅余 ${mySeat.remainingAbsenceQuota ?? 0} 天`
+      : null;
   const urgentDetail = (() => {
-    if (!isAlert || !guard || !mySeat) return null;
-    if (guard.needsCheckInNow && guard.isAbsenceUrgent) {
+    if (!isAbsenceAlert || !mySeat) return null;
+    if (isCheckInNotice) {
       return `21:00 前现场扫码 · 缺勤余 ${mySeat.remainingAbsenceQuota ?? 0} 天`;
-    }
-    if (guard.needsCheckInNow) {
-      return `${seatLabel} · 21:00 前现场扫码签到`;
     }
     return `${seatLabel} · 累计缺勤 9 天将取消资格`;
   })();
@@ -112,60 +110,55 @@ export function LibrarySeatMetricCard({
           ? { title: urgentTitle, detail: urgentDetail }
           : null,
       lastSyncedAt: reportedSyncedAt,
+      hasSeat,
     });
-  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt]);
+  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt, hasSeat]);
 
   if (!snapshot || !mySeat || !mySeat.hasSeat || !guard) {
     return null;
   }
 
-  const attendanceText =
-    mySeat.totalAttendanceDays != null
-      ? `出勤 ${mySeat.totalAttendanceDays}/${mySeat.attendanceTargetDays} 天`
-      : `目标 ${mySeat.attendanceTargetDays} 天`;
-  const absenceText =
-    mySeat.remainingAbsenceQuota != null
-      ? `缺勤余 ${mySeat.remainingAbsenceQuota} 天`
-      : "缺勤满 9 天取消资格";
+  const mainValue = mySeat.checkedInToday
+    ? "已签到"
+    : guard.needsCheckInNow
+      ? "待签到"
+      : "已预约";
+
+  const footerText = isAbsenceAlert
+    ? `缺勤余 ${mySeat.remainingAbsenceQuota ?? 0} 天`
+    : mySeat.totalAttendanceDays != null
+      ? `${shortPlace} · ${mySeat.totalAttendanceDays}/${mySeat.attendanceTargetDays}天`
+      : shortPlace;
 
   return (
     <button
       type="button"
-      className={`seat-home-card${isAlert ? " seat-home-card--alert" : ""}`}
+      className={`metric-card${isAbsenceAlert ? " metric-card--urgent" : ""}`}
       onClick={onOpenDetail}
       data-testid="metric-card-library-seat"
-      aria-label={`图书馆固定座位，${seatLabel}，${guard.guardBadgeText}，${attendanceText}，${absenceText}`}
+      aria-label={`固定座位，${seatLabel}，${guard.guardBadgeText}，${footerText}`}
     >
-      <div className="seat-home-card__left">
-        <div className="seat-home-card__title-row">
-          <span className="seat-home-card__tag">
-            <Armchair size={14} strokeWidth={1.9} aria-hidden="true" />
-            <span>固定座位</span>
-          </span>
-          <span className="seat-home-card__seat tabular">{seatLabel}</span>
-        </div>
-
-        <div className="seat-home-card__meta tabular">
-          <span
-            className={`seat-home-card__status${guard.needsCheckInNow ? " is-urgent" : ""}`}
-          >
-            {guard.guardBadgeText}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>{attendanceText}</span>
-          <span aria-hidden="true">·</span>
-          <span className={guard.isAbsenceUrgent ? "is-urgent" : undefined}>
-            {absenceText}
-          </span>
-        </div>
+      <div className="metric-card__head">
+        <span className="metric-card__label">固定座位</span>
+        <ChevronRight
+          size={16}
+          strokeWidth={1.8}
+          className="metric-card__chevron"
+          aria-hidden="true"
+        />
       </div>
 
-      <ChevronRight
-        size={16}
-        strokeWidth={1.8}
-        className="seat-home-card__chevron"
-        aria-hidden="true"
-      />
+      <div className="metric-card__value-row">
+        <span className="metric-card__value metric-card__value--status">
+          {mainValue}
+        </span>
+      </div>
+
+      <div
+        className={`metric-card__foot tabular${isAbsenceAlert ? " metric-card__foot--urgent" : isCheckInNotice ? " metric-card__foot--notice" : ""}`}
+      >
+        {footerText}
+      </div>
     </button>
   );
 }

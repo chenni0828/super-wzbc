@@ -1,4 +1,5 @@
 export { LibrarySeatDetailPage } from "./LibrarySeatDetailPage";
+export { useLibrarySeatEntryStatus } from "./useLibrarySeatEntryStatus";
 export {
   LIBRARY_SEAT_SNAPSHOT_CACHE_KEY,
   LibrarySeatMetricCard,
@@ -28,16 +29,18 @@ export {
   extractClockLabel,
   filterZoneSubareas,
   formatScheduleCountdown,
-  formatServerOffsetHint,
+  hasReadSeatGuide,
   localInputToShanghaiIso,
+  markSeatGuideRead,
   resolveCheckInLocation,
+  SEAT_GUIDE_READ_STORAGE_KEY,
+  SEAT_GUIDE_VERSION,
 } from "./seatViewUtils";
 export type {
   AutoAssistLogEntry,
   AutoAssistPhase,
   AutoAssistStartInput,
   AutoAssistStatus,
-  AutoAssistTrigger,
   LibrarySeatSnapshot,
   MySeatSnapshot,
   OpenOfficialPageInput,

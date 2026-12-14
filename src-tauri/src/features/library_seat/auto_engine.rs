@@ -1,14 +1,15 @@
 use crate::features::library_seat::models::{
-    AutoAssistLogEntry, AutoAssistPhase, AutoAssistStartInput, AutoAssistStatus, AutoAssistTrigger,
-    SeatItem, SeatStatus, ZoneSeatsSnapshot,
+    AutoAssistLogEntry, AutoAssistPhase, AutoAssistStartInput, AutoAssistStatus, SeatItem,
+    SeatStatus, ZoneSeatsSnapshot,
 };
 use crate::features::library_seat::parser::{
-    compute_service_window, is_valid_library_zone, LibrarySeatApiOutcome,
+    compute_service_window, is_valid_library_zone, LibrarySeatApiOutcome, VALID_LIBRARY_ZONES,
 };
 use crate::features::library_seat::service;
 use crate::shared::storage::AppState;
-use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms, parse_iso_to_ms};
+use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms, shanghai_offset};
 use crate::shared::ApiResponse;
+use chrono::{DateTime, Timelike};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -16,25 +17,36 @@ use tokio::sync::watch;
 pub const LIBRARY_SEAT_AUTO_STATUS_EVENT: &str = "library-seat://auto-status";
 pub const MIN_POLL_INTERVAL_SECS: u64 = 5;
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 10;
+pub const ALL_ZONES_POLL_INTERVAL_SECS: u64 = 20;
 pub const MAX_POLL_INTERVAL_SECS: u64 = 120;
 pub const WATCH_MAX_DURATION_SECS: u64 = 2 * 3600;
 const WATCH_MY_SEAT_RECHECK_SECS: i64 = 300;
 const SCHEDULE_KEEPALIVE_SECS: u64 = 240;
-const SCHEDULE_POST_WINDOW_MAX_SECS: u64 = 180;
+const SCHEDULE_START_GRACE_MS: i64 = 60_000;
+const ALL_ZONES_PACE_MS: u64 = 120;
 const HTTP_DATE_HALF_SECOND_COMPENSATION_MS: i64 = 500;
 const MAX_CONSECUTIVE_ERRORS: u32 = 3;
 const MAX_CANDIDATES: usize = 6;
 const MAX_LOG_ENTRIES: usize = 20;
 
-/// 后端硬频控钳位：最小 5 秒、最大 120 秒、默认 10 秒，保护校方同域服务（含电费）不被高频拖垮。
+/// 后端硬频控钳位：最小 5 秒、最大 120 秒、默认 10 秒，保护校方同域服务不被高频拖垮。
 pub fn clamp_poll_interval(raw: Option<u64>) -> u64 {
     raw.unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
         .clamp(MIN_POLL_INTERVAL_SECS, MAX_POLL_INTERVAL_SECS)
 }
 
+/// 根据监控范围决定默认轮询间隔：单楼层 10 秒，全 6 区温和串行 20 秒。
+pub fn default_poll_interval_for_scope(watch_all_zones: bool) -> u64 {
+    if watch_all_zones {
+        ALL_ZONES_POLL_INTERVAL_SECS
+    } else {
+        DEFAULT_POLL_INTERVAL_SECS
+    }
+}
+
 /// 根据校方 HTTP `Date` 响应头（秒级）与本地收发时刻估算时钟偏移与往返 RTT：
 /// - 使用中点法 `local_sent_ms + rtt / 2` 扣除半程网络时延；
-/// - 对 HTTP `Date` 整秒截断施加 `+500ms` 均值补偿（综合参考精度约 ±1s）。
+/// - 对 HTTP `Date` 整秒截断施加 `+500ms` 均值补偿（内部参考精度约 ±1s）。
 pub fn compute_server_offset_sample(
     server_date_ms: Option<i64>,
     local_sent_ms: i64,
@@ -74,11 +86,10 @@ pub fn update_best_offset(
     }
 }
 
-/// 按用户偏好筛选目标区域中所有 `seat_status == "1"` 的可预约候选座位（绝不自动提交，仅筛选推送）。
+/// 筛选单个区域中符合分区白名单的所有 `seat_status == "1"` 可预约候选座位（绝不自动提交）。
 pub fn select_matching_candidates(
     zone: &ZoneSeatsSnapshot,
     preferred_subareas: &[String],
-    preferred_keywords: &[String],
     limit: usize,
 ) -> Vec<SeatItem> {
     if limit == 0 {
@@ -86,11 +97,6 @@ pub fn select_matching_candidates(
     }
 
     let norm_subareas: Vec<String> = preferred_subareas
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let norm_keywords: Vec<String> = preferred_keywords
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
@@ -110,22 +116,6 @@ pub fn select_matching_candidates(
                 if seat.status != SeatStatus::Available {
                     continue;
                 }
-                if !norm_keywords.is_empty() {
-                    let desk_lower = seat.desk.to_ascii_lowercase();
-                    let num_lower = seat.seat_number.to_ascii_lowercase();
-                    let id_lower = seat.seat_id.to_ascii_lowercase();
-                    let combo = format!("{}-{}", desk_lower, num_lower);
-                    let hit = norm_keywords.iter().any(|kw| {
-                        desk_lower == *kw
-                            || num_lower == *kw
-                            || id_lower == *kw
-                            || combo.contains(kw)
-                            || num_lower.ends_with(kw)
-                    });
-                    if !hit {
-                        continue;
-                    }
-                }
                 matched.push(seat.clone());
                 if matched.len() >= limit {
                     return matched;
@@ -137,13 +127,40 @@ pub fn select_matching_candidates(
     matched
 }
 
+/// 在多个楼层快照中收集最多 `limit` 个可预约候选座位（全 6 区监控使用）。
+pub fn select_matching_candidates_across_zones(
+    zones: &[ZoneSeatsSnapshot],
+    limit: usize,
+) -> Vec<SeatItem> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut matched: Vec<SeatItem> = Vec::new();
+    for zone in zones {
+        let remaining = limit.saturating_sub(matched.len());
+        if remaining == 0 {
+            break;
+        }
+        matched.extend(select_matching_candidates(zone, &[], remaining));
+    }
+    matched
+}
+
+fn scope_display_label(watch_all_zones: bool, target_zone: Option<&str>) -> String {
+    if watch_all_zones {
+        "全部 6 区".to_string()
+    } else {
+        target_zone.unwrap_or("指定楼层").to_string()
+    }
+}
+
 struct AutoSeatInner {
     run_id: u64,
     cancel_tx: Option<watch::Sender<bool>>,
     status: AutoAssistStatus,
 }
 
-/// 受控半自动辅助管理器（全局单实例，严格只读监控/准点校时/会话验活，绝不自动代提交预约）。
+/// 图书馆空位提醒管理器（全局单实例，单一只读监控流 + 可选定时开始，绝不自动代提交预约）。
 #[derive(Clone)]
 pub struct AutoSeatManager {
     inner: Arc<Mutex<AutoSeatInner>>,
@@ -208,49 +225,61 @@ impl AutoSeatManager {
         input: AutoAssistStartInput,
         on_update: Arc<dyn Fn(&AutoAssistStatus) + Send + Sync>,
     ) -> ApiResponse<AutoAssistStatus> {
-        let target_zone = input.target_zone.trim().to_string();
-        if !is_valid_library_zone(&target_zone) {
-            return ApiResponse::validation_error(format!(
-                "无效的监控区域「{}」（仅支持 6 个有效楼层区域，已排除测试区）",
-                target_zone
-            ));
-        }
-
-        let poll_interval_secs = clamp_poll_interval(input.poll_interval_secs);
-
-        if input.trigger == AutoAssistTrigger::Watch {
-            let window = compute_service_window(now_shanghai());
-            if !window.is_open {
+        let watch_all_zones = input.watch_all_zones;
+        let target_zone_opt = if watch_all_zones {
+            None
+        } else {
+            let trimmed = input.target_zone.trim().to_string();
+            if !is_valid_library_zone(&trimmed) {
                 return ApiResponse::validation_error(format!(
-                    "当前不在 {} 开放时段（当前北京时间 {}），无法启动拾漏监控；如需次日准点抢座，请切换「准点放号校时」模式",
-                    window.window_label, window.current_time_shanghai
+                    "无效的监控楼层「{}」（仅支持 6 个有效楼层，已排除测试区）",
+                    trimmed
                 ));
             }
-        }
+            Some(trimmed)
+        };
 
-        let scheduled_target_ms = if input.trigger == AutoAssistTrigger::Scheduled {
-            let Some(raw_iso) = input
-                .scheduled_at_iso
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return ApiResponse::validation_error("准点放号辅助必须指定目标时间");
+        let preferred_subareas = if watch_all_zones {
+            Vec::new()
+        } else {
+            input.preferred_subareas
+        };
+        let poll_interval_secs = default_poll_interval_for_scope(watch_all_zones);
+
+        let normalized_scheduled_iso = input
+            .scheduled_at_iso
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let scheduled_target_ms = if let Some(ref raw_iso) = normalized_scheduled_iso {
+            let Ok(parsed_dt) = DateTime::parse_from_rfc3339(raw_iso) else {
+                return ApiResponse::validation_error("定时开始时间格式无效，请重新选择");
             };
-            let Some(ms) = parse_iso_to_ms(raw_iso) else {
-                return ApiResponse::validation_error("目标时间格式无效，请重新选择准点时间");
-            };
+            let sh_dt = parsed_dt.with_timezone(&shanghai_offset());
+            let sh_secs = sh_dt.hour() * 3600 + sh_dt.minute() * 60 + sh_dt.second();
+            if !(7 * 3600..21 * 3600).contains(&sh_secs) {
+                return ApiResponse::validation_error(
+                    "定时开始时间须位于每日 07:00 ~ 21:00 开放时段内",
+                );
+            }
+            let ms = parsed_dt.timestamp_millis();
             let now_ms = now_shanghai_ms();
             if ms <= now_ms - 5_000 {
-                return ApiResponse::validation_error("目标准点时间已过，请选择未来的时间");
+                return ApiResponse::validation_error("定时开始时间已过，请选择未来的时间");
             }
             if ms - now_ms > 48 * 3_600_000 {
-                return ApiResponse::validation_error(
-                    "会话最长难以维持超 48 小时，请将准点倒计时设在 48 小时以内",
-                );
+                return ApiResponse::validation_error("定时开始时间请设置在 48 小时以内");
             }
             Some(ms)
         } else {
+            let window = compute_service_window(now_shanghai());
+            if !window.is_open {
+                return ApiResponse::validation_error(
+                    "当前不在 07:00 ~ 21:00 开放时段，请开启「定时开始」预约 07:00 自动开查",
+                );
+            }
             None
         };
 
@@ -258,20 +287,20 @@ impl AutoSeatManager {
             Ok(c) if !c.is_empty() => c,
             Ok(_) => {
                 return ApiResponse::unauthenticated(
-                    "尚未获取校园服务会话（qd.wzbc.edu.cn），请先在个人中心授权智慧门户",
+                    "尚未获取校园服务登录态，请先前往个人中心授权智慧门户",
                 );
             }
             Err(err) => return ApiResponse::internal_error(err),
         };
 
-        // 启动前立即做一次轻量验活 + 校方 HTTP Date 时钟校准，并检查是否已持座
+        // 启动前做一次轻量会话校验与校方时钟采样，并确认用户尚未持座
         let initial_portal_version = state.sessions.lock().await.portal;
         let precheck = match service::fetch_my_seat_raw(&state, &cookies).await {
             Ok(LibrarySeatApiOutcome::Ok(res)) => res,
             Ok(LibrarySeatApiOutcome::SessionExpired) => {
                 service::mark_qd_session_expired(&state, initial_portal_version).await;
                 return ApiResponse::session_expired(
-                    "启动前验活发现会话已失效（code=2001），请先前往个人中心重新授权",
+                    "校园服务登录已失效，请前往个人中心重新授权",
                 );
             }
             Ok(LibrarySeatApiOutcome::HtmlErrorPage(msg))
@@ -281,13 +310,13 @@ impl AutoSeatManager {
             }
             Ok(LibrarySeatApiOutcome::BusinessError { code, msg }) => {
                 return ApiResponse::internal_error(format!(
-                    "启动前校验失败（code={}）：{}",
+                    "启动前校验失败（{}）：{}",
                     code, msg
                 ));
             }
             Err(err) => {
                 return ApiResponse::internal_error(format!(
-                    "启动前无法连接图书馆座位服务：{}",
+                    "无法连接图书馆座位服务，请检查校园网后重试：{}",
                     err
                 ));
             }
@@ -304,9 +333,9 @@ impl AutoSeatManager {
             let label = precheck
                 .my_seat
                 .seat_label
-                .unwrap_or_else(|| "已分配座位".to_string());
+                .unwrap_or_else(|| "当前固定座位".to_string());
             return ApiResponse::validation_error(format!(
-                "你当前已持有固定座位（{}），无需启动余座监控；请记得每日 07:00~21:00 现场扫码签到",
+                "你当前已有固定座位（{}），无需开启空位提醒",
                 label
             ));
         }
@@ -321,19 +350,17 @@ impl AutoSeatManager {
         let verified_at = now_iso_shanghai();
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let initial_phase = match input.trigger {
-            AutoAssistTrigger::Scheduled => AutoAssistPhase::WaitingSchedule,
-            AutoAssistTrigger::Watch => AutoAssistPhase::Polling,
+        let is_scheduled = scheduled_target_ms.is_some();
+        let initial_phase = if is_scheduled {
+            AutoAssistPhase::WaitingSchedule
+        } else {
+            AutoAssistPhase::Polling
         };
-        let start_summary = match input.trigger {
-            AutoAssistTrigger::Scheduled => format!(
-                "已开启「{}」准点辅助，期间每 4 分钟自动验活会话，到点自动筛选可预约空座",
-                target_zone
-            ),
-            AutoAssistTrigger::Watch => format!(
-                "正在监控「{}」余座（每 {} 秒安全轮询，最长 2 小时，21:00 自动停止），命中后交由你一键确认提交",
-                target_zone, poll_interval_secs
-            ),
+        let scope_label = scope_display_label(watch_all_zones, target_zone_opt.as_deref());
+        let start_summary = if is_scheduled {
+            format!("已定时提醒「{}」，到点自动查空位并弹窗通知", scope_label)
+        } else {
+            format!("正在盯「{}」空位，发现后立即提醒你确认预约", scope_label)
         };
 
         let (run_id, initial_snapshot) = {
@@ -346,22 +373,15 @@ impl AutoSeatManager {
             guard.cancel_tx = Some(cancel_tx);
 
             let mut logs = Vec::new();
-            let offset_note = match initial_offset_ms {
-                Some(ms) => format!("（参考时钟偏移 ≈ {:+} ms，HTTP Date 秒级精度）", ms),
-                None => String::new(),
-            };
-            push_log(
-                &mut logs,
-                format!("会话验活通过{}，开始「{}」辅助任务", offset_note, target_zone),
-            );
+            push_log(&mut logs, start_summary.clone());
 
             guard.status = AutoAssistStatus {
                 running: true,
                 phase: initial_phase,
-                trigger: Some(input.trigger),
-                target_zone: Some(target_zone.clone()),
+                watch_all_zones,
+                target_zone: target_zone_opt.clone(),
                 poll_interval_secs,
-                scheduled_at_iso: input.scheduled_at_iso.clone(),
+                scheduled_at_iso: normalized_scheduled_iso,
                 server_offset_ms: initial_offset_ms,
                 server_offset_rtt_ms: initial_rtt_ms,
                 poll_count: 0,
@@ -378,20 +398,15 @@ impl AutoSeatManager {
         on_update(&initial_snapshot);
 
         let manager = self.clone();
-        let preferred_subareas = input.preferred_subareas;
-        let preferred_keywords = input.preferred_keywords;
-        let trigger = input.trigger;
-
         tokio::spawn(async move {
             manager
                 .run_loop(
                     run_id,
                     initial_portal_version,
                     state,
-                    trigger,
-                    target_zone,
+                    watch_all_zones,
+                    target_zone_opt,
                     preferred_subareas,
-                    preferred_keywords,
                     poll_interval_secs,
                     scheduled_target_ms,
                     initial_offset_ms,
@@ -411,10 +426,9 @@ impl AutoSeatManager {
         run_id: u64,
         portal_version: u64,
         state: AppState,
-        trigger: AutoAssistTrigger,
-        target_zone: String,
+        watch_all_zones: bool,
+        target_zone: Option<String>,
         preferred_subareas: Vec<String>,
-        preferred_keywords: Vec<String>,
         poll_interval_secs: u64,
         scheduled_target_ms: Option<i64>,
         mut server_offset_ms: Option<i64>,
@@ -422,180 +436,151 @@ impl AutoSeatManager {
         mut cancel_rx: watch::Receiver<bool>,
         on_update: Arc<dyn Fn(&AutoAssistStatus) + Send + Sync>,
     ) {
+        let scope_label = scope_display_label(watch_all_zones, target_zone.as_deref());
         let mut consecutive_errors: u32 = 0;
 
-        // 阶段 1：若为准点模式，等待到校准后的目标时刻，期间每 4 分钟轻量验活会话 + 重新校时
-        if trigger == AutoAssistTrigger::Scheduled {
-            if let Some(target_ms) = scheduled_target_ms {
-                let mut last_keepalive_ms = now_shanghai_ms();
-                loop {
-                    if self.is_cancelled_or_switched(run_id, portal_version, &state, &cancel_rx).await
-                    {
-                        self.finish_if_active(
-                            run_id,
-                            AutoAssistPhase::Stopped,
-                            "辅助任务已停止".to_string(),
-                            &on_update,
-                        );
-                        return;
-                    }
+        // 阶段 1（可选）：定时开始等待，期间静默保活会话并校准时钟
+        if let Some(target_ms) = scheduled_target_ms {
+            let mut last_keepalive_ms = now_shanghai_ms();
+            loop {
+                if self
+                    .is_cancelled_or_switched(run_id, portal_version, &state, &cancel_rx)
+                    .await
+                {
+                    self.finish_if_active(
+                        run_id,
+                        AutoAssistPhase::Stopped,
+                        "空位提醒已停止".to_string(),
+                        &on_update,
+                    );
+                    return;
+                }
 
-                    let now_ms = now_shanghai_ms();
-                    let adjusted_now_ms = now_ms.saturating_add(server_offset_ms.unwrap_or(0));
-                    let remaining_ms = target_ms.saturating_sub(adjusted_now_ms);
-                    if remaining_ms <= 0 {
-                        self.mutate_and_emit(run_id, &on_update, |st| {
-                            st.phase = AutoAssistPhase::Polling;
-                            st.summary = format!(
-                                "已到达目标时刻，正在拉取「{}」最新座位图…",
-                                target_zone
-                            );
-                            push_log(
-                                &mut st.logs,
-                                format!("到达准点时刻，开始拉取「{}」实时空座", target_zone),
-                            );
-                        });
-                        break;
-                    }
+                let now_ms = now_shanghai_ms();
+                let adjusted_now_ms = now_ms.saturating_add(server_offset_ms.unwrap_or(0));
+                let remaining_ms = target_ms.saturating_sub(adjusted_now_ms);
+                if remaining_ms <= 0 {
+                    self.mutate_and_emit(run_id, &on_update, |st| {
+                        st.phase = AutoAssistPhase::Polling;
+                        st.summary = format!("已到预定时间，正在检查「{}」空位…", scope_label);
+                        push_log(&mut st.logs, st.summary.clone());
+                    });
+                    break;
+                }
 
-                    // 距离开抢 > 20 秒且距上次验活 >= 4 分钟时执行一次轻量会话验活与再校时
-                    if remaining_ms > 20_000
-                        && now_ms.saturating_sub(last_keepalive_ms)
-                            >= (SCHEDULE_KEEPALIVE_SECS as i64 * 1000)
-                    {
-                        last_keepalive_ms = now_ms;
-                        let cookies = state.vault.load_cookies("electricity").unwrap_or_default();
-                        match service::fetch_my_seat_raw(&state, &cookies).await {
-                            Ok(LibrarySeatApiOutcome::Ok(res)) => {
-                                update_best_offset(
-                                    &mut server_offset_ms,
-                                    &mut best_rtt_ms,
-                                    compute_server_offset_sample(
-                                        res.server_date_ms,
-                                        res.local_sent_ms,
-                                        res.local_received_ms,
-                                    ),
-                                );
-                                let verified_ts = now_iso_shanghai();
-                                let _ = service::persist_my_seat_from_assist(
-                                    &state,
-                                    portal_version,
-                                    res.my_seat.clone(),
-                                )
-                                .await;
-                                if res.my_seat.has_seat {
-                                    self.finish_if_active(
-                                        run_id,
-                                        AutoAssistPhase::Stopped,
-                                        "检测到你已有固定座位，准点辅助已自动停止".to_string(),
-                                        &on_update,
-                                    );
-                                    return;
-                                }
-                                self.mutate_and_emit(run_id, &on_update, |st| {
-                                    st.server_offset_ms = server_offset_ms;
-                                    st.server_offset_rtt_ms = best_rtt_ms;
-                                    st.last_session_verified_at = Some(verified_ts);
-                                    push_log(&mut st.logs, "会话定时验活通过，等待准点触发".to_string());
-                                });
-                            }
-                            Ok(LibrarySeatApiOutcome::SessionExpired) => {
-                                service::mark_qd_session_expired(&state, portal_version).await;
+                if remaining_ms > 20_000
+                    && now_ms.saturating_sub(last_keepalive_ms)
+                        >= (SCHEDULE_KEEPALIVE_SECS as i64 * 1000)
+                {
+                    last_keepalive_ms = now_ms;
+                    let cookies = state.vault.load_cookies("electricity").unwrap_or_default();
+                    match service::fetch_my_seat_raw(&state, &cookies).await {
+                        Ok(LibrarySeatApiOutcome::Ok(res)) => {
+                            update_best_offset(
+                                &mut server_offset_ms,
+                                &mut best_rtt_ms,
+                                compute_server_offset_sample(
+                                    res.server_date_ms,
+                                    res.local_sent_ms,
+                                    res.local_received_ms,
+                                ),
+                            );
+                            let verified_ts = now_iso_shanghai();
+                            let _ = service::persist_my_seat_from_assist(
+                                &state,
+                                portal_version,
+                                res.my_seat.clone(),
+                            )
+                            .await;
+                            if res.my_seat.has_seat {
                                 self.finish_if_active(
                                     run_id,
-                                    AutoAssistPhase::SessionExpired,
-                                    "等待期间检测到校园服务会话已失效（code=2001），请立即前往个人中心重新授权"
-                                        .to_string(),
+                                    AutoAssistPhase::Stopped,
+                                    "检测到你已有固定座位，空位提醒已自动停止".to_string(),
                                     &on_update,
                                 );
                                 return;
                             }
-                            _ => {
-                                self.mutate_and_emit(run_id, &on_update, |st| {
-                                    push_log(
-                                        &mut st.logs,
-                                        "定时验活遇网络波动，继续等待并在下一周期重试".to_string(),
-                                    );
-                                });
-                            }
+                            self.mutate_and_emit(run_id, &on_update, |st| {
+                                st.server_offset_ms = server_offset_ms;
+                                st.server_offset_rtt_ms = best_rtt_ms;
+                                st.last_session_verified_at = Some(verified_ts);
+                            });
                         }
+                        Ok(LibrarySeatApiOutcome::SessionExpired) => {
+                            service::mark_qd_session_expired(&state, portal_version).await;
+                            self.finish_if_active(
+                                run_id,
+                                AutoAssistPhase::SessionExpired,
+                                "校园服务登录已失效，请前往个人中心重新授权".to_string(),
+                                &on_update,
+                            );
+                            return;
+                        }
+                        _ => {}
                     }
+                }
 
-                    let sleep_ms = if remaining_ms > 5_000 {
-                        remaining_ms.min(1_000) as u64
-                    } else {
-                        remaining_ms.clamp(25, 200) as u64
-                    };
+                let sleep_ms = if remaining_ms > 5_000 {
+                    remaining_ms.min(1_000) as u64
+                } else {
+                    remaining_ms.clamp(25, 200) as u64
+                };
 
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
-                        _ = cancel_rx.changed() => {
-                            if *cancel_rx.borrow() {
-                                return;
-                            }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            return;
                         }
                     }
                 }
             }
         }
 
-        // 阶段 2：安全低频轮询目标区，命中符合偏好的空座后立即停机弹窗交由本人一键确认提交
+        // 阶段 2：温和只读轮询，命中空位立即停机并交由本人二次确认预约
         let polling_started_ms = now_shanghai_ms();
-        let mut last_watch_recheck_ms = polling_started_ms;
+        let mut last_my_seat_recheck_ms = polling_started_ms;
 
         loop {
-            if self.is_cancelled_or_switched(run_id, portal_version, &state, &cancel_rx).await {
+            if self
+                .is_cancelled_or_switched(run_id, portal_version, &state, &cancel_rx)
+                .await
+            {
                 self.finish_if_active(
                     run_id,
                     AutoAssistPhase::Stopped,
-                    "辅助任务已停止".to_string(),
+                    "空位提醒已停止".to_string(),
                     &on_update,
                 );
                 return;
             }
 
             let loop_now_ms = now_shanghai_ms();
+            let window = compute_service_window(now_shanghai());
+            let within_schedule_grace = scheduled_target_ms.is_some()
+                && loop_now_ms.saturating_sub(polling_started_ms) < SCHEDULE_START_GRACE_MS;
 
-            if trigger == AutoAssistTrigger::Scheduled
-                && loop_now_ms.saturating_sub(polling_started_ms)
-                    >= (SCHEDULE_POST_WINDOW_MAX_SECS as i64 * 1000)
-            {
+            if !window.is_open && !within_schedule_grace {
                 self.finish_if_active(
                     run_id,
                     AutoAssistPhase::Stopped,
-                    format!(
-                        "准点后已安全跟进 {} 分钟仍未发现匹配空座，已自动停止以保护校方服务",
-                        SCHEDULE_POST_WINDOW_MAX_SECS / 60
-                    ),
+                    "当前不在 07:00 ~ 21:00 开放时段，空位提醒已自动停止".to_string(),
                     &on_update,
                 );
                 return;
             }
 
-            if trigger == AutoAssistTrigger::Watch {
-                if !compute_service_window(now_shanghai()).is_open {
-                    self.finish_if_active(
-                        run_id,
-                        AutoAssistPhase::Stopped,
-                        "已过 21:00 系统开放时段，拾漏监控自动停止".to_string(),
-                        &on_update,
-                    );
-                    return;
-                }
-                if loop_now_ms.saturating_sub(polling_started_ms)
-                    >= (WATCH_MAX_DURATION_SECS as i64 * 1000)
-                {
-                    self.finish_if_active(
-                        run_id,
-                        AutoAssistPhase::Stopped,
-                        format!(
-                            "拾漏监控已达 {} 小时安全时长上限，自动停止以保护校方服务",
-                            WATCH_MAX_DURATION_SECS / 3600
-                        ),
-                        &on_update,
-                    );
-                    return;
-                }
+            if loop_now_ms.saturating_sub(polling_started_ms)
+                >= (WATCH_MAX_DURATION_SECS as i64 * 1000)
+            {
+                self.finish_if_active(
+                    run_id,
+                    AutoAssistPhase::Stopped,
+                    "空位提醒已连续运行 2 小时，已自动停止".to_string(),
+                    &on_update,
+                );
+                return;
             }
 
             let cookies = state.vault.load_cookies("electricity").unwrap_or_default();
@@ -603,18 +588,17 @@ impl AutoSeatManager {
                 self.finish_if_active(
                     run_id,
                     AutoAssistPhase::SessionExpired,
-                    "本地会话已不存在，请重新在个人中心授权".to_string(),
+                    "校园服务登录已失效，请前往个人中心重新授权".to_string(),
                     &on_update,
                 );
                 return;
             }
 
-            // Watch 期间每 5 分钟复查一次「读取我的座位」：兼顾会话验活与检测用户在官网/其他端已持座
-            if trigger == AutoAssistTrigger::Watch
-                && loop_now_ms.saturating_sub(last_watch_recheck_ms)
-                    >= (WATCH_MY_SEAT_RECHECK_SECS * 1000)
+            // 每 5 分钟复查一次我的座位，检测是否已在其他端落座或登录失效
+            if loop_now_ms.saturating_sub(last_my_seat_recheck_ms)
+                >= (WATCH_MY_SEAT_RECHECK_SECS * 1000)
             {
-                last_watch_recheck_ms = loop_now_ms;
+                last_my_seat_recheck_ms = loop_now_ms;
                 match service::fetch_my_seat_raw(&state, &cookies).await {
                     Ok(LibrarySeatApiOutcome::Ok(recheck)) => {
                         update_best_offset(
@@ -637,14 +621,11 @@ impl AutoSeatManager {
                             let label = recheck
                                 .my_seat
                                 .seat_label
-                                .unwrap_or_else(|| "已分配座位".to_string());
+                                .unwrap_or_else(|| "固定座位".to_string());
                             self.finish_if_active(
                                 run_id,
                                 AutoAssistPhase::Stopped,
-                                format!(
-                                    "复查检测到你已持有固定座位（{}），拾漏监控已自动停止",
-                                    label
-                                ),
+                                format!("检测到你已有固定座位（{}），空位提醒已自动停止", label),
                                 &on_update,
                             );
                             return;
@@ -660,8 +641,7 @@ impl AutoSeatManager {
                         self.finish_if_active(
                             run_id,
                             AutoAssistPhase::SessionExpired,
-                            "复查期间检测到校园服务会话已失效（code=2001），请前往个人中心重新授权"
-                                .to_string(),
+                            "校园服务登录已失效，请前往个人中心重新授权".to_string(),
                             &on_update,
                         );
                         return;
@@ -670,128 +650,113 @@ impl AutoSeatManager {
                 }
             }
 
-            match service::fetch_zone_seats_raw(&state, &cookies, &target_zone).await {
-                Ok(LibrarySeatApiOutcome::Ok(res)) => {
+            let round_result = if watch_all_zones {
+                self.poll_all_zones_once(
+                    run_id,
+                    portal_version,
+                    &state,
+                    &cookies,
+                    &mut server_offset_ms,
+                    &mut best_rtt_ms,
+                    &cancel_rx,
+                )
+                .await
+            } else if let Some(ref zone_name) = target_zone {
+                self.poll_single_zone_once(
+                    portal_version,
+                    &state,
+                    &cookies,
+                    zone_name,
+                    &preferred_subareas,
+                    &mut server_offset_ms,
+                    &mut best_rtt_ms,
+                )
+                .await
+            } else {
+                PollRoundOutcome::FatalError("未指定有效监控楼层".to_string())
+            };
+
+            match round_result {
+                PollRoundOutcome::Cancelled => {
+                    self.finish_if_active(
+                        run_id,
+                        AutoAssistPhase::Stopped,
+                        "空位提醒已停止".to_string(),
+                        &on_update,
+                    );
+                    return;
+                }
+                PollRoundOutcome::CandidatesFound {
+                    candidates,
+                    total_available,
+                    checked_at,
+                } => {
+                    let first = &candidates[0];
+                    let msg = format!(
+                        "发现 {} 个空位（{} · {} · {} 桌 {} 号），请点击确认预约",
+                        candidates.len(),
+                        first.zone,
+                        first.subarea,
+                        first.desk,
+                        first.seat_number
+                    );
+                    self.mutate_and_emit(run_id, &on_update, |st| {
+                        st.running = false;
+                        st.phase = AutoAssistPhase::CandidateFound;
+                        st.server_offset_ms = server_offset_ms;
+                        st.server_offset_rtt_ms = best_rtt_ms;
+                        st.poll_count = st.poll_count.saturating_add(1);
+                        st.last_zone_available_count = Some(total_available);
+                        st.last_checked_at = Some(checked_at);
+                        st.candidates = candidates;
+                        st.summary = msg.clone();
+                        push_log(&mut st.logs, msg);
+                    });
+                    return;
+                }
+                PollRoundOutcome::NoMatch {
+                    total_available,
+                    checked_at,
+                } => {
                     consecutive_errors = 0;
-                    update_best_offset(
-                        &mut server_offset_ms,
-                        &mut best_rtt_ms,
-                        compute_server_offset_sample(
-                            res.server_date_ms,
-                            res.local_sent_ms,
-                            res.local_received_ms,
-                        ),
-                    );
-                    let checked_at = res.zone.fetched_at.clone();
-                    let avail = res.zone.available_count;
-                    let _ = service::persist_zone_snapshot_from_assist(
-                        &state,
-                        portal_version,
-                        res.zone.clone(),
-                    )
-                    .await;
-
-                    let candidates = select_matching_candidates(
-                        &res.zone,
-                        &preferred_subareas,
-                        &preferred_keywords,
-                        MAX_CANDIDATES,
-                    );
-
-                    if !candidates.is_empty() {
-                        let first = &candidates[0];
-                        let msg = format!(
-                            "在「{}」发现 {} 个符合偏好的可预约座位（首推 {} · {} 桌 {} 号），请点击确认提交",
-                            target_zone,
-                            candidates.len(),
-                            first.subarea,
-                            first.desk,
-                            first.seat_number
-                        );
-                        self.mutate_and_emit(run_id, &on_update, |st| {
-                            st.running = false;
-                            st.phase = AutoAssistPhase::CandidateFound;
-                            st.server_offset_ms = server_offset_ms;
-                            st.server_offset_rtt_ms = best_rtt_ms;
-                            st.poll_count = st.poll_count.saturating_add(1);
-                            st.last_zone_available_count = Some(avail);
-                            st.last_checked_at = Some(checked_at);
-                            st.candidates = candidates;
-                            st.summary = msg.clone();
-                            push_log(&mut st.logs, msg);
-                        });
-                        return;
-                    }
-
                     self.mutate_and_emit(run_id, &on_update, |st| {
                         st.phase = AutoAssistPhase::Polling;
                         st.server_offset_ms = server_offset_ms;
                         st.server_offset_rtt_ms = best_rtt_ms;
                         st.poll_count = st.poll_count.saturating_add(1);
-                        st.last_zone_available_count = Some(avail);
+                        st.last_zone_available_count = Some(total_available);
                         st.last_checked_at = Some(checked_at);
-                        st.summary = format!(
-                            "第 {} 次检查「{}」：共 {} 空座，暂无命中偏好的候选，{} 秒后继续",
-                            st.poll_count, target_zone, avail, poll_interval_secs
-                        );
+                        st.summary = format!("正在盯「{}」空位，暂无符合条件的空座", scope_label);
                     });
                 }
-                Ok(LibrarySeatApiOutcome::SessionExpired) => {
+                PollRoundOutcome::SessionExpired => {
                     service::mark_qd_session_expired(&state, portal_version).await;
                     self.finish_if_active(
                         run_id,
                         AutoAssistPhase::SessionExpired,
-                        "监控中断：校园服务会话已失效（code=2001），请前往个人中心重新授权"
-                            .to_string(),
+                        "校园服务登录已失效，请前往个人中心重新授权".to_string(),
                         &on_update,
                     );
                     return;
                 }
-                Ok(LibrarySeatApiOutcome::HtmlErrorPage(msg)) => {
+                PollRoundOutcome::FatalError(msg) => {
                     self.finish_if_active(run_id, AutoAssistPhase::Error, msg, &on_update);
                     return;
                 }
-                Ok(LibrarySeatApiOutcome::BusinessError { code, msg }) => {
-                    self.finish_if_active(
-                        run_id,
-                        AutoAssistPhase::Error,
-                        format!("服务端返回异常（code={}）：{}，已停止监控", code, msg),
-                        &on_update,
-                    );
-                    return;
-                }
-                Ok(LibrarySeatApiOutcome::SeatTaken(msg))
-                | Ok(LibrarySeatApiOutcome::SeatUnavailable(msg)) => {
-                    self.finish_if_active(run_id, AutoAssistPhase::Error, msg, &on_update);
-                    return;
-                }
-                Err(err) => {
+                PollRoundOutcome::TransientError(err) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
                     if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
                         self.finish_if_active(
                             run_id,
                             AutoAssistPhase::Error,
-                            format!(
-                                "连续 {} 次网络或服务异常，已自动熔断停止监控：{}",
-                                consecutive_errors, err
-                            ),
+                            format!("连续网络异常，空位提醒已自动暂停：{}", err),
                             &on_update,
                         );
                         return;
                     }
-                    self.mutate_and_emit(run_id, &on_update, |st| {
-                        push_log(
-                            &mut st.logs,
-                            format!(
-                                "网络请求异常（第 {}/{} 次），退避后重试",
-                                consecutive_errors, MAX_CONSECUTIVE_ERRORS
-                            ),
-                        );
-                    });
                 }
             }
 
-            // 加入确定性抖动（0..=899ms）与失败退避，避免固定整秒齐射校方服务器
             let jitter_ms = (now_shanghai_ms().unsigned_abs() % 900) as u64;
             let backoff_factor = if consecutive_errors > 0 {
                 1u64 << consecutive_errors.min(2)
@@ -810,6 +775,163 @@ impl AutoSeatManager {
                         return;
                     }
                 }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_single_zone_once(
+        &self,
+        portal_version: u64,
+        state: &AppState,
+        cookies: &[crate::shared::vault::StoredCookie],
+        zone_name: &str,
+        preferred_subareas: &[String],
+        server_offset_ms: &mut Option<i64>,
+        best_rtt_ms: &mut Option<i64>,
+    ) -> PollRoundOutcome {
+        match service::fetch_zone_seats_raw(state, cookies, zone_name).await {
+            Ok(LibrarySeatApiOutcome::Ok(res)) => {
+                update_best_offset(
+                    server_offset_ms,
+                    best_rtt_ms,
+                    compute_server_offset_sample(
+                        res.server_date_ms,
+                        res.local_sent_ms,
+                        res.local_received_ms,
+                    ),
+                );
+                let checked_at = res.zone.fetched_at.clone();
+                let avail = res.zone.available_count;
+                let _ = service::persist_zone_snapshot_from_assist(
+                    state,
+                    portal_version,
+                    res.zone.clone(),
+                    false,
+                )
+                .await;
+
+                let candidates =
+                    select_matching_candidates(&res.zone, preferred_subareas, MAX_CANDIDATES);
+                if !candidates.is_empty() {
+                    PollRoundOutcome::CandidatesFound {
+                        candidates,
+                        total_available: avail,
+                        checked_at,
+                    }
+                } else {
+                    PollRoundOutcome::NoMatch {
+                        total_available: avail,
+                        checked_at,
+                    }
+                }
+            }
+            Ok(LibrarySeatApiOutcome::SessionExpired) => PollRoundOutcome::SessionExpired,
+            Ok(LibrarySeatApiOutcome::HtmlErrorPage(msg))
+            | Ok(LibrarySeatApiOutcome::SeatTaken(msg))
+            | Ok(LibrarySeatApiOutcome::SeatUnavailable(msg)) => PollRoundOutcome::FatalError(msg),
+            Ok(LibrarySeatApiOutcome::BusinessError { code, msg }) => {
+                PollRoundOutcome::FatalError(format!("服务返回异常（{}）：{}", code, msg))
+            }
+            Err(err) => PollRoundOutcome::TransientError(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_all_zones_once(
+        &self,
+        run_id: u64,
+        portal_version: u64,
+        state: &AppState,
+        cookies: &[crate::shared::vault::StoredCookie],
+        server_offset_ms: &mut Option<i64>,
+        best_rtt_ms: &mut Option<i64>,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> PollRoundOutcome {
+        let mut fetched_zones: Vec<ZoneSeatsSnapshot> = Vec::with_capacity(VALID_LIBRARY_ZONES.len());
+        let mut total_available: u32 = 0;
+        let mut last_checked_at = now_iso_shanghai();
+        let mut last_err: Option<String> = None;
+
+        for (idx, (zone_name, _)) in VALID_LIBRARY_ZONES.iter().enumerate() {
+            if self
+                .is_cancelled_or_switched(run_id, portal_version, state, cancel_rx)
+                .await
+            {
+                return PollRoundOutcome::Cancelled;
+            }
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(ALL_ZONES_PACE_MS)).await;
+            }
+
+            match service::fetch_zone_seats_raw(state, cookies, zone_name).await {
+                Ok(LibrarySeatApiOutcome::Ok(res)) => {
+                    update_best_offset(
+                        server_offset_ms,
+                        best_rtt_ms,
+                        compute_server_offset_sample(
+                            res.server_date_ms,
+                            res.local_sent_ms,
+                            res.local_received_ms,
+                        ),
+                    );
+                    last_checked_at = res.zone.fetched_at.clone();
+                    total_available = total_available.saturating_add(res.zone.available_count);
+                    let _ = service::persist_zone_snapshot_from_assist(
+                        state,
+                        portal_version,
+                        res.zone.clone(),
+                        false,
+                    )
+                    .await;
+
+                    let quick_hits = select_matching_candidates(&res.zone, &[], MAX_CANDIDATES);
+                    fetched_zones.push(res.zone);
+                    if !quick_hits.is_empty() {
+                        return PollRoundOutcome::CandidatesFound {
+                            candidates: quick_hits,
+                            total_available,
+                            checked_at: last_checked_at,
+                        };
+                    }
+                }
+                Ok(LibrarySeatApiOutcome::SessionExpired) => {
+                    return PollRoundOutcome::SessionExpired;
+                }
+                Ok(LibrarySeatApiOutcome::HtmlErrorPage(msg))
+                | Ok(LibrarySeatApiOutcome::SeatTaken(msg))
+                | Ok(LibrarySeatApiOutcome::SeatUnavailable(msg)) => {
+                    return PollRoundOutcome::FatalError(msg);
+                }
+                Ok(LibrarySeatApiOutcome::BusinessError { code, msg }) => {
+                    return PollRoundOutcome::FatalError(format!(
+                        "服务返回异常（{}）：{}",
+                        code, msg
+                    ));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if fetched_zones.is_empty() {
+            return PollRoundOutcome::TransientError(
+                last_err.unwrap_or_else(|| "无法连接图书馆座位服务".to_string()),
+            );
+        }
+
+        let candidates = select_matching_candidates_across_zones(&fetched_zones, MAX_CANDIDATES);
+        if !candidates.is_empty() {
+            PollRoundOutcome::CandidatesFound {
+                candidates,
+                total_available,
+                checked_at: last_checked_at,
+            }
+        } else {
+            PollRoundOutcome::NoMatch {
+                total_available,
+                checked_at: last_checked_at,
             }
         }
     }
@@ -868,6 +990,22 @@ impl AutoSeatManager {
             push_log(&mut st.logs, summary);
         });
     }
+}
+
+enum PollRoundOutcome {
+    Cancelled,
+    CandidatesFound {
+        candidates: Vec<SeatItem>,
+        total_available: u32,
+        checked_at: String,
+    },
+    NoMatch {
+        total_available: u32,
+        checked_at: String,
+    },
+    SessionExpired,
+    FatalError(String),
+    TransientError(String),
 }
 
 fn push_log(logs: &mut Vec<AutoAssistLogEntry>, message: String) {

@@ -1,4 +1,5 @@
 import { AlertTriangle, X } from "lucide-react";
+import { useViewportMode } from "../../platform/viewport";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { resolveCheckInLocation } from "./seatViewUtils";
 import type { SeatItem } from "./types";
@@ -30,8 +31,9 @@ export function SeatActionModal({
   onConfirm,
   onClose,
 }: SeatActionModalProps) {
+  const viewport = useViewportMode();
   const isReserve = action?.kind === "reserve";
-  const title = isReserve ? "确认预约固定专有座位" : "确认取消当前固定座位";
+  const title = isReserve ? "确认预约固定座位" : "确认取消当前座位";
   const checkInSpot =
     action == null
       ? null
@@ -52,17 +54,19 @@ export function SeatActionModal({
       open={action !== null}
       onClose={onClose}
       disableDismiss={submitting}
-      variant="dialog"
+      variant={viewport === "mobile" ? "sheet" : "dialog"}
       labelledBy="seat-action-modal-title"
       panelTestId="seat-action-modal"
     >
-      <div className="shared-modal-header">
-        <h3 id="seat-action-modal-title" className="shared-modal-title">
-          {title}
-        </h3>
+      <div className="shared-modal__head">
+        <div className="shared-modal__head-text">
+          <h3 id="seat-action-modal-title" className="shared-modal__title">
+            {title}
+          </h3>
+        </div>
         <button
           type="button"
-          className="shared-modal-close"
+          className="shared-modal__close"
           onClick={onClose}
           disabled={submitting}
           aria-label="关闭弹窗"
@@ -71,7 +75,7 @@ export function SeatActionModal({
         </button>
       </div>
 
-      <div className="shared-modal-body seat-modal-body">
+      <div className="shared-modal__scroll seat-modal-body">
         <div className="seat-modal-target">
           <span className="seat-modal-target__label">
             {isReserve ? "目标座位" : "即将放弃的座位"}
@@ -86,36 +90,29 @@ export function SeatActionModal({
             <li>
               <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
               <span>
-                <strong>每日仅限成功预约 1 次</strong>
-                ，本次请求为单次提交（不自动重试、不自动换座）。
+                <strong>每日仅限成功预约 1 次</strong>（失败不算），本次单次提交不自动重试。
               </span>
             </li>
             <li>
               <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
               <span>
-                预约成功即锁定 <strong>30 天使用周期（节假日也计算考勤）</strong>，每日 07:00~21:00 需前往
-                {checkInSpot ? (
-                  <>
-                    「<strong>{checkInSpot}</strong>」
-                  </>
-                ) : (
-                  "对应区域"
-                )}
-                现场扫码签到 1 次（暂不用签退；出勤满 22 天自动续期，累计缺勤 9 天取消资格）。
+                预约即锁定 <strong>30 天使用周期</strong>（节假日计考勤），每日 07:00~21:00 须前往
+                {checkInSpot ? `「${checkInSpot}」` : "对应区域"}
+                现场扫码签到 1 次（满 22 天续期，累计缺勤 9 天取消资格）。
               </span>
             </li>
             {blockedByWindow && (
-              <li>
+              <li className="is-critical">
                 <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
                 <span>
-                  <strong>当前不在 07:00 ~ 21:00 开放时段内</strong>，已锁定提交按钮以避免无效请求或误耗当日额度。
+                  当前不在 <strong>07:00 ~ 21:00</strong> 开放时段内，已锁定提交按钮。
                 </span>
               </li>
             )}
           </ul>
         ) : (
           <ul className="seat-modal-rules">
-            <li>
+            <li className="is-critical">
               <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
               <span>
                 <strong>当天主动取消的座位，当天无法再次预约该座位。</strong>
@@ -124,14 +121,14 @@ export function SeatActionModal({
             <li>
               <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
               <span>
-                固定专座资源紧张（常年接近满员），释放后可能立即被其他同学预约，取消后请尽早带走个人资料。
+                固定座位释放后可能立即被其他同学预约，取消后请尽早带走个人资料。
               </span>
             </li>
             {blockedByWindow && (
-              <li>
+              <li className="is-critical">
                 <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
                 <span>
-                  <strong>当前不在 07:00 ~ 21:00 开放时段内</strong>，已锁定提交按钮；如需核实可前往右上角官方预约页。
+                  当前不在 <strong>07:00 ~ 21:00</strong> 开放时段内，已锁定提交按钮。
                 </span>
               </li>
             )}
@@ -139,7 +136,7 @@ export function SeatActionModal({
         )}
       </div>
 
-      <div className="shared-modal-footer">
+      <div className="shared-modal__actions seat-modal-actions">
         <button
           type="button"
           className="btn-secondary"
@@ -160,8 +157,8 @@ export function SeatActionModal({
             : blockedByWindow
               ? "非开放时段不可提交"
               : isReserve
-                ? "确认提交预约"
-                : "确认取消座位"}
+                ? "确认预约"
+                : "确认取消"}
         </button>
       </div>
     </ModalSheet>

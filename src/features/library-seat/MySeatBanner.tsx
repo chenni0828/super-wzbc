@@ -1,4 +1,13 @@
-import { AlertTriangle, CheckCircle2, Clock, MapPin, ShieldAlert } from "lucide-react";
+import {
+  AlertTriangle,
+  Bell,
+  BookOpen,
+  CheckCircle2,
+  ChevronRight,
+  Clock,
+  MapPin,
+  ShieldAlert,
+} from "lucide-react";
 import type { AccountConnectionStatus } from "../account/types";
 import {
   evaluateAttendanceGuard,
@@ -13,7 +22,7 @@ interface MySeatBannerProps {
   sessionStatus: AccountConnectionStatus;
   busy: boolean;
   onRequestCancel: () => void;
-  onRefreshMySeat: () => void;
+  onOpenGuide: () => void;
   onOpenAccountCenter: () => void;
 }
 
@@ -23,7 +32,7 @@ export function MySeatBanner({
   sessionStatus,
   busy,
   onRequestCancel,
-  onRefreshMySeat,
+  onOpenGuide,
   onOpenAccountCenter,
 }: MySeatBannerProps) {
   const guard = evaluateAttendanceGuard(mySeat, openWindow);
@@ -48,14 +57,14 @@ export function MySeatBanner({
       >
         <div className="seat-hero__head">
           <div className="seat-hero__title-wrap">
-            <span className="seat-hero__eyebrow">我的固定专有座位</span>
+            <span className="seat-hero__eyebrow">我的固定座位</span>
             <h2 className="seat-hero__seat-name tabular">
               {mySeat.seatLabel ?? "已分配固定座位"}
             </h2>
           </div>
 
           <span
-            className={`seat-status-pill${guard.needsCheckInNow ? " seat-status-pill--urgent" : mySeat.checkedInToday ? " seat-status-pill--ok" : ""}`}
+            className={`seat-status-pill${guard.needsCheckInNow ? " seat-status-pill--notice" : mySeat.checkedInToday ? " seat-status-pill--ok" : ""}`}
             data-testid="library-checkin-badge"
           >
             {mySeat.checkedInToday ? (
@@ -67,27 +76,36 @@ export function MySeatBanner({
           </span>
         </div>
 
-        {(guard.needsCheckInNow || guard.isAbsenceUrgent) && (
-          <div className="seat-guard-alert" role="status">
+        {guard.isAbsenceUrgent ? (
+          <div
+            className="seat-guard-alert seat-guard-alert--urgent"
+            role="status"
+            data-testid="library-checkin-location"
+          >
             <ShieldAlert size={15} strokeWidth={2} aria-hidden="true" />
             <span>
-              {guard.needsCheckInNow &&
-                `今日尚未签到，请务必于 21:00 前前往${checkInLocation ? `「${checkInLocation}」` : "对应区域"}现场扫码签到（跨区域无效，节假日也计考勤，暂不用签退）。`}
-              {guard.needsCheckInNow && guard.isAbsenceUrgent ? " " : ""}
-              {guard.isAbsenceUrgent &&
-                `缺勤容错仅余 ${mySeat.remainingAbsenceQuota ?? 0} 天，累计缺勤 9 天将立即取消资格且不接受申诉。`}
+              缺勤容错仅余 {mySeat.remainingAbsenceQuota ?? 0} 天（满 9 天自动取消资格）
+              {guard.needsCheckInNow
+                ? `；请 21:00 前前往「${checkInLocation ?? "对应区域"}」现场扫码签到。`
+                : checkInLocation
+                  ? ` · 考勤点：${checkInLocation}`
+                  : ""}
             </span>
           </div>
-        )}
-
-        {checkInLocation && (
-          <div className="seat-checkin-spot" data-testid="library-checkin-location">
+        ) : checkInLocation ? (
+          <div
+            className={`seat-checkin-spot${guard.needsCheckInNow ? " is-notice" : ""}`}
+            data-testid="library-checkin-location"
+          >
             <MapPin size={14} strokeWidth={2} aria-hidden="true" />
             <span>
-              本座扫码考勤点：<strong>{checkInLocation}</strong>（每天仅需签到 1 次，暂不用签退，节假日也计算考勤）
+              考勤点：<strong>{checkInLocation}</strong>
+              {guard.needsCheckInNow
+                ? "（21:00 前扫码 1 次，跨区无效）"
+                : "（每日扫码 1 次，暂不用签退）"}
             </span>
           </div>
-        )}
+        ) : null}
 
         <div className="seat-hero__cells">
           <div className="seat-hero__cell">
@@ -112,17 +130,17 @@ export function MySeatBanner({
             </div>
             <span className="seat-hero__sub tabular">
               {guard.remainingTargetDays === 0
-                ? "已达标，期满自动续期至学期末"
+                ? "已达标，期满自动续期"
                 : guard.remainingTargetDays != null
                   ? `距自动续期还差 ${guard.remainingTargetDays} 天`
-                  : `30 天周期内需出勤满 ${mySeat.attendanceTargetDays} 天`}
+                  : `30 天内需满 ${mySeat.attendanceTargetDays} 天`}
             </span>
           </div>
 
           <div
             className={`seat-hero__cell${guard.isAbsenceUrgent ? " seat-hero__cell--urgent" : ""}`}
           >
-            <span className="seat-hero__label">缺勤容错余量</span>
+            <span className="seat-hero__label">缺勤容错</span>
             <div className="seat-hero__value tabular">
               {mySeat.remainingAbsenceQuota != null
                 ? `余 ${mySeat.remainingAbsenceQuota} 天`
@@ -130,13 +148,13 @@ export function MySeatBanner({
             </div>
             <span className="seat-hero__sub tabular">
               {mySeat.absenceDays != null
-                ? `已缺勤 ${mySeat.absenceDays} 天 · 累计 9 天取消资格`
-                : "累计缺勤 9 天立即取消资格"}
+                ? `已缺勤 ${mySeat.absenceDays} 天 · 满 9 天取消`
+                : "累计缺勤 9 天取消资格"}
             </span>
           </div>
 
           <div className="seat-hero__cell">
-            <span className="seat-hero__label">今日签到与周期</span>
+            <span className="seat-hero__label">今日签到</span>
             <div className="seat-hero__value tabular">
               {mySeat.checkedInToday
                 ? extractClockLabel(mySeat.checkInTime)
@@ -144,28 +162,29 @@ export function MySeatBanner({
             </div>
             <span className="seat-hero__sub tabular">
               {mySeat.daysSinceStart != null
-                ? `已使用第 ${mySeat.daysSinceStart} / ${mySeat.cycleTotalDays} 天`
-                : `服务开放 ${openWindow.windowLabel}`}
+                ? `第 ${mySeat.daysSinceStart} / ${mySeat.cycleTotalDays} 天`
+                : openWindow.windowLabel}
             </span>
           </div>
         </div>
 
         <div className="seat-hero__foot">
           <span className="seat-hero__foot-meta tabular">
-            {mySeat.startTime ? `生效时间 ${mySeat.startTime}` : openWindow.hint}
+            {mySeat.startTime ? `生效 ${mySeat.startTime}` : openWindow.windowLabel}
           </span>
           <div className="seat-hero__foot-actions">
             <button
               type="button"
-              className="btn-ghost"
-              disabled={busy}
-              onClick={onRefreshMySeat}
+              className="btn-ghost seat-compact-btn"
+              onClick={onOpenGuide}
+              data-testid="library-open-guide-btn"
             >
-              刷新考勤
+              <BookOpen size={14} strokeWidth={1.9} aria-hidden="true" />
+              <span>公告指南</span>
             </button>
             <button
               type="button"
-              className="btn-secondary seat-btn--danger-outline"
+              className="btn-secondary seat-compact-btn seat-btn--danger-outline"
               disabled={busy}
               onClick={onRequestCancel}
               data-testid="library-cancel-my-seat-btn"
@@ -180,61 +199,64 @@ export function MySeatBanner({
 
   return (
     <section
-      className="seat-hero seat-hero--empty"
-      aria-label="我的座位状态与开放时段"
+      className="seat-status-card"
+      aria-label="当前状态与官方公告"
       data-testid="library-my-seat-empty"
     >
-      <div className="seat-hero__head">
-        <div className="seat-hero__title-wrap">
-          <span className="seat-hero__eyebrow">当前状态</span>
-          <h2 className="seat-hero__seat-name">
-            {mySeat.lastSyncedAt
-              ? "当前暂无已预约的固定座位"
-              : "尚未同步图书馆座位状态"}
-          </h2>
+      <div className="seat-status-card__top">
+        <div className="seat-status-card__state">
+          <strong className="seat-status-card__label">
+            {mySeat.lastSyncedAt ? "未预约固定座" : "等待同步"}
+          </strong>
+          <span
+            className={`seat-status-pill${openWindow.isOpen ? " seat-status-pill--ok" : ""}`}
+          >
+            <Clock size={12} strokeWidth={2} aria-hidden="true" />
+            <span className="tabular">
+              {openWindow.isOpen ? "开放中" : "未开放"} {openWindow.windowLabel}
+            </span>
+          </span>
         </div>
 
-        <span
-          className={`seat-status-pill${openWindow.isOpen ? " seat-status-pill--ok" : ""}`}
-        >
-          <Clock size={14} strokeWidth={2} aria-hidden="true" />
-          <span>
-            {openWindow.isOpen ? "开放时段中" : "非开放时段"} ·{" "}
-            {openWindow.windowLabel}
-          </span>
-        </span>
-      </div>
-
-      <p className="seat-hero__empty-desc">{openWindow.hint}</p>
-      <p className="seat-hero__empty-rules">
-        预约规则：每日仅限成功预约 1 次（预约失败不计）；使用周期 30 天（节假日也计算考勤），出勤满 22 天自动续期至学期末；累计缺勤 9 天取消资格；每天仅需现场扫码签到 1 次，暂不用签退。
-      </p>
-
-      <div className="seat-hero__foot">
-        <span className="seat-hero__foot-meta">
-          复用智慧门户 qd.wzbc.edu.cn 会话，无需二次登录
-        </span>
-        <div className="seat-hero__foot-actions">
-          {sessionStatus === "authenticated" ? (
+        <div className="seat-status-card__actions">
+          {sessionStatus !== "authenticated" && (
             <button
               type="button"
-              className="btn-secondary"
-              disabled={busy}
-              onClick={onRefreshMySeat}
-            >
-              刷新我的座位
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn-primary"
+              className="btn-primary seat-compact-btn"
               onClick={onOpenAccountCenter}
             >
-              前往个人中心授权
+              前往授权
             </button>
           )}
+          <button
+            type="button"
+            className="btn-secondary seat-compact-btn"
+            onClick={onOpenGuide}
+            data-testid="library-open-guide-btn"
+          >
+            <BookOpen size={14} strokeWidth={1.9} aria-hidden="true" />
+            <span>公告指南</span>
+          </button>
         </div>
       </div>
+
+      <button
+        type="button"
+        className="seat-notice-strip"
+        onClick={onOpenGuide}
+        data-testid="library-open-guide-notice"
+      >
+        <span className="seat-notice-strip__left">
+          <Bell size={13} strokeWidth={2} aria-hidden="true" />
+          <span className="seat-notice-strip__text">
+            博闻楼 B321 断电延至次日 0 点；签到须在对应区域扫码
+          </span>
+        </span>
+        <span className="seat-notice-strip__more">
+          <span>使用指南</span>
+          <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
+        </span>
+      </button>
     </section>
   );
 }

@@ -43,6 +43,34 @@ export function resolveCheckInLocation(
   return null;
 }
 
+export const SEAT_GUIDE_READ_STORAGE_KEY = "superwzbc.librarySeat.guideReadVersion";
+export const SEAT_GUIDE_VERSION = "v2.0-b321";
+
+export function hasReadSeatGuide(): boolean {
+  try {
+    return (
+      typeof window !== "undefined" &&
+      window.localStorage.getItem(SEAT_GUIDE_READ_STORAGE_KEY) ===
+        SEAT_GUIDE_VERSION
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function markSeatGuideRead(): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(
+        SEAT_GUIDE_READ_STORAGE_KEY,
+        SEAT_GUIDE_VERSION
+      );
+    }
+  } catch {
+    // 隐私模式或存储受限时忽略持久化失败
+  }
+}
+
 /**
  * 按固定北京时间（UTC+8）精确到秒实时计算 07:00:00 ~ 21:00:00 服务开放窗口，
  * 避免页面长时间停留跨过 07:00 / 21:00 时沿用快照中的旧状态。
@@ -61,10 +89,10 @@ export function computeShanghaiServiceWindow(
   const currentTimeShanghai = `${pad(hour)}:${pad(minute)}`;
 
   const hint = isOpen
-    ? "当前处于预约与考勤开放时段（07:00 ~ 21:00），有座同学请记得在对应区域现场扫码签到（节假日也计算考勤，暂不用签退）"
+    ? "每日 07:00 ~ 21:00 开放预约与现场扫码考勤"
     : secs < 7 * 3600
-      ? "当前尚未开窗，每日 07:00 起开放座位预约与现场扫码考勤"
-      : "今日 21:00 预约与考勤窗口已关闭（闭馆延至 22:30，系统操作次日 07:00 恢复）";
+      ? "当前尚未开放，每日 07:00 起开放预约与现场扫码考勤"
+      : "今日 21:00 已结束预约与考勤，次日 07:00 恢复开放";
 
   return {
     isOpen,
@@ -72,16 +100,6 @@ export function computeShanghaiServiceWindow(
     currentTimeShanghai,
     hint,
   };
-}
-
-/**
- * 格式化 HTTP Date 秒级参考时钟偏移文案，诚实标注 ±1s 精度上限。
- */
-export function formatServerOffsetHint(offsetMs: number | null): string | null {
-  if (offsetMs == null || !Number.isFinite(offsetMs)) return null;
-  const seconds = (offsetMs / 1000).toFixed(1);
-  const signed = offsetMs >= 0 ? `+${seconds}` : seconds;
-  return `参考偏移 ≈ ${signed}s（HTTP Date 秒级，误差 ±1s）`;
 }
 
 /**

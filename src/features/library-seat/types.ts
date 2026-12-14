@@ -80,7 +80,15 @@ export interface LibrarySeatSnapshot {
   lastSyncedAt: string | null;
 }
 
-export type AutoAssistTrigger = "watch" | "scheduled";
+export interface LibrarySeatSyncProgress {
+  phase: "running" | "completed" | "failed";
+  completedZones: number;
+  totalZones: number;
+  currentZone: string | null;
+  percent: number;
+  message: string;
+  latestZone: ZoneSummary | null;
+}
 
 export type AutoAssistPhase =
   | "idle"
@@ -92,11 +100,9 @@ export type AutoAssistPhase =
   | "error";
 
 export interface AutoAssistStartInput {
-  trigger: AutoAssistTrigger;
+  watchAllZones: boolean;
   targetZone: string;
   preferredSubareas: string[];
-  preferredKeywords: string[];
-  pollIntervalSecs?: number;
   scheduledAtIso?: string | null;
 }
 
@@ -108,7 +114,7 @@ export interface AutoAssistLogEntry {
 export interface AutoAssistStatus {
   running: boolean;
   phase: AutoAssistPhase;
-  trigger: AutoAssistTrigger | null;
+  watchAllZones: boolean;
   targetZone: string | null;
   pollIntervalSecs: number;
   scheduledAtIso: string | null;

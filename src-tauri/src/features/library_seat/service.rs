@@ -1,8 +1,8 @@
 use crate::features::account::models::AccountConnectionStatus;
 use crate::features::account::service as account_service;
 use crate::features::library_seat::models::{
-    LibrarySeatSnapshot, MySeatSnapshot, SeatItem, SeatStatus, StoredLibrarySeatCache,
-    ZoneSeatsSnapshot, ZoneSummary,
+    LibrarySeatSnapshot, LibrarySeatSyncProgress, MySeatSnapshot, SeatItem, SeatStatus,
+    StoredLibrarySeatCache, ZoneSeatsSnapshot, ZoneSummary,
 };
 use crate::features::library_seat::parser::{
     building_for_zone, compute_service_window, empty_my_seat, is_excluded_test_area,
@@ -13,9 +13,11 @@ use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms};
 use crate::shared::vault::StoredCookie;
 use crate::shared::ApiResponse;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
+
+pub const LIBRARY_SEAT_SYNC_PROGRESS_EVENT: &str = "library-seat://sync-progress";
 
 pub const LIBRARY_SEAT_SSO_URL: &str = "http://qd.wzbc.edu.cn/index.php/auth2/library/seat/index";
 pub const LIBRARY_SEAT_MAIN_URL: &str = "http://qd.wzbc.edu.cn/index.php/view/library/seat/main";
@@ -386,12 +388,15 @@ pub async fn persist_zone_snapshot_from_assist(
     state: &AppState,
     expected_portal_version: u64,
     zone_snap: ZoneSeatsSnapshot,
+    update_selected_zone: bool,
 ) -> Result<(), String> {
     let fetched_at = zone_snap.fetched_at.clone();
     let zone_name = zone_snap.zone.clone();
     let _ = commit_cache_if_session_matches(state, expected_portal_version, |cache| {
         upsert_zone_in_cache(cache, zone_snap);
-        cache.last_selected_zone = Some(zone_name);
+        if update_selected_zone {
+            cache.last_selected_zone = Some(zone_name);
+        }
         cache.last_synced_at = Some(fetched_at);
     })
     .await?;
@@ -599,6 +604,16 @@ pub async fn refresh_all_zones(
     state: &AppState,
     preferred_zone: Option<&str>,
 ) -> ApiResponse<LibrarySeatSnapshot> {
+    refresh_all_zones_with_progress(state, preferred_zone, Arc::new(|_| {})).await
+}
+
+/// 串行温和刷新全部 6 个有效区域，并逐区通过回调上报实时进度与单区最新余座汇总。
+pub async fn refresh_all_zones_with_progress(
+    state: &AppState,
+    preferred_zone: Option<&str>,
+    on_progress: Arc<dyn Fn(LibrarySeatSyncProgress) + Send + Sync>,
+) -> ApiResponse<LibrarySeatSnapshot> {
+    let total_zones = VALID_LIBRARY_ZONES.len() as u32;
     let version = state.sessions.lock().await.portal;
     let cookies = match load_qd_cookies(state) {
         Ok(c) if !c.is_empty() => c,
@@ -610,30 +625,51 @@ pub async fn refresh_all_zones(
         Err(err) => return ApiResponse::internal_error(err),
     };
 
+    on_progress(LibrarySeatSyncProgress {
+        phase: "running".to_string(),
+        completed_zones: 0,
+        total_zones,
+        current_zone: None,
+        percent: 5,
+        message: "正在刷新当前持座与签到状态…".to_string(),
+        latest_zone: None,
+    });
+
+    let emit_failed = |msg: &str, completed: u32, current: Option<String>| {
+        on_progress(LibrarySeatSyncProgress {
+            phase: "failed".to_string(),
+            completed_zones: completed,
+            total_zones,
+            current_zone: current,
+            percent: 0,
+            message: msg.to_string(),
+            latest_zone: None,
+        });
+    };
+
     let my_seat_fetched = match fetch_my_seat_raw(state, &cookies).await {
         Ok(LibrarySeatApiOutcome::Ok(r)) => r.my_seat,
         Ok(LibrarySeatApiOutcome::SessionExpired) => {
             mark_qd_session_expired(state, version).await;
-            return ApiResponse::session_expired(
-                "校园服务会话已失效（code=2001），请在个人中心重新授权",
-            );
+            let msg = "校园服务会话已失效（code=2001），请在个人中心重新授权";
+            emit_failed(msg, 0, None);
+            return ApiResponse::session_expired(msg);
         }
         Ok(LibrarySeatApiOutcome::HtmlErrorPage(msg))
         | Ok(LibrarySeatApiOutcome::SeatTaken(msg))
         | Ok(LibrarySeatApiOutcome::SeatUnavailable(msg)) => {
+            emit_failed(&msg, 0, None);
             return ApiResponse::internal_error(msg);
         }
         Ok(LibrarySeatApiOutcome::BusinessError { code, msg }) => {
-            return ApiResponse::internal_error(format!(
-                "图书馆座位服务返回异常（code={}）：{}",
-                code, msg
-            ));
+            let err_msg = format!("图书馆座位服务返回异常（code={}）：{}", code, msg);
+            emit_failed(&err_msg, 0, None);
+            return ApiResponse::internal_error(err_msg);
         }
         Err(err) => {
-            return ApiResponse::internal_error(format!(
-                "无法连接图书馆座位服务，请检查校园网连接后重试：{}",
-                err
-            ));
+            let err_msg = format!("无法连接图书馆座位服务，请检查校园网连接后重试：{}", err);
+            emit_failed(&err_msg, 0, None);
+            return ApiResponse::internal_error(err_msg);
         }
     };
 
@@ -641,18 +677,67 @@ pub async fn refresh_all_zones(
     let mut failed_zones: Vec<String> = Vec::new();
 
     for (idx, (zone_name, _)) in VALID_LIBRARY_ZONES.iter().enumerate() {
+        let completed_before = idx as u32;
+        let scanning_pct = (10 + completed_before * 85 / total_zones).min(94) as u8;
+        on_progress(LibrarySeatSyncProgress {
+            phase: "running".to_string(),
+            completed_zones: completed_before,
+            total_zones,
+            current_zone: Some((*zone_name).to_string()),
+            percent: scanning_pct,
+            message: format!("正在扫描 {}（{}/{}）…", zone_name, idx + 1, total_zones),
+            latest_zone: None,
+        });
+
         if idx > 0 {
             tokio::time::sleep(Duration::from_millis(ZONE_REFRESH_PACE_MS)).await;
         }
         match fetch_zone_seats_raw(state, &cookies, zone_name).await {
-            Ok(LibrarySeatApiOutcome::Ok(res)) => fetched_zones.push(res.zone),
+            Ok(LibrarySeatApiOutcome::Ok(res)) => {
+                let completed_after = (idx + 1) as u32;
+                let summary = ZoneSummary {
+                    zone: res.zone.zone.clone(),
+                    building: res.zone.building.clone(),
+                    available_count: Some(res.zone.available_count),
+                    total_count: Some(res.zone.total_count),
+                    fetched_at: Some(res.zone.fetched_at.clone()),
+                };
+                let pct = (10 + completed_after * 85 / total_zones).min(95) as u8;
+                let done_msg = format!(
+                    "已更新 {}（余 {}/{}）",
+                    res.zone.zone, res.zone.available_count, res.zone.total_count
+                );
+                fetched_zones.push(res.zone);
+                on_progress(LibrarySeatSyncProgress {
+                    phase: "running".to_string(),
+                    completed_zones: completed_after,
+                    total_zones,
+                    current_zone: Some((*zone_name).to_string()),
+                    percent: pct,
+                    message: done_msg,
+                    latest_zone: Some(summary),
+                });
+            }
             Ok(LibrarySeatApiOutcome::SessionExpired) => {
                 mark_qd_session_expired(state, version).await;
-                return ApiResponse::session_expired(
-                    "校园服务会话已失效（code=2001），请在个人中心重新授权",
-                );
+                let msg = "校园服务会话已失效（code=2001），请在个人中心重新授权";
+                emit_failed(msg, completed_before, Some((*zone_name).to_string()));
+                return ApiResponse::session_expired(msg);
             }
-            _ => failed_zones.push((*zone_name).to_string()),
+            _ => {
+                let completed_after = (idx + 1) as u32;
+                let pct = (10 + completed_after * 85 / total_zones).min(95) as u8;
+                failed_zones.push((*zone_name).to_string());
+                on_progress(LibrarySeatSyncProgress {
+                    phase: "running".to_string(),
+                    completed_zones: completed_after,
+                    total_zones,
+                    current_zone: Some((*zone_name).to_string()),
+                    percent: pct,
+                    message: format!("{} 拉取失败，继续扫描其余楼层…", zone_name),
+                    latest_zone: None,
+                });
+            }
         }
     }
 
@@ -681,7 +766,10 @@ pub async fn refresh_all_zones(
     .await
     {
         Ok(c) => c,
-        Err(err) => return ApiResponse::internal_error(err),
+        Err(err) => {
+            emit_failed(&err, total_zones, None);
+            return ApiResponse::internal_error(err);
+        }
     };
 
     mark_qd_session_authenticated(state).await;
@@ -703,6 +791,16 @@ pub async fn refresh_all_zones(
             total_seats
         )
     };
+
+    on_progress(LibrarySeatSyncProgress {
+        phase: "completed".to_string(),
+        completed_zones: total_zones,
+        total_zones,
+        current_zone: None,
+        percent: 100,
+        message: msg.clone(),
+        latest_zone: None,
+    });
 
     ApiResponse::ok(build_snapshot(cache, preferred_zone), msg)
 }
