@@ -192,6 +192,7 @@ pub async fn refresh_electricity_with_progress<F>(
 where
     F: FnMut(Option<u32>, Option<u32>, String),
 {
+    let version = state.sessions.lock().await.portal;
     let cookies = match state.vault.load_cookies("electricity") {
         Ok(c) if !c.is_empty() => c,
         Ok(_) => {
@@ -234,6 +235,10 @@ where
     let parsed_usage = match parse_usage_response(&usage_resp.body, now) {
         Ok(ElectricityApiOutcome::Ok(data)) => data,
         Ok(ElectricityApiOutcome::SessionExpired) => {
+            let session = state.sessions.lock().await;
+            if session.portal != version {
+                return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
+            }
             let _ = account_service::update_portal_subsession(
                 state,
                 "electricity",
@@ -314,6 +319,10 @@ where
 
     recharge_records.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
 
+    let session = state.sessions.lock().await;
+    if session.portal != version {
+        return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
+    }
     let prefs = state
         .read_json::<ElectricityPreferencesInput>(ELECTRICITY_PREFS_FILE)
         .await

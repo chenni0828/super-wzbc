@@ -6,12 +6,16 @@ use crate::features::tasks::models::{
     UpdateTaskIgnoreInput,
 };
 use crate::features::tasks::parser::{
-    apply_ignore_rules, build_tasks_summary, is_chaoxing_login_response, is_chaoxing_rate_limited,
-    is_course_ignored, map_chaoxing_status, merge_near_and_full_caches, merge_sort_and_build_list,
-    normalize_course_key, parse_course_list_html, parse_course_tokens_html,
-    parse_exam_list_html_for_course, parse_recommended_course_list, parse_work_detail_due_at,
-    parse_work_list_html_for_course, parse_work_list_next_page, refresh_overdue_statuses,
-    sort_tasks, ChaoxingNearOutcome, CourseCardRef, CourseDetailTokens,
+    apply_ignore_rules, backfill_missing_course_ids, build_tasks_summary,
+    build_unique_course_name_map, collapse_whitespace, course_ids_for_rules,
+    deduplicate_ignore_rules, is_aggregate_work, is_chaoxing_login_response,
+    is_chaoxing_rate_limited, is_course_ignored, is_encoded_work, is_same_course,
+    map_chaoxing_status, merge_near_and_full_caches, merge_sort_and_build_list,
+    merge_sort_and_build_list_with_course_map, normalize_course_key, normalize_match_text,
+    parse_course_list_html, parse_course_tokens_html, parse_exam_list_html_for_course,
+    parse_recommended_course_list, parse_work_detail_due_at, parse_work_list_html_for_course,
+    parse_work_list_next_page, refresh_overdue_statuses, resolve_ignored_task, sort_tasks,
+    ChaoxingNearOutcome, CourseCardRef, CourseDetailTokens,
 };
 use crate::shared::http::{HttpClient, HttpResponseData};
 use crate::shared::storage::AppState;
@@ -119,6 +123,8 @@ pub struct FullSyncResult {
     pub skipped_course_ids: HashSet<String>,
     pub failed_courses: usize,
     pub failed_course_ids: HashSet<String>,
+    /// 本次在修课程列表中「规范化课程名 -> 唯一 course_id」映射，用于补齐 near 缺失的 course_id
+    pub course_name_to_id: HashMap<String, String>,
 }
 
 fn course_token_cache() -> &'static Mutex<HashMap<String, CachedCourseTokens>> {
@@ -305,10 +311,11 @@ async fn load_effective_cache(state: &AppState) -> Result<Option<TasksListRespon
 }
 
 pub async fn load_ignore_rules(state: &AppState) -> Result<TaskIgnoreRules, String> {
-    Ok(state
+    let raw = state
         .read_json::<TaskIgnoreRules>(TASKS_IGNORE_RULES_FILE)
         .await?
-        .unwrap_or_default())
+        .unwrap_or_default();
+    Ok(deduplicate_ignore_rules(&raw))
 }
 
 async fn save_ignore_rules(state: &AppState, rules: &TaskIgnoreRules) -> Result<(), String> {
@@ -417,6 +424,7 @@ pub async fn update_ignore_rules(
     state: &AppState,
     input: UpdateTaskIgnoreInput,
 ) -> ApiResponse<TasksListResponse> {
+    let _session = state.sessions.lock().await;
     let mut rules = match load_ignore_rules(state).await {
         Ok(r) => r,
         Err(err) => return ApiResponse::internal_error(err),
@@ -430,6 +438,9 @@ pub async fn update_ignore_rules(
         .map(|c| c.items.iter().map(|i| (i.id.as_str(), i)).collect())
         .unwrap_or_default();
 
+    let cached_items = effective_cache
+        .as_ref()
+        .map_or(&[][..], |c| c.items.as_slice());
     let now_iso = now_iso_shanghai();
     let msg: String;
 
@@ -449,27 +460,39 @@ pub async fn update_ignore_rules(
             let title = input
                 .title
                 .as_deref()
-                .map(str::trim)
+                .map(collapse_whitespace)
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
                 .or_else(|| matched.map(|i| i.title.clone()))
                 .unwrap_or_else(|| task_id.clone());
             let course_name = input
                 .course_name
                 .as_deref()
+                .map(collapse_whitespace)
+                .filter(|s| !s.is_empty())
+                .or_else(|| matched.and_then(|i| i.course_name.clone()));
+            let course_id = input
+                .course_id
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .or_else(|| matched.and_then(|i| i.course_name.clone()));
+                .or_else(|| matched.and_then(|i| i.course_id.clone()));
 
-            if !rules.ignored_tasks.iter().any(|r| r.task_id == task_id) {
-                rules.ignored_tasks.push(IgnoredTaskRule {
-                    task_id,
-                    title: title.clone(),
-                    course_name,
-                    ignored_at: now_iso,
-                });
-            }
+            let new_rule = IgnoredTaskRule {
+                aggregate_id: matched.map(is_aggregate_work),
+                task_id,
+                title: title.clone(),
+                course_name,
+                course_id,
+                event_type: matched.map(|i| i.event_type.clone()),
+                due_at: matched.and_then(|i| i.due_at.clone()),
+                ignored_at: now_iso,
+            };
+
+            rules
+                .ignored_tasks
+                .retain(|r| r.task_id != new_rule.task_id);
+            rules.ignored_tasks.push(new_rule);
             msg = format!("已忽略任务「{}」", title);
         }
         TaskIgnoreAction::RestoreTask => {
@@ -482,6 +505,7 @@ pub async fn update_ignore_rules(
                 return ApiResponse::validation_error("缺少需要恢复的任务 ID");
             };
 
+            let matched_cached = cached_by_id.get(task_id).copied();
             let display_title = rules
                 .ignored_tasks
                 .iter()
@@ -491,17 +515,21 @@ pub async fn update_ignore_rules(
                     input
                         .title
                         .as_deref()
-                        .map(str::trim)
+                        .map(collapse_whitespace)
                         .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
                 })
+                .or_else(|| matched_cached.map(|i| i.title.clone()))
                 .unwrap_or_else(|| task_id.to_string());
 
-            rules.ignored_tasks.retain(|r| r.task_id != task_id);
+            rules.ignored_tasks.retain(|r| {
+                r.task_id != task_id
+                    && !resolve_ignored_task(cached_items, &cached_by_id, r)
+                        .is_some_and(|item| item.id == task_id)
+            });
             msg = format!("已恢复任务「{}」", display_title);
         }
         TaskIgnoreAction::IgnoreCourse => {
-            let clean_cid = input
+            let mut clean_cid = input
                 .course_id
                 .as_deref()
                 .map(str::trim)
@@ -510,11 +538,26 @@ pub async fn update_ignore_rules(
             let clean_name = input
                 .course_name
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+                .map(collapse_whitespace)
+                .filter(|s| !s.is_empty());
 
-            let Some(key) = normalize_course_key(clean_cid.as_deref(), clean_name.as_deref()) else {
+            if clean_cid.is_none() {
+                if let Some(name) = &clean_name {
+                    let ids = course_ids_for_rules(cached_items, &rules);
+                    match ids.get(&normalize_match_text(name)) {
+                        Some(None) => {
+                            return ApiResponse::validation_error(
+                                "存在同名课程，请选择具体课程或仅忽略此任务",
+                            )
+                        }
+                        Some(id) => clean_cid = id.clone(),
+                        None => {}
+                    }
+                }
+            }
+
+            let Some(key) = normalize_course_key(clean_cid.as_deref(), clean_name.as_deref())
+            else {
                 return ApiResponse::validation_error("缺少可识别的课程信息（课程 ID 或课程名）");
             };
 
@@ -527,15 +570,12 @@ pub async fn update_ignore_rules(
                 if r.key == key {
                     return false;
                 }
-                if let (Some(ref rc), Some(ref nc)) = (&r.course_id, &clean_cid) {
-                    if rc.trim() == nc.trim() {
-                        return false;
-                    }
-                }
-                if clean_cid.is_none() && r.course_id.is_none() && r.course_name.trim() == display_name {
-                    return false;
-                }
-                true
+                !is_same_course(
+                    r.course_id.as_deref(),
+                    Some(r.course_name.as_str()),
+                    clean_cid.as_deref(),
+                    Some(display_name.as_str()),
+                )
             });
             rules.ignored_courses.push(IgnoredCourseRule {
                 key,
@@ -563,22 +603,37 @@ pub async fn update_ignore_rules(
             let clean_name = input
                 .course_name
                 .as_deref()
-                .map(str::trim)
+                .map(collapse_whitespace)
                 .filter(|s| !s.is_empty());
 
             if target_key.is_none() && clean_cid.is_none() && clean_name.is_none() {
                 return ApiResponse::validation_error("缺少需要恢复的课程标识");
             }
 
+            let exact_key = rules
+                .ignored_courses
+                .iter()
+                .any(|r| Some(&r.key) == target_key.as_ref());
+            if !exact_key && clean_cid.is_none() {
+                if let Some(name) = &clean_name {
+                    let ids = course_ids_for_rules(cached_items, &rules);
+                    if matches!(ids.get(&normalize_match_text(name)), Some(None)) {
+                        return ApiResponse::validation_error("存在同名课程，请选择需要恢复的课程");
+                    }
+                }
+            }
             let mut removed_name: Option<String> = None;
             rules.ignored_courses.retain(|r| {
-                let matched = target_key.as_deref().map(|k| r.key == k).unwrap_or(false)
-                    || clean_cid
-                        .and_then(|cid| r.course_id.as_deref().map(|rc| rc.trim() == cid))
-                        .unwrap_or(false)
-                    || clean_name
-                        .map(|name| r.course_name.trim() == name)
-                        .unwrap_or(false);
+                let matched = if exact_key {
+                    Some(&r.key) == target_key.as_ref()
+                } else {
+                    is_same_course(
+                        r.course_id.as_deref(),
+                        Some(r.course_name.as_str()),
+                        clean_cid,
+                        clean_name.as_deref(),
+                    )
+                };
                 if matched && removed_name.is_none() {
                     removed_name = Some(r.course_name.clone());
                 }
@@ -586,7 +641,7 @@ pub async fn update_ignore_rules(
             });
 
             let display_name = removed_name
-                .or_else(|| clean_name.map(ToOwned::to_owned))
+                .or(clean_name)
                 .or(target_key)
                 .unwrap_or_else(|| "所选课程".to_string());
             msg = format!(
@@ -607,18 +662,27 @@ pub async fn update_ignore_rules(
             }
             let mut added = 0usize;
             for task_id in clean_ids {
-                if rules.ignored_tasks.iter().any(|r| r.task_id == task_id) {
-                    continue;
-                }
                 let matched = cached_by_id.get(task_id.as_str()).copied();
-                rules.ignored_tasks.push(IgnoredTaskRule {
+                let new_rule = IgnoredTaskRule {
+                    aggregate_id: matched.map(is_aggregate_work),
                     title: matched
                         .map(|i| i.title.clone())
                         .unwrap_or_else(|| task_id.clone()),
                     course_name: matched.and_then(|i| i.course_name.clone()),
+                    course_id: matched.and_then(|i| i.course_id.clone()),
+                    event_type: matched.map(|i| i.event_type.clone()),
+                    due_at: matched.and_then(|i| i.due_at.clone()),
                     task_id,
                     ignored_at: now_iso.clone(),
-                });
+                };
+                if rules
+                    .ignored_tasks
+                    .iter()
+                    .any(|r| r.task_id == new_rule.task_id)
+                {
+                    continue;
+                }
+                rules.ignored_tasks.push(new_rule);
                 added += 1;
             }
             msg = format!("已批量忽略 {} 项任务", added);
@@ -634,13 +698,17 @@ pub async fn update_ignore_rules(
                 return ApiResponse::validation_error("缺少需要批量恢复的任务列表");
             }
             let before = rules.ignored_tasks.len();
-            rules
-                .ignored_tasks
-                .retain(|r| !id_set.contains(r.task_id.as_str()));
+            rules.ignored_tasks.retain(|r| {
+                !id_set.contains(r.task_id.as_str())
+                    && !resolve_ignored_task(cached_items, &cached_by_id, r)
+                        .is_some_and(|item| id_set.contains(item.id.as_str()))
+            });
             let restored = before.saturating_sub(rules.ignored_tasks.len());
             msg = format!("已恢复 {} 项任务", restored);
         }
     }
+
+    rules = deduplicate_ignore_rules(&rules);
 
     if let Err(err) = save_ignore_rules(state, &rules).await {
         return ApiResponse::internal_error(err);
@@ -717,6 +785,7 @@ pub async fn refresh_tasks_with_endpoints(
     on_progress: Arc<dyn Fn(Option<u32>, Option<u32>, String) + Send + Sync>,
 ) -> ApiResponse<TasksListResponse> {
     let mode = input.map(|i| i.mode).unwrap_or(TaskSyncScope::Near);
+    let version = state.sessions.lock().await.chaoxing;
     let raw_cookies = match state.vault.load_cookies("chaoxing") {
         Ok(c) if !c.is_empty() => c,
         Ok(_) => return ApiResponse::unauthenticated("尚未授权登录学习通，请先在个人中心扫码登录"),
@@ -734,6 +803,10 @@ pub async fn refresh_tasks_with_endpoints(
         Err(err) => return ApiResponse::internal_error(format!("连接学习通失败：{}", err)),
     };
 
+    let session = state.sessions.lock().await;
+    if session.chaoxing != version {
+        return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
+    }
     if is_chaoxing_login_response(&near_resp.final_url, &near_resp.body) {
         return handle_session_expired(state, "学习通页面跳转至登录页，请重新扫码登录").await;
     }
@@ -832,7 +905,8 @@ pub async fn refresh_tasks_with_endpoints(
             // 架构扩展位（v1.1 §5.9 / §5.10）：
             // 待全校 examlist 与全局 stu-work 的字段级 DOM 结构在文档 v1.2 抓包固化后，
             // 可在此处优先调用全局接口并在成功时跳过对应逐课拉取。
-            let sync_res = match run_full_course_sync_with_endpoints_and_ignore(
+            drop(session);
+            let result = run_full_course_sync_with_endpoints_and_ignore(
                 &state.http,
                 &cookies,
                 &near_items,
@@ -840,8 +914,12 @@ pub async fn refresh_tasks_with_endpoints(
                 &ignore_rules,
                 Arc::clone(&on_progress),
             )
-            .await
-            {
+            .await;
+            let session = state.sessions.lock().await;
+            if session.chaoxing != version {
+                return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
+            }
+            let sync_res = match result {
                 Ok(res) => res,
                 Err(ChaoxingSyncError::SessionExpired(detail)) => {
                     return handle_session_expired(state, &detail).await;
@@ -867,41 +945,48 @@ pub async fn refresh_tasks_with_endpoints(
 
             let mut realtime_items = sync_res.items;
 
-            // 部分课程失败或已忽略跳过时，保留旧 full 缓存中对应课程的条目（已忽略课程读取时仍被屏蔽，取消忽略后可即时展示）
-            if !sync_res.failed_course_ids.is_empty() || !sync_res.skipped_course_ids.is_empty() {
-                if let Ok(Some(prev_full)) = read_full_cache(state).await {
-                    let existing_ids: HashSet<String> =
-                        realtime_items.iter().map(|i| i.id.clone()).collect();
+            // 部分课程失败或已忽略跳过时，保留旧 full 缓存中对应课程的条目（跳过网络抓取但保留去重旧缓存，取消忽略后可即时展示）
+            if !sync_res.failed_course_ids.is_empty()
+                || !sync_res.skipped_course_ids.is_empty()
+                || !ignore_rules.ignored_courses.is_empty()
+            {
+                if let Ok(Some(mut prev_full)) = read_full_cache(state).await {
+                    backfill_missing_course_ids(
+                        &mut prev_full.items,
+                        Some(&sync_res.course_name_to_id),
+                    );
+                    let mut seen: HashSet<_> =
+                        realtime_items.iter().map(|item| item.id.clone()).collect();
                     for old_item in prev_full.items {
-                        let preserve = old_item
+                        let by_failed_or_skipped = old_item
                             .course_id
                             .as_ref()
                             .map(|cid| {
                                 sync_res.failed_course_ids.contains(cid)
                                     || sync_res.skipped_course_ids.contains(cid)
                             })
-                            .unwrap_or_else(|| {
-                                sync_res.skipped_ignored_courses > 0
-                                    && is_course_ignored(
-                                        &ignore_rules,
-                                        old_item.course_id.as_deref(),
-                                        old_item.course_name.as_deref(),
-                                    )
-                            });
-                        if preserve && !existing_ids.contains(&old_item.id) {
+                            .unwrap_or(false);
+                        let by_ignored_rule = is_course_ignored(
+                            &ignore_rules,
+                            old_item.course_id.as_deref(),
+                            old_item.course_name.as_deref(),
+                        );
+                        let preserve = by_failed_or_skipped || by_ignored_rule;
+                        if preserve && seen.insert(old_item.id.clone()) {
                             realtime_items.push(old_item);
                         }
                     }
                 }
             }
 
-            let mut list = merge_sort_and_build_list(
+            let mut list = merge_sort_and_build_list_with_course_map(
                 near_items,
                 realtime_items,
                 TaskSyncScope::Full,
                 None,
                 now_iso_shanghai(),
                 now_shanghai_ms(),
+                Some(&sync_res.course_name_to_id),
             );
             list.failed_courses = Some(sync_res.failed_courses as u32);
             list.sync_warning = if sync_res.failed_courses > 0 {
@@ -913,14 +998,12 @@ pub async fn refresh_tasks_with_endpoints(
                 None
             };
 
-            if let Err(err) = state
-                .write_json_atomic(TASKS_CACHE_FULL_FILE, &list)
-                .await
-            {
+            if let Err(err) = state.write_json_atomic(TASKS_CACHE_FULL_FILE, &list).await {
                 return ApiResponse::internal_error(err);
             }
 
-            apply_ignore_rules(&mut list, &ignore_rules);
+            let current_rules = load_ignore_rules(state).await.unwrap_or(ignore_rules);
+            apply_ignore_rules(&mut list, &current_rules);
 
             let skip_suffix = if sync_res.skipped_ignored_courses > 0 {
                 format!("，跳过 {} 门已忽略课程", sync_res.skipped_ignored_courses)
@@ -1140,6 +1223,11 @@ pub async fn run_full_course_sync_with_endpoints_and_ignore(
 
     let all_courses = parse_course_list_html(&list_resp.body);
     let total_courses = all_courses.len();
+    let course_name_to_id = build_unique_course_name_map(
+        all_courses
+            .iter()
+            .map(|c| (Some(c.course_id.as_str()), Some(c.course_name.as_str()))),
+    );
     if total_courses == 0 {
         on_progress(Some(0), Some(0), "当前账号暂无本学期在修课程".to_string());
         return Ok(FullSyncResult {
@@ -1149,23 +1237,28 @@ pub async fn run_full_course_sync_with_endpoints_and_ignore(
             skipped_course_ids: HashSet::new(),
             failed_courses: 0,
             failed_course_ids: HashSet::new(),
+            course_name_to_id,
         });
     }
 
     let mut courses = Vec::with_capacity(total_courses);
     let mut skipped_course_ids = HashSet::new();
+    let mut skipped_ignored_courses = 0usize;
     for course in all_courses {
+        let name = normalize_match_text(&course.course_name);
         if is_course_ignored(
             ignore_rules,
             Some(&course.course_id),
-            Some(&course.course_name),
+            course_name_to_id
+                .contains_key(&name)
+                .then_some(course.course_name.as_str()),
         ) {
+            skipped_ignored_courses += 1;
             skipped_course_ids.insert(course.course_id);
         } else {
             courses.push(course);
         }
     }
-    let skipped_ignored_courses = skipped_course_ids.len();
     let active_courses_count = courses.len();
 
     if active_courses_count == 0 {
@@ -1181,6 +1274,7 @@ pub async fn run_full_course_sync_with_endpoints_and_ignore(
             skipped_course_ids,
             failed_courses: 0,
             failed_course_ids: HashSet::new(),
+            course_name_to_id,
         });
     }
 
@@ -1197,10 +1291,7 @@ pub async fn run_full_course_sync_with_endpoints_and_ignore(
     };
     on_progress(Some(0), Some(active_courses_count as u32), discover_msg);
 
-    let near_due_index: HashMap<String, String> = near_items
-        .iter()
-        .filter_map(|item| item.due_at.as_ref().map(|d| (item.id.clone(), d.clone())))
-        .collect();
+    let near_due_index = build_near_due_index(near_items, &course_name_to_id);
 
     let semaphore = Arc::new(Semaphore::new(FULL_SYNC_CONCURRENCY));
     let completed_counter = Arc::new(AtomicU32::new(0));
@@ -1338,7 +1429,43 @@ pub async fn run_full_course_sync_with_endpoints_and_ignore(
         skipped_course_ids,
         failed_courses,
         failed_course_ids,
+        course_name_to_id,
     })
+}
+
+fn build_near_due_index(
+    near_items: &[TaskItem],
+    course_ids: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut index = HashMap::new();
+    let mut candidates = HashMap::new();
+    for item in near_items {
+        if item.event_type != TaskEventType::Work {
+            continue;
+        }
+        if let Some(due) = &item.due_at {
+            index.insert(item.id.clone(), due.clone());
+        }
+        let cid = item
+            .course_id
+            .as_ref()
+            .or_else(|| course_ids.get(&normalize_match_text(item.course_name.as_deref()?)));
+        if let Some(cid) = cid {
+            let key = format!("title:{cid}:{}", normalize_match_text(&item.title));
+            let candidate = item.due_at.as_ref().filter(|_| is_aggregate_work(item));
+            // 多个同名作业即使截止时间相同也不能复用。
+            candidates
+                .entry(key)
+                .and_modify(|v| *v = None)
+                .or_insert(candidate);
+        }
+    }
+    index.extend(
+        candidates
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|due| (k, due.clone()))),
+    );
+    index
 }
 
 async fn load_or_fetch_course_tokens(
@@ -1445,6 +1572,8 @@ async fn fetch_course_work_and_exams(
     if !tokens.work_enc.is_empty() {
         let mut page = 1u32;
         let mut seen_work_ids: HashSet<String> = HashSet::new();
+        let mut work_rows = Vec::new();
+        let mut title_counts = HashMap::new();
 
         loop {
             let work_url = if page == 1 {
@@ -1489,63 +1618,9 @@ async fn fetch_course_work_and_exams(
                     continue;
                 }
                 new_in_page += 1;
-                let task_id = format!("work-{}", row.work_id);
-                let mut due_at = near_due_index.get(&task_id).cloned();
-
-                // 按文档 v1.1 §5.4.1 / §7.3：仅对“未交且缺少精确截止时间”的作业按需请求详情页
-                let is_unsubmitted = row.raw_status.contains("未交")
-                    || row.raw_status.contains("未提交")
-                    || row.raw_status.contains("待做");
-                if is_unsubmitted && due_at.is_none() {
-                    if let Some(ref detail_link) = row.detail_url {
-                        match fetch_chaoxing_page_get(
-                            http,
-                            detail_link,
-                            cookies,
-                            Some(&work_url),
-                            endpoints.login_retry_delay_ms,
-                        )
-                        .await
-                        {
-                            Ok(task_page) => {
-                                due_at = parse_work_detail_due_at(&task_page.body, now_dt);
-                            }
-                            Err(ChaoxingSyncError::SessionExpired(msg)) => {
-                                return Err(ChaoxingSyncError::SessionExpired(msg));
-                            }
-                            Err(ChaoxingSyncError::RateLimited(msg)) => {
-                                return Err(ChaoxingSyncError::RateLimited(msg));
-                            }
-                            Err(ChaoxingSyncError::Failed(_)) => {
-                                // 详情页单条拉取失败时保留 due_at=None，不伪造时间也不丢弃作业条目
-                            }
-                        }
-                    }
-                }
-
-                let status = map_chaoxing_status(&row.raw_status, due_at.as_deref(), now_ms);
-                let remain_hint = if due_at.is_none() && !matches!(status, TaskStatus::Completed) {
-                    row.remain_hint
-                } else {
-                    None
-                };
-
-                collected.push(TaskItem {
-                    id: task_id,
-                    event_type: TaskEventType::Work,
-                    title: row.title,
-                    course_name: Some(course.course_name.clone()),
-                    course_id: Some(course.course_id.clone()),
-                    source_provider: "chaoxing".to_string(),
-                    due_at,
-                    time_range: None,
-                    remain_hint,
-                    question_num: None,
-                    action_url: row.detail_url,
-                    status,
-                    ignored: false,
-                    ignored_by_course: false,
-                });
+                let title = normalize_match_text(&row.title);
+                *title_counts.entry(title.clone()).or_insert(0usize) += 1;
+                work_rows.push((row, title, work_url.clone()));
             }
 
             if new_in_page == 0 || page >= MAX_WORK_LIST_PAGES {
@@ -1564,6 +1639,74 @@ async fn fetch_course_work_and_exams(
             if jitter > 0 {
                 tokio::time::sleep(Duration::from_millis(jitter)).await;
             }
+        }
+        // 看完所有分页才能确定该课的同名作业是否唯一。
+        for (row, title, work_url) in work_rows {
+            let task_id = format!("work-{}", row.work_id);
+            let mut due_at = near_due_index.get(&task_id).cloned();
+
+            // 按文档 v1.1 §5.4.1 / §7.3：仅对“未交且缺少精确截止时间”的作业按需请求详情页
+            let is_unsubmitted = row.raw_status.contains("未交")
+                || row.raw_status.contains("未提交")
+                || row.raw_status.contains("待做");
+            if is_unsubmitted
+                && due_at.is_none()
+                && is_encoded_work(&task_id)
+                && title_counts.get(&title) == Some(&1)
+            {
+                let key = format!("title:{}:{title}", course.course_id);
+                due_at = near_due_index.get(&key).cloned();
+            }
+            if is_unsubmitted && due_at.is_none() {
+                if let Some(ref detail_link) = row.detail_url {
+                    match fetch_chaoxing_page_get(
+                        http,
+                        detail_link,
+                        cookies,
+                        Some(&work_url),
+                        endpoints.login_retry_delay_ms,
+                    )
+                    .await
+                    {
+                        Ok(task_page) => {
+                            due_at = parse_work_detail_due_at(&task_page.body, now_dt);
+                        }
+                        Err(ChaoxingSyncError::SessionExpired(msg)) => {
+                            return Err(ChaoxingSyncError::SessionExpired(msg));
+                        }
+                        Err(ChaoxingSyncError::RateLimited(msg)) => {
+                            return Err(ChaoxingSyncError::RateLimited(msg));
+                        }
+                        Err(ChaoxingSyncError::Failed(_)) => {
+                            // 详情页单条拉取失败时保留 due_at=None，不伪造时间也不丢弃作业条目
+                        }
+                    }
+                }
+            }
+
+            let status = map_chaoxing_status(&row.raw_status, due_at.as_deref(), now_ms);
+            let remain_hint = if due_at.is_none() && !matches!(status, TaskStatus::Completed) {
+                row.remain_hint
+            } else {
+                None
+            };
+
+            collected.push(TaskItem {
+                id: task_id,
+                event_type: TaskEventType::Work,
+                title: row.title,
+                course_name: Some(course.course_name.clone()),
+                course_id: Some(course.course_id.clone()),
+                source_provider: "chaoxing".to_string(),
+                due_at,
+                time_range: None,
+                remain_hint,
+                question_num: None,
+                action_url: row.detail_url,
+                status,
+                ignored: false,
+                ignored_by_course: false,
+            });
         }
     }
 

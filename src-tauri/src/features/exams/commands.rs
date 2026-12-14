@@ -8,9 +8,9 @@ use tauri::State;
 #[tauri::command]
 pub async fn exams_list(
     state: State<'_, AppState>,
-    _query: Option<ExamsQuery>,
+    query: Option<ExamsQuery>,
 ) -> Result<ApiResponse<ExamsListResponse>, String> {
-    Ok(service::list_exams(&state).await)
+    Ok(service::list_exams(&state, query).await)
 }
 
 /// 从教务系统拉取指定学年/学期的考试安排

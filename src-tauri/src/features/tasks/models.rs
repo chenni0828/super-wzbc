@@ -66,14 +66,23 @@ pub struct IgnoredCourseRule {
     pub ignored_at: String,
 }
 
-/// 已忽略的单条任务规则（保留标题与课程名，便于后续缓存缺失时仍可识别恢复）
+/// 已忽略的单条任务规则（保留标题、课程及可选语义元数据，便于跨源 ID 变化或缓存缺失时仍可识别恢复）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IgnoredTaskRule {
     pub task_id: String,
+    /// 仅无官方 workId 的聚合条目需要跨来源匹配。旧规则缺省时按旧 ID 格式识别。
+    #[serde(default)]
+    pub aggregate_id: Option<bool>,
     pub title: String,
     #[serde(default)]
     pub course_name: Option<String>,
+    #[serde(default)]
+    pub course_id: Option<String>,
+    #[serde(default)]
+    pub event_type: Option<TaskEventType>,
+    #[serde(default)]
+    pub due_at: Option<String>,
     pub ignored_at: String,
 }
 

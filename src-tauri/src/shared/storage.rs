@@ -5,7 +5,14 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
+
+/// 只在切换会话和提交结果时加锁，网络请求期间不阻塞退出。
+#[derive(Default)]
+pub(crate) struct SessionVersions {
+    pub portal: u64,
+    pub chaoxing: u64,
+}
 
 /// 全局应用共享状态：负责数据目录读写、加密 Cookie 保险库和复用 HTTP 客户端。
 pub struct AppState {
@@ -13,6 +20,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub vault: CookieVault,
     pub http: HttpClient,
+    pub(crate) sessions: Mutex<SessionVersions>,
     io_lock: RwLock<()>,
 }
 
@@ -39,6 +47,7 @@ impl AppState {
             data_dir,
             vault,
             http,
+            sessions: Mutex::default(),
             io_lock: RwLock::new(()),
         })
     }

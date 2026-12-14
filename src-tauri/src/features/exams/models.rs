@@ -31,7 +31,7 @@ pub struct ExamItem {
     pub note: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExamsQuery {
     pub academic_year: Option<String>,

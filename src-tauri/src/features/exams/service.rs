@@ -8,6 +8,8 @@ use crate::features::schedule::service::{default_settings, SCHEDULE_SETTINGS_FIL
 use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, today_shanghai};
 use crate::shared::ApiResponse;
+use serde::Deserialize;
+use std::collections::BTreeMap;
 
 pub const JWXT_EXAM_INDEX_URL: &str =
     "https://eas.wzbc.edu.cn/jwglxt/kwgl/kscx_cxXsksxxIndex.html?gnmkdm=N358105&layout=default";
@@ -15,17 +17,75 @@ pub const JWXT_EXAM_QUERY_URL: &str =
     "https://eas.wzbc.edu.cn/jwglxt/kwgl/kscx_cxXsksxxIndex.html?doType=query";
 pub const EXAMS_CACHE_FILE: &str = "exams_cache.json";
 
-pub async fn list_exams(state: &AppState) -> ApiResponse<ExamsListResponse> {
-    match state.read_json::<ExamsListResponse>(EXAMS_CACHE_FILE).await {
-        Ok(Some(cached)) => ApiResponse::ok(cached, "已加载本地考试安排缓存"),
-        Ok(None) => ApiResponse::empty(
-            ExamsListResponse {
-                semester_label: None,
-                items: Vec::new(),
-                last_synced_at: None,
-            },
-            "尚未同步教务考试安排数据",
-        ),
+type ExamsCache = BTreeMap<String, ExamsListResponse>;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredExams {
+    ByTerm(ExamsCache),
+    Legacy(ExamsListResponse),
+}
+
+async fn read_cache(state: &AppState) -> Result<ExamsCache, String> {
+    let mut cache = ExamsCache::new();
+    match state.read_json::<StoredExams>(EXAMS_CACHE_FILE).await? {
+        Some(StoredExams::ByTerm(entries)) => return Ok(entries),
+        Some(StoredExams::Legacy(data)) => {
+            // 旧版只保存一份结果，仅迁移能从教务标签确定学期的记录。
+            if let Some((years, term)) = data
+                .semester_label
+                .as_deref()
+                .and_then(|v| v.split_once("学年第"))
+            {
+                let code = match term {
+                    "1学期" => Some("3"),
+                    "2学期" => Some("12"),
+                    "3学期" => Some("16"),
+                    _ => None,
+                };
+                if let (Some((year, _)), Some(code)) = (years.split_once('-'), code) {
+                    cache.insert(format!("{year}:{code}:"), data);
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(cache)
+}
+
+async fn resolve_query(state: &AppState, query: Option<ExamsQuery>) -> (String, String, String) {
+    let settings = state
+        .read_json::<ScheduleSettings>(SCHEDULE_SETTINGS_FILE)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(default_settings);
+    let (year, term) = infer_term_by_date(today_shanghai());
+    let q = query.unwrap_or_default();
+    (
+        q.academic_year.or(settings.academic_year).unwrap_or(year),
+        q.term_code.or(settings.term_code).unwrap_or(term),
+        q.exam_type_id.unwrap_or_default(),
+    )
+}
+
+pub async fn list_exams(
+    state: &AppState,
+    query: Option<ExamsQuery>,
+) -> ApiResponse<ExamsListResponse> {
+    let (year, term, kind) = resolve_query(state, query).await;
+    match read_cache(state).await {
+        Ok(mut cache) => match cache.remove(&format!("{year}:{term}:{kind}")) {
+            Some(data) => ApiResponse::ok(data, "已加载本地考试安排缓存"),
+            None => ApiResponse::empty(
+                ExamsListResponse {
+                    semester_label: None,
+                    items: Vec::new(),
+                    last_synced_at: None,
+                },
+                "该学期尚未同步教务考试安排数据",
+            ),
+        },
         Err(err) => ApiResponse::internal_error(err),
     }
 }
@@ -34,42 +94,16 @@ pub async fn refresh_exams(
     state: &AppState,
     query: Option<ExamsQuery>,
 ) -> ApiResponse<ExamsListResponse> {
-    if let Some(ref q) = query {
-        if let Some(ref code) = q.term_code {
-            if !matches!(code.as_str(), "3" | "12" | "16") {
-                return ApiResponse::validation_error("学期代码无效（需为 3、12 或 16）");
-            }
-        }
+    let version = state.sessions.lock().await.portal;
+    let (xnm, xqm, exam_type_id) = resolve_query(state, query).await;
+    if !matches!(xqm.as_str(), "3" | "12" | "16") {
+        return ApiResponse::validation_error("学期代码无效（需为 3、12 或 16）");
     }
-
     let cookies = match state.vault.load_cookies("jwxt") {
         Ok(c) if !c.is_empty() => c,
         Ok(_) => return ApiResponse::unauthenticated("尚未授权登录智慧门户，请先在个人中心登录"),
         Err(err) => return ApiResponse::internal_error(err),
     };
-
-    let settings = state
-        .read_json::<ScheduleSettings>(SCHEDULE_SETTINGS_FILE)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(default_settings);
-    let (inferred_year, inferred_term) = infer_term_by_date(today_shanghai());
-
-    let xnm = query
-        .as_ref()
-        .and_then(|q| q.academic_year.clone())
-        .or(settings.academic_year)
-        .unwrap_or(inferred_year);
-    let xqm = query
-        .as_ref()
-        .and_then(|q| q.term_code.clone())
-        .or(settings.term_code)
-        .unwrap_or(inferred_term);
-    let exam_type_id = query
-        .as_ref()
-        .and_then(|q| q.exam_type_id.clone())
-        .unwrap_or_default();
 
     let form = [
         ("xnm", xnm.as_str()),
@@ -100,6 +134,10 @@ pub async fn refresh_exams(
         Err(err) => return ApiResponse::internal_error(err),
     };
 
+    let session = state.sessions.lock().await;
+    if session.portal != version {
+        return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
+    }
     if resp.status == 901 {
         let _ = account_service::update_portal_subsession(
             state,
@@ -124,7 +162,12 @@ pub async fn refresh_exams(
         Err(err) => return ApiResponse::internal_error(err),
     };
 
-    if let Err(err) = state.write_json_atomic(EXAMS_CACHE_FILE, &parsed).await {
+    let mut cache = match read_cache(state).await {
+        Ok(cache) => cache,
+        Err(err) => return ApiResponse::internal_error(err),
+    };
+    cache.insert(format!("{xnm}:{xqm}:{exam_type_id}"), parsed.clone());
+    if let Err(err) = state.write_json_atomic(EXAMS_CACHE_FILE, &cache).await {
         return ApiResponse::internal_error(err);
     }
 

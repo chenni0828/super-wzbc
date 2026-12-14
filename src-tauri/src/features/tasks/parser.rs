@@ -1,6 +1,6 @@
 use crate::features::tasks::models::{
-    TaskEventType, TaskIgnoreRules, TaskItem, TaskStatus, TaskSyncScope, TasksListResponse,
-    TasksSummary,
+    IgnoredCourseRule, IgnoredTaskRule, TaskEventType, TaskIgnoreRules, TaskItem, TaskStatus,
+    TaskSyncScope, TasksListResponse, TasksSummary,
 };
 use crate::shared::time::{
     parse_iso_to_ms, parse_shanghai_md_hm_pair_end_to_iso, parse_shanghai_md_hm_to_iso,
@@ -196,7 +196,7 @@ pub fn is_chaoxing_rate_limited(status: u16, body: &str) -> bool {
 
 /// 解析学习通聚合主接口 `GET stat2-ans.chaoxing.com/stat2/learning/plan/recommended-course-list`。
 /// 自动剥离未登录响应常见的前导 `@` 字符，并对 `allNearTasks`、`courseList[].nearTaskList`
-/// 与 `otherCourseList[].nearTaskList` 取并集去重（v1.1 §12.3-7）。
+/// 与 `otherCourseList[].nearTaskList` 取并集去重（v1.1 §12.3-7），同时尽量补全 `courseId` 并对齐 `workId`。
 pub fn parse_recommended_course_list(
     raw: &str,
     now_ms: i64,
@@ -218,13 +218,53 @@ pub fn parse_recommended_course_list(
     let data = root.get("data").unwrap_or(&Value::Null);
     let cache_generate_time = data.get("cacheGenerateTime").and_then(val_str);
 
-    let mut dedup: HashMap<String, TaskItem> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
+    let mut course_pairs: Vec<(Option<String>, Option<String>)> = Vec::new();
+    for list_key in ["courseList", "otherCourseList"] {
+        if let Some(courses) = data.get(list_key).and_then(Value::as_array) {
+            for course in courses {
+                let c_name = course
+                    .get("courseName")
+                    .and_then(val_str)
+                    .map(|s| collapse_whitespace(&s))
+                    .filter(|s| !s.is_empty());
+                let c_id = course
+                    .get("courseId")
+                    .and_then(val_str)
+                    .or_else(|| course.get("courseid").and_then(val_str));
+                if c_id.is_some() && c_name.is_some() {
+                    course_pairs.push((c_id, c_name));
+                }
+            }
+        }
+    }
+    let near_course_map = build_unique_course_name_map(
+        course_pairs
+            .iter()
+            .map(|(cid, name)| (cid.as_deref(), name.as_deref())),
+    );
+
+    // 同一条目可能同时出现在总表和课程表，只有其中一份携带官方链接。
+    let mut entries = Vec::new();
+    let mut aliases = HashMap::<String, Option<String>>::new();
+    let mut collect = |item: TaskItem| {
+        let canonical = canonical_task_id(&item);
+        if let Some(id) = &canonical {
+            aliases
+                .entry(item.id.clone())
+                .and_modify(|existing| {
+                    if existing.as_ref() != Some(id) {
+                        *existing = None;
+                    }
+                })
+                .or_insert_with(|| Some(id.clone()));
+        }
+        entries.push((item, canonical));
+    };
 
     if let Some(arr) = data.get("allNearTasks").and_then(Value::as_array) {
         for raw_item in arr {
             if let Some(item) = parse_near_task_value(raw_item, None, None, now_ms) {
-                insert_or_enrich_near_item(&mut dedup, &mut order, item);
+                collect(item);
             }
         }
     }
@@ -232,8 +272,15 @@ pub fn parse_recommended_course_list(
     for list_key in ["courseList", "otherCourseList"] {
         if let Some(courses) = data.get(list_key).and_then(Value::as_array) {
             for course in courses {
-                let fallback_course_name = course.get("courseName").and_then(val_str);
-                let fallback_course_id = course.get("courseId").and_then(val_str);
+                let fallback_course_name = course
+                    .get("courseName")
+                    .and_then(val_str)
+                    .map(|s| collapse_whitespace(&s))
+                    .filter(|s| !s.is_empty());
+                let fallback_course_id = course
+                    .get("courseId")
+                    .and_then(val_str)
+                    .or_else(|| course.get("courseid").and_then(val_str));
                 if let Some(near_list) = course.get("nearTaskList").and_then(Value::as_array) {
                     for raw_item in near_list {
                         if let Some(item) = parse_near_task_value(
@@ -242,7 +289,7 @@ pub fn parse_recommended_course_list(
                             fallback_course_id.as_deref(),
                             now_ms,
                         ) {
-                            insert_or_enrich_near_item(&mut dedup, &mut order, item);
+                            collect(item);
                         }
                     }
                 }
@@ -250,10 +297,15 @@ pub fn parse_recommended_course_list(
         }
     }
 
-    let items = order
-        .into_iter()
-        .filter_map(|id| dedup.remove(&id))
-        .collect();
+    let mut items = Vec::with_capacity(entries.len());
+    let mut by_id = HashMap::new();
+    for (mut item, canonical) in entries {
+        if let Some(id) = canonical.or_else(|| aliases.get(&item.id).cloned().flatten()) {
+            item.id = id;
+        }
+        insert_by_id(&mut items, &mut by_id, item);
+    }
+    backfill_missing_course_ids(&mut items, Some(&near_course_map));
 
     Ok(ChaoxingNearOutcome::Ok {
         cache_generate_time,
@@ -277,7 +329,11 @@ fn parse_near_task_value(
         "exam" => TaskEventType::Exam,
         _ => TaskEventType::Other,
     };
-    let title = raw_item.get("name").and_then(val_str)?;
+    let title = raw_item
+        .get("name")
+        .and_then(val_str)
+        .map(|s| collapse_whitespace(&s))
+        .filter(|s| !s.is_empty())?;
     let end_time_ms = raw_item.get("endTime").and_then(Value::as_i64);
     let due_at = end_time_ms.and_then(unix_ms_to_iso_shanghai);
 
@@ -292,17 +348,23 @@ fn parse_near_task_value(
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok());
 
+    let action_url = raw_item.get("url").and_then(val_str);
+
     let course_name = raw_item
         .get("courseName")
         .and_then(val_str)
-        .or_else(|| fallback_course_name.map(ToOwned::to_owned));
+        .or_else(|| fallback_course_name.map(ToOwned::to_owned))
+        .map(|s| collapse_whitespace(&s))
+        .filter(|s| !s.is_empty());
     let course_id = raw_item
         .get("courseId")
         .and_then(val_str)
-        .or_else(|| fallback_course_id.map(ToOwned::to_owned));
+        .or_else(|| raw_item.get("courseid").and_then(val_str))
+        .or_else(|| fallback_course_id.map(ToOwned::to_owned))
+        .or_else(|| action_url.as_deref().and_then(extract_course_id_from_url));
 
     Some(TaskItem {
-        id: format!("{}-{}", event_type_str, raw_id),
+        id: format!("{event_type_str}-{raw_id}"),
         event_type,
         title,
         course_name,
@@ -312,40 +374,26 @@ fn parse_near_task_value(
         time_range: raw_item.get("timeRange").and_then(val_str),
         remain_hint: None,
         question_num,
-        action_url: raw_item.get("url").and_then(val_str),
+        action_url,
         status,
         ignored: false,
         ignored_by_course: false,
     })
 }
 
-fn insert_or_enrich_near_item(
-    map: &mut HashMap<String, TaskItem>,
-    order: &mut Vec<String>,
-    incoming: TaskItem,
-) {
-    if let Some(existing) = map.get_mut(&incoming.id) {
-        if existing.course_name.is_none() {
-            existing.course_name = incoming.course_name;
-        }
-        if existing.course_id.is_none() {
-            existing.course_id = incoming.course_id;
-        }
-        if existing.due_at.is_none() {
-            existing.due_at = incoming.due_at;
-        }
-        if existing.time_range.is_none() {
-            existing.time_range = incoming.time_range;
-        }
-        if existing.question_num.is_none() {
-            existing.question_num = incoming.question_num;
-        }
-        if existing.action_url.is_none() {
-            existing.action_url = incoming.action_url;
+// 同一来源只按明确 ID 合并，重复的标题和截止时间不能证明两条作业相同。
+fn insert_by_id(items: &mut Vec<TaskItem>, by_id: &mut HashMap<String, usize>, incoming: TaskItem) {
+    if let Some(&idx) = by_id.get(&incoming.id) {
+        let existing = &mut items[idx];
+        if incoming.status == TaskStatus::Completed && existing.status != TaskStatus::Completed {
+            let old = std::mem::replace(existing, incoming);
+            enrich_primary_from_secondary(existing, &old);
+        } else {
+            enrich_primary_from_secondary(existing, &incoming);
         }
     } else {
-        order.push(incoming.id.clone());
-        map.insert(incoming.id.clone(), incoming);
+        by_id.insert(incoming.id.clone(), items.len());
+        items.push(incoming);
     }
 }
 
@@ -402,10 +450,9 @@ pub fn parse_course_list_html(html: &str) -> Vec<CourseCardRef> {
             .map(|el| {
                 el.value()
                     .attr("title")
-                    .map(str::trim)
+                    .map(collapse_whitespace)
                     .filter(|t| !t.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| el.text().collect::<String>().trim().to_string())
+                    .unwrap_or_else(|| collapse_whitespace(&el.text().collect::<String>()))
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("课程 {}", course_id));
@@ -507,7 +554,7 @@ pub fn parse_work_list_html_for_course(
         let title = sel_title
             .as_ref()
             .and_then(|s| li.select(s).next())
-            .map(|el| el.text().collect::<String>().trim().to_string())
+            .map(|el| collapse_whitespace(&el.text().collect::<String>()))
             .filter(|s| !s.is_empty());
         let Some(title) = title else { continue };
 
@@ -703,13 +750,26 @@ pub fn parse_work_list_next_page(html: &str, current_page: u32) -> Option<u32> {
     None
 }
 
-fn extract_work_id_from_url(raw_url: &str) -> Option<String> {
-    let parsed = Url::parse(raw_url).ok()?;
+pub fn extract_query_param_ci(raw_url: &str, target_key: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
     parsed
         .query_pairs()
-        .find(|(k, _)| k.eq_ignore_ascii_case("workId"))
+        .find(|(k, _)| k.eq_ignore_ascii_case(target_key))
         .map(|(_, v)| v.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+pub fn extract_work_id_from_url(raw_url: &str) -> Option<String> {
+    extract_query_param_ci(raw_url, "workId")
+}
+
+pub fn extract_course_id_from_url(raw_url: &str) -> Option<String> {
+    extract_query_param_ci(raw_url, "courseId")
+}
+
+pub fn extract_exam_id_from_url(raw_url: &str) -> Option<String> {
+    extract_query_param_ci(raw_url, "examId")
+        .or_else(|| extract_query_param_ci(raw_url, "testPaperId"))
 }
 
 /// 解析单门作业详情页截止时间（v1.1 §5.4.1 / §12.1 P0-2 多级兜底）：
@@ -895,7 +955,7 @@ pub fn parse_exam_list_html_for_course(
         let title = sel_title
             .as_ref()
             .and_then(|s| node.select(s).next())
-            .map(|el| el.text().collect::<String>().trim().to_string())
+            .map(|el| collapse_whitespace(&el.text().collect::<String>()))
             .filter(|s| !s.is_empty());
         let Some(title) = title else { continue };
 
@@ -960,6 +1020,305 @@ pub fn refresh_overdue_statuses(items: &mut [TaskItem], now_ms: i64) {
     }
 }
 
+const DUE_AT_MATCH_TOLERANCE_MS: i64 = 60_000;
+
+/// 清洗展示用文本中的多余换行与连续空白（保留原文大小写与标点）。
+pub fn collapse_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 归一化匹配键文本（用于课程名与任务标题跨源匹配，不影响展示原文）：
+/// 统一全角/不间断空格与常见全半角标点，合并连续空白并转小写。
+pub fn normalize_match_text(raw: &str) -> String {
+    let mapped: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '\u{3000}' | '\u{00A0}' => ' ',
+            '（' => '(',
+            '）' => ')',
+            '：' => ':',
+            '，' => ',',
+            '－' | '—' | '–' => '-',
+            '【' => '[',
+            '】' => ']',
+            other => other,
+        })
+        .collect();
+    mapped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// 双方均有课程 ID 时必须相同，仅在缺 ID 时按名称兜底。
+pub fn is_same_course(
+    cid_a: Option<&str>,
+    name_a: Option<&str>,
+    cid_b: Option<&str>,
+    name_b: Option<&str>,
+) -> bool {
+    let clean_cid_a = cid_a.map(str::trim).filter(|s| !s.is_empty());
+    let clean_cid_b = cid_b.map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(a), Some(b)) = (clean_cid_a, clean_cid_b) {
+        return a == b;
+    }
+    let norm_a = name_a.map(normalize_match_text).unwrap_or_default();
+    let norm_b = name_b.map(normalize_match_text).unwrap_or_default();
+    !norm_a.is_empty() && norm_a == norm_b
+}
+
+/// 判断两个截止时间是否兼容（双方均有值时误差 ≤ 60 秒；任一方缺失视为兼容）。
+pub fn is_due_at_compatible(due_a: Option<&str>, due_b: Option<&str>) -> bool {
+    match (
+        due_a.and_then(parse_iso_to_ms),
+        due_b.and_then(parse_iso_to_ms),
+    ) {
+        (Some(a), Some(b)) => (a - b).abs() <= DUE_AT_MATCH_TOLERANCE_MS,
+        _ => true,
+    }
+}
+
+/// 从 `(course_id, course_name)` 列表构建「规范化课程名 -> 唯一 course_id」映射；同名多 ID 时跳过避免误回填。
+pub fn build_unique_course_name_map<'a, I>(pairs: I) -> HashMap<String, String>
+where
+    I: IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+{
+    course_ids_by_name(pairs)
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|cid| (k, cid)))
+        .collect()
+}
+
+fn course_ids_by_name<'a, I>(pairs: I) -> HashMap<String, Option<String>>
+where
+    I: IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+{
+    let mut map: HashMap<String, Option<String>> = HashMap::new();
+    for (cid_opt, name_opt) in pairs {
+        let Some(cid) = cid_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(name) = name_opt.map(normalize_match_text).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        map.entry(name)
+            .and_modify(|existing| {
+                if let Some(prev_cid) = existing {
+                    if prev_cid != cid {
+                        *existing = None;
+                    }
+                }
+            })
+            .or_insert_with(|| Some(cid.to_string()));
+    }
+    map
+}
+
+/// 同时考虑任务与已忽略课程，保留同名多 ID 的歧义标记。
+pub(super) fn course_ids_for_rules(
+    items: &[TaskItem],
+    rules: &TaskIgnoreRules,
+) -> HashMap<String, Option<String>> {
+    course_ids_by_name(
+        items
+            .iter()
+            .map(|i| (i.course_id.as_deref(), i.course_name.as_deref()))
+            .chain(
+                rules
+                    .ignored_courses
+                    .iter()
+                    .map(|r| (r.course_id.as_deref(), Some(r.course_name.as_str()))),
+            ),
+    )
+}
+
+/// 为缺失 `course_id` 的任务条目按唯一规范化课程名映射补全 `course_id`（优先从 URL 提取，再查映射表）。
+pub fn backfill_missing_course_ids(
+    items: &mut [TaskItem],
+    extra_course_map: Option<&HashMap<String, String>>,
+) {
+    for item in items.iter_mut() {
+        if item
+            .course_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            if let Some(url_cid) = item
+                .action_url
+                .as_deref()
+                .and_then(extract_course_id_from_url)
+            {
+                item.course_id = Some(url_cid);
+            }
+        }
+    }
+
+    let known_ids = build_unique_course_name_map(
+        items
+            .iter()
+            .map(|i| (i.course_id.as_deref(), i.course_name.as_deref()))
+            .chain(
+                extra_course_map
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, id)| (Some(id.as_str()), Some(name.as_str()))),
+            ),
+    );
+    for item in items {
+        if item
+            .course_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            item.course_id = item
+                .course_name
+                .as_deref()
+                .and_then(|name| known_ids.get(&normalize_match_text(name)))
+                .cloned();
+        }
+    }
+}
+
+fn canonical_task_id(item: &TaskItem) -> Option<String> {
+    let url = item.action_url.as_deref()?;
+    match item.event_type {
+        TaskEventType::Work => extract_work_id_from_url(url).map(|id| format!("work-{id}")),
+        TaskEventType::Exam => extract_exam_id_from_url(url).map(|id| format!("exam-{id}")),
+        TaskEventType::Other => None,
+    }
+}
+
+fn is_numeric_work(id: &str) -> bool {
+    id.strip_prefix("work-")
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(super) fn is_aggregate_work(item: &TaskItem) -> bool {
+    item.event_type == TaskEventType::Work
+        && is_numeric_work(&item.id)
+        && canonical_task_id(item).is_none()
+}
+
+pub(super) fn is_encoded_work(id: &str) -> bool {
+    id.strip_prefix("work-").is_some_and(|s| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()) && !is_numeric_work(id)
+    })
+}
+
+fn enrich_primary_from_secondary(primary: &mut TaskItem, secondary: &TaskItem) {
+    if primary.due_at.is_none() {
+        primary.due_at = secondary.due_at.clone();
+    }
+    if primary.action_url.is_none() {
+        primary.action_url = secondary.action_url.clone();
+    }
+    if primary.question_num.is_none() {
+        primary.question_num = secondary.question_num;
+    }
+    if primary.time_range.is_none() {
+        primary.time_range = secondary.time_range.clone();
+    }
+    if primary.course_name.is_none() {
+        primary.course_name = secondary.course_name.clone();
+    }
+    if primary.course_id.is_none() {
+        primary.course_id = secondary.course_id.clone();
+    }
+    if primary.due_at.is_some() || matches!(primary.status, TaskStatus::Completed) {
+        primary.remain_hint = None;
+    }
+}
+
+// 先按 URL 或任务 ID 建索引。只有不同来源的一对一候选才允许用课名、标题和时间补齐。
+fn merge_task_items(
+    full: Vec<TaskItem>,
+    near: Vec<TaskItem>,
+    course_map: Option<&HashMap<String, String>>,
+    legacy: bool,
+) -> Vec<TaskItem> {
+    let mut items = Vec::with_capacity(full.len() + near.len());
+    let mut by_id = HashMap::new();
+    let mut append = |source: Vec<TaskItem>| {
+        for mut item in source {
+            if let Some(id) = canonical_task_id(&item) {
+                item.id = id;
+            }
+            insert_by_id(&mut items, &mut by_id, item);
+        }
+        items.len()
+    };
+    let full_count = append(full);
+    append(near);
+    backfill_missing_course_ids(&mut items, course_map);
+    // 相同 ID 已经合并，后续新增项的下标即表示其来自聚合接口。
+    if full_count == 0 || (!legacy && full_count == items.len()) {
+        return items;
+    }
+    let mut groups: HashMap<_, Vec<usize>> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if item.event_type != TaskEventType::Work {
+            continue;
+        }
+        if let Some(key) =
+            normalize_course_key(item.course_id.as_deref(), item.course_name.as_deref())
+        {
+            let title = normalize_match_text(&item.title);
+            if !title.is_empty() {
+                groups.entry((key, title)).or_default().push(idx);
+            }
+        }
+    }
+    let mut removed = HashSet::new();
+    for group in groups.values() {
+        let &[a, b] = group.as_slice() else { continue };
+        let (agg, rt) = if is_aggregate_work(&items[a]) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let aggregate = &items[agg];
+        let realtime = &items[rt];
+        if !is_aggregate_work(aggregate)
+            || !is_encoded_work(&realtime.id)
+            || rt >= full_count
+            || !is_due_at_compatible(aggregate.due_at.as_deref(), realtime.due_at.as_deref())
+        {
+            continue;
+        }
+        let from_near = agg >= full_count;
+        // 只在读取旧混合缓存时修复已有重复，实时列表内部不按名称合并。
+        if !from_near
+            && !(legacy && (aggregate.question_num.is_some() || aggregate.time_range.is_some()))
+        {
+            continue;
+        }
+        if aggregate
+            .due_at
+            .as_deref()
+            .and_then(parse_iso_to_ms)
+            .is_none()
+            || (realtime.due_at.is_none()
+                && (!from_near || realtime.status == TaskStatus::Completed))
+        {
+            continue;
+        }
+        let extra = aggregate.clone();
+        enrich_primary_from_secondary(&mut items[rt], &extra);
+        removed.insert(agg);
+    }
+    if removed.is_empty() {
+        return items;
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| (!removed.contains(&i)).then_some(item))
+        .collect()
+}
+
 /// 合并、去重（实时条目优先覆盖聚合缓存）、排序并生成严格拆分的统计摘要。
 pub fn merge_sort_and_build_list(
     near_items: Vec<TaskItem>,
@@ -969,54 +1328,36 @@ pub fn merge_sort_and_build_list(
     last_synced_at: String,
     now_ms: i64,
 ) -> TasksListResponse {
-    let mut map: HashMap<String, TaskItem> = HashMap::new();
-    for item in near_items {
-        map.insert(item.id.clone(), item);
-    }
-    for mut rt in realtime_items {
-        if let Some(prev) = map.get(&rt.id) {
-            if rt.due_at.is_none() {
-                rt.due_at = prev.due_at.clone();
-            }
-            if rt.action_url.is_none() {
-                rt.action_url = prev.action_url.clone();
-            }
-            if rt.question_num.is_none() {
-                rt.question_num = prev.question_num;
-            }
-            if rt.time_range.is_none() {
-                rt.time_range = prev.time_range.clone();
-            }
-            if rt.course_name.is_none() {
-                rt.course_name = prev.course_name.clone();
-            }
-            if rt.course_id.is_none() {
-                rt.course_id = prev.course_id.clone();
-            }
+    merge_sort_and_build_list_with_course_map(
+        near_items,
+        realtime_items,
+        sync_scope,
+        cache_generate_time,
+        last_synced_at,
+        now_ms,
+        None,
+    )
+}
+
+/// 带外部课程名→`course_id` 映射的语义融合去重（供完整同步回填 `near` 缺失的 `course_id` 并消除跨源重复）。
+pub fn merge_sort_and_build_list_with_course_map(
+    near_items: Vec<TaskItem>,
+    realtime_items: Vec<TaskItem>,
+    sync_scope: TaskSyncScope,
+    cache_generate_time: Option<String>,
+    last_synced_at: String,
+    now_ms: i64,
+    extra_course_map: Option<&HashMap<String, String>>,
+) -> TasksListResponse {
+    let mut merged = merge_task_items(realtime_items, near_items, extra_course_map, false);
+    for item in &mut merged {
+        if item.due_at.is_some() || matches!(item.status, TaskStatus::Completed) {
+            item.remain_hint = None;
         }
-        // 已拿到权威截止时间或已完成后，清空纯展示剩余时间参考
-        if rt.due_at.is_some() || matches!(rt.status, TaskStatus::Completed) {
-            rt.remain_hint = None;
-        }
-        map.insert(rt.id.clone(), rt);
     }
 
-    let mut items: Vec<TaskItem> = map.into_values().collect();
-    refresh_overdue_statuses(&mut items, now_ms);
-    sort_tasks(&mut items);
-
-    let pending_count = items
-        .iter()
-        .filter(|i| !i.ignored && matches!(i.status, TaskStatus::Pending))
-        .count() as u32;
-    let overdue_count = items
-        .iter()
-        .filter(|i| !i.ignored && matches!(i.status, TaskStatus::Overdue))
-        .count() as u32;
-    let completed_count = items
-        .iter()
-        .filter(|i| !i.ignored && matches!(i.status, TaskStatus::Completed))
-        .count() as u32;
+    refresh_overdue_statuses(&mut merged, now_ms);
+    sort_tasks(&mut merged);
 
     // 4 小时缓存提示仅对聚合口径（Near）生效，完整实时同步置 None
     let effective_cache_time = match sync_scope {
@@ -1024,12 +1365,12 @@ pub fn merge_sort_and_build_list(
         TaskSyncScope::Full => None,
     };
 
-    TasksListResponse {
+    let mut list = TasksListResponse {
         sync_scope: Some(sync_scope),
-        items,
-        pending_count: Some(pending_count),
-        overdue_count: Some(overdue_count),
-        completed_count: Some(completed_count),
+        items: merged,
+        pending_count: None,
+        overdue_count: None,
+        completed_count: None,
         ignored_count: Some(0),
         ignored_courses: Vec::new(),
         ignored_tasks: Vec::new(),
@@ -1037,13 +1378,15 @@ pub fn merge_sort_and_build_list(
         last_synced_at: Some(last_synced_at),
         failed_courses: None,
         sync_warning: None,
-    }
+    };
+    recompute_counts(&mut list);
+    list
 }
 
 /// 语义融合 `near`（快捷刷新）与 `full`（完整同步）双缓存（v1.1 §12.2 P1-3）：
 /// - 快捷刷新绝不丢弃完整同步中的已完成历史与非临近课程任务；
 /// - 完整同步中已实时确认 `Completed` 的任务，不被 4 小时滞后的 `near` 缓存回退为 `Pending`；
-/// - `near` 中新发现的临近任务会无缝合入，并补齐缺失的 `due_at`/`action_url`/`question_num`/`time_range`。
+/// - 跨来源匹配必须唯一，避免把同名但 ID 不同的任务当作重复项。
 pub fn merge_near_and_full_caches(
     near_opt: Option<&TasksListResponse>,
     full_opt: Option<&TasksListResponse>,
@@ -1051,54 +1394,20 @@ pub fn merge_near_and_full_caches(
 ) -> Option<TasksListResponse> {
     match (near_opt, full_opt) {
         (None, None) => None,
-        (Some(near), None) => {
-            let mut res = near.clone();
-            refresh_overdue_statuses(&mut res.items, now_ms);
-            sort_tasks(&mut res.items);
-            recompute_counts(&mut res);
-            Some(res)
-        }
-        (None, Some(full)) => {
-            let mut res = full.clone();
+        (Some(single), None) | (None, Some(single)) => {
+            let mut res = single.clone();
+            if full_opt.is_some() {
+                res.items = merge_task_items(res.items, vec![], None, true);
+            } else {
+                backfill_missing_course_ids(&mut res.items, None);
+            }
             refresh_overdue_statuses(&mut res.items, now_ms);
             sort_tasks(&mut res.items);
             recompute_counts(&mut res);
             Some(res)
         }
         (Some(near), Some(full)) => {
-            let mut map: HashMap<String, TaskItem> = HashMap::new();
-            for item in &full.items {
-                map.insert(item.id.clone(), item.clone());
-            }
-
-            for near_item in &near.items {
-                if let Some(existing) = map.get_mut(&near_item.id) {
-                    if existing.due_at.is_none() && near_item.due_at.is_some() {
-                        existing.due_at = near_item.due_at.clone();
-                        existing.remain_hint = None;
-                    }
-                    if existing.action_url.is_none() {
-                        existing.action_url = near_item.action_url.clone();
-                    }
-                    if existing.question_num.is_none() {
-                        existing.question_num = near_item.question_num;
-                    }
-                    if existing.time_range.is_none() {
-                        existing.time_range = near_item.time_range.clone();
-                    }
-                    if existing.course_name.is_none() {
-                        existing.course_name = near_item.course_name.clone();
-                    }
-                    if existing.course_id.is_none() {
-                        existing.course_id = near_item.course_id.clone();
-                    }
-                    // 关键防倒退：full 已确认 Completed 的任务，不被 4 小时缓存 near 回退为 Pending
-                } else {
-                    map.insert(near_item.id.clone(), near_item.clone());
-                }
-            }
-
-            let mut items: Vec<TaskItem> = map.into_values().collect();
+            let mut items = merge_task_items(full.items.clone(), near.items.clone(), None, true);
             refresh_overdue_statuses(&mut items, now_ms);
             sort_tasks(&mut items);
 
@@ -1149,60 +1458,193 @@ pub fn normalize_course_key(course_id: Option<&str>, course_name: Option<&str>) 
     if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(format!("id:{}", cid));
     }
-    if let Some(name) = course_name.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(name) = course_name
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+    {
         return Some(format!("name:{}", name));
     }
     None
 }
 
-/// 判断给定课程是否命中已忽略课程规则：双方均有 courseId 时严格按 ID 匹配，否则按课程名兜底匹配。
+/// 已知课程 ID 优先，旧规则缺失 ID 时兼容规范化名称。
 pub fn is_course_ignored(
     rules: &TaskIgnoreRules,
     course_id: Option<&str>,
     course_name: Option<&str>,
 ) -> bool {
-    let clean_cid = course_id.map(str::trim).filter(|s| !s.is_empty());
-    let clean_name = course_name.map(str::trim).filter(|s| !s.is_empty());
-
     rules.ignored_courses.iter().any(|rule| {
-        let rule_cid = rule
+        is_same_course(
+            rule.course_id.as_deref(),
+            Some(rule.course_name.as_str()),
+            course_id,
+            course_name,
+        )
+    })
+}
+
+/// 旧数字 ID 只能迁移至同课的编码 workId。新规则还需有相符的截止时间。
+pub fn is_task_ignored_by_rule(item: &TaskItem, rule: &IgnoredTaskRule) -> bool {
+    if item.id == rule.task_id {
+        return true;
+    }
+    if rule.aggregate_id == Some(false)
+        || !is_numeric_work(&rule.task_id)
+        || !is_encoded_work(&item.id)
+        || item.event_type != TaskEventType::Work
+        || !is_same_course(
+            rule.course_id.as_deref(),
+            rule.course_name.as_deref(),
+            item.course_id.as_deref(),
+            item.course_name.as_deref(),
+        )
+        || normalize_match_text(&item.title) != normalize_match_text(&rule.title)
+    {
+        return false;
+    }
+    if rule.event_type.is_none() && rule.due_at.is_none() {
+        return true;
+    }
+    matches!(rule.event_type, Some(TaskEventType::Work))
+        && rule.due_at.as_deref().and_then(parse_iso_to_ms).is_some()
+        && item.due_at.as_deref().and_then(parse_iso_to_ms).is_some()
+        && is_due_at_compatible(rule.due_at.as_deref(), item.due_at.as_deref())
+}
+
+pub(super) fn resolve_ignored_task<'a>(
+    items: &'a [TaskItem],
+    by_id: &HashMap<&str, &'a TaskItem>,
+    rule: &IgnoredTaskRule,
+) -> Option<&'a TaskItem> {
+    if let Some(exact) = by_id.get(rule.task_id.as_str()) {
+        return Some(*exact);
+    }
+    if rule.aggregate_id == Some(false) || !is_numeric_work(&rule.task_id) {
+        return None;
+    }
+    let mut candidates = items
+        .iter()
+        .filter(|item| is_task_ignored_by_rule(item, rule));
+    let only = candidates.next()?;
+    candidates.next().is_none().then_some(only)
+}
+
+/// 忽略记录只按任务 ID 去重，跨来源的兼容匹配须在列表内确认唯一候选。
+pub fn deduplicate_ignore_rules(rules: &TaskIgnoreRules) -> TaskIgnoreRules {
+    let mut clean_courses: Vec<IgnoredCourseRule> = Vec::with_capacity(rules.ignored_courses.len());
+    for raw_rule in &rules.ignored_courses {
+        let mut incoming = raw_rule.clone();
+        incoming.course_id = incoming
             .course_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let rule_name = rule.course_name.trim();
-        match (rule_cid, clean_cid) {
-            (Some(rc), Some(ic)) => rc == ic,
-            _ => clean_name
-                .map(|n| !rule_name.is_empty() && n == rule_name)
-                .unwrap_or(false),
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let clean_name = collapse_whitespace(&incoming.course_name);
+        if !clean_name.is_empty() {
+            incoming.course_name = clean_name;
         }
-    })
+        if let Some(norm_key) = normalize_course_key(
+            incoming.course_id.as_deref(),
+            Some(incoming.course_name.as_str()),
+        ) {
+            incoming.key = norm_key;
+        }
+
+        if let Some(existing) = clean_courses.iter_mut().find(|r| {
+            r.key == incoming.key
+                || is_same_course(
+                    r.course_id.as_deref(),
+                    Some(r.course_name.as_str()),
+                    incoming.course_id.as_deref(),
+                    Some(incoming.course_name.as_str()),
+                )
+        }) {
+            if existing.course_id.is_none() && incoming.course_id.is_some() {
+                existing.course_id = incoming.course_id;
+                if let Some(upgraded_key) = normalize_course_key(
+                    existing.course_id.as_deref(),
+                    Some(existing.course_name.as_str()),
+                ) {
+                    existing.key = upgraded_key;
+                }
+            }
+            if existing.course_name.is_empty() && !incoming.course_name.is_empty() {
+                existing.course_name = incoming.course_name;
+            }
+        } else {
+            clean_courses.push(incoming);
+        }
+    }
+
+    let mut clean_tasks: Vec<IgnoredTaskRule> = Vec::with_capacity(rules.ignored_tasks.len());
+    let mut by_id = HashMap::<&str, usize>::new();
+    for raw_rule in &rules.ignored_tasks {
+        let mut incoming = raw_rule.clone();
+        let clean_title = collapse_whitespace(&incoming.title);
+        if !clean_title.is_empty() {
+            incoming.title = clean_title;
+        }
+        incoming.course_name = incoming
+            .course_name
+            .as_deref()
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty());
+        incoming.course_id = incoming
+            .course_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if let Some(&idx) = by_id.get(raw_rule.task_id.as_str()) {
+            let existing = &mut clean_tasks[idx];
+            existing.course_id = existing.course_id.take().or(incoming.course_id);
+            existing.course_name = existing.course_name.take().or(incoming.course_name);
+            existing.event_type = existing.event_type.take().or(incoming.event_type);
+            existing.due_at = existing.due_at.take().or(incoming.due_at);
+            existing.aggregate_id = existing.aggregate_id.or(incoming.aggregate_id);
+        } else {
+            by_id.insert(&raw_rule.task_id, clean_tasks.len());
+            clean_tasks.push(incoming);
+        }
+    }
+
+    TaskIgnoreRules {
+        ignored_tasks: clean_tasks,
+        ignored_courses: clean_courses,
+    }
 }
 
 /// 将双粒度忽略规则应用到任务列表：标记每条任务的忽略状态，并仅对未忽略任务重算待办/逾期/已完成计数。
 pub fn apply_ignore_rules(list: &mut TasksListResponse, rules: &TaskIgnoreRules) {
-    let ignored_task_ids: HashSet<&str> = rules
-        .ignored_tasks
-        .iter()
-        .map(|r| r.task_id.as_str())
-        .collect();
+    let clean_rules = deduplicate_ignore_rules(rules);
+    let course_ids = course_ids_for_rules(&list.items, &clean_rules);
+    let mut ignored_task_ids = HashSet::new();
+    if !clean_rules.ignored_tasks.is_empty() {
+        let by_id = list.items.iter().map(|i| (i.id.as_str(), i)).collect();
+        for rule in &clean_rules.ignored_tasks {
+            if let Some(item) = resolve_ignored_task(&list.items, &by_id, rule) {
+                ignored_task_ids.insert(item.id.clone());
+            }
+        }
+    }
 
     for item in &mut list.items {
-        let by_course = is_course_ignored(
-            rules,
-            item.course_id.as_deref(),
-            item.course_name.as_deref(),
-        );
-        let by_task = ignored_task_ids.contains(item.id.as_str());
+        let name = item
+            .course_name
+            .as_deref()
+            .filter(|name| !matches!(course_ids.get(&normalize_match_text(name)), Some(None)));
+        let by_course = is_course_ignored(&clean_rules, item.course_id.as_deref(), name);
+        let by_task = ignored_task_ids.contains(&item.id);
         item.ignored_by_course = by_course;
         item.ignored = by_course || by_task;
     }
 
     recompute_counts(list);
-    list.ignored_courses = rules.ignored_courses.clone();
-    list.ignored_tasks = rules.ignored_tasks.clone();
-    list.ignored_count = Some((rules.ignored_courses.len() + rules.ignored_tasks.len()) as u32);
+    list.ignored_courses = clean_rules.ignored_courses;
+    list.ignored_tasks = clean_rules.ignored_tasks;
+    list.ignored_count = Some((list.ignored_courses.len() + list.ignored_tasks.len()) as u32);
 }
 
 fn recompute_counts(list: &mut TasksListResponse) {

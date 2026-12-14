@@ -182,6 +182,8 @@ pub async fn persist_verified_portal_capture(
     state: &AppState,
     captured: VerifiedPortalCapture,
 ) -> Result<AccountState, String> {
+    let mut session = state.sessions.lock().await;
+    session.portal += 1;
     let mut meta = load_meta(state).await;
 
     let switched_account = match (
@@ -346,6 +348,8 @@ pub async fn login_via_webview(
                     ApiResponse::unauthenticated("学习通授权登录超时，原有账号状态未改变")
                 }
                 ChaoxingWebViewOutcome::Verified(cookies) => {
+                    let mut session = state.sessions.lock().await;
+                    session.chaoxing += 1;
                     let normalized_cookies = tasks_service::normalize_chaoxing_cookies(&cookies);
                     if let Err(err) = state.vault.save_cookies("chaoxing", &normalized_cookies) {
                         return ApiResponse::internal_error(err);
@@ -399,10 +403,15 @@ pub async fn check_session(state: &AppState, provider_id: &str) -> ApiResponse<A
 }
 
 async fn check_portal_session(state: &AppState) -> ApiResponse<AccountState> {
+    let version = state.sessions.lock().await.portal;
+    let schedule = schedule_service::fetch_jwxt_schedule_raw(state, None, None).await;
+    let electricity = electricity_service::probe_electricity_session(state).await;
+    let session = state.sessions.lock().await;
+    if session.portal != version {
+        return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
+    }
     let mut meta = load_meta(state).await;
-
-    // 1. 校验教务会话
-    match schedule_service::fetch_jwxt_schedule_raw(state, None, None).await {
+    match schedule {
         Ok(schedule_service::JwxtFetchOutcome::Unauthenticated) => {
             set_sub(
                 &mut meta.portal,
@@ -439,7 +448,7 @@ async fn check_portal_session(state: &AppState) -> ApiResponse<AccountState> {
     }
 
     // 2. 校验电费会话
-    match electricity_service::probe_electricity_session(state).await {
+    match electricity {
         Ok(electricity_service::ElectricityProbeStatus::Unauthenticated) => {
             set_sub(
                 &mut meta.portal,
@@ -500,8 +509,14 @@ async fn check_portal_session(state: &AppState) -> ApiResponse<AccountState> {
 }
 
 async fn check_chaoxing_session(state: &AppState) -> ApiResponse<AccountState> {
+    let version = state.sessions.lock().await.chaoxing;
+    let outcome = tasks_service::probe_chaoxing_session(state).await;
+    let session = state.sessions.lock().await;
+    if session.chaoxing != version {
+        return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
+    }
     let mut meta = load_meta(state).await;
-    match tasks_service::probe_chaoxing_session(state).await {
+    match outcome {
         Ok(tasks_service::ChaoxingProbeStatus::Unauthenticated) => {
             meta.chaoxing.status = AccountConnectionStatus::Unauthenticated;
             meta.chaoxing.status_detail = None;
@@ -538,9 +553,11 @@ async fn check_chaoxing_session(state: &AppState) -> ApiResponse<AccountState> {
 }
 
 pub async fn logout(state: &AppState, input: LogoutAccountInput) -> ApiResponse<AccountState> {
+    let mut session = state.sessions.lock().await;
     let mut meta = load_meta(state).await;
     match input.provider_id.as_str() {
         "portal" => {
+            session.portal += 1;
             let _ = state.vault.clear_cookies("jwxt");
             let _ = state.vault.clear_cookies("electricity");
             let _ = schedule_service::clear_cache(state).await;
@@ -557,6 +574,7 @@ pub async fn logout(state: &AppState, input: LogoutAccountInput) -> ApiResponse<
             )
         }
         "chaoxing" => {
+            session.chaoxing += 1;
             let _ = state.vault.clear_cookies("chaoxing");
             let _ = tasks_service::clear_cache(state).await;
             meta.chaoxing = default_chaoxing_state();

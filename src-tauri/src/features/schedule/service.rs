@@ -158,9 +158,9 @@ pub async fn save_settings(
                 slot.section
             ));
         };
-        if end_min < start_min {
+        if end_min <= start_min {
             return ApiResponse::validation_error(format!(
-                "第 {} 节下课时间不能早于上课时间",
+                "第 {} 节下课时间必须晚于上课时间",
                 slot.section
             ));
         }
@@ -496,7 +496,13 @@ pub async fn sync_from_jwxt(
         .and_then(|i| i.term_code.as_deref())
         .or(settings.term_code.as_deref());
 
-    match fetch_jwxt_schedule_raw(state, req_year, req_term).await {
+    let version = state.sessions.lock().await.portal;
+    let outcome = fetch_jwxt_schedule_raw(state, req_year, req_term).await;
+    let session = state.sessions.lock().await;
+    if session.portal != version {
+        return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
+    }
+    match outcome {
         Ok(JwxtFetchOutcome::Unauthenticated) => {
             ApiResponse::unauthenticated("尚未授权登录智慧门户，请先在个人中心登录")
         }
