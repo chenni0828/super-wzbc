@@ -1,5 +1,6 @@
 use crate::shared::vault::StoredCookie;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, LOCATION, REFERER, USER_AGENT};
+use chrono::DateTime;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, DATE, LOCATION, REFERER, USER_AGENT};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -17,6 +18,8 @@ pub struct HttpResponseData {
     pub status: u16,
     pub body: String,
     pub final_url: String,
+    /// 从 HTTP 响应头 `Date` 解析的服务器 Unix 毫秒时间戳（供时钟偏移校准）。
+    pub server_date_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +73,24 @@ impl HttpClient {
                 .await
         })
         .await
+    }
+
+    /// 单次表单 POST（绝不自动重试），专供非幂等写操作（如图书馆预约/取消座位）。
+    pub async fn post_form_once(
+        &self,
+        url_str: &str,
+        cookies: &[StoredCookie],
+        form: &[(&str, &str)],
+        referer: Option<&str>,
+    ) -> Result<HttpResponseData, String> {
+        let url = Url::parse(url_str).map_err(|e| format!("无效 URL：{}", e))?;
+        let owned_form: Vec<(String, String)> = form
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+
+        self.send_with_redirects(&url, cookies, referer, Some(&owned_form))
+            .await
     }
 
     /// 手动逐跳跟随 3xx 重定向（上限 MAX_REDIRECTS 跳）：
@@ -257,9 +278,25 @@ impl HttpClient {
     }
 }
 
+/// 解析标准 HTTP `Date` 响应头（RFC 2822）为 Unix 毫秒时间戳。
+pub fn parse_http_date_header_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc2822(trimmed)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
 async fn extract_response(resp: reqwest::Response) -> Result<HttpResponseData, String> {
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string();
+    let server_date_ms = resp
+        .headers()
+        .get(DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_http_date_header_ms);
     let body = resp
         .text()
         .await
@@ -268,6 +305,7 @@ async fn extract_response(resp: reqwest::Response) -> Result<HttpResponseData, S
         status,
         body,
         final_url,
+        server_date_ms,
     })
 }
 

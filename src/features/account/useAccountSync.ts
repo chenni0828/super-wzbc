@@ -45,6 +45,14 @@ function createOptimisticProgress(input: AccountSyncInput): AccountSyncProgress 
             current: null,
             total: null,
           },
+          {
+            id: "library_seat",
+            label: "图书馆座位",
+            status: "pending",
+            detail: "等待开始",
+            current: null,
+            total: null,
+          },
         ]
       : [
           {

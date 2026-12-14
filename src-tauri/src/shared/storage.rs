@@ -15,13 +15,14 @@ pub(crate) struct SessionVersions {
 }
 
 /// 全局应用共享状态：负责数据目录读写、加密 Cookie 保险库和复用 HTTP 客户端。
+#[derive(Clone)]
 pub struct AppState {
     pub base_dir: PathBuf,
     pub data_dir: PathBuf,
     pub vault: CookieVault,
     pub http: HttpClient,
-    pub(crate) sessions: Mutex<SessionVersions>,
-    io_lock: RwLock<()>,
+    pub(crate) sessions: Arc<Mutex<SessionVersions>>,
+    io_lock: Arc<RwLock<()>>,
 }
 
 impl AppState {
@@ -47,8 +48,8 @@ impl AppState {
             data_dir,
             vault,
             http,
-            sessions: Mutex::default(),
-            io_lock: RwLock::new(()),
+            sessions: Arc::new(Mutex::default()),
+            io_lock: Arc::new(RwLock::new(())),
         })
     }
 

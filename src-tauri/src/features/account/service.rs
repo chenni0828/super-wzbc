@@ -8,6 +8,7 @@ use crate::features::account::webview_auth::{
 };
 use crate::features::electricity::service as electricity_service;
 use crate::features::exams::service as exams_service;
+use crate::features::library_seat::service as library_seat_service;
 use crate::features::schedule::parser::StudentProfileInfo;
 use crate::features::schedule::service as schedule_service;
 use crate::features::tasks::models::{TaskSyncScope, TasksRefreshInput};
@@ -55,7 +56,7 @@ pub fn default_portal_state() -> AccountState {
             },
             SubServiceSession {
                 service_id: "electricity".to_string(),
-                label: "电费会话".to_string(),
+                label: "电费 / 座位会话".to_string(),
                 host: "qd.wzbc.edu.cn".to_string(),
                 status: AccountConnectionStatus::Unauthenticated,
                 detail: None,
@@ -120,9 +121,9 @@ fn recompute_portal_overall(portal: &mut AccountState) {
             s.service_id == "jwxt" && s.status != AccountConnectionStatus::Authenticated
         });
         portal.status_detail = if missing_elec {
-            Some("教务会话有效；电费会话尚未激活或已过期，可点击补充授权".to_string())
+            Some("教务会话有效；校园服务会话（电费/座位）尚未激活或已过期，可点击补充授权".to_string())
         } else if missing_jwxt {
-            Some("电费会话有效；教务会话尚未激活，请重新授权智慧门户".to_string())
+            Some("校园服务会话（电费/座位）有效；教务会话尚未激活，请重新授权智慧门户".to_string())
         } else {
             None
         };
@@ -201,13 +202,14 @@ pub async fn persist_verified_portal_capture(
         let _ = schedule_service::clear_cache(state).await;
         let _ = exams_service::clear_cache(state).await;
         let _ = electricity_service::clear_cache(state).await;
+        let _ = library_seat_service::clear_cache(state).await;
         if captured.electricity_cookies.is_none() {
             let _ = state.vault.clear_cookies("electricity");
             set_sub(
                 &mut meta.portal,
                 "electricity",
                 AccountConnectionStatus::Unauthenticated,
-                Some("检测到切换学号，旧账号电费会话已清除，请补充授权".to_string()),
+                Some("检测到切换学号，旧账号校园服务会话已清除，请补充授权".to_string()),
             );
         }
         meta.portal.display_name = None;
@@ -406,6 +408,15 @@ async fn check_portal_session(state: &AppState) -> ApiResponse<AccountState> {
     let version = state.sessions.lock().await.portal;
     let schedule = schedule_service::fetch_jwxt_schedule_raw(state, None, None).await;
     let electricity = electricity_service::probe_electricity_session(state).await;
+    let library_seat_fallback = if matches!(
+        electricity,
+        Ok(electricity_service::ElectricityProbeStatus::Error(_))
+    ) {
+        let qd_cookies = state.vault.load_cookies("electricity").unwrap_or_default();
+        Some(library_seat_service::probe_library_seat_cookies(state, &qd_cookies).await)
+    } else {
+        None
+    };
     let session = state.sessions.lock().await;
     if session.portal != version {
         return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
@@ -474,12 +485,24 @@ async fn check_portal_session(state: &AppState) -> ApiResponse<AccountState> {
             );
         }
         Ok(electricity_service::ElectricityProbeStatus::Error(msg)) => {
-            set_sub(
-                &mut meta.portal,
-                "electricity",
-                AccountConnectionStatus::Error,
-                Some(msg),
-            );
+            if matches!(
+                library_seat_fallback,
+                Some(Ok(library_seat_service::LibrarySeatProbeStatus::Authenticated))
+            ) {
+                set_sub(
+                    &mut meta.portal,
+                    "electricity",
+                    AccountConnectionStatus::Authenticated,
+                    Some(format!("座位服务可用（电费提示：{}）", msg)),
+                );
+            } else {
+                set_sub(
+                    &mut meta.portal,
+                    "electricity",
+                    AccountConnectionStatus::Error,
+                    Some(msg),
+                );
+            }
         }
         Err(err) => {
             set_sub(
@@ -563,6 +586,7 @@ pub async fn logout(state: &AppState, input: LogoutAccountInput) -> ApiResponse<
             let _ = schedule_service::clear_cache(state).await;
             let _ = exams_service::clear_cache(state).await;
             let _ = electricity_service::clear_cache(state).await;
+            let _ = library_seat_service::clear_cache(state).await;
             meta.portal = default_portal_state();
             meta.clear_portal_webview_next = true;
             if let Err(err) = save_meta(state, &meta).await {
@@ -570,7 +594,7 @@ pub async fn logout(state: &AppState, input: LogoutAccountInput) -> ApiResponse<
             }
             ApiResponse::ok(
                 meta.portal,
-                "已退出智慧门户并清除加密会话与课表/考试/电费缓存",
+                "已退出智慧门户并清除加密会话与课表/考试/电费/座位缓存",
             )
         }
         "chaoxing" => {
@@ -761,6 +785,7 @@ fn build_initial_sync_steps(
                     ("schedule", "教务课表"),
                     ("exams", "考试安排"),
                     ("electricity", "宿舍电费"),
+                    ("library_seat", "图书馆座位"),
                 ],
             ),
             "chaoxing" => (
@@ -1016,6 +1041,43 @@ pub async fn sync_provider_data_with_progress(
                         } else {
                             update_step(
                                 "electricity",
+                                SyncStepStatus::Failed,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    "library_seat" => {
+                        if !has_elec {
+                            update_step(
+                                "library_seat",
+                                SyncStepStatus::Skipped,
+                                "校园服务会话未授权，可在个人中心补充授权".to_string(),
+                                None,
+                                None,
+                            );
+                            continue;
+                        }
+                        update_step(
+                            "library_seat",
+                            SyncStepStatus::Running,
+                            "正在同步我的图书馆固定座位与今日签到状态…".to_string(),
+                            None,
+                            None,
+                        );
+                        let res = library_seat_service::refresh_my_seat(state).await;
+                        if res.ok {
+                            update_step(
+                                "library_seat",
+                                SyncStepStatus::Succeeded,
+                                res.message,
+                                None,
+                                None,
+                            );
+                        } else {
+                            update_step(
+                                "library_seat",
                                 SyncStepStatus::Failed,
                                 res.message,
                                 None,

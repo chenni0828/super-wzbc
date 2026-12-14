@@ -30,6 +30,12 @@ export const TOOLBOX_FEATURES: readonly ToolboxFeatureDescriptor[] = [
     sourceLabel: "智慧门户电控",
   },
   {
+    id: "library-seat",
+    title: "图书馆座位",
+    description: "固定专座考勤守座、分楼层余座查询、安全预约与受控半自动辅助",
+    sourceLabel: "智慧门户图书馆",
+  },
+  {
     id: "tasks",
     title: "临近任务",
     description: "跟进学习通临近待办与完整课程作业考试，基于绝对时间计算倒计时",

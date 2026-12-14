@@ -2,6 +2,10 @@
 use crate::features::electricity::service::{
     self as electricity_service, ElectricityProbeStatus,
 };
+#[cfg(any(desktop, target_os = "android"))]
+use crate::features::library_seat::service::{
+    self as library_seat_service, LibrarySeatProbeStatus,
+};
 use crate::features::schedule::parser::StudentProfileInfo;
 #[cfg(any(desktop, target_os = "android"))]
 use crate::features::schedule::service::{self as schedule_service, JwxtFetchOutcome};
@@ -30,6 +34,8 @@ pub const PORTAL_FALLBACK_URL: &str = "https://portal.wzbc.edu.cn/main.html#/Man
 pub const JWXT_SSO_URL: &str = "https://eas.wzbc.edu.cn/sso/ddlogin";
 /// 门户「电费查询」磁贴背后的真实 SSO 入口（302 -> view/service/electric/main）。
 pub const ELECTRICITY_SSO_URL: &str = "http://qd.wzbc.edu.cn/index.php/auth2/service/electric/index";
+/// 门户「图书馆座位预约」磁贴背后的真实 SSO 入口（302 -> view/library/seat/main，同域 qd.wzbc.edu.cn）。
+pub const LIBRARY_SEAT_SSO_URL: &str = "http://qd.wzbc.edu.cn/index.php/auth2/library/seat/index";
 pub const CHAOXING_LOGIN_URL: &str =
     "https://passport2.chaoxing.com/login?fid=&newversion=true&refer=https%3A%2F%2Fwww.chaoxing.com%2F";
 
@@ -682,6 +688,15 @@ pub async fn run_portal_webview_login(
                     match electricity_service::probe_electricity_cookies(state, &elec_now).await {
                         Ok(ElectricityProbeStatus::Authenticated) => {
                             captured.electricity_cookies = Some(elec_now);
+                        }
+                        Ok(ElectricityProbeStatus::Error(_)) => {
+                            // 兼容未绑定校内寝室（电费返回 10001/10002）的走读生：回退用同域图书馆座位接口验真 PHPSESSID
+                            if let Ok(LibrarySeatProbeStatus::Authenticated) =
+                                library_seat_service::probe_library_seat_cookies(state, &elec_now)
+                                    .await
+                            {
+                                captured.electricity_cookies = Some(elec_now);
+                            }
                         }
                         Err(_) => {
                             if matches!(phase, Phase::ProbingElectricity { .. }) {

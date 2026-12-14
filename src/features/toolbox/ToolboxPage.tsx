@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import {
+  Armchair,
   CalendarCog,
   ChevronRight,
   ClipboardCheck,
@@ -9,6 +10,7 @@ import {
 import type { ToolboxFeatureId } from "../../app/navigation";
 import { ElectricityDetailPage } from "../electricity";
 import { ExamsDetailPage } from "../exams";
+import { LibrarySeatDetailPage } from "../library-seat";
 import { ScheduleEditorPage } from "../schedule";
 import { TasksDetailPage } from "../tasks";
 import { TOOLBOX_FEATURES } from "./registry";
@@ -59,6 +61,18 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
     renderIcon: () => <Zap size={20} strokeWidth={1.8} aria-hidden="true" />,
     renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
       <ElectricityDetailPage
+        refreshKey={dataRevision}
+        onBack={onBack}
+        onOpenAccountCenter={onOpenAccountCenter}
+      />
+    ),
+  },
+  "library-seat": {
+    renderIcon: () => (
+      <Armchair size={20} strokeWidth={1.8} aria-hidden="true" />
+    ),
+    renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
+      <LibrarySeatDetailPage
         refreshKey={dataRevision}
         onBack={onBack}
         onOpenAccountCenter={onOpenAccountCenter}

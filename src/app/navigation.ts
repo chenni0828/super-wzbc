@@ -4,6 +4,7 @@ export type ToolboxFeatureId =
   | "schedule-editor"
   | "exams"
   | "electricity"
+  | "library-seat"
   | "tasks";
 
 export interface AppRoute {

@@ -8,17 +8,17 @@ import type { AccountProviderDescriptor, AccountProviderId } from "./types";
 export const ACCOUNT_PROVIDERS: readonly AccountProviderDescriptor[] = [
   {
     id: "portal",
-    name: "智慧门户（教务 / 电费）",
-    scopeSummary: "统一身份认证，同步教务课表、期末考试安排与宿舍电费",
+    name: "智慧门户（教务 / 电费 / 座位）",
+    scopeSummary: "统一身份认证，同步教务课表、期末考试、宿舍电费与图书馆固定座位",
     loginEntryUrl: "https://portal.wzbc.edu.cn/",
     authSteps: [
       "在独立 WebView 中打开智慧门户统一身份认证（支持学工号、微信/企业微信/钉钉）",
-      "登录后自动引导建立教务系统（eas.wzbc.edu.cn）与电费服务（qd.wzbc.edu.cn）会话",
+      "登录后自动引导建立教务系统（eas.wzbc.edu.cn）与校园服务（qd.wzbc.edu.cn，复用电费与图书馆座位）会话",
       "由后端通过 CookieManager 安全加密接管 Cookie Jar，应用不保存明文密码",
     ],
     defaultSubSessions: [
       { serviceId: "jwxt", label: "教务会话", host: "eas.wzbc.edu.cn" },
-      { serviceId: "electricity", label: "电费会话", host: "qd.wzbc.edu.cn" },
+      { serviceId: "electricity", label: "电费 / 座位会话", host: "qd.wzbc.edu.cn" },
     ],
   },
   {

@@ -1,6 +1,7 @@
 pub mod features;
 pub mod shared;
 
+use crate::features::library_seat::auto_engine::AutoSeatManager;
 use crate::features::updater::commands::PendingUpdateState;
 use crate::shared::storage::AppState;
 #[cfg(target_os = "android")]
@@ -53,6 +54,7 @@ pub fn run() {
             let state = AppState::new(base_dir)?;
 
             app.manage(state);
+            app.manage(AutoSeatManager::default());
             app.manage(PendingUpdateState::default());
 
             #[cfg(desktop)]
@@ -77,6 +79,17 @@ pub fn run() {
             features::electricity::commands::electricity_get_detail,
             features::electricity::commands::electricity_save_preferences,
             features::electricity::commands::electricity_refresh,
+            // 图书馆固定座位预约与半自动辅助模块接口
+            features::library_seat::commands::library_seat_get_snapshot,
+            features::library_seat::commands::library_seat_refresh_my_seat,
+            features::library_seat::commands::library_seat_refresh_zone,
+            features::library_seat::commands::library_seat_refresh_all_zones,
+            features::library_seat::commands::library_seat_reserve,
+            features::library_seat::commands::library_seat_cancel,
+            features::library_seat::commands::library_seat_auto_get_status,
+            features::library_seat::commands::library_seat_auto_start,
+            features::library_seat::commands::library_seat_auto_stop,
+            features::library_seat::commands::library_seat_open_official_page,
             // 学习通待办任务模块接口
             features::tasks::commands::tasks_get_summary,
             features::tasks::commands::tasks_list,

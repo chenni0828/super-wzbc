@@ -1,6 +1,7 @@
 import type { ToolboxFeatureId } from "../../app/navigation";
 import type { ViewportMode } from "../../platform/viewport";
 import { ElectricityMetricCard } from "../electricity";
+import { LibrarySeatMetricCard } from "../library-seat";
 import { ScheduleBoard } from "../schedule";
 import { TasksMetricCard } from "../tasks";
 import "./HomePage.css";
@@ -37,6 +38,11 @@ export function HomePage({
           onOpenDetail={() => onOpenToolboxFeature("tasks")}
         />
       </section>
+
+      <LibrarySeatMetricCard
+        refreshKey={dataRevision}
+        onOpenDetail={() => onOpenToolboxFeature("library-seat")}
+      />
     </div>
   );
 }
