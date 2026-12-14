@@ -21,10 +21,10 @@ export const PRESET_PERIOD_TIMES: readonly PeriodTimeSlot[] = [
   { section: 6, startTime: "14:25", endTime: "15:10" },
   { section: 7, startTime: "15:30", endTime: "16:15" },
   { section: 8, startTime: "16:25", endTime: "17:10" },
-  { section: 9, startTime: "18:30", endTime: "19:15" },
-  { section: 10, startTime: "19:25", endTime: "20:10" },
-  { section: 11, startTime: "20:20", endTime: "21:05" },
-  { section: 12, startTime: "21:15", endTime: "22:00" },
+  { section: 9, startTime: "18:20", endTime: "19:05" },
+  { section: 10, startTime: "19:10", endTime: "19:55" },
+  { section: 11, startTime: "20:00", endTime: "20:45" },
+  { section: 12, startTime: "20:50", endTime: "21:35" },
 ];
 
 export interface CourseItem {
