@@ -1,4 +1,4 @@
-export { TasksMetricCard } from "./TasksMetricCard";
+export { TasksMetricCard, type TasksCardStatusReport } from "./TasksMetricCard";
 export {
   TasksDetailPage,
   resolveTasksEmptyView,

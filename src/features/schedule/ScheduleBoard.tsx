@@ -9,12 +9,15 @@ import {
 } from "react";
 import { ChevronLeft, ChevronRight, Clock } from "lucide-react";
 import type { ViewportMode } from "../../platform/viewport";
+import { FloatingNotice } from "../../shared/FloatingNotice";
 import {
   readMemorySnapshot,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
+import { formatRelativeSyncTime } from "../../shared/time";
 import { getScheduleSnapshot } from "./api";
+import { getCourseColorIndex } from "./courseColor";
 import { CourseDetailSheet } from "./CourseDetailSheet";
 import {
   WEEKDAY_SHORT_LABELS,
@@ -78,14 +81,6 @@ function formatCompactLocation(
     return course.location;
   }
   return [course.campus, course.location].filter(Boolean).join(" ");
-}
-
-function getCourseMarkTone(courseMark: string | null): "lecture" | "lab" | "other" {
-  if (!courseMark || courseMark === "★") return "lecture";
-  if (courseMark === "☆" || courseMark === "■" || courseMark === "◆") {
-    return "lab";
-  }
-  return "other";
 }
 
 const EMPTY_DETAIL_ITEMS: DecoratedCourse[] = [];
@@ -468,13 +463,21 @@ export function ScheduleBoard({
 
   const showTodayButton = !isSameDay(selectedDate, today);
 
+  const relativeSyncedLabel = formatRelativeSyncTime(
+    snapshot?.lastSyncedAt,
+    effectiveNowMs
+  );
   const footerNote = snapshot?.semesterLabel
     ? displayWeek === null && courses.length > 0
       ? "未设开学周 · 当前展示全学期排课"
-      : snapshot.lastSyncedAt
-        ? `${snapshot.semesterLabel} · 同步于 ${snapshot.lastSyncedAt}`
+      : relativeSyncedLabel
+        ? `${snapshot.semesterLabel} · 同步于 ${relativeSyncedLabel}`
         : snapshot.semesterLabel
     : "等待智慧门户同步与学期设置";
+  const footerTitle =
+    snapshot?.semesterLabel && snapshot?.lastSyncedAt
+      ? `${snapshot.semesterLabel} · 同步于 ${snapshot.lastSyncedAt}`
+      : footerNote;
 
   return (
     <section
@@ -568,27 +571,12 @@ export function ScheduleBoard({
         </div>
       )}
 
-      {loadError && hasScheduleData && (
-        <div className="feedback-banner" role="alert">
-          <span>{loadError}</span>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-            <button
-              type="button"
-              className="feedback-banner__close"
-              onClick={handleRetryLoad}
-            >
-              重试
-            </button>
-            <button
-              type="button"
-              className="feedback-banner__close"
-              onClick={() => setLoadError(null)}
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-      )}
+      <FloatingNotice
+        message={hasScheduleData ? loadError : null}
+        tone="error"
+        actions={[{ label: "重试", onClick: handleRetryLoad }]}
+        onClose={() => setLoadError(null)}
+      />
 
       {showTopLiveBanner && (
         <ScheduleLiveBanner
@@ -676,7 +664,7 @@ export function ScheduleBoard({
       )}
 
       <footer className="schedule-board__footer">
-        <span className="schedule-board__sync-note tabular" title={footerNote}>
+        <span className="schedule-board__sync-note tabular" title={footerTitle}>
           {footerNote}
         </span>
         <button
@@ -1008,7 +996,7 @@ const WeekGridView = memo(function WeekGridView({
               const tooltip = block.items
                 .map((entry) => formatCourseTooltip(entry.course))
                 .join("\n");
-              const tone = getCourseMarkTone(primary.courseMark);
+              const colorIndex = getCourseColorIndex(primary.name);
               const isSplit = block.laneCount > 1;
               const isLiveBlock =
                 hasTodayInWeek &&
@@ -1033,7 +1021,6 @@ const WeekGridView = memo(function WeekGridView({
                   type="button"
                   className={[
                     "week-grid__course",
-                    `week-grid__course--${tone}`,
                     span === 1 ? "is-compact" : "",
                     isSplit ? "is-split" : "",
                     !isCurrentWeek ? "is-non-current" : "",
@@ -1044,6 +1031,7 @@ const WeekGridView = memo(function WeekGridView({
                   title={tooltip}
                   onClick={() => onOpenDetail(block.clusterCourses)}
                   data-testid="week-course-card"
+                  data-course-color={colorIndex}
                   data-live={isLiveBlock ? "true" : undefined}
                   style={{
                     gridColumn: `${colIndex} / span 1`,
@@ -1061,11 +1049,6 @@ const WeekGridView = memo(function WeekGridView({
                   {locationText && (
                     <div className="week-grid__course-meta">
                       @{locationText}
-                    </div>
-                  )}
-                  {primary.teacher && !isSplit && span >= 2 && (
-                    <div className="week-grid__course-teacher">
-                      {primary.teacher}
                     </div>
                   )}
                   {(extraCount > 0 || !isCurrentWeek) && (
@@ -1202,7 +1185,7 @@ const DayListView = memo(function DayListView({
             const timeDisplay =
               timeRange ?? `第 ${course.startSection}-${course.endSection} 节`;
             const locationText = formatCompactLocation(course, omitCampusPrefix);
-            const tone = getCourseMarkTone(course.courseMark);
+            const colorIndex = getCourseColorIndex(course.name);
             const phase =
               isViewingToday && isCurrentWeek
                 ? coursePhaseMap.get(course.id)
@@ -1220,7 +1203,6 @@ const DayListView = memo(function DayListView({
                 type="button"
                 className={[
                   "day-card",
-                  `day-card--${tone}`,
                   !isCurrentWeek ? "is-non-current" : "",
                   phase === "in_class" ? "is-live" : "",
                   isPast ? "is-past" : "",
@@ -1229,6 +1211,7 @@ const DayListView = memo(function DayListView({
                   .join(" ")}
                 onClick={() => onOpenDetail(entry)}
                 data-testid="day-course-card"
+                data-course-color={colorIndex}
                 data-phase={phase}
               >
                 <div className="day-card__top">

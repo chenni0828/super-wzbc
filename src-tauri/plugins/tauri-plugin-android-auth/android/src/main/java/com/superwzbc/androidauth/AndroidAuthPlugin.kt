@@ -2,6 +2,7 @@ package com.superwzbc.androidauth
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -9,6 +10,7 @@ import android.util.Base64
 import android.webkit.CookieManager
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -47,6 +49,11 @@ class BytesArgs {
 @InvokeArg
 class InstallApkArgs {
     lateinit var filePath: String
+}
+
+@InvokeArg
+class SetSystemBarsThemeArgs {
+    var dark: Boolean = false
 }
 
 @TauriPlugin
@@ -281,6 +288,34 @@ class AndroidAuthPlugin(private val activity: Activity) : Plugin(activity) {
                 )
             } catch (ex: Exception) {
                 invoke.reject("调起 Android 系统安装器失败：${ex.message}")
+            }
+        }
+    }
+
+    @Command
+    fun setSystemBarsTheme(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(SetSystemBarsThemeArgs::class.java)
+        } catch (ex: Exception) {
+            invoke.reject("解析系统栏主题参数失败：${ex.message}")
+            return
+        }
+
+        if (activity.isFinishing || activity.isDestroyed) {
+            invoke.resolve()
+            return
+        }
+
+        activity.runOnUiThread {
+            try {
+                val window = activity.window
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.isAppearanceLightStatusBars = !args.dark
+                controller.isAppearanceLightNavigationBars = !args.dark
+                window.decorView.setBackgroundColor(if (args.dark) Color.BLACK else Color.WHITE)
+                invoke.resolve()
+            } catch (ex: Exception) {
+                invoke.reject("同步 Android 状态栏主题失败：${ex.message}")
             }
         }
     }

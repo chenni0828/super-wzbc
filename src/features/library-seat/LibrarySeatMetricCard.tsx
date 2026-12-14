@@ -15,11 +15,18 @@ import "./librarySeat.css";
 
 export const LIBRARY_SEAT_SNAPSHOT_CACHE_KEY = "librarySeat.snapshot";
 
+export interface LibrarySeatCardStatusReport {
+  urgent: { title: string; detail: string } | null;
+  lastSyncedAt: string | null;
+}
+
 interface LibrarySeatMetricCardProps {
   refreshKey?: number;
   onOpenDetail: () => void;
   /** 可选外部注入快照，便于确定性冒烟测试 */
   snapshotOverride?: LibrarySeatSnapshot | null;
+  /** 可选向首页上报守座告警与同步时间，避免首页重复请求 */
+  onStatusChange?: (report: LibrarySeatCardStatusReport) => void;
 }
 
 /**
@@ -31,6 +38,7 @@ export function LibrarySeatMetricCard({
   refreshKey = 0,
   onOpenDetail,
   snapshotOverride,
+  onStatusChange,
 }: LibrarySeatMetricCardProps) {
   const [fetched, setFetched] = useState<LibrarySeatSnapshot | null>(() =>
     snapshotOverride !== undefined
@@ -64,17 +72,53 @@ export function LibrarySeatMetricCard({
     enabled: snapshotOverride === undefined && Boolean(snapshot?.mySeat.hasSeat),
   });
 
-  if (!snapshot || !snapshot.mySeat.hasSeat) {
+  const hasSeat = Boolean(snapshot?.mySeat.hasSeat);
+  const mySeat = snapshot?.mySeat ?? null;
+  const effectiveWindow = snapshot
+    ? snapshotOverride !== undefined
+      ? snapshot.openWindow
+      : computeShanghaiServiceWindow(liveNowMs)
+    : null;
+  const guard =
+    mySeat && effectiveWindow
+      ? evaluateAttendanceGuard(mySeat, effectiveWindow)
+      : null;
+
+  const isAlert = Boolean(
+    hasSeat && guard && (guard.needsCheckInNow || guard.isAbsenceUrgent)
+  );
+  const seatLabel = mySeat?.seatLabel ?? "已分配固定座位";
+  const urgentTitle = (() => {
+    if (!isAlert || !guard || !mySeat) return null;
+    if (guard.needsCheckInNow) return "固定座位今日待签到";
+    return `固定座位缺勤容错仅余 ${mySeat.remainingAbsenceQuota ?? 0} 天`;
+  })();
+  const urgentDetail = (() => {
+    if (!isAlert || !guard || !mySeat) return null;
+    if (guard.needsCheckInNow && guard.isAbsenceUrgent) {
+      return `21:00 前现场扫码 · 缺勤余 ${mySeat.remainingAbsenceQuota ?? 0} 天`;
+    }
+    if (guard.needsCheckInNow) {
+      return `${seatLabel} · 21:00 前现场扫码签到`;
+    }
+    return `${seatLabel} · 累计缺勤 9 天将取消资格`;
+  })();
+  const reportedSyncedAt = mySeat?.lastSyncedAt ?? null;
+
+  useEffect(() => {
+    onStatusChange?.({
+      urgent:
+        urgentTitle && urgentDetail
+          ? { title: urgentTitle, detail: urgentDetail }
+          : null,
+      lastSyncedAt: reportedSyncedAt,
+    });
+  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt]);
+
+  if (!snapshot || !mySeat || !mySeat.hasSeat || !guard) {
     return null;
   }
 
-  const { mySeat } = snapshot;
-  const effectiveWindow =
-    snapshotOverride !== undefined
-      ? snapshot.openWindow
-      : computeShanghaiServiceWindow(liveNowMs);
-  const guard = evaluateAttendanceGuard(mySeat, effectiveWindow);
-  const seatLabel = mySeat.seatLabel ?? "已分配固定座位";
   const attendanceText =
     mySeat.totalAttendanceDays != null
       ? `出勤 ${mySeat.totalAttendanceDays}/${mySeat.attendanceTargetDays} 天`
@@ -83,8 +127,6 @@ export function LibrarySeatMetricCard({
     mySeat.remainingAbsenceQuota != null
       ? `缺勤余 ${mySeat.remainingAbsenceQuota} 天`
       : "缺勤满 9 天取消资格";
-
-  const isAlert = guard.needsCheckInNow || guard.isAbsenceUrgent;
 
   return (
     <button

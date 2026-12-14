@@ -4,11 +4,156 @@
   gap: var(--space-5);
 }
 
-/* 课表下方双栏重要指标卡片（桌面与移动端均保持清晰双栏对称排布） */
+/* 顶部条件紧急事项提醒条 */
+.home-urgent-strip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.home-urgent-strip__primary {
+  width: 100%;
+  min-height: 48px;
+  padding: 10px var(--space-4);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--ink-primary);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  text-align: left;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+
+.home-urgent-strip__primary:hover {
+  border-color: var(--signal-critical);
+}
+
+.home-urgent-strip__icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--signal-critical);
+}
+
+.home-urgent-strip__text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+  row-gap: 2px;
+}
+
+.home-urgent-strip__title {
+  font-size: var(--text-base);
+  font-weight: 700;
+  color: var(--signal-critical);
+  line-height: 1.35;
+}
+
+.home-urgent-strip__detail {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  line-height: 1.35;
+}
+
+.home-urgent-strip__chevron {
+  flex-shrink: 0;
+  color: var(--signal-critical);
+  transition: transform var(--transition-fast);
+}
+
+.home-urgent-strip__primary:hover .home-urgent-strip__chevron {
+  transform: translateX(2px);
+}
+
+.home-urgent-strip__more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.home-urgent-strip__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  transition: border-color var(--transition-fast);
+}
+
+.home-urgent-strip__chip:hover {
+  border-color: var(--signal-critical);
+}
+
+/* 首页主体布局：窄桌面与移动端纵向流式排布，>= 1200px 自动展开左课表 + 右指标双栏 */
+.home-layout {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.home-layout__schedule {
+  min-width: 0;
+}
+
+.home-layout__aside {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* 课表下方双栏重要指标卡片（窄桌面与移动端均保持对称双栏） */
 .home-metrics {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-4);
+}
+
+.home-sync-note {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  padding: 0 2px;
+}
+
+@media (min-width: 1200px) {
+  .home-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 312px;
+    gap: var(--space-5);
+    align-items: start;
+  }
+
+  .home-layout__aside {
+    position: sticky;
+    top: var(--space-6);
+  }
+
+  .home-metrics {
+    grid-template-columns: 1fr;
+  }
+
+  .home-layout__schedule .schedule-board__viewport {
+    height: clamp(480px, calc(100vh - 210px), 680px);
+  }
+
+  .home-layout__schedule .schedule-board__viewport[data-view-mode="day"] {
+    height: auto;
+    max-height: clamp(480px, calc(100vh - 210px), 680px);
+  }
 }
 
 @media (max-width: 767px) {
@@ -16,7 +161,31 @@
     gap: var(--space-4);
   }
 
+  .home-layout {
+    gap: var(--space-4);
+  }
+
+  .home-layout__aside {
+    gap: var(--space-3);
+  }
+
   .home-metrics {
     gap: var(--space-3);
+  }
+
+  .home-urgent-strip__primary {
+    padding: 10px var(--space-3);
+    border-radius: var(--radius-control);
+  }
+
+  .home-urgent-strip__title {
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .home-urgent-strip__chip {
+    min-height: 44px;
+    padding: 0 12px;
   }
 }

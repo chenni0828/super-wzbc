@@ -8,7 +8,7 @@ import type { AccountProviderDescriptor, AccountProviderId } from "./types";
 export const ACCOUNT_PROVIDERS: readonly AccountProviderDescriptor[] = [
   {
     id: "portal",
-    name: "智慧门户（教务 / 电费 / 座位）",
+    name: "智慧门户",
     scopeSummary: "统一身份认证，同步教务课表、期末考试、宿舍电费与图书馆固定座位",
     loginEntryUrl: "https://portal.wzbc.edu.cn/",
     authSteps: [

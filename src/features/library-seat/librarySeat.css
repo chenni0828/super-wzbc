@@ -38,7 +38,13 @@
 }
 
 .seat-home-card--alert {
-  border-color: var(--border-strong);
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+}
+
+.seat-home-card--alert:hover {
+  border-color: var(--signal-critical);
+  background-color: var(--signal-critical-bg);
 }
 
 .seat-home-card__left {
@@ -85,10 +91,8 @@
 
 .seat-home-card__status.is-urgent,
 .seat-home-card__meta .is-urgent {
-  color: var(--ink-primary);
+  color: var(--signal-critical);
   font-weight: 700;
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 
 .seat-home-card__chevron {
@@ -153,9 +157,9 @@
 }
 
 .seat-status-pill--urgent {
-  border-color: var(--border-strong);
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
 }
 
 .seat-guard-alert {
@@ -164,8 +168,8 @@
   gap: var(--space-2);
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-control);
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-canvas);
+  border: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
   color: var(--ink-primary);
   font-size: 13px;
   line-height: 1.5;
@@ -174,6 +178,7 @@
 .seat-guard-alert svg {
   flex-shrink: 0;
   margin-top: 2px;
+  color: var(--signal-critical);
 }
 
 .seat-checkin-spot {
@@ -216,8 +221,12 @@
 }
 
 .seat-hero__cell--urgent {
-  border-color: var(--border-strong);
-  border-width: 1.5px;
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+}
+
+.seat-hero__cell--urgent .seat-hero__value {
+  color: var(--signal-critical);
 }
 
 .seat-hero__label {
@@ -286,7 +295,13 @@
 }
 
 .seat-btn--danger-outline {
-  border-color: var(--border-strong);
+  border-color: var(--signal-critical-border);
+  color: var(--signal-critical);
+}
+
+.seat-btn--danger-outline:hover:not(:disabled) {
+  border-color: var(--signal-critical);
+  background-color: var(--signal-critical-bg);
 }
 
 /* 受控半自动余座辅助面板 */
@@ -351,11 +366,16 @@
   color: var(--ink-primary);
 }
 
-.seat-assist__phase-pill--candidateFound,
-.seat-assist__phase-pill--sessionExpired {
+.seat-assist__phase-pill--candidateFound {
   border-color: var(--border-strong);
   background-color: var(--bg-inverted);
   color: var(--ink-inverted);
+}
+
+.seat-assist__phase-pill--sessionExpired {
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
 }
 
 .seat-assist__chevron {
@@ -425,8 +445,9 @@
   flex-wrap: wrap;
   gap: var(--space-3);
   padding: var(--space-3) var(--space-5);
-  border-top: 1px solid var(--border-strong);
-  background-color: var(--bg-canvas);
+  border-top: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
   font-size: 13px;
 }
 
@@ -473,8 +494,8 @@
 }
 
 .seat-assist__mode-tab.is-active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
   font-weight: 600;
 }
 
@@ -532,7 +553,7 @@
 
 .seat-assist__form-error {
   font-size: 13px;
-  color: var(--ink-primary);
+  color: var(--signal-critical);
   font-weight: 600;
 }
 
@@ -661,9 +682,9 @@
 }
 
 .seat-zone-chip.is-active {
-  border-color: var(--border-strong);
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  border-color: var(--bg-selected);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
 }
 
 .seat-zone-chip__name {
@@ -677,7 +698,7 @@
 }
 
 .seat-zone-chip.is-active .seat-zone-chip__count {
-  color: var(--ink-inverted);
+  color: var(--ink-on-selected);
   opacity: 0.85;
 }
 
@@ -717,9 +738,9 @@
 }
 
 .seat-filter-toggle.is-active {
-  border-color: var(--border-strong);
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  border-color: var(--bg-selected);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
   font-weight: 600;
 }
 

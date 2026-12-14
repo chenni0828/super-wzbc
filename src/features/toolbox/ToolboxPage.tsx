@@ -120,7 +120,7 @@ export function ToolboxPage({
         <div>
           <h1 className="page-header__title">功能</h1>
           <p className="page-header__subtitle">
-            校园工具集合，按模块独立维护并随时进入对应详情页
+            课表、考试、电费、座位与作业，一处集中查看
           </p>
         </div>
       </header>
@@ -138,25 +138,24 @@ export function ToolboxPage({
               <span className="toolbox-tile__icon">
                 {TOOLBOX_FEATURE_BINDINGS[item.id].renderIcon()}
               </span>
-              <span className="toolbox-tile__source">{item.sourceLabel}</span>
+              <span className="toolbox-tile__top-right">
+                <span className="toolbox-tile__source">{item.sourceLabel}</span>
+                <ChevronRight
+                  size={16}
+                  strokeWidth={1.8}
+                  className="toolbox-tile__chevron"
+                  aria-hidden="true"
+                />
+              </span>
             </span>
 
             <span className="toolbox-tile__body">
               <span className="toolbox-tile__title">{item.title}</span>
               <span className="toolbox-tile__desc">{item.description}</span>
             </span>
-
-            <span className="toolbox-tile__foot">
-              <span>进入详情</span>
-              <ChevronRight size={15} strokeWidth={1.8} aria-hidden="true" />
-            </span>
           </button>
         ))}
       </section>
-
-      <p className="toolbox-extensible-note">
-        后续新增校园模块（如成绩查询、空教室等）将通过功能注册表无缝接入此网格。
-      </p>
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { Download, ExternalLink, RefreshCw, RotateCcw } from "lucide-react";
+import { FloatingNotice } from "../../shared/FloatingNotice";
 import type { UpdaterController, UpdaterPlatform } from "./types";
 import "./updater.css";
 
@@ -67,6 +68,7 @@ export function UpdateSectionCard({ updater }: UpdateSectionCardProps) {
     checkUpdates,
     openModal,
     relaunch,
+    clearFeedback,
   } = updater;
 
   const versionText = runtimeStatus?.currentVersion
@@ -178,11 +180,11 @@ export function UpdateSectionCard({ updater }: UpdateSectionCardProps) {
         </div>
       )}
 
-      {feedback && !isDownloading && (
-        <p className="updater-card__feedback" role="status">
-          {feedback}
-        </p>
-      )}
+      <FloatingNotice
+        message={!isDownloading ? feedback : null}
+        tone={progress?.stage === "error" ? "error" : "info"}
+        onClose={clearFeedback}
+      />
     </div>
   );
 }

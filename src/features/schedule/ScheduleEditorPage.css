@@ -128,7 +128,7 @@
 }
 
 .setting-switch.is-checked {
-  background-color: var(--bg-inverted);
+  background-color: var(--bg-selected);
 }
 
 .setting-switch__thumb {
@@ -172,8 +172,8 @@
 }
 
 .setting-segment__btn.is-active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
   font-weight: 600;
 }
 
@@ -210,7 +210,7 @@
 .schedule-sheet__error {
   font-size: var(--text-sm);
   text-align: center;
-  color: var(--ink-primary);
+  color: var(--signal-critical);
   font-weight: 600;
 }
 
@@ -241,14 +241,14 @@
 }
 
 .schedule-sheet__btn--danger {
-  /* 破坏性确认：描边样式，与实心反色的普通确认按钮区分 */
+  /* 破坏性确认：信号色描边样式，与实心普通确认按钮清晰区分 */
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  border: 1.5px solid var(--border-strong);
-  background-color: var(--bg-canvas);
-  color: var(--ink-primary);
+  border: 1.5px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
 }
 
 .schedule-sheet__btn:disabled {
@@ -306,8 +306,8 @@
 }
 
 .section-picker__item.is-active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
   font-size: 19px;
   font-weight: 700;
 }
@@ -326,9 +326,9 @@
 }
 
 .number-grid__auto.is-active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
-  border-color: var(--bg-inverted);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
+  border-color: var(--bg-selected);
   font-weight: 600;
 }
 
@@ -351,9 +351,9 @@
 }
 
 .number-grid__cell.is-active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
-  border-color: var(--bg-inverted);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
+  border-color: var(--bg-selected);
   font-weight: 700;
 }
 
@@ -477,9 +477,9 @@
 }
 
 .period-chip.is-active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
-  border-color: var(--bg-inverted);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
+  border-color: var(--bg-selected);
 }
 
 .period-modal__tools {

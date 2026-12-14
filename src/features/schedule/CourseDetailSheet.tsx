@@ -1,6 +1,7 @@
 import { memo } from "react";
 import { X } from "lucide-react";
 import { ModalSheet } from "../../shared/ModalSheet";
+import { getCourseColorIndex } from "./courseColor";
 import {
   WEEKDAY_FULL_LABELS,
   formatSectionTimeRange,
@@ -99,10 +100,13 @@ export const CourseDetailSheet = memo(function CourseDetailSheet({
             rows.push({ label: "备注", value: course.note });
           }
 
+          const colorIndex = getCourseColorIndex(course.name);
+
           return (
             <article
               key={course.id}
               className={`course-detail-card ${!isCurrentWeek ? "is-non-current" : ""}`}
+              data-course-color={colorIndex}
             >
               <div className="course-detail-card__title-row">
                 <h3 className="course-detail-card__title">

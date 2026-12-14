@@ -374,6 +374,9 @@ jobs:
       - name: Sync SuperWZBC Android adaptive and launcher icons
         run: npm run android:icons
 
+      - name: Sync SuperWZBC Android light and dark native themes
+        run: npm run android:theme
+
       - name: Configure Android Release Keystore signing
         shell: bash
         run: |

@@ -43,15 +43,15 @@
   gap: var(--space-3);
   padding: 16px 18px;
   border-radius: var(--radius-card);
-  border: 1.5px solid var(--border-strong);
-  background-color: var(--bg-surface);
+  border: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
 }
 
 .account-load-error__head {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  color: var(--ink-primary);
+  color: var(--signal-critical);
 }
 
 .account-load-error__head svg {
@@ -209,8 +209,8 @@
 
 .account-card--expired,
 .account-card--error {
-  border: 1.5px dashed var(--border-strong);
-  background-color: var(--bg-surface);
+  border: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
 }
 
 .account-card__toggle {
@@ -242,6 +242,9 @@
   letter-spacing: -0.015em;
   color: var(--ink-primary);
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .account-card__head-right {
@@ -285,9 +288,9 @@
 
 .account-status-badge--expired,
 .account-status-badge--error {
-  border-color: var(--border-strong);
-  background-color: var(--bg-canvas);
-  color: var(--ink-primary);
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
 }
 
 /* 紧凑折叠态单行摘要 */
@@ -338,10 +341,10 @@
 
 .account-subchip--expired,
 .account-subchip--error {
-  background-color: var(--bg-canvas);
-  border-style: dashed;
-  border-color: var(--border-strong);
-  color: var(--ink-primary);
+  background-color: var(--signal-critical-bg);
+  border-style: solid;
+  border-color: var(--signal-critical-border);
+  color: var(--signal-critical);
 }
 
 .account-card__compact-ident {
@@ -491,8 +494,9 @@
 
 .account-subsessions__pill--expired,
 .account-subsessions__pill--error {
-  border-color: var(--border-strong);
-  color: var(--ink-primary);
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
 }
 
 .account-card__notice {
@@ -532,24 +536,26 @@
   gap: var(--space-2);
 }
 
-/* 退出确认：描边危险按钮，与实心反色的普通确认按钮区分 */
+/* 退出确认：信号色描边危险按钮，与实心普通确认按钮清晰区分 */
 .account-card__btn--danger-outline {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  border: 1.5px solid var(--border-strong);
+  border: 1.5px solid var(--signal-critical-border);
   border-radius: var(--radius-control);
   background-color: var(--bg-canvas);
-  color: var(--ink-primary);
+  color: var(--signal-critical);
   font-weight: 600;
   transition:
     background-color var(--transition-fast),
+    border-color var(--transition-fast),
     color var(--transition-fast);
 }
 
 .account-card__btn--danger-outline:hover:not(:disabled) {
-  background-color: var(--bg-surface);
+  border-color: var(--signal-critical);
+  background-color: var(--signal-critical-bg);
 }
 
 .account-card__btn--danger-outline:disabled {
@@ -603,8 +609,8 @@
 }
 
 .theme-segmented__item.is-active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
   font-weight: 600;
 }
 
@@ -663,13 +669,6 @@
     gap: var(--space-4);
   }
 
-  /* 移动端提示条吸顶：卡片操作后的反馈始终可见（仅账号页作用域） */
-  .account-page .feedback-banner {
-    position: sticky;
-    top: var(--safe-top);
-    z-index: var(--z-sticky);
-  }
-
   .account-page__header .page-header__title {
     font-size: 22px;
   }
@@ -692,27 +691,35 @@
   }
 
   .account-subsessions__action {
-    min-height: 36px;
-    padding: 0 12px;
-    font-size: var(--text-sm);
+    min-height: 34px;
+    padding: 0 11px;
+    font-size: var(--text-xs);
   }
 
   .account-pref-card {
     padding: 13px 14px;
+    gap: var(--space-3);
+  }
+
+  .theme-segmented {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
-/* 触屏热区：窄屏与粗指针设备下把小于 44px 的可交互控件提到 44px */
+/* 触屏热区：窄屏与粗指针设备下保证舒适点击高度，同时避免拉坏卡片比例 */
 @media (max-width: 767px), (pointer: coarse) {
   .theme-segmented__item {
-    min-height: 44px;
+    min-height: 36px;
+    padding: 0 10px;
   }
 
   .account-card__btn {
-    min-height: 44px;
+    min-height: 40px;
   }
 
   .account-subsessions__action {
-    min-height: 44px;
+    min-height: 34px;
   }
 }

@@ -48,13 +48,6 @@
   gap: var(--space-2);
 }
 
-.updater-card__feedback {
-  font-size: var(--text-sm);
-  color: var(--ink-secondary);
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--border-subtle);
-}
-
 /* 统一版本/平台/通道微徽标 */
 .updater-badge {
   display: inline-flex;
@@ -340,7 +333,8 @@
 
 @media (max-width: 767px) {
   .updater-card {
-    padding: var(--space-5);
+    padding: 14px;
+    border-radius: var(--radius-card);
   }
 
   .updater-modal__notes-box {

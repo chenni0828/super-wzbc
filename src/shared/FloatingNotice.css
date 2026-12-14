@@ -1,0 +1,180 @@
+/* 顶部悬浮轻通知层（脱离文档流，避免挤压或跳动页面布局） */
+.floating-notice-layer {
+  position: fixed;
+  top: calc(var(--safe-top) + 12px);
+  left: calc(var(--safe-left) + 12px);
+  right: calc(var(--safe-right) + 12px);
+  z-index: var(--z-toast);
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+@media (min-width: 768px) {
+  .floating-notice-layer {
+    left: calc(var(--rail-width) + 20px);
+    right: 20px;
+    top: 16px;
+  }
+}
+
+@keyframes floatingNoticeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.floating-notice {
+  pointer-events: auto;
+  width: fit-content;
+  max-width: min(520px, 100%);
+  min-width: min(260px, 100%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 10px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  box-shadow:
+    0 10px 30px rgba(0, 0, 0, 0.14),
+    0 2px 6px rgba(0, 0, 0, 0.06);
+  animation: floatingNoticeIn 180ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+:root[data-theme="dark"] .floating-notice {
+  background-color: var(--bg-surface);
+  border-color: var(--border-default);
+  box-shadow:
+    0 12px 34px rgba(0, 0, 0, 0.56),
+    0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+.floating-notice--error {
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
+}
+
+:root[data-theme="dark"] .floating-notice--error {
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
+}
+
+.floating-notice__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--ink-primary);
+}
+
+.floating-notice--error .floating-notice__icon {
+  color: var(--signal-critical);
+}
+
+.floating-notice__message {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.floating-notice__controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.floating-notice__action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.floating-notice__action:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background-color: var(--bg-surface-hover);
+}
+
+.floating-notice__action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.floating-notice--error .floating-notice__action {
+  border-color: var(--signal-critical-border);
+  background-color: var(--bg-canvas);
+  color: var(--signal-critical);
+}
+
+.floating-notice--error .floating-notice__action:hover:not(:disabled) {
+  border-color: var(--signal-critical);
+}
+
+.floating-notice__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-chip);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.floating-notice__close:hover {
+  background-color: var(--bg-surface-hover);
+  color: var(--ink-primary);
+}
+
+.floating-notice--error .floating-notice__close {
+  color: var(--signal-critical);
+}
+
+.floating-notice--error .floating-notice__close:hover {
+  background-color: var(--bg-canvas);
+}
+
+@media (max-width: 767px) {
+  .floating-notice {
+    width: 100%;
+    padding: 9px 8px 9px 13px;
+  }
+
+  .floating-notice__action {
+    min-height: 34px;
+    padding: 0 11px;
+    font-size: var(--text-sm);
+  }
+
+  .floating-notice__close {
+    width: 34px;
+    height: 34px;
+  }
+}

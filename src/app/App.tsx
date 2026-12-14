@@ -31,6 +31,29 @@ function scrollMainToTop() {
   }
 }
 
+type RouteTransitionKind = "none" | "enter-detail" | "exit-detail" | "tab";
+
+interface RouteViewState {
+  route: AppRoute;
+  transition: RouteTransitionKind;
+}
+
+function resolveRouteTransition(
+  prev: AppRoute,
+  next: AppRoute
+): RouteTransitionKind {
+  if (prev.tab === next.tab && prev.toolboxFeature === next.toolboxFeature) {
+    return "none";
+  }
+  if (!prev.toolboxFeature && next.toolboxFeature) {
+    return "enter-detail";
+  }
+  if (prev.toolboxFeature && !next.toolboxFeature) {
+    return "exit-detail";
+  }
+  return "tab";
+}
+
 export function App() {
   const viewport = useViewportMode();
   const { preference, resolvedTheme, setPreference, toggleTheme } =
@@ -40,12 +63,19 @@ export function App() {
 
   const [sessionRevision, setSessionRevision] = useState(0);
   const dataRevision = accountSync.dataRevision + sessionRevision;
-  const [route, setRoute] = useState<AppRoute>({
-    tab: "home",
-    toolboxFeature: null,
+  const [routeState, setRouteState] = useState<RouteViewState>({
+    route: {
+      tab: "home",
+      toolboxFeature: null,
+    },
+    transition: "none",
   });
+  const { route, transition } = routeState;
   const showRoute = useCallback((next: AppRoute) => {
-    setRoute(next);
+    setRouteState((prev) => ({
+      route: next,
+      transition: resolveRouteTransition(prev.route, next),
+    }));
     scrollMainToTop();
   }, []);
 
@@ -81,6 +111,7 @@ export function App() {
         viewport={viewport}
         activeTab={route.tab}
         resolvedTheme={resolvedTheme}
+        wideContent={route.tab === "home"}
         onSelectTab={handleSelectTab}
         onToggleTheme={toggleTheme}
       >
@@ -88,39 +119,44 @@ export function App() {
           resetKey={`${route.tab}:${route.toolboxFeature ?? ""}`}
           onResetToHome={() => handleSelectTab("home")}
         >
-          {route.tab === "home" && (
-            <HomePage
-              key={sessionRevision}
-              viewport={viewport}
-              dataRevision={dataRevision}
-              onOpenToolboxFeature={handleOpenToolboxFeature}
-              onOpenAccountCenter={handleOpenAccountCenter}
-            />
-          )}
+          <div
+            key={`${route.tab}:${route.toolboxFeature ?? ""}`}
+            className={`route-stage${transition !== "none" ? ` route-stage--${transition}` : ""}`}
+          >
+            {route.tab === "home" && (
+              <HomePage
+                key={sessionRevision}
+                viewport={viewport}
+                dataRevision={dataRevision}
+                onOpenToolboxFeature={handleOpenToolboxFeature}
+                onOpenAccountCenter={handleOpenAccountCenter}
+              />
+            )}
 
-          {route.tab === "toolbox" && (
-            <ToolboxPage
-              key={sessionRevision}
-              activeFeature={route.toolboxFeature}
-              dataRevision={dataRevision}
-              onSelectFeature={handleSelectToolboxFeature}
-              onOpenAccountCenter={handleOpenAccountCenter}
-            />
-          )}
+            {route.tab === "toolbox" && (
+              <ToolboxPage
+                key={sessionRevision}
+                activeFeature={route.toolboxFeature}
+                dataRevision={dataRevision}
+                onSelectFeature={handleSelectToolboxFeature}
+                onOpenAccountCenter={handleOpenAccountCenter}
+              />
+            )}
 
-          {route.tab === "account" && (
-            <AccountPage
-              themePreference={preference}
-              onChangeThemePreference={setPreference}
-              updater={updater}
-              dataRevision={dataRevision}
-              onStartDataSync={accountSync.startSync}
-              onSessionChange={(providerId) => {
-                accountSync.clearProviderSync?.(providerId);
-                setSessionRevision((value) => value + 1);
-              }}
-            />
-          )}
+            {route.tab === "account" && (
+              <AccountPage
+                themePreference={preference}
+                onChangeThemePreference={setPreference}
+                updater={updater}
+                dataRevision={dataRevision}
+                onStartDataSync={accountSync.startSync}
+                onSessionChange={(providerId) => {
+                  accountSync.clearProviderSync?.(providerId);
+                  setSessionRevision((value) => value + 1);
+                }}
+              />
+            )}
+          </div>
         </ErrorBoundary>
       </AppShell>
 

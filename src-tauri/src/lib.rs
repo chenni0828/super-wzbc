@@ -107,6 +107,8 @@ pub fn run() {
             features::updater::commands::updater_check,
             features::updater::commands::updater_install_or_open,
             features::updater::commands::updater_relaunch,
+            // 跨端原生主题同步（Windows 标题栏 / Android 状态栏）
+            shared::theme::app_set_native_theme,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SuperWZBC Tauri application");

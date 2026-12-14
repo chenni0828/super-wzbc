@@ -17,6 +17,11 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import {
+  FloatingNotice,
+  type FloatingNoticeAction,
+  type FloatingNoticeTone,
+} from "../../shared/FloatingNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import {
   invalidateMemorySnapshot,
@@ -156,6 +161,7 @@ export function TasksDetailPage({
     return normalizeTasksSnapshot(cached);
   });
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
   const [hasLoadError, setHasLoadError] = useState(false);
   const [loadErrorMessage, setLoadErrorMessage] = useState<string | null>(null);
   /** 首次读取本地任务列表是否已有结论（成功或失败）；有内存快照时首帧即为 true，不显示加载态 */
@@ -279,6 +285,7 @@ export function TasksDetailPage({
         setHasLoadError(true);
         setLoadErrorMessage(message);
         setUndoAction(null);
+        setFeedbackTone("error");
         setFeedback(message);
         return;
       }
@@ -336,6 +343,7 @@ export function TasksDetailPage({
         clearLoadError();
       }
       setUndoAction(null);
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
     });
 
@@ -343,6 +351,7 @@ export function TasksDetailPage({
     if (!item.actionUrl) return;
     if (!isSafeChaoxingActionUrl(item.actionUrl)) {
       setUndoAction(null);
+      setFeedbackTone("error");
       setFeedback("仅允许打开学习通官方域名（https://*.chaoxing.com）的任务链接");
       return;
     }
@@ -359,6 +368,7 @@ export function TasksDetailPage({
       if (!mountedRef.current) return;
       if (!res.ok) {
         setUndoAction(null);
+        setFeedbackTone("error");
         setFeedback(res.message);
       }
     } finally {
@@ -380,6 +390,7 @@ export function TasksDetailPage({
     if (listOverride !== undefined) {
       const { next, message } = applyLocalIgnoreUpdate(snapshot, input);
       setSnapshot(next);
+      setFeedbackTone("info");
       setFeedback(message);
       setUndoAction(undo);
       return;
@@ -398,6 +409,7 @@ export function TasksDetailPage({
       if (res.ok || res.data != null) {
         clearLoadError();
       }
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
       setUndoAction(res.ok ? undo : null);
     });
@@ -907,50 +919,39 @@ export function TasksDetailPage({
         </div>
       )}
 
-      {feedback && (
-        <div
-          className="feedback-banner"
-          role={hasLoadError ? "alert" : "status"}
-        >
-          <span>{feedback}</span>
-          <div className="tasks-feedback-actions">
-            {hasLoadError && (
-              <button
-                type="button"
-                className="tasks-feedback-undo"
-                disabled={updating}
-                onClick={() => {
-                  setFeedback(null);
-                  reload();
-                }}
-              >
-                重试
-              </button>
-            )}
-            {undoAction && (
-              <button
-                type="button"
-                className="tasks-feedback-undo"
-                disabled={updating}
-                data-testid="tasks-feedback-undo"
-                onClick={() => void handleIgnoreMutation(undoAction.input, null)}
-              >
-                {undoAction.label}
-              </button>
-            )}
-            <button
-              type="button"
-              className="feedback-banner__close"
-              onClick={() => {
-                setFeedback(null);
-                setUndoAction(null);
-              }}
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-      )}
+      <FloatingNotice
+        message={feedback}
+        tone={hasLoadError || feedbackTone === "error" ? "error" : "info"}
+        actions={[
+          ...(hasLoadError
+            ? [
+                {
+                  label: "重试",
+                  disabled: updating,
+                  onClick: () => {
+                    setFeedback(null);
+                    reload();
+                  },
+                } satisfies FloatingNoticeAction,
+              ]
+            : []),
+          ...(undoAction
+            ? [
+                {
+                  label: undoAction.label,
+                  disabled: updating,
+                  testId: "tasks-feedback-undo",
+                  onClick: () =>
+                    void handleIgnoreMutation(undoAction.input, null),
+                } satisfies FloatingNoticeAction,
+              ]
+            : []),
+        ]}
+        onClose={() => {
+          setFeedback(null);
+          setUndoAction(null);
+        }}
+      />
 
       <div className="tasks-toolbar">
         <div className="tasks-filter" role="tablist" aria-label="任务状态筛选">

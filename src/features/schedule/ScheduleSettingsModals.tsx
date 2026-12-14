@@ -432,7 +432,7 @@ export function PeriodTimesModal({
           </div>
 
           {errorMsg && (
-            <div className="feedback-banner" role="alert">
+            <div className="feedback-banner feedback-banner--error" role="alert">
               <span>{errorMsg}</span>
             </div>
           )}

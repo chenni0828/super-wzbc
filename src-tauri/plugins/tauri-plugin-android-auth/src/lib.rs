@@ -73,6 +73,12 @@ pub struct InstallApkResponse {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSystemBarsThemeRequest {
+    dark: bool,
+}
+
 pub struct AndroidAuth<R: Runtime> {
     #[cfg(not(target_os = "android"))]
     _marker: std::marker::PhantomData<fn() -> R>,
@@ -232,6 +238,24 @@ impl<R: Runtime> AndroidAuth<R> {
         {
             let _ = file_path;
             Err("Android APK 安装仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub async fn set_system_bars_theme(&self, dark: bool) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<()>(
+                    "setSystemBarsTheme",
+                    SetSystemBarsThemeRequest { dark },
+                )
+                .await
+                .map_err(|e| format!("同步 Android 系统栏主题失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = dark;
+            Err("Android 系统栏主题同步仅在 Android 平台可用".to_string())
         }
     }
 }

@@ -4,35 +4,105 @@
   --bg-surface: #f5f5f5;
   --bg-surface-hover: #ebebeb;
   --bg-inverted: #000000;
+  --bg-selected: #000000;
   --bg-scrim: rgba(0, 0, 0, 0.48);
 
   --ink-primary: #000000;
   --ink-secondary: #595959;
   --ink-muted: #696969;
   --ink-inverted: #ffffff;
+  --ink-on-selected: #ffffff;
 
   --border-subtle: #e6e6e6;
   --border-default: #cccccc;
   --border-strong: #000000;
+
+  /* 单一信号色：专职表示需立即处理或已发生的异常告警态 */
+  --signal-critical: #d92d20;
+  --signal-critical-bg: #fef3f2;
+  --signal-critical-border: #fecdca;
+  --signal-critical-solid: #d92d20;
+  --ink-on-critical: #ffffff;
+
+  /* 课表 8 色低饱和色谱（浅色） */
+  --course-bg-0: #e6f3f2;
+  --course-border-0: #2a7b76;
+  --course-hover-0: #d8ecea;
+  --course-bg-1: #e7effa;
+  --course-border-1: #2e5fa3;
+  --course-hover-1: #dae6f7;
+  --course-bg-2: #efebf9;
+  --course-border-2: #5d4aa8;
+  --course-hover-2: #e4ddf6;
+  --course-bg-3: #f8e9ee;
+  --course-border-3: #a84467;
+  --course-hover-3: #f3dce4;
+  --course-bg-4: #faf0e2;
+  --course-border-4: #a66220;
+  --course-hover-4: #f5e5ce;
+  --course-bg-5: #edf3df;
+  --course-border-5: #587627;
+  --course-hover-5: #e2eccd;
+  --course-bg-6: #efece8;
+  --course-border-6: #6e6254;
+  --course-hover-6: #e5e0d9;
+  --course-bg-7: #e5f0f5;
+  --course-border-7: #2e6e8a;
+  --course-hover-7: #d6e7f0;
 
   color-scheme: light;
 }
 
 :root[data-theme="dark"] {
   --bg-canvas: #000000;
-  --bg-surface: #121212;
-  --bg-surface-hover: #1e1e1e;
-  --bg-inverted: #ffffff;
+  --bg-surface: #141414;
+  --bg-surface-hover: #1f1f1f;
+  --bg-inverted: #ededed;
+  --bg-selected: #ededed;
   --bg-scrim: rgba(0, 0, 0, 0.64);
 
-  --ink-primary: #ffffff;
+  --ink-primary: #ededed;
   --ink-secondary: #a6a6a6;
   --ink-muted: #858585;
   --ink-inverted: #000000;
+  --ink-on-selected: #000000;
 
-  --border-subtle: #242424;
-  --border-default: #383838;
-  --border-strong: #ffffff;
+  --border-subtle: #262626;
+  --border-default: #3a3a3a;
+  --border-strong: #ededed;
+
+  /* 单一信号色（深色，文字对比度 >= 4.5:1） */
+  --signal-critical: #ff6b5e;
+  --signal-critical-bg: #2a1210;
+  --signal-critical-border: #5c221e;
+  --signal-critical-solid: #e5484d;
+  --ink-on-critical: #ffffff;
+
+  /* 课表 8 色低饱和色谱（深色） */
+  --course-bg-0: #112d2b;
+  --course-border-0: #52b6ae;
+  --course-hover-0: #173a38;
+  --course-bg-1: #13233a;
+  --course-border-1: #6ea4e8;
+  --course-hover-1: #192e4c;
+  --course-bg-2: #211b38;
+  --course-border-2: #9a89e8;
+  --course-hover-2: #2b234a;
+  --course-bg-3: #351621;
+  --course-border-3: #e07e9e;
+  --course-hover-3: #451d2b;
+  --course-bg-4: #332210;
+  --course-border-4: #e09f55;
+  --course-hover-4: #422c15;
+  --course-bg-5: #202b11;
+  --course-border-5: #99be5b;
+  --course-hover-5: #2b3917;
+  --course-bg-6: #26231e;
+  --course-border-6: #afa393;
+  --course-hover-6: #332f28;
+  --course-bg-7: #102833;
+  --course-border-7: #65b2d1;
+  --course-hover-7: #163544;
 
   color-scheme: dark;
 }
@@ -224,19 +294,34 @@ p {
   color: var(--ink-primary);
 }
 
-/* 统一静默提示条（用于后端接口返回提示，严格黑白风格） */
+/* 弹窗内局部表单校验提示条（页面级操作反馈统一改由顶部悬浮 FloatingNotice 呈现） */
 .feedback-banner {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
+  padding: 10px 12px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border-strong);
   background-color: var(--bg-surface);
   color: var(--ink-primary);
   font-size: 13px;
   line-height: 1.5;
+}
+
+.feedback-banner--error {
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
+}
+
+.feedback-banner--error .feedback-banner__close {
+  color: var(--signal-critical);
+}
+
+.feedback-banner--error .feedback-banner__close:hover {
+  background-color: var(--bg-canvas);
+  color: var(--signal-critical);
 }
 
 .feedback-banner__close {
@@ -336,11 +421,5 @@ p {
   .btn-ghost,
   .subpage-topbar__back {
     min-height: 44px;
-  }
-
-  .feedback-banner__close {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0 var(--space-3);
   }
 }

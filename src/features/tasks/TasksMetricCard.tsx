@@ -18,17 +18,27 @@ import { formatLiveCountdown, formatShortDeadline } from "./timeUtils";
 import type { TaskItem, TasksListResponse, TasksSummary } from "./types";
 import "../../shared/metricCard.css";
 
+export interface TasksCardStatusReport {
+  urgent: { title: string; detail: string } | null;
+  lastSyncedAt: string | null;
+}
+
 interface TasksMetricCardProps {
   refreshKey?: number;
   onOpenDetail: () => void;
   /** 可选外部传入摘要，便于精确验证不同口径状态渲染 */
   summaryOverride?: TasksSummary | null;
+  /** 可选向首页上报紧急告警与同步时间，避免首页重复请求 */
+  onStatusChange?: (report: TasksCardStatusReport) => void;
 }
+
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 export function TasksMetricCard({
   refreshKey = 0,
   onOpenDetail,
   summaryOverride,
+  onStatusChange,
 }: TasksMetricCardProps) {
   const [fetchedSummary, setFetchedSummary] = useState<TasksSummary | null>(
     () =>
@@ -131,15 +141,18 @@ export function TasksMetricCard({
     ? (summary.pendingCount ?? 0) + (summary.overdueCount ?? 0)
     : null;
 
-  // 与详情页 Tab 计数共用纯函数：不含已忽略，含 60 秒宽限期内的刚逾期条目；尚未同步过时显示 "--"
-  const listActionable = useMemo(() => {
+  const listCounts = useMemo(() => {
     if (!listSnapshot) return null;
     if (listSnapshot.lastSyncedAt === null && listSnapshot.syncScope === null) {
       return null;
     }
-    const counts = countTaskViewStatuses(listSnapshot.items, nowMs);
-    return counts.pending + counts.overdue;
+    return countTaskViewStatuses(listSnapshot.items, nowMs);
   }, [listSnapshot, nowMs]);
+
+  // 与详情页 Tab 计数共用纯函数：不含已忽略，含 60 秒宽限期内的刚逾期条目；尚未同步过时显示 "--"
+  const listActionable = listCounts
+    ? listCounts.pending + listCounts.overdue
+    : null;
 
   // 列表尚未返回或读取失败时回落到摘要计数，避免首帧闪「--」；列表就绪后以同源口径为准
   const totalActionable =
@@ -198,6 +211,56 @@ export function TasksMetricCard({
   const effectiveOverdueDueAt =
     summary?.nearestOverdueDueAt ?? derivedHighlight?.nearestOverdue?.dueAt ?? null;
 
+  const effectiveOverdueCount =
+    summaryOverride !== undefined
+      ? (summary?.overdueCount ?? 0)
+      : (listCounts?.overdue ?? summary?.overdueCount ?? 0);
+
+  const hasCriticalPending = (() => {
+    if (!effectivePendingDueAt) return false;
+    const dueMs = Date.parse(effectivePendingDueAt);
+    if (!Number.isFinite(dueMs)) return false;
+    const diffMs = dueMs - nowMs;
+    return diffMs > 0 && diffMs <= ONE_DAY_MS;
+  })();
+
+  const isUrgent = effectiveOverdueCount > 0 || hasCriticalPending;
+
+  const urgentTitle = (() => {
+    if (!isUrgent) return null;
+    if (effectiveOverdueCount > 0) {
+      return `${effectiveOverdueCount} 项任务已逾期`;
+    }
+    return "有任务 24 小时内截止";
+  })();
+
+  const urgentDetail = (() => {
+    if (!isUrgent) return null;
+    if (effectiveOverdueCount > 0 && hasCriticalPending) {
+      return "另有待办将于 24 小时内截止";
+    }
+    if (effectiveOverdueCount > 0) {
+      return effectiveOverdueTitle ?? "请尽快前往学习通核对提交";
+    }
+    const live = formatLiveCountdown(effectivePendingDueAt, "pending", nowMs);
+    if (effectivePendingTitle) {
+      return live ? `${effectivePendingTitle}（${live}）` : effectivePendingTitle;
+    }
+    return live ? `距截止${live}` : "请尽快查看截止时间";
+  })();
+
+  const reportedSyncedAt =
+    listSnapshot?.lastSyncedAt ?? summary?.lastSyncedAt ?? null;
+  useEffect(() => {
+    onStatusChange?.({
+      urgent:
+        urgentTitle && urgentDetail
+          ? { title: urgentTitle, detail: urgentDetail }
+          : null,
+      lastSyncedAt: reportedSyncedAt,
+    });
+  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt]);
+
   let footerText = "等待学习通同步";
   if (effectivePendingDueAt) {
     const deadline = formatShortDeadline(effectivePendingDueAt);
@@ -220,7 +283,7 @@ export function TasksMetricCard({
   return (
     <button
       type="button"
-      className="metric-card"
+      className={`metric-card${isUrgent ? " metric-card--urgent" : ""}`}
       onClick={onOpenDetail}
       data-testid="metric-card-tasks"
     >
@@ -241,7 +304,11 @@ export function TasksMetricCard({
         <span className="metric-card__unit">项</span>
       </div>
 
-      <div className="metric-card__foot tabular">{footerText}</div>
+      <div
+        className={`metric-card__foot tabular${isUrgent ? " metric-card__foot--urgent" : ""}`}
+      >
+        {footerText}
+      </div>
     </button>
   );
 }

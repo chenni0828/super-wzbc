@@ -24,10 +24,15 @@
   gap: var(--space-3);
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-control);
-  border: 1px dashed var(--border-strong);
-  background-color: var(--bg-surface);
+  border: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
   font-size: 13px;
   color: var(--ink-primary);
+}
+
+.tasks-warning-banner svg {
+  flex-shrink: 0;
+  color: var(--signal-critical);
 }
 
 .tasks-warning-banner__content {
@@ -50,31 +55,6 @@
 
 .tasks-warning-banner__retry:disabled {
   opacity: 0.5;
-}
-
-.tasks-feedback-actions {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.tasks-feedback-undo {
-  padding: 2px 10px;
-  border-radius: var(--radius-chip);
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  transition: opacity var(--transition-fast);
-}
-
-.tasks-feedback-undo:hover:not(:disabled) {
-  opacity: 0.85;
-}
-
-.tasks-feedback-undo:disabled {
-  opacity: 0.45;
 }
 
 /* 顶部统一控制栏：左侧带计数状态筛选，右侧时间/课程视图切换 */
@@ -116,8 +96,8 @@
 }
 
 .tasks-filter__tab.is-active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
   font-weight: 600;
 }
 
@@ -338,14 +318,14 @@
 }
 
 .tasks-row--overdue {
-  background-color: var(--bg-surface);
-  box-shadow: inset 3px 0 0 var(--border-strong);
+  background-color: var(--signal-critical-bg);
+  box-shadow: inset 3px 0 0 var(--signal-critical);
 }
 
-/* 实时时钟刚跨过截止时间的 60 秒宽限：条目留在「待完成」原位，仅以实心左侧标记与反色胶囊区分 */
+/* 实时时钟刚跨过截止时间的 60 秒宽限：条目留在「待完成」原位，以信号色指示条与实心胶囊突出 */
 .tasks-row--just-overdue {
-  background-color: var(--bg-surface);
-  box-shadow: inset 3px 0 0 var(--bg-inverted);
+  background-color: var(--signal-critical-bg);
+  box-shadow: inset 3px 0 0 var(--signal-critical);
 }
 
 .tasks-row--completed .tasks-row__title,
@@ -416,7 +396,7 @@
   gap: var(--space-3);
 }
 
-/* 紧迫度视觉阶梯：仅 24h 内为纯黑反白胶囊，2-7d 为黑粗体，>7d 为中灰 */
+/* 紧迫度视觉阶梯：24h 内与刚逾期用实心信号色胶囊，普通逾期用柔底信号色，2-7d 为粗体，>7d 为中灰 */
 .tasks-urgency {
   white-space: nowrap;
   font-size: var(--text-sm);
@@ -426,8 +406,8 @@
 .tasks-urgency--critical {
   padding: 3px 10px;
   border-radius: var(--radius-pill);
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  background-color: var(--signal-critical-solid);
+  color: var(--ink-on-critical);
   font-weight: 700;
 }
 
@@ -445,18 +425,18 @@
 .tasks-urgency--overdue {
   padding: 2px 9px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-canvas);
-  color: var(--ink-primary);
+  border: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+  color: var(--signal-critical);
   font-weight: 600;
 }
 
-/* 刚逾期胶囊：反色底 + 反色字，与普通逾期的描边胶囊一眼区分 */
+/* 刚逾期胶囊：实心信号色，与已归档逾期的柔底胶囊一眼区分 */
 .tasks-urgency--just-overdue {
   padding: 3px 10px;
   border-radius: var(--radius-pill);
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  background-color: var(--signal-critical-solid);
+  color: var(--ink-on-critical);
   font-weight: 700;
 }
 
@@ -713,7 +693,7 @@
   }
 }
 
-/* 触屏热区：窄屏与粗指针设备下任务页可交互控件统一最小 44px（图标按钮同时保证最小宽度） */
+/* 触屏热区：窄屏与粗指针设备下任务页可交互控件保证舒适点击区 */
 @media (max-width: 767px), (pointer: coarse) {
   .tasks-filter__tab,
   .tasks-view-switch__btn,
@@ -721,23 +701,18 @@
   .tasks-group__action,
   .tasks-row__action-btn,
   .tasks-restore-btn,
-  .tasks-popover__item,
-  .tasks-feedback-undo,
+  .tasks-popover__item {
+    min-height: 40px;
+  }
+
   .tasks-warning-banner__retry {
-    min-height: 44px;
+    min-height: 36px;
   }
 
   .tasks-row__more-btn {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
-  }
-
-  /* 仅在任务页作用域内覆盖，避免影响其他页面的提示条关闭按钮 */
-  .tasks-detail .feedback-banner__close {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0 var(--space-3);
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
   }
 }

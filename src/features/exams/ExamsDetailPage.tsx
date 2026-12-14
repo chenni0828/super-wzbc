@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import {
+  FloatingNotice,
+  type FloatingNoticeTone,
+} from "../../shared/FloatingNotice";
+import {
   formatShanghaiDateTimeRange,
   getShanghaiCurrentYear,
 } from "../../shared/time";
@@ -63,6 +67,7 @@ export function ExamsDetailPage({
   const [result, setResult] = useState<ExamsListResponse | null>(null);
   const { items = [], semesterLabel = null, lastSyncedAt = null } = result ?? {};
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
   const [hasLoadError, setHasLoadError] = useState(false);
   // 首屏即读取中：避免读取完成前闪现「尚未同步」空态
   const [isLoading, setIsLoading] = useState(true);
@@ -112,6 +117,7 @@ export function ExamsDetailPage({
         loadErrorRef.current = message;
         setHasLoadError(true);
         setLoadErrorMessage(message);
+        setFeedbackTone("error");
         setFeedback(message);
         return;
       }
@@ -152,6 +158,7 @@ export function ExamsDetailPage({
       }
       // 同步期间若读取被取代（失效的读取不会再回来），由同步结果收尾加载态
       setIsLoading(false);
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
     });
 
@@ -194,30 +201,22 @@ export function ExamsDetailPage({
         </div>
       </header>
 
-      {feedback && (
-        <div className="feedback-banner" role={hasLoadError ? "alert" : "status"}>
-          <span>{feedback}</span>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-            {hasLoadError && (
-              <button
-                type="button"
-                className="feedback-banner__close"
-                disabled={busy || isLoading}
-                onClick={handleRetryLoad}
-              >
-                重试
-              </button>
-            )}
-            <button
-              type="button"
-              className="feedback-banner__close"
-              onClick={() => setFeedback(null)}
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-      )}
+      <FloatingNotice
+        message={feedback}
+        tone={hasLoadError || feedbackTone === "error" ? "error" : "info"}
+        actions={
+          hasLoadError
+            ? [
+                {
+                  label: "重试",
+                  disabled: busy || isLoading,
+                  onClick: handleRetryLoad,
+                },
+              ]
+            : undefined
+        }
+        onClose={() => setFeedback(null)}
+      />
 
       <section className="exams-toolbar" aria-label="考试学期筛选">
         <label className="exams-toolbar__field">

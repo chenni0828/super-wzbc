@@ -1,4 +1,75 @@
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+function getShanghaiDayIndex(ms: number): number {
+  return Math.floor((ms + SHANGHAI_OFFSET_MS) / DAY_MS);
+}
+
+function parseTimestampMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed)) return parsed;
+
+  // 兼容不带时区的 `YYYY-MM-DD HH:mm(:ss)`（按东八区解析）
+  const normalized = trimmed.replace(" ", "T");
+  const hasTz = /([zZ]|[+-]\d{2}:\d{2})$/.test(normalized);
+  if (!hasTz && /^\d{4}-\d{2}-\d{2}T\d{1,2}:\d{2}/.test(normalized)) {
+    const withSeconds = /T\d{1,2}:\d{2}:\d{2}/.test(normalized)
+      ? `${normalized}+08:00`
+      : `${normalized}:00+08:00`;
+    parsed = Date.parse(withSeconds);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/**
+ * 将同步时间戳格式化为易扫读的相对时间（如「刚刚」「6 分钟前」「昨日 14:20」）。
+ * 无法解析为时间戳时安全回落为原始字符串；空值返回 null。
+ */
+export function formatRelativeSyncTime(
+  iso: string | null | undefined,
+  nowMs: number = Date.now()
+): string | null {
+  if (!iso) return null;
+  const trimmed = iso.trim();
+  if (!trimmed) return null;
+
+  const targetMs = parseTimestampMs(trimmed);
+  if (targetMs === null) {
+    return trimmed;
+  }
+
+  const diffMs = nowMs - targetMs;
+  if (diffMs >= -5 * MINUTE_MS && diffMs < MINUTE_MS) {
+    return "刚刚";
+  }
+  if (diffMs >= MINUTE_MS && diffMs < HOUR_MS) {
+    return `${Math.floor(diffMs / MINUTE_MS)} 分钟前`;
+  }
+
+  const p = getShanghaiParts(targetMs);
+  const nowP = getShanghaiParts(nowMs);
+  const hh = String(p.hours).padStart(2, "0");
+  const mm = String(p.minutes).padStart(2, "0");
+  const dayDiff = getShanghaiDayIndex(nowMs) - getShanghaiDayIndex(targetMs);
+
+  if (diffMs >= HOUR_MS && diffMs < DAY_MS && dayDiff === 0) {
+    return `${Math.floor(diffMs / HOUR_MS)} 小时前`;
+  }
+  if (dayDiff === 1) {
+    return `昨日 ${hh}:${mm}`;
+  }
+  const month = String(p.month).padStart(2, "0");
+  const day = String(p.day).padStart(2, "0");
+  if (p.year === nowP.year) {
+    return `${month}-${day} ${hh}:${mm}`;
+  }
+  return `${p.year}-${month}-${day} ${hh}:${mm}`;
+}
 
 export interface ShanghaiDateParts {
   year: number;

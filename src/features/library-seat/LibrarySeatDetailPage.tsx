@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ExternalLink, RefreshCw } from "lucide-react";
 import {
+  FloatingNotice,
+  type FloatingNoticeTone,
+} from "../../shared/FloatingNotice";
+import {
   invalidateMemorySnapshot,
   readMemorySnapshot,
   writeMemorySnapshot,
@@ -82,6 +86,7 @@ export function LibrarySeatDetailPage({
   const [pendingModal, setPendingModal] =
     useState<PendingSeatModalAction | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
   const [loadError, setLoadError] = useState<string | null>(null);
   const lastAssistEventRef = useRef<{
     phase: AutoAssistStatus["phase"] | null;
@@ -246,6 +251,7 @@ export function LibrarySeatDetailPage({
       }
     }
     setLoadError(null);
+    setFeedbackTone(res.ok ? "info" : "error");
     setFeedback(res.message);
   };
 
@@ -292,6 +298,7 @@ export function LibrarySeatDetailPage({
     runAction("open-official", async () => {
       const res = await openLibrarySeatOfficialPage({ useSsoEntry: false });
       if (!mountedRef.current) return;
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
     });
 
@@ -305,6 +312,7 @@ export function LibrarySeatDetailPage({
       if (res.code === "SESSION_EXPIRED") {
         setSessionStatus("expired");
       }
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
     });
 
@@ -315,6 +323,7 @@ export function LibrarySeatDetailPage({
       if (res.data) {
         setAutoStatus(res.data);
       }
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
     });
 
@@ -422,39 +431,28 @@ export function LibrarySeatDetailPage({
         </div>
       </header>
 
-      {bannerMessage && (
-        <div
-          className="feedback-banner"
-          role={loadError != null ? "alert" : "status"}
-        >
-          <span>{bannerMessage}</span>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-            {loadError != null && (
-              <button
-                type="button"
-                className="feedback-banner__close"
-                disabled={busy}
-                onClick={() => {
-                  setFeedback(null);
-                  reload();
-                }}
-              >
-                重试
-              </button>
-            )}
-            <button
-              type="button"
-              className="feedback-banner__close"
-              onClick={() => {
-                setFeedback(null);
-                setLoadError(null);
-              }}
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-      )}
+      <FloatingNotice
+        message={bannerMessage}
+        tone={loadError != null || feedbackTone === "error" ? "error" : "info"}
+        actions={
+          loadError != null
+            ? [
+                {
+                  label: "重试",
+                  disabled: busy,
+                  onClick: () => {
+                    setFeedback(null);
+                    reload();
+                  },
+                },
+              ]
+            : undefined
+        }
+        onClose={() => {
+          setFeedback(null);
+          setLoadError(null);
+        }}
+      />
 
       <MySeatBanner
         mySeat={effectiveSnapshot.mySeat}

@@ -38,7 +38,12 @@
 
 .sync-toast--failed,
 .sync-toast--partial {
-  border-style: dashed;
+  border-color: var(--signal-critical-border);
+}
+
+.sync-toast--failed .sync-toast__icon,
+.sync-toast--partial .sync-toast__icon {
+  color: var(--signal-critical);
 }
 
 .sync-toast__head {
@@ -167,7 +172,12 @@
 }
 
 .sync-toast__step--failed {
-  border: 1px dashed var(--border-strong);
+  border: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+}
+
+.sync-toast__step--failed .sync-toast__step-icon {
+  color: var(--signal-critical);
 }
 
 .sync-toast__step--skipped,

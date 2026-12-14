@@ -15,7 +15,7 @@
 }
 
 .toolbox-tile {
-  padding: var(--space-6);
+  padding: var(--space-5) var(--space-6);
   border-radius: var(--radius-card);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-canvas);
@@ -23,8 +23,8 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: var(--space-5);
-  min-height: 184px;
+  gap: var(--space-4);
+  min-height: 156px;
   transition:
     border-color var(--transition-fast),
     background-color var(--transition-fast);
@@ -61,12 +61,30 @@
   color: var(--ink-inverted);
 }
 
+.toolbox-tile__top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .toolbox-tile__source {
   font-size: var(--text-sm);
   color: var(--ink-secondary);
   padding: 3px 10px;
   border-radius: var(--radius-pill);
   background-color: var(--bg-surface);
+}
+
+.toolbox-tile__chevron {
+  color: var(--ink-muted);
+  transition:
+    color var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.toolbox-tile:hover .toolbox-tile__chevron {
+  color: var(--ink-primary);
+  transform: translateX(2px);
 }
 
 .toolbox-tile__body {
@@ -88,23 +106,6 @@
   line-height: 1.5;
 }
 
-.toolbox-tile__foot {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink-primary);
-}
-
-.toolbox-extensible-note {
-  padding: var(--space-4) var(--space-5);
-  border-radius: var(--radius-card);
-  border: 1px dashed var(--border-default);
-  font-size: 13px;
-  color: var(--ink-muted);
-}
-
 @media (max-width: 767px) {
   .toolbox-grid {
     grid-template-columns: 1fr;
@@ -112,7 +113,7 @@
   }
 
   .toolbox-tile {
-    min-height: 152px;
+    min-height: 132px;
     padding: var(--space-5);
   }
 }

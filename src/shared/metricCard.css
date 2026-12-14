@@ -22,6 +22,16 @@
   background-color: var(--bg-canvas);
 }
 
+.metric-card--urgent {
+  border-color: var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
+}
+
+.metric-card--urgent:hover {
+  border-color: var(--signal-critical);
+  background-color: var(--signal-critical-bg);
+}
+
 .metric-card__head {
   display: flex;
   align-items: center;
@@ -93,7 +103,7 @@
 }
 
 .metric-card__foot--urgent {
-  color: var(--ink-primary);
+  color: var(--signal-critical);
   font-weight: 600;
 }
 

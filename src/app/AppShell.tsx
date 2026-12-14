@@ -9,6 +9,7 @@ interface AppShellProps {
   viewport: ViewportMode;
   activeTab: NavTabId;
   resolvedTheme: ResolvedTheme;
+  wideContent?: boolean;
   onSelectTab: (tab: NavTabId) => void;
   onToggleTheme: () => void;
   children: ReactNode;
@@ -30,6 +31,7 @@ export function AppShell({
   viewport,
   activeTab,
   resolvedTheme,
+  wideContent = false,
   onSelectTab,
   onToggleTheme,
   children,
@@ -44,7 +46,30 @@ export function AppShell({
       {isDesktop && (
         <aside className="desktop-rail" aria-label="主导航">
           <div className="desktop-rail__brand">
-            <span className="desktop-rail__mark" aria-hidden="true" />
+            <span className="desktop-rail__mark" aria-hidden="true">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect
+                  x="2.5"
+                  y="2.5"
+                  width="19"
+                  height="19"
+                  rx="4"
+                  stroke="currentColor"
+                  strokeWidth="2.4"
+                />
+                <path
+                  d="M12 3V21M3 12H21"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                />
+              </svg>
+            </span>
             <span className="desktop-rail__wordmark">SuperWZBC</span>
           </div>
 
@@ -71,7 +96,7 @@ export function AppShell({
               type="button"
               className="desktop-rail__theme"
               onClick={onToggleTheme}
-              aria-label={resolvedTheme === "light" ? "切换到纯黑模式" : "切换到纯白模式"}
+              aria-label={resolvedTheme === "light" ? "切换到深色模式" : "切换到浅色模式"}
             >
               {resolvedTheme === "light" ? (
                 <>
@@ -90,7 +115,11 @@ export function AppShell({
       )}
 
       <main className="app-shell__main">
-        <div className="app-shell__container">{children}</div>
+        <div
+          className={`app-shell__container${wideContent ? " app-shell__container--wide" : ""}`}
+        >
+          {children}
+        </div>
       </main>
 
       {!isDesktop && (

@@ -1,5 +1,6 @@
 pub mod http;
 pub mod storage;
+pub mod theme;
 pub mod time;
 pub mod vault;
 

@@ -16,6 +16,11 @@ import "../../shared/metricCard.css";
 
 export const ELECTRICITY_SUMMARY_CACHE_KEY = "electricity.summary";
 
+export interface ElectricityCardStatusReport {
+  urgent: { title: string; detail: string } | null;
+  lastSyncedAt: string | null;
+}
+
 interface ElectricityMetricCardProps {
   refreshKey?: number;
   onOpenDetail: () => void;
@@ -23,6 +28,8 @@ interface ElectricityMetricCardProps {
   summaryOverride?: ElectricitySummary | null;
   /** 可选覆盖当前时间戳（毫秒），便于确定性冒烟测试 */
   nowMsOverride?: number;
+  /** 可选向首页上报紧急告警与同步时间，避免首页重复请求 */
+  onStatusChange?: (report: ElectricityCardStatusReport) => void;
 }
 
 export function ElectricityMetricCard({
@@ -30,6 +37,7 @@ export function ElectricityMetricCard({
   onOpenDetail,
   summaryOverride,
   nowMsOverride,
+  onStatusChange,
 }: ElectricityMetricCardProps) {
   const [fetchedSummary, setFetchedSummary] =
     useState<ElectricitySummary | null>(() =>
@@ -80,6 +88,37 @@ export function ElectricityMetricCard({
   const isUrgent =
     prediction.status === "depleted" ||
     (prediction.status === "counting" && (prediction.days ?? 0) === 0);
+
+  const urgentTitle = (() => {
+    if (!isUrgent) return null;
+    if (prediction.status === "depleted") {
+      const isArrears =
+        summary?.remainingKwh != null && summary.remainingKwh < 0;
+      return isArrears ? "宿舍电费已欠费" : "宿舍电量预计已用完";
+    }
+    return "宿舍电量不足 24 小时";
+  })();
+
+  const urgentDetail = (() => {
+    if (!isUrgent) return null;
+    if (prediction.status === "depleted") {
+      const isArrears =
+        summary?.remainingKwh != null && summary.remainingKwh < 0;
+      return isArrears ? "请尽快充值以免断电" : "请联网核对并及时充值";
+    }
+    return forecastHint ? `${forecastHint} · 请及时充值` : "请及时充值";
+  })();
+
+  const reportedSyncedAt = summary?.lastSyncedAt ?? null;
+  useEffect(() => {
+    onStatusChange?.({
+      urgent:
+        urgentTitle && urgentDetail
+          ? { title: urgentTitle, detail: urgentDetail }
+          : null,
+      lastSyncedAt: reportedSyncedAt,
+    });
+  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt]);
 
   const renderValueRow = () => {
     if (prediction.status === "empty") {
@@ -222,7 +261,7 @@ export function ElectricityMetricCard({
   return (
     <button
       type="button"
-      className="metric-card"
+      className={`metric-card${isUrgent ? " metric-card--urgent" : ""}`}
       onClick={onOpenDetail}
       aria-label={accessibleSummary}
       data-testid="metric-card-electricity"

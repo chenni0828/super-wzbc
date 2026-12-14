@@ -177,8 +177,8 @@
 }
 
 .electricity-tabs__item.is-active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
   font-weight: 600;
 }
 
@@ -258,9 +258,9 @@
 }
 
 .electricity-chart__range-btn.is-active {
-  border-color: var(--border-strong);
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  border-color: var(--bg-selected);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
   font-weight: 600;
 }
 
@@ -463,12 +463,12 @@
   color: var(--ink-secondary);
 }
 
-/* 本地电费数据读取失败且无可展示数据时的独立错误态（实线边框，与虚线空态区分） */
+/* 本地电费数据读取失败且无可展示数据时的独立错误态（信号色边框与底色） */
 .electricity-error {
   padding: var(--space-6) var(--space-4);
   border-radius: var(--radius-card);
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-surface);
+  border: 1px solid var(--signal-critical-border);
+  background-color: var(--signal-critical-bg);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -478,6 +478,7 @@
 .electricity-error__title {
   font-size: var(--text-base);
   font-weight: 600;
+  color: var(--signal-critical);
 }
 
 .electricity-error__desc {

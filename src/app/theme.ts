@@ -1,9 +1,21 @@
 import { useEffect, useState } from "react";
+import { invokeBackend, isTauriRuntime } from "../platform/tauriBridge";
 
 export type ThemePreference = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
 
 const STORAGE_KEY = "superwzbc.theme";
+
+function syncNativeTheme(theme: ResolvedTheme): void {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  void invokeBackend<null>(
+    "app_set_native_theme",
+    { theme },
+    () => ({ ok: true, code: "OK", message: "", data: null })
+  );
+}
 
 function readStoredPreference(): ThemePreference {
   if (typeof window === "undefined") {
@@ -55,6 +67,7 @@ export function useThemePreference() {
     if (meta) {
       meta.setAttribute("content", themeColor);
     }
+    syncNativeTheme(resolvedTheme);
     try {
       window.localStorage.setItem(STORAGE_KEY, preference);
     } catch {

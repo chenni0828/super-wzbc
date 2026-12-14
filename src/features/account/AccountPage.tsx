@@ -3,6 +3,10 @@ import { AlertCircle, Loader2 } from "lucide-react";
 import type { ApiResponse } from "../../platform/contracts";
 import type { ThemePreference } from "../../app/theme";
 import {
+  FloatingNotice,
+  type FloatingNoticeTone,
+} from "../../shared/FloatingNotice";
+import {
   clearMemorySnapshots,
   readMemorySnapshot,
   writeMemorySnapshot,
@@ -38,8 +42,8 @@ interface AccountPageProps {
 }
 
 const THEME_OPTIONS: readonly { id: ThemePreference; label: string }[] = [
-  { id: "light", label: "纯白" },
-  { id: "dark", label: "纯黑" },
+  { id: "light", label: "浅色" },
+  { id: "dark", label: "深色" },
   { id: "system", label: "跟随系统" },
 ];
 
@@ -74,6 +78,7 @@ export function AccountPage({
     Partial<Record<AccountProviderId, boolean>>
   >({});
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
   const [loadReloadTick, setLoadReloadTick] = useState(0);
   const [hasLoadError, setHasLoadError] = useState(false);
   // 首屏读取完成前显示「校验中」，失败且无可用数据时显示独立错误态；
@@ -119,6 +124,7 @@ export function AccountPage({
     let active = true;
     const applyLoadFailure = (message: string) => {
       setHasLoadError(true);
+      setFeedbackTone("error");
       setFeedback(message);
       setLoadErrorMessage(message);
       // 已有可用数据时保留卡片仅以提示条告知；从未成功读取过才进入独立错误态
@@ -188,6 +194,7 @@ export function AccountPage({
         });
       }
       setHasLoadError(false);
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
     } finally {
       if (mountedRef.current) setProviderBusy(providerId, false);
@@ -207,7 +214,10 @@ export function AccountPage({
         invalidateSession(input.providerId);
         void onStartDataSync?.({
           providerId: input.providerId,
-          stepIds: input.targetSubService === "electricity" ? ["electricity"] : undefined,
+          stepIds:
+            input.targetSubService === "electricity"
+              ? ["electricity", "library_seat"]
+              : undefined,
         });
       }
       if (mountedRef.current) {
@@ -240,32 +250,16 @@ export function AccountPage({
         <h1 className="page-header__title">个人中心</h1>
       </header>
 
-      {feedback && loadPhase !== "error" && (
-        <div
-          className="feedback-banner"
-          role={hasLoadError ? "alert" : "status"}
-        >
-          <span>{feedback}</span>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-            {hasLoadError && (
-              <button
-                type="button"
-                className="feedback-banner__close"
-                onClick={handleRetryLoad}
-              >
-                重试
-              </button>
-            )}
-            <button
-              type="button"
-              className="feedback-banner__close"
-              onClick={() => setFeedback(null)}
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-      )}
+      <FloatingNotice
+        message={loadPhase !== "error" ? feedback : null}
+        tone={hasLoadError || feedbackTone === "error" ? "error" : "info"}
+        actions={
+          hasLoadError
+            ? [{ label: "重试", onClick: handleRetryLoad }]
+            : undefined
+        }
+        onClose={() => setFeedback(null)}
+      />
 
       {loadPhase === "loading" ? (
         <section
@@ -349,7 +343,7 @@ export function AccountPage({
         <div className="account-pref-card">
           <div>
             <h2 className="account-pref-card__title">外观主题</h2>
-            <p className="account-pref-card__desc">纯白浅色、纯黑深色或跟随系统</p>
+            <p className="account-pref-card__desc">浅色、深色或跟随系统</p>
           </div>
 
           <div

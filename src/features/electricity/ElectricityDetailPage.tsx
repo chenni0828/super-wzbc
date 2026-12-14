@@ -2,6 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import {
+  FloatingNotice,
+  type FloatingNoticeTone,
+} from "../../shared/FloatingNotice";
+import {
   invalidateMemorySnapshot,
   readMemorySnapshot,
   writeMemorySnapshot,
@@ -81,6 +85,7 @@ export function ElectricityDetailPage({
     useState<AccountConnectionStatus>("unauthenticated");
   const [recordTab, setRecordTab] = useState<RecordTab>("usage");
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
   /** 最近一次读取本地电费数据失败时的后端错误信息；读取成功或有效同步后清空 */
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(
@@ -169,6 +174,7 @@ export function ElectricityDetailPage({
       ) {
         setLoadError(null);
       }
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
     });
 
@@ -348,36 +354,25 @@ export function ElectricityDetailPage({
         </div>
       </header>
 
-      {bannerMessage && (
-        <div
-          className="feedback-banner"
-          role={loadError != null ? "alert" : "status"}
-        >
-          <span>{bannerMessage}</span>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-            {loadError != null && (
-              <button
-                type="button"
-                className="feedback-banner__close"
-                disabled={busy || isLoading}
-                onClick={handleRetryRead}
-              >
-                重试
-              </button>
-            )}
-            <button
-              type="button"
-              className="feedback-banner__close"
-              onClick={() => {
-                setFeedback(null);
-                setLoadError(null);
-              }}
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-      )}
+      <FloatingNotice
+        message={bannerMessage}
+        tone={loadError != null || feedbackTone === "error" ? "error" : "info"}
+        actions={
+          loadError != null
+            ? [
+                {
+                  label: "重试",
+                  disabled: busy || isLoading,
+                  onClick: handleRetryRead,
+                },
+              ]
+            : undefined
+        }
+        onClose={() => {
+          setFeedback(null);
+          setLoadError(null);
+        }}
+      />
 
       <section className="electricity-hero" aria-label="电费核心指标">
         <div className="electricity-hero__cells">

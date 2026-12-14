@@ -8,6 +8,10 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
+import {
+  FloatingNotice,
+  type FloatingNoticeTone,
+} from "../../shared/FloatingNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { invalidateMemorySnapshot } from "../../shared/snapshotCache";
 import {
@@ -137,6 +141,7 @@ export function ScheduleEditorPage({
 
   const [form, setForm] = useState<CourseFormState>(INITIAL_FORM);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
   const [submitting, setSubmitting] = useState(false);
   const [deletingCourseId, setDeletingCourseId] = useState<string | null>(null);
   const [confirmDeleteCourse, setConfirmDeleteCourse] =
@@ -164,6 +169,7 @@ export function ScheduleEditorPage({
     });
     if (!mountedRef.current) return;
     if (!snapRes.ok) {
+      setFeedbackTone("error");
       setFeedback(snapRes.message || "刷新本地课表失败");
       return;
     }
@@ -179,12 +185,14 @@ export function ScheduleEditorPage({
     ]).then(([snapRes, settingsRes]) => {
       if (!active) return;
       if (!snapRes.ok) {
+        setFeedbackTone("error");
         setFeedback(snapRes.message || "读取课表数据失败");
       } else {
         setCourses(snapRes.data?.courses ?? []);
         setUnscheduledCourses(snapRes.data?.unscheduledCourses ?? []);
       }
       if (!settingsRes.ok) {
+        setFeedbackTone("error");
         setFeedback(settingsRes.message || "读取课表设置失败");
       } else if (settingsRes.data && settingsSeqRef.current === 0) {
         setSettings(settingsRes.data);
@@ -219,6 +227,7 @@ export function ScheduleEditorPage({
       }
       if (!mountedRef.current || seq !== settingsSeqRef.current) return;
       setSettings(confirmedSettingsRef.current);
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
       if (res.ok) await reloadSchedule();
     };
@@ -235,16 +244,19 @@ export function ScheduleEditorPage({
   const handleSubmitCourse = async (event: FormEvent) => {
     event.preventDefault();
     if (!form.name.trim()) {
+      setFeedbackTone("error");
       setFeedback("请填写课程名称后再保存。");
       return;
     }
     if (form.endSection < form.startSection) {
+      setFeedbackTone("error");
       setFeedback("结束节次不能早于起始节次。");
       return;
     }
 
     const weeks = parseWeeksExpression(form.weeksText);
     if (weeks.length === 0) {
+      setFeedbackTone("error");
       setFeedback("请输入有效的上课周次（如 1-16、1-16周(单) 或 1,3,5）。");
       return;
     }
@@ -265,6 +277,7 @@ export function ScheduleEditorPage({
         note: form.note.trim() || null,
       });
       if (!mountedRef.current) return;
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
       if (res.ok) {
         invalidateMemorySnapshot("schedule.snapshot");
@@ -285,6 +298,7 @@ export function ScheduleEditorPage({
     try {
       const res = await deleteCourse(target.id);
       if (!mountedRef.current) return;
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
       if (res.ok) {
         invalidateMemorySnapshot("schedule.snapshot");
@@ -318,6 +332,7 @@ export function ScheduleEditorPage({
       } else if (res.ok) {
         invalidateMemorySnapshot("schedule.snapshot");
       }
+      setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
     } finally {
       if (mountedRef.current) {
@@ -401,18 +416,11 @@ export function ScheduleEditorPage({
         </div>
       </header>
 
-      {feedback && (
-        <div className="feedback-banner" role="status">
-          <span>{feedback}</span>
-          <button
-            type="button"
-            className="feedback-banner__close"
-            onClick={() => setFeedback(null)}
-          >
-            关闭
-          </button>
-        </div>
-      )}
+      <FloatingNotice
+        message={feedback}
+        tone={feedbackTone}
+        onClose={() => setFeedback(null)}
+      />
 
       <section
         className="schedule-editor__panel schedule-editor__panel--settings"

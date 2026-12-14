@@ -2,6 +2,7 @@ export { LibrarySeatDetailPage } from "./LibrarySeatDetailPage";
 export {
   LIBRARY_SEAT_SNAPSHOT_CACHE_KEY,
   LibrarySeatMetricCard,
+  type LibrarySeatCardStatusReport,
 } from "./LibrarySeatMetricCard";
 export {
   cancelLibrarySeat,
