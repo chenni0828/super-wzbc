@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
-import { ArrowLeft, RefreshCw } from "lucide-react";
+import { ChevronLeft, RefreshCw } from "lucide-react";
 import {
   FloatingNotice,
   type FloatingNoticeTone,
@@ -268,28 +268,30 @@ export function ElectricityDetailPage({
   if (showLoadErrorState) {
     return (
       <div className="electricity-detail">
-        <div className="subpage-topbar">
-          <button type="button" className="subpage-topbar__back" onClick={onBack}>
-            <ArrowLeft size={18} strokeWidth={1.9} aria-hidden="true" />
-            <span>返回功能</span>
-          </button>
-
+        <header className="subpage-topbar">
           <button
-            type="button"
-            className="btn-secondary"
-            onClick={handleRefresh}
-            disabled={busy}
-          >
-            <RefreshCw size={15} strokeWidth={1.8} aria-hidden="true" />
-            <span>{busy ? "刷新中" : "刷新电费"}</span>
+          type="button"
+          className="subpage-topbar__back"
+          onClick={onBack}
+          data-testid="subpage-back-btn"
+        >
+            <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+            <span>功能</span>
           </button>
-        </div>
 
-        <header className="page-header electricity-page-header">
-          <div className="electricity-page-header__body">
-            <div className="electricity-page-header__row">
-              <h1 className="page-header__title">宿舍电费</h1>
-            </div>
+          <h1 className="subpage-topbar__title">宿舍电费</h1>
+
+          <div className="subpage-topbar__right">
+            <button
+              type="button"
+              className="subpage-topbar__action"
+              onClick={handleRefresh}
+              disabled={busy}
+              data-testid="electricity-refresh-btn"
+            >
+              <RefreshCw size={14} strokeWidth={1.9} aria-hidden="true" />
+              <span>{busy ? "刷新中" : "刷新"}</span>
+            </button>
           </div>
         </header>
 
@@ -316,43 +318,39 @@ export function ElectricityDetailPage({
 
   return (
     <div className="electricity-detail">
-      <div className="subpage-topbar">
-        <button type="button" className="subpage-topbar__back" onClick={onBack}>
-          <ArrowLeft size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>返回功能</span>
-        </button>
-
+      <header className="subpage-topbar">
         <button
           type="button"
-          className="btn-secondary"
-          onClick={handleRefresh}
-          disabled={busy}
+          className="subpage-topbar__back"
+          onClick={onBack}
+          data-testid="subpage-back-btn"
         >
-          <RefreshCw size={15} strokeWidth={1.8} aria-hidden="true" />
-          <span>{busy ? "刷新中" : "刷新电费"}</span>
+          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+          <span>功能</span>
         </button>
-      </div>
 
-      <header className="page-header electricity-page-header">
-        <div className="electricity-page-header__body">
-          <div className="electricity-page-header__row">
-            <h1 className="page-header__title">宿舍电费</h1>
-            {summary?.roomLabel && (
-              <span
-                className="electricity-room-pill tabular"
-                data-testid="electricity-room-pill"
-              >
-                {summary.roomLabel}
-              </span>
-            )}
-          </div>
-          {!summary?.roomLabel && (
-            <p className="page-header__subtitle tabular">
-              通过智慧门户会话自动读取校方绑定寝室
-            </p>
-          )}
+        <h1 className="subpage-topbar__title">宿舍电费</h1>
+
+        <div className="subpage-topbar__right">
+          <button
+            type="button"
+            className="subpage-topbar__action"
+            onClick={handleRefresh}
+            disabled={busy}
+            data-testid="electricity-refresh-btn"
+          >
+            <RefreshCw size={14} strokeWidth={1.9} aria-hidden="true" />
+            <span>{busy ? "刷新中" : "刷新"}</span>
+          </button>
         </div>
       </header>
+
+      <p
+        className="subpage-subtitle tabular"
+        data-testid={summary?.roomLabel ? "electricity-room-pill" : undefined}
+      >
+        {summary?.roomLabel ?? "自动读取校方绑定寝室电费"}
+      </p>
 
       <FloatingNotice
         message={bannerMessage}

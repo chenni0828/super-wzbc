@@ -2,9 +2,10 @@
   position: fixed;
   z-index: var(--z-toast);
   border-radius: var(--radius-card);
-  border: 1.5px solid var(--border-strong);
+  border: 1px solid var(--border-default);
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
+  box-shadow: var(--shadow-floating-notice);
   padding: 14px 16px;
   max-height: calc(100dvh - 48px - var(--safe-top) - var(--safe-bottom));
   display: flex;
@@ -38,7 +39,19 @@
 
 .sync-toast--failed,
 .sync-toast--partial {
-  border-color: var(--signal-critical-border);
+  border-color: var(--border-default);
+}
+
+.sync-toast--failed::before,
+.sync-toast--partial::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+  pointer-events: none;
 }
 
 .sync-toast--failed .sync-toast__icon,
@@ -172,8 +185,20 @@
 }
 
 .sync-toast__step--failed {
-  border: 1px solid var(--signal-critical-border);
-  background-color: var(--signal-critical-bg);
+  position: relative;
+  overflow: hidden;
+  background-color: var(--bg-surface);
+}
+
+.sync-toast__step--failed::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+  pointer-events: none;
 }
 
 .sync-toast__step--failed .sync-toast__step-icon {
@@ -261,8 +286,9 @@
   min-height: 32px;
   padding: 0 12px;
   border-radius: var(--radius-pill);
-  border: 1.5px solid var(--border-strong);
+  border: 1px solid var(--border-default);
   background-color: var(--bg-canvas);
+  box-shadow: var(--shadow-floating-notice);
   color: var(--ink-primary);
   font-size: var(--text-sm);
   font-weight: 600;

@@ -136,10 +136,14 @@
 
 .app-shell--mobile .app-shell__container {
   width: 100%;
-  padding: calc(var(--space-5) + var(--safe-top))
+  padding: calc(var(--space-4) + var(--safe-top))
     calc(var(--space-4) + var(--safe-right))
     calc(var(--bottom-nav-height) + var(--space-6) + var(--safe-bottom))
     calc(var(--space-4) + var(--safe-left));
+}
+
+.app-shell--mobile.app-shell--no-tabbar .app-shell__container {
+  padding-bottom: calc(var(--space-6) + var(--safe-bottom));
 }
 
 /* 移动端底部导航栏 */
@@ -165,8 +169,18 @@
   justify-content: center;
   gap: 3px;
   min-height: 48px;
+  border-radius: var(--radius-control);
   color: var(--ink-muted);
   transition: color var(--transition-fast);
+}
+
+.mobile-tabbar__item:focus-visible {
+  outline: none;
+}
+
+.mobile-tabbar__item:focus-visible .mobile-tabbar__icon {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
 }
 
 .mobile-tabbar__icon {

@@ -3,7 +3,7 @@
   --week-columns: 7;
   --week-axis-width: 50px;
   --section-row-height: 62px;
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-board);
   background-color: var(--bg-canvas);
   overflow: hidden;
@@ -40,8 +40,7 @@
   color: var(--ink-secondary);
   font-weight: 500;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-shrink: 0;
 }
 
 .schedule-board__actions {
@@ -107,28 +106,43 @@
   }
 
   .schedule-board__view-switch:hover {
-    background-color: var(--bg-inverted);
-    color: var(--ink-inverted);
+    background-color: var(--bg-surface-hover);
+    color: var(--ink-primary);
   }
 }
 
 .schedule-board__view-switch:active {
-  background-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
 }
 
-/* 移动端顶部可左右滑动日期条（严格保持原有布局与交互不变） */
+/* 移动端顶部可左右滑动日期条（增加滚动留白与边缘渐隐，避免首尾胶囊生硬裁切） */
 .schedule-date-strip {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: var(--space-3) var(--space-4);
+  scroll-padding-inline: var(--space-4);
   border-bottom: 1px solid var(--border-subtle);
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scroll-snap-type: x proximity;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 14px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 14px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
 }
 
 .schedule-date-strip::-webkit-scrollbar {
@@ -591,6 +605,7 @@
 
 .week-grid__course {
   position: relative;
+  container-type: inline-size;
   margin: 2px;
   padding: 5px 6px 5px 7px;
   min-width: 0;
@@ -623,8 +638,8 @@
 }
 
 .week-grid__course.is-live {
-  border: 1.5px solid var(--border-strong);
-  border-left: 3.5px solid var(--course-border, var(--ink-primary));
+  border: 1px solid var(--ink-primary);
+  border-left: 3px solid var(--course-border, var(--ink-primary));
   background-color: var(--bg-canvas);
 }
 
@@ -666,14 +681,10 @@
   font-weight: 600;
   line-height: 1.25;
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-all;
-}
-
-.week-grid__course.is-compact .week-grid__course-name {
-  -webkit-line-clamp: 2;
 }
 
 .week-grid__course-meta {
@@ -685,6 +696,13 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-all;
+}
+
+/* 4.7 列宽 < 50px 时自动隐藏地点，只保留课程名 */
+@container (max-width: 49px) {
+  .week-grid__course-meta {
+    display: none;
+  }
 }
 
 .week-grid__course-foot {
@@ -727,7 +745,7 @@
 
 .schedule-empty-card {
   pointer-events: auto;
-  max-width: 360px;
+  max-width: 400px;
   padding: var(--space-6);
   border-radius: var(--radius-card);
   border: 1px solid var(--border-strong);
@@ -744,6 +762,7 @@
   margin-top: 6px;
   font-size: 13px;
   color: var(--ink-secondary);
+  text-wrap: balance;
 }
 
 .schedule-empty-card__actions {
@@ -763,9 +782,22 @@
 }
 
 .schedule-empty-card--error {
+  position: relative;
+  overflow: hidden;
   border-width: 1px;
-  border-color: var(--signal-critical-border);
-  background-color: var(--signal-critical-bg);
+  border-color: var(--border-subtle);
+  background-color: var(--bg-canvas);
+}
+
+.schedule-empty-card--error::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+  pointer-events: none;
 }
 
 .schedule-empty-card--error .schedule-empty-card__title {
@@ -842,8 +874,8 @@
 }
 
 .day-card.is-live {
-  border: 1.5px solid var(--border-strong);
-  border-left: 4px solid var(--course-border, var(--ink-primary));
+  border: 1px solid var(--ink-primary);
+  border-left: 3px solid var(--course-border, var(--ink-primary));
   background-color: var(--bg-canvas);
 }
 
@@ -1158,6 +1190,10 @@
   opacity: 0.35;
 }
 
+:root[data-theme="dark"] .month-matrix__cell.is-outside {
+  opacity: 0.56;
+}
+
 .month-matrix__cell.is-selected {
   border-color: var(--border-strong);
   background-color: var(--bg-surface);
@@ -1184,13 +1220,13 @@
   color: var(--ink-muted);
 }
 
-/* 底部栏 */
+/* 底部栏：去掉同步时间，只留设置入口 */
 .schedule-board__footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: var(--space-3);
-  padding: var(--space-3) var(--space-6);
+  padding: var(--space-2) var(--space-5);
   border-top: 1px solid var(--border-subtle);
   background-color: var(--bg-canvas);
 }
@@ -1199,9 +1235,7 @@
   font-size: var(--text-sm);
   color: var(--ink-muted);
   min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.4;
 }
 
 .schedule-board__footer-link {

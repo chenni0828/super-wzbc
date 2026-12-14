@@ -209,6 +209,19 @@ export function useUpdater(): UpdaterController {
     setFeedback(null);
   }, []);
 
+  const resetState = useCallback(() => {
+    checkingRef.current = false;
+    updatingRef.current = false;
+    clearIgnoredUpdateVersion();
+    setLastCheck(null);
+    setProgress(null);
+    setChecking(false);
+    setUpdating(false);
+    setModalOpen(false);
+    setFeedback(null);
+    setIgnoredVersionState(null);
+  }, []);
+
   return {
     runtimeStatus,
     lastCheck,
@@ -225,5 +238,6 @@ export function useUpdater(): UpdaterController {
     openModal,
     closeModal,
     clearFeedback,
+    resetState,
   };
 }

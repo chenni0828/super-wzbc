@@ -1,6 +1,7 @@
 package com.superwzbc.androidauth
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
@@ -8,6 +9,7 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Base64
 import android.webkit.CookieManager
+import android.webkit.WebStorage
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
@@ -54,6 +56,13 @@ class InstallApkArgs {
 @InvokeArg
 class SetSystemBarsThemeArgs {
     var dark: Boolean = false
+}
+
+@InvokeArg
+class ShareFileArgs {
+    lateinit var filePath: String
+    var mimeType: String = "text/plain"
+    var title: String = "导出诊断日志"
 }
 
 @TauriPlugin
@@ -316,6 +325,76 @@ class AndroidAuthPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.resolve()
             } catch (ex: Exception) {
                 invoke.reject("同步 Android 状态栏主题失败：${ex.message}")
+            }
+        }
+    }
+
+    @Command
+    fun clearWebViewData(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                val current = activeDialog
+                activeDialog = null
+                current?.close()
+
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.removeAllCookies {
+                    try {
+                        cookieManager.flush()
+                        WebStorage.getInstance().deleteAllData()
+                        invoke.resolve()
+                    } catch (ex: Exception) {
+                        invoke.reject("清理 Android WebView 数据失败：${ex.message}")
+                    }
+                }
+            } catch (ex: Exception) {
+                invoke.reject("清理 Android WebView 数据失败：${ex.message}")
+            }
+        }
+    }
+
+    @Command
+    fun shareFile(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(ShareFileArgs::class.java)
+        } catch (ex: Exception) {
+            invoke.reject("解析文件分享参数失败：${ex.message}")
+            return
+        }
+
+        val targetFile = File(args.filePath)
+        if (!targetFile.exists() || !targetFile.isFile || targetFile.length() <= 0L) {
+            invoke.reject("待分享的日志文件不存在或为空")
+            return
+        }
+
+        if (activity.isFinishing || activity.isDestroyed) {
+            invoke.reject("当前 Android 界面已关闭，无法调起系统分享")
+            return
+        }
+
+        activity.runOnUiThread {
+            try {
+                val authority = "${activity.packageName}.superwzbc.apkprovider"
+                val fileUri = FileProvider.getUriForFile(activity, authority, targetFile)
+                val mime = args.mimeType.ifBlank { "text/plain" }
+                val shareTitle = args.title.ifBlank { "导出诊断日志" }
+
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, fileUri)
+                    putExtra(Intent.EXTRA_SUBJECT, targetFile.name)
+                    clipData = ClipData.newUri(activity.contentResolver, targetFile.name, fileUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(sendIntent, shareTitle).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                activity.startActivity(chooser)
+                invoke.resolve()
+            } catch (ex: Exception) {
+                invoke.reject("调起 Android 系统分享面板失败：${ex.message}")
             }
         }
     }

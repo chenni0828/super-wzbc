@@ -79,6 +79,14 @@ struct SetSystemBarsThemeRequest {
     dark: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareFileRequest {
+    file_path: String,
+    mime_type: String,
+    title: String,
+}
+
 pub struct AndroidAuth<R: Runtime> {
     #[cfg(not(target_os = "android"))]
     _marker: std::marker::PhantomData<fn() -> R>,
@@ -256,6 +264,47 @@ impl<R: Runtime> AndroidAuth<R> {
         {
             let _ = dark;
             Err("Android 系统栏主题同步仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub async fn clear_web_view_data(&self) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<()>("clearWebViewData", serde_json::json!({}))
+                .await
+                .map_err(|e| format!("清理 Android WebView 数据失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Err("Android WebView 清理仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub async fn share_file(
+        &self,
+        file_path: String,
+        mime_type: String,
+        title: String,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<()>(
+                    "shareFile",
+                    ShareFileRequest {
+                        file_path,
+                        mime_type,
+                        title,
+                    },
+                )
+                .await
+                .map_err(|e| format!("调起 Android 系统分享失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (file_path, mime_type, title);
+            Err("Android 系统文件分享仅在 Android 平台可用".to_string())
         }
     }
 }

@@ -286,19 +286,27 @@ pub async fn upsert_local_course(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("local-{}", crate::shared::time::now_shanghai_ms()));
 
-    let weeks_text = if input.weeks.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{}周",
-            input
-                .weeks
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        ))
+    // 编辑已有课程（尤其是教务同步课程）时保留其原有课程号、学分、课程性质与教学班元信息
+    let inherited_meta = edits
+        .custom_courses
+        .iter()
+        .find(|c| c.id == course_id)
+        .cloned()
+        .or_else(|| None);
+    let inherited_meta = match inherited_meta {
+        Some(found) => Some(found),
+        None => state
+            .read_json::<ScheduleJwxtCache>(SCHEDULE_CACHE_FILE)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|cache| cache.courses.into_iter().find(|c| c.id == course_id)),
     };
+
+    let mut normalized_weeks = input.weeks;
+    normalized_weeks.sort_unstable();
+    normalized_weeks.dedup();
+    let weeks_text = format_weeks_compact(&normalized_weeks);
 
     let course_mark_label = input.course_mark.as_deref().and_then(|mark| match mark {
         "★" => Some("讲课".to_string()),
@@ -315,16 +323,20 @@ pub async fn upsert_local_course(
         teacher: input.teacher.and_then(trim_non_empty),
         location: input.location.and_then(trim_non_empty),
         campus: input.campus.and_then(trim_non_empty),
-        course_code: None,
+        course_code: inherited_meta.as_ref().and_then(|c| c.course_code.clone()),
         course_mark: input.course_mark.and_then(trim_non_empty),
         course_mark_label,
-        credits: None,
-        course_nature: None,
-        teaching_class: None,
+        credits: inherited_meta.as_ref().and_then(|c| c.credits.clone()),
+        course_nature: inherited_meta
+            .as_ref()
+            .and_then(|c| c.course_nature.clone()),
+        teaching_class: inherited_meta
+            .as_ref()
+            .and_then(|c| c.teaching_class.clone()),
         weekday: input.weekday,
         start_section: input.start_section,
         end_section: input.end_section,
-        weeks: input.weeks,
+        weeks: normalized_weeks,
         weeks_text,
         note: input.note.and_then(trim_non_empty),
     };
@@ -690,5 +702,55 @@ fn trim_non_empty(s: String) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+/// 将有序去重后的周次压缩为紧凑易读区间，例如 `[2,3,4,5]` -> `"2-5周"`、`[1,3,5,7]` -> `"1-7周(单)"`。
+pub fn format_weeks_compact(weeks: &[u8]) -> Option<String> {
+    if weeks.is_empty() {
+        return None;
+    }
+    let mut sorted = weeks.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    if sorted.len() >= 3 {
+        let step = sorted[1].saturating_sub(sorted[0]);
+        if (step == 1 || step == 2)
+            && sorted
+                .windows(2)
+                .all(|pair| pair[1].saturating_sub(pair[0]) == step)
+        {
+            let first = sorted[0];
+            let last = *sorted.last().unwrap();
+            return Some(match step {
+                1 => format!("{}-{}周", first, last),
+                2 if first % 2 == 1 => format!("{}-{}周(单)", first, last),
+                _ => format!("{}-{}周(双)", first, last),
+            });
+        }
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &week in &sorted[1..] {
+        if week == prev.saturating_add(1) {
+            prev = week;
+        } else {
+            segments.push(format_week_segment(start, prev));
+            start = week;
+            prev = week;
+        }
+    }
+    segments.push(format_week_segment(start, prev));
+    Some(segments.join(","))
+}
+
+fn format_week_segment(start: u8, end: u8) -> String {
+    if start == end {
+        format!("{}周", start)
+    } else {
+        format!("{}-{}周", start, end)
     }
 }

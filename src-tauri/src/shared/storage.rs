@@ -98,6 +98,38 @@ impl AppState {
         }
         Ok(())
     }
+
+    /// 统计数据目录中当前持久化文件数量（仅返回计数，不含任何文件内容）。
+    pub async fn count_data_files(&self) -> usize {
+        let _guard = self.io_lock.read().await;
+        let Ok(entries) = fs::read_dir(&self.data_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .count()
+    }
+
+    /// 在全局写锁保护下清空 `<app_data_dir>/data/` 中的全部本地数据文件，返回已删除文件数。
+    pub async fn clear_all_data_files(&self) -> Result<usize, String> {
+        let _guard = self.io_lock.write().await;
+        if !self.data_dir.exists() {
+            return Ok(0);
+        }
+        let entries = fs::read_dir(&self.data_dir)
+            .map_err(|e| format!("读取本地数据目录失败：{}", e))?;
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("删除本地数据文件 {} 失败：{}", path.display(), e))?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 fn tmp_path_for(target: &Path) -> PathBuf {

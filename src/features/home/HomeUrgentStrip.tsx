@@ -1,4 +1,5 @@
-import { AlertTriangle, ChevronRight } from "lucide-react";
+import { useState } from "react";
+import { AlertTriangle, ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 
 export type HomeUrgentKind = "library-seat" | "electricity" | "tasks" | "account";
 
@@ -16,11 +17,13 @@ interface HomeUrgentStripProps {
 }
 
 /**
- * 首页顶部条件紧急提醒条：
- * - 无紧急事项时完全不渲染，保持首页安静；
- * - 存在 1 条时以单行信号色横幅展示，存在多条时主条置顶 + 其余项以紧凑可点击胶囊跟排。
+ * 首页顶部条件紧急提醒条（遵循 §2.7）：
+ * - 无紧急事项时不渲染，保持首页安静；
+ * - 最多展示 1 条主条（白底 + 3px 红色左条），其余默认折叠为「另有 N 项」，按需展开。
  */
 export function HomeUrgentStrip({ items }: HomeUrgentStripProps) {
+  const [expanded, setExpanded] = useState(false);
+
   if (items.length === 0) {
     return null;
   }
@@ -33,31 +36,50 @@ export function HomeUrgentStrip({ items }: HomeUrgentStripProps) {
       aria-label="紧急事项提醒"
       data-testid="home-urgent-strip"
     >
-      <button
-        type="button"
-        className="home-urgent-strip__primary"
-        onClick={primary.onAction}
-        data-testid={`home-urgent-item-${primary.kind}`}
-      >
-        <span className="home-urgent-strip__icon" aria-hidden="true">
-          <AlertTriangle size={16} strokeWidth={2.1} />
-        </span>
-        <span className="home-urgent-strip__text">
-          <strong className="home-urgent-strip__title">{primary.title}</strong>
-          <span className="home-urgent-strip__detail tabular">
-            {primary.detail}
+      <div className="home-urgent-strip__bar">
+        <button
+          type="button"
+          className="home-urgent-strip__primary"
+          onClick={primary.onAction}
+          data-testid={`home-urgent-item-${primary.kind}`}
+        >
+          <span className="home-urgent-strip__icon" aria-hidden="true">
+            <AlertTriangle size={16} strokeWidth={2.1} />
           </span>
-        </span>
-        <ChevronRight
-          size={16}
-          strokeWidth={2}
-          className="home-urgent-strip__chevron"
-          aria-hidden="true"
-        />
-      </button>
+          <span className="home-urgent-strip__text">
+            <strong className="home-urgent-strip__title">{primary.title}</strong>
+            <span className="home-urgent-strip__detail tabular">
+              {primary.detail}
+            </span>
+          </span>
+          <ChevronRight
+            size={16}
+            strokeWidth={2}
+            className="home-urgent-strip__chevron"
+            aria-hidden="true"
+          />
+        </button>
 
-      {rest.length > 0 && (
-        <div className="home-urgent-strip__more">
+        {rest.length > 0 && (
+          <button
+            type="button"
+            className="home-urgent-strip__toggle tabular"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((prev) => !prev)}
+            data-testid="home-urgent-more-toggle"
+          >
+            <span>{expanded ? "收起" : `另有 ${rest.length} 项`}</span>
+            {expanded ? (
+              <ChevronUp size={13} strokeWidth={2} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={13} strokeWidth={2} aria-hidden="true" />
+            )}
+          </button>
+        )}
+      </div>
+
+      {expanded && rest.length > 0 && (
+        <div className="home-urgent-strip__more" data-testid="home-urgent-more-list">
           {rest.map((item) => (
             <button
               key={item.id}

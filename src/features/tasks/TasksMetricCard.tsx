@@ -14,7 +14,7 @@ import {
   normalizeTasksSnapshot,
   resolveTaskViewStatus,
 } from "./taskViewUtils";
-import { formatLiveCountdown, formatShortDeadline } from "./timeUtils";
+import { formatCompactCountdown, formatShortDeadline } from "./timeUtils";
 import type { TaskItem, TasksListResponse, TasksSummary } from "./types";
 import "../../shared/metricCard.css";
 
@@ -224,29 +224,18 @@ export function TasksMetricCard({
     return diffMs > 0 && diffMs <= ONE_DAY_MS;
   })();
 
-  const isUrgent = effectiveOverdueCount > 0 || hasCriticalPending;
+  // 严格按 §2.1.1 三档严重度：已逾期属紧急（红）；24h 内临近截止属注意（反色胶囊，不用红）
+  const isUrgent = effectiveOverdueCount > 0;
+  const isNotice = !isUrgent && hasCriticalPending;
 
-  const urgentTitle = (() => {
-    if (!isUrgent) return null;
-    if (effectiveOverdueCount > 0) {
-      return `${effectiveOverdueCount} 项任务已逾期`;
-    }
-    return "有任务 24 小时内截止";
-  })();
+  const urgentTitle = isUrgent ? `${effectiveOverdueCount} 项任务已逾期` : null;
 
   const urgentDetail = (() => {
     if (!isUrgent) return null;
-    if (effectiveOverdueCount > 0 && hasCriticalPending) {
+    if (hasCriticalPending) {
       return "另有待办将于 24 小时内截止";
     }
-    if (effectiveOverdueCount > 0) {
-      return effectiveOverdueTitle ?? "请尽快前往学习通核对提交";
-    }
-    const live = formatLiveCountdown(effectivePendingDueAt, "pending", nowMs);
-    if (effectivePendingTitle) {
-      return live ? `${effectivePendingTitle}（${live}）` : effectivePendingTitle;
-    }
-    return live ? `距截止${live}` : "请尽快查看截止时间";
+    return effectiveOverdueTitle ?? "请尽快前往学习通核对提交";
   })();
 
   const reportedSyncedAt =
@@ -264,12 +253,14 @@ export function TasksMetricCard({
   let footerText = "等待学习通同步";
   if (effectivePendingDueAt) {
     const deadline = formatShortDeadline(effectivePendingDueAt);
-    const live = formatLiveCountdown(effectivePendingDueAt, "pending", nowMs);
-    footerText = deadline
-      ? live
-        ? `${deadline} 截止（${live}）`
-        : `${deadline} 截止`
-      : effectivePendingTitle ?? "存在待完成任务";
+    const compact = isNotice
+      ? formatCompactCountdown(effectivePendingDueAt, "pending", nowMs)
+      : null;
+    footerText = compact
+      ? `${compact}后截止`
+      : deadline
+        ? `${deadline} 截止`
+        : effectivePendingTitle ?? "存在待完成任务";
   } else if (effectivePendingTitle) {
     footerText = effectivePendingTitle;
   } else if (effectiveOverdueTitle || effectiveOverdueDueAt) {
@@ -305,7 +296,7 @@ export function TasksMetricCard({
       </div>
 
       <div
-        className={`metric-card__foot tabular${isUrgent ? " metric-card__foot--urgent" : ""}`}
+        className={`metric-card__foot tabular${isUrgent ? " metric-card__foot--urgent" : isNotice ? " metric-card__foot--notice" : ""}`}
       >
         {footerText}
       </div>

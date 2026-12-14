@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import {
   Armchair,
+  BookOpen,
   CalendarCog,
   ChevronRight,
   ClipboardCheck,
@@ -11,9 +12,17 @@ import type { ToolboxFeatureId } from "../../app/navigation";
 import { ElectricityDetailPage } from "../electricity";
 import { ExamsDetailPage } from "../exams";
 import { LibrarySeatDetailPage } from "../library-seat";
-import { ScheduleEditorPage } from "../schedule";
+import {
+  CourseManagerPage,
+  ScheduleEditorPage,
+  useScheduleHeaderMeta,
+} from "../schedule";
 import { TasksDetailPage } from "../tasks";
-import { TOOLBOX_FEATURES } from "./registry";
+import {
+  TOOLBOX_FEATURES,
+  TOOLBOX_GROUPS,
+  type ToolboxFeatureDescriptor,
+} from "./registry";
 import "./ToolboxPage.css";
 
 interface ToolboxPageProps {
@@ -33,9 +42,21 @@ interface ToolboxFeatureBinding {
 }
 
 const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> = {
+  courses: {
+    renderIcon: () => (
+      <BookOpen size={18} strokeWidth={1.8} aria-hidden="true" />
+    ),
+    renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
+      <CourseManagerPage
+        refreshKey={dataRevision}
+        onBack={onBack}
+        onOpenAccountCenter={onOpenAccountCenter}
+      />
+    ),
+  },
   "schedule-editor": {
     renderIcon: () => (
-      <CalendarCog size={20} strokeWidth={1.8} aria-hidden="true" />
+      <CalendarCog size={18} strokeWidth={1.8} aria-hidden="true" />
     ),
     renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
       <ScheduleEditorPage
@@ -47,7 +68,7 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
   },
   exams: {
     renderIcon: () => (
-      <ClipboardCheck size={20} strokeWidth={1.8} aria-hidden="true" />
+      <ClipboardCheck size={18} strokeWidth={1.8} aria-hidden="true" />
     ),
     renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
       <ExamsDetailPage
@@ -58,7 +79,7 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
     ),
   },
   electricity: {
-    renderIcon: () => <Zap size={20} strokeWidth={1.8} aria-hidden="true" />,
+    renderIcon: () => <Zap size={18} strokeWidth={1.8} aria-hidden="true" />,
     renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
       <ElectricityDetailPage
         refreshKey={dataRevision}
@@ -69,7 +90,7 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
   },
   "library-seat": {
     renderIcon: () => (
-      <Armchair size={20} strokeWidth={1.8} aria-hidden="true" />
+      <Armchair size={18} strokeWidth={1.8} aria-hidden="true" />
     ),
     renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
       <LibrarySeatDetailPage
@@ -81,7 +102,7 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
   },
   tasks: {
     renderIcon: () => (
-      <ListChecks size={20} strokeWidth={1.8} aria-hidden="true" />
+      <ListChecks size={18} strokeWidth={1.8} aria-hidden="true" />
     ),
     renderPage: ({ dataRevision, onBack, onOpenAccountCenter }) => (
       <TasksDetailPage
@@ -92,6 +113,105 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
     ),
   },
 };
+
+function ToolboxEntryRow({
+  item,
+  dataRevision,
+  onSelect,
+}: {
+  item: ToolboxFeatureDescriptor;
+  dataRevision: number;
+  onSelect: (id: ToolboxFeatureId) => void;
+}) {
+  const status = item.useEntryStatus(dataRevision);
+  const isCritical = status?.tone === "critical";
+
+  return (
+    <button
+      type="button"
+      className="toolbox-row"
+      data-testid={`toolbox-tile-${item.id}`}
+      onClick={() => onSelect(item.id)}
+    >
+      <span className="toolbox-row__lead">
+        <span className="toolbox-row__icon">
+          {TOOLBOX_FEATURE_BINDINGS[item.id].renderIcon()}
+        </span>
+        <span className="toolbox-row__title">{item.title}</span>
+      </span>
+
+      <span className="toolbox-row__tail">
+        {status?.text && (
+          <span
+            className={`toolbox-row__status tabular${isCritical ? " is-critical" : ""}`}
+            data-testid={`toolbox-status-${item.id}`}
+          >
+            {status.text}
+          </span>
+        )}
+        <ChevronRight
+          size={16}
+          strokeWidth={1.8}
+          className="toolbox-row__chevron"
+          aria-hidden="true"
+        />
+      </span>
+    </button>
+  );
+}
+
+function ToolboxOverview({
+  dataRevision,
+  onSelectFeature,
+}: {
+  dataRevision: number;
+  onSelectFeature: (feature: ToolboxFeatureId) => void;
+}) {
+  const headerMeta = useScheduleHeaderMeta(dataRevision);
+
+  return (
+    <div className="toolbox-page">
+      <header className="page-header">
+        <div>
+          <h1 className="page-header__title">功能</h1>
+          <p
+            className="page-header__subtitle tabular"
+            data-testid="toolbox-subtitle"
+          >
+            {headerMeta}
+          </p>
+        </div>
+      </header>
+
+      <div className="toolbox-groups" aria-label="功能箱模块列表">
+        {TOOLBOX_GROUPS.map((group) => {
+          const items = TOOLBOX_FEATURES.filter((f) => f.group === group.id);
+          if (items.length === 0) return null;
+          return (
+            <section
+              key={group.id}
+              className="toolbox-group"
+              aria-label={group.label}
+              data-testid={`toolbox-group-${group.id}`}
+            >
+              <h2 className="toolbox-group__label">{group.label}</h2>
+              <div className="toolbox-group__list">
+                {items.map((item) => (
+                  <ToolboxEntryRow
+                    key={item.id}
+                    item={item}
+                    dataRevision={dataRevision}
+                    onSelect={onSelectFeature}
+                  />
+                ))}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 export function ToolboxPage({
   activeFeature,
@@ -115,47 +235,9 @@ export function ToolboxPage({
   }
 
   return (
-    <div className="toolbox-page">
-      <header className="page-header">
-        <div>
-          <h1 className="page-header__title">功能</h1>
-          <p className="page-header__subtitle">
-            课表、考试、电费、座位与作业，一处集中查看
-          </p>
-        </div>
-      </header>
-
-      <section className="toolbox-grid" aria-label="功能箱模块列表">
-        {TOOLBOX_FEATURES.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className="toolbox-tile"
-            data-testid={`toolbox-tile-${item.id}`}
-            onClick={() => onSelectFeature(item.id)}
-          >
-            <span className="toolbox-tile__top">
-              <span className="toolbox-tile__icon">
-                {TOOLBOX_FEATURE_BINDINGS[item.id].renderIcon()}
-              </span>
-              <span className="toolbox-tile__top-right">
-                <span className="toolbox-tile__source">{item.sourceLabel}</span>
-                <ChevronRight
-                  size={16}
-                  strokeWidth={1.8}
-                  className="toolbox-tile__chevron"
-                  aria-hidden="true"
-                />
-              </span>
-            </span>
-
-            <span className="toolbox-tile__body">
-              <span className="toolbox-tile__title">{item.title}</span>
-              <span className="toolbox-tile__desc">{item.description}</span>
-            </span>
-          </button>
-        ))}
-      </section>
-    </div>
+    <ToolboxOverview
+      dataRevision={dataRevision}
+      onSelectFeature={(id) => onSelectFeature(id)}
+    />
   );
 }

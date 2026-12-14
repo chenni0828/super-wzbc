@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, Loader2 } from "lucide-react";
 import type { ApiResponse } from "../../platform/contracts";
 import type { ThemePreference } from "../../app/theme";
 import {
   FloatingNotice,
+  type FloatingNoticeAction,
   type FloatingNoticeTone,
 } from "../../shared/FloatingNotice";
 import {
@@ -11,6 +12,11 @@ import {
   readMemorySnapshot,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
+import {
+  DataAndLogsSectionCard,
+  FriendLinksSectionCard,
+  type SystemNoticePayload,
+} from "../system";
 import { UpdateSectionCard, type UpdaterController } from "../updater";
 import { AccountCard } from "./AccountCard";
 import { AccountLoginModal } from "./AccountLoginModal";
@@ -79,6 +85,12 @@ export function AccountPage({
   >({});
   const [feedback, setFeedback] = useState<string | null>(null);
   const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
+  const [feedbackActions, setFeedbackActions] = useState<
+    FloatingNoticeAction[] | undefined
+  >(undefined);
+  const [feedbackSource, setFeedbackSource] = useState<
+    "account" | "updater" | "system"
+  >("account");
   const [loadReloadTick, setLoadReloadTick] = useState(0);
   const [hasLoadError, setHasLoadError] = useState(false);
   // 首屏读取完成前显示「校验中」，失败且无可用数据时显示独立错误态；
@@ -119,12 +131,65 @@ export function AccountPage({
     });
   };
 
+  const isUpdaterDownloading =
+    updater.progress?.stage === "downloading" ||
+    updater.progress?.stage === "installing";
+  const lastUpdaterFeedbackRef = useRef<string | null>(null);
+  const feedbackSourceRef = useRef<"account" | "updater" | "system">("account");
+  feedbackSourceRef.current = feedbackSource;
+
+  useEffect(() => {
+    const nextFeedback = !isUpdaterDownloading ? updater.feedback : null;
+    if (nextFeedback === lastUpdaterFeedbackRef.current) {
+      return;
+    }
+    lastUpdaterFeedbackRef.current = nextFeedback;
+
+    if (nextFeedback) {
+      setFeedbackSource("updater");
+      setFeedbackTone(updater.progress?.stage === "error" ? "error" : "info");
+      setFeedbackActions(undefined);
+      setFeedback(nextFeedback);
+    } else if (feedbackSourceRef.current === "updater") {
+      setFeedback(null);
+      setFeedbackActions(undefined);
+    }
+  }, [isUpdaterDownloading, updater.feedback, updater.progress?.stage]);
+
+  const publishChildNotice = useCallback(
+    (notice: SystemNoticePayload | null) => {
+      if (updater.feedback) {
+        updater.clearFeedback();
+      }
+      if (!notice) {
+        setFeedback(null);
+        setFeedbackActions(undefined);
+        return;
+      }
+      setFeedbackSource("system");
+      setFeedbackTone(notice.tone);
+      setFeedbackActions(notice.actions);
+      setFeedback(notice.message);
+    },
+    [updater]
+  );
+
+  const handleCloseNotice = () => {
+    if (feedbackSource === "updater") {
+      updater.clearFeedback();
+    }
+    setFeedback(null);
+    setFeedbackActions(undefined);
+  };
+
   useEffect(() => {
     const version = ++statesVersion.current;
     let active = true;
     const applyLoadFailure = (message: string) => {
       setHasLoadError(true);
+      setFeedbackSource("account");
       setFeedbackTone("error");
+      setFeedbackActions(undefined);
       setFeedback(message);
       setLoadErrorMessage(message);
       // 已有可用数据时保留卡片仅以提示条告知；从未成功读取过才进入独立错误态
@@ -194,7 +259,12 @@ export function AccountPage({
         });
       }
       setHasLoadError(false);
+      if (updater.feedback) {
+        updater.clearFeedback();
+      }
+      setFeedbackSource("account");
       setFeedbackTone(res.ok ? "info" : "error");
+      setFeedbackActions(undefined);
       setFeedback(res.message);
     } finally {
       if (mountedRef.current) setProviderBusy(providerId, false);
@@ -247,18 +317,30 @@ export function AccountPage({
   return (
     <div className="account-page">
       <header className="page-header account-page__header">
-        <h1 className="page-header__title">个人中心</h1>
+        <div>
+          <h1 className="page-header__title">个人中心</h1>
+          <p className="page-header__subtitle">管理校园账号、外观与版本</p>
+        </div>
       </header>
 
       <FloatingNotice
-        message={loadPhase !== "error" ? feedback : null}
-        tone={hasLoadError || feedbackTone === "error" ? "error" : "info"}
-        actions={
-          hasLoadError
-            ? [{ label: "重试", onClick: handleRetryLoad }]
-            : undefined
+        message={
+          loadPhase !== "error" || feedbackSource !== "account"
+            ? feedback
+            : null
         }
-        onClose={() => setFeedback(null)}
+        tone={
+          (hasLoadError && feedbackSource === "account") ||
+          feedbackTone === "error"
+            ? "error"
+            : "info"
+        }
+        actions={
+          hasLoadError && feedbackSource === "account"
+            ? [{ label: "重试", onClick: handleRetryLoad }]
+            : feedbackActions
+        }
+        onClose={handleCloseNotice}
       />
 
       {loadPhase === "loading" ? (
@@ -300,49 +382,46 @@ export function AccountPage({
           </div>
         </section>
       ) : (
-        <>
+        <section className="account-section" aria-label="账号">
+          <h2 className="account-group-label">账号</h2>
+
           <AccountProfileCard
             portalState={portalState}
             chaoxingState={chaoxingState}
             totalProviders={ACCOUNT_PROVIDERS.length}
           />
 
-          <section className="account-section" aria-label="外部账号连接">
-            <div className="account-section__head">
-              <h2 className="account-section__title">账号连接</h2>
-              <span className="account-section__hint">点击卡片管理会话</span>
-            </div>
-
-            <div className="account-grid">
-              {ACCOUNT_PROVIDERS.map((provider) => (
-                <AccountCard
-                  key={provider.id}
-                  provider={provider}
-                  state={
-                    statesMap[provider.id] ??
-                    createDefaultAccountState(provider.id)
-                  }
-                  busy={Boolean(busyByProvider[provider.id])}
-                  onRequestLogin={(target) => setLoginTarget(target)}
-                  onRequestSubServiceAuth={(providerId, serviceId) =>
-                    void handleStartWebView({
-                      providerId,
-                      targetSubService: serviceId,
-                    })
-                  }
-                  onRequestLogout={handleLogout}
-                  onRequestCheck={handleCheckSession}
-                />
-              ))}
-            </div>
-          </section>
-        </>
+          <div className="account-grid" aria-label="外部账号连接">
+            {ACCOUNT_PROVIDERS.map((provider) => (
+              <AccountCard
+                key={provider.id}
+                provider={provider}
+                state={
+                  statesMap[provider.id] ??
+                  createDefaultAccountState(provider.id)
+                }
+                busy={Boolean(busyByProvider[provider.id])}
+                onRequestLogin={(target) => setLoginTarget(target)}
+                onRequestSubServiceAuth={(providerId, serviceId) =>
+                  void handleStartWebView({
+                    providerId,
+                    targetSubService: serviceId,
+                  })
+                }
+                onRequestLogout={handleLogout}
+                onRequestCheck={handleCheckSession}
+              />
+            ))}
+          </div>
+        </section>
       )}
 
-      <section className="account-section" aria-label="外观设置">
+      <section className="account-section" aria-label="偏好">
+        <h2 className="account-group-label">偏好</h2>
+
         <div className="account-pref-card">
           <div>
-            <h2 className="account-pref-card__title">外观主题</h2>
+            <h3 className="account-pref-card__title">外观主题</h3>
             <p className="account-pref-card__desc">浅色、深色或跟随系统</p>
           </div>
 
@@ -368,15 +447,30 @@ export function AccountPage({
             })}
           </div>
         </div>
+
+        <DataAndLogsSectionCard
+          onNotify={publishChildNotice}
+          onLocalDataCleared={() => {
+            statesVersion.current += 1;
+            setStatesMap({
+              portal: createDefaultAccountState("portal"),
+              chaoxing: createDefaultAccountState("chaoxing"),
+            });
+            setLoginTarget(null);
+            updater.resetState?.();
+            invalidateSession();
+          }}
+        />
       </section>
 
-      <section className="account-section" aria-label="应用更新">
-        <UpdateSectionCard updater={updater} />
+      <section className="account-section" aria-label="关于">
+        <h2 className="account-group-label">关于</h2>
+        <UpdateSectionCard updater={updater} suppressNotice />
+        <FriendLinksSectionCard onNotify={publishChildNotice} />
+        <p className="account-security-footnote">
+          通过内置 WebView 授权，会话由系统安全存储本地加密保存，不采集明文密码。
+        </p>
       </section>
-
-      <p className="account-security-footnote">
-        均通过内置 WebView 授权，会话 Cookie 由系统安全存储本地加密保存，不采集明文密码。
-      </p>
 
       <AccountLoginModal
         provider={loginTarget}

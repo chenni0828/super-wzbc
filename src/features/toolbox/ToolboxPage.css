@@ -8,112 +8,134 @@
   margin-bottom: 0;
 }
 
-.toolbox-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-4);
-}
-
-.toolbox-tile {
-  padding: var(--space-5) var(--space-6);
-  border-radius: var(--radius-card);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
-  text-align: left;
+.toolbox-groups {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
   gap: var(--space-4);
-  min-height: 156px;
-  transition:
-    border-color var(--transition-fast),
-    background-color var(--transition-fast);
 }
 
-.toolbox-tile:hover {
-  border-color: var(--border-strong);
+.toolbox-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.toolbox-group__label {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 0 4px;
+}
+
+.toolbox-group__list {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-card);
   background-color: var(--bg-surface);
+  overflow: hidden;
 }
 
-.toolbox-tile__top {
+.toolbox-row {
   width: 100%;
+  min-height: 58px;
+  padding: 12px var(--space-4);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background-color var(--transition-fast);
 }
 
-.toolbox-tile__icon {
+.toolbox-row:last-child {
+  border-bottom: none;
+}
+
+.toolbox-row:hover {
+  background-color: var(--bg-surface-hover);
+}
+
+.toolbox-row__lead {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-shrink: 0;
+}
+
+.toolbox-row__icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-surface);
+  background-color: var(--bg-inset);
   color: var(--ink-primary);
+  flex-shrink: 0;
 }
 
-.toolbox-tile:hover .toolbox-tile__icon {
-  background-color: var(--bg-inverted);
-  border-color: var(--bg-inverted);
-  color: var(--ink-inverted);
+.toolbox-row__title {
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
 }
 
-.toolbox-tile__top-right {
+.toolbox-row__tail {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
-.toolbox-tile__source {
+.toolbox-row__status {
   font-size: var(--text-sm);
   color: var(--ink-secondary);
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
-  background-color: var(--bg-surface);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.toolbox-tile__chevron {
+.toolbox-row__status.is-critical {
+  color: var(--signal-critical);
+  font-weight: 600;
+}
+
+.toolbox-row__chevron {
+  flex-shrink: 0;
   color: var(--ink-muted);
-  transition:
-    color var(--transition-fast),
-    transform var(--transition-fast);
+  transition: transform var(--transition-fast), color var(--transition-fast);
 }
 
-.toolbox-tile:hover .toolbox-tile__chevron {
+.toolbox-row:hover .toolbox-row__chevron {
   color: var(--ink-primary);
   transform: translateX(2px);
 }
 
-.toolbox-tile__body {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.toolbox-tile__title {
-  font-size: var(--text-lg);
-  font-weight: 700;
-  letter-spacing: -0.015em;
-}
-
-.toolbox-tile__desc {
-  font-size: 13px;
-  color: var(--ink-secondary);
-  line-height: 1.5;
-}
-
 @media (max-width: 767px) {
-  .toolbox-grid {
-    grid-template-columns: 1fr;
+  .toolbox-page {
+    gap: var(--space-4);
+  }
+
+  .toolbox-groups {
     gap: var(--space-3);
   }
 
-  .toolbox-tile {
-    min-height: 132px;
-    padding: var(--space-5);
+  .toolbox-row {
+    min-height: 56px;
+    padding: 10px 14px;
+  }
+
+  .toolbox-row__icon {
+    width: 32px;
+    height: 32px;
+  }
+
+  .toolbox-row__title {
+    font-size: var(--text-base);
   }
 }

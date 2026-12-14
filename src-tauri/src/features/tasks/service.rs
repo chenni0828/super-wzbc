@@ -29,6 +29,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use url::Url;
 
+pub const TASKS_SYNC_PROGRESS_EVENT: &str = "tasks://sync-progress";
+
 pub const CHAOXING_NEAR_TASKS_URL: &str =
     "https://stat2-ans.chaoxing.com/stat2/learning/plan/recommended-course-list";
 pub const CHAOXING_COURSE_LIST_URL: &str =

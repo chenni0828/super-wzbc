@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { recordClientLog } from "../shared/clientLogger";
 import "./ErrorBoundary.css";
 
 interface ErrorBoundaryProps {
@@ -30,6 +31,11 @@ export class ErrorBoundary extends Component<
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("[SuperWZBC] 页面渲染异常:", error, info.componentStack);
+    recordClientLog(
+      "ERROR",
+      "react.boundary",
+      error?.message?.trim() || "页面渲染遇到未预期异常"
+    );
   }
 
   componentDidUpdate(prevProps: ErrorBoundaryProps): void {

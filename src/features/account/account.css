@@ -15,7 +15,6 @@
   gap: var(--space-2);
   padding: 14px 18px;
   border-radius: var(--radius-card);
-  border: 1px solid var(--border-subtle);
   background-color: var(--bg-surface);
   color: var(--ink-secondary);
   font-size: 13px;
@@ -36,15 +35,28 @@
   }
 }
 
-/* 首屏账号状态读取失败的独立错误态（只提供「重试」） */
+/* 首屏账号状态读取失败的独立错误态（白底 + 3px 红左条 + 红标题，只提供「重试」） */
 .account-load-error {
+  position: relative;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
   padding: 16px 18px;
   border-radius: var(--radius-card);
-  border: 1px solid var(--signal-critical-border);
-  background-color: var(--signal-critical-bg);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+}
+
+.account-load-error::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+  pointer-events: none;
 }
 
 .account-load-error__head {
@@ -82,7 +94,6 @@
   gap: 12px;
   padding: 14px 18px;
   border-radius: var(--radius-card);
-  border: 1px solid var(--border-subtle);
   background-color: var(--bg-surface);
 }
 
@@ -165,22 +176,11 @@
   gap: var(--space-3);
 }
 
-.account-section__head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-3);
-}
-
-.account-section__title {
-  font-size: var(--text-base);
-  font-weight: 700;
-  color: var(--ink-primary);
-}
-
-.account-section__hint {
+.account-group-label {
   font-size: var(--text-sm);
+  font-weight: 600;
   color: var(--ink-muted);
+  padding: 0 4px;
 }
 
 .account-grid {
@@ -190,27 +190,37 @@
   align-items: start;
 }
 
-/* 可展开账号卡片 */
+/* 双卡同时展开时底边与底部按钮对齐，仅单卡展开或折叠时维持各自自然高度 */
+.account-grid:has(.account-card.is-expanded + .account-card.is-expanded) {
+  align-items: stretch;
+}
+
+/* 可展开账号卡片：统一灰填充、无描边 */
 .account-card {
+  position: relative;
   border-radius: var(--radius-card);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-surface);
   overflow: hidden;
-  transition: border-color var(--transition-fast);
-}
-
-.account-card--authenticated {
-  border-color: var(--border-default);
-}
-
-.account-card--authenticated.is-expanded {
-  border-color: var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  transition: background-color var(--transition-fast);
 }
 
 .account-card--expired,
 .account-card--error {
-  border: 1px solid var(--signal-critical-border);
-  background-color: var(--signal-critical-bg);
+  background-color: var(--bg-surface);
+}
+
+.account-card--expired::before,
+.account-card--error::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+  pointer-events: none;
 }
 
 .account-card__toggle {
@@ -225,7 +235,7 @@
 }
 
 .account-card__toggle:hover {
-  background-color: var(--bg-surface);
+  background-color: var(--bg-surface-hover);
 }
 
 .account-card__head-row {
@@ -234,6 +244,33 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+}
+
+.account-card__title-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.account-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+  border: 1.5px solid var(--border-default);
+  background-color: transparent;
+}
+
+.account-status-dot--authenticated {
+  border-color: var(--ink-primary);
+  background-color: var(--ink-primary);
+}
+
+.account-status-dot--expired,
+.account-status-dot--error {
+  border-color: var(--signal-critical);
+  background-color: var(--signal-critical);
 }
 
 .account-card__name {
@@ -252,6 +289,36 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.account-status-text {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.account-status-text--authenticated {
+  color: var(--ink-secondary);
+}
+
+.account-status-text--expired,
+.account-status-text--error {
+  color: var(--signal-critical);
+}
+
+.account-card__summary-line {
+  width: 100%;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-card__summary-line.is-critical {
+  color: var(--signal-critical);
 }
 
 .account-card__chevron {
@@ -288,8 +355,10 @@
 
 .account-status-badge--expired,
 .account-status-badge--error {
-  border-color: var(--signal-critical-border);
-  background-color: var(--signal-critical-bg);
+  border-color: transparent;
+  background-color: transparent;
+  padding-left: 2px;
+  padding-right: 2px;
   color: var(--signal-critical);
 }
 
@@ -341,9 +410,9 @@
 
 .account-subchip--expired,
 .account-subchip--error {
-  background-color: var(--signal-critical-bg);
+  background-color: var(--bg-surface);
   border-style: solid;
-  border-color: var(--signal-critical-border);
+  border-color: var(--border-subtle);
   color: var(--signal-critical);
 }
 
@@ -364,6 +433,7 @@
 
 /* 展开详情区 */
 .account-card__body {
+  flex: 1;
   padding: 12px 16px 14px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
@@ -381,7 +451,7 @@
   margin: 0;
   padding: 10px 12px;
   border-radius: var(--radius-control);
-  background-color: var(--bg-surface);
+  background-color: var(--bg-inset);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px 12px;
@@ -389,8 +459,7 @@
 
 .account-card--expired .account-card__meta-grid,
 .account-card--error .account-card__meta-grid {
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-inset);
 }
 
 .account-card__meta-item--span2 {
@@ -494,8 +563,10 @@
 
 .account-subsessions__pill--expired,
 .account-subsessions__pill--error {
-  border-color: var(--signal-critical-border);
-  background-color: var(--signal-critical-bg);
+  border-color: transparent;
+  background-color: transparent;
+  padding-left: 2px;
+  padding-right: 2px;
   color: var(--signal-critical);
 }
 
@@ -506,6 +577,7 @@
 }
 
 .account-card__actions {
+  margin-top: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -536,13 +608,13 @@
   gap: var(--space-2);
 }
 
-/* 退出确认：信号色描边危险按钮，与实心普通确认按钮清晰区分 */
+/* 退出确认：白底 + 细红线 + 红字（ink-only，无红底） */
 .account-card__btn--danger-outline {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  border: 1.5px solid var(--signal-critical-border);
+  border: 1px solid var(--signal-critical);
   border-radius: var(--radius-control);
   background-color: var(--bg-canvas);
   color: var(--signal-critical);
@@ -555,7 +627,7 @@
 
 .account-card__btn--danger-outline:hover:not(:disabled) {
   border-color: var(--signal-critical);
-  background-color: var(--signal-critical-bg);
+  background-color: var(--bg-surface);
 }
 
 .account-card__btn--danger-outline:disabled {
@@ -563,12 +635,11 @@
   cursor: not-allowed;
 }
 
-/* 外观主题切换卡 */
+/* 外观主题切换卡：统一灰填充、无描边 */
 .account-pref-card {
   padding: 14px 18px;
   border-radius: var(--radius-card);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-surface);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -593,7 +664,7 @@
   gap: 4px;
   padding: 3px;
   border-radius: var(--radius-control);
-  background-color: var(--bg-surface);
+  background-color: var(--bg-inset);
 }
 
 .theme-segmented__item {

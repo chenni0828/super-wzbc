@@ -1,13 +1,5 @@
 import { useState } from "react";
-import {
-  AlertCircle,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  Circle,
-  LogOut,
-  RefreshCw,
-} from "lucide-react";
+import { ChevronDown, LogOut, RefreshCw } from "lucide-react";
 import { formatVerifiedTime } from "./formatUtils";
 import type {
   AccountConnectionStatus,
@@ -66,69 +58,93 @@ function getStatusMeta(status: AccountConnectionStatus): {
   }
 }
 
-function renderStatusIcon(status: AccountConnectionStatus) {
-  switch (status) {
-    case "authenticated":
-      return <CheckCircle2 size={13} strokeWidth={2} aria-hidden="true" />;
-    case "expired":
-    case "error":
-      return <AlertCircle size={13} strokeWidth={2} aria-hidden="true" />;
-    default:
-      return <Circle size={12} strokeWidth={1.8} aria-hidden="true" />;
-  }
+function formatSubServiceShortName(serviceId: string, label: string): string {
+  if (serviceId === "jwxt") return "教务";
+  if (serviceId === "electricity") return "电费/座位";
+  return label.replace(/会话$/, "");
 }
 
-function renderSubChipIcon(status: AccountConnectionStatus) {
-  switch (status) {
-    case "authenticated":
-      return <Check size={11} strokeWidth={2.4} aria-hidden="true" />;
-    case "expired":
-    case "error":
-      return <AlertCircle size={11} strokeWidth={2.1} aria-hidden="true" />;
-    default:
-      return <Circle size={10} strokeWidth={1.9} aria-hidden="true" />;
-  }
-}
-
-function getCompactIdentText(state: AccountState): string {
-  const identity = state.displayName || state.accountIdentifier;
-  if (identity) {
-    return identity;
-  }
-  switch (state.status) {
-    case "authenticated":
-      return "会话有效";
-    case "expired":
-      return "登录凭证已过期";
-    case "error":
-      return "连接检测异常";
-    case "checking":
-      return "正在校验会话";
-    case "unauthenticated":
-    default:
-      return "尚未授权登录";
-  }
-}
-
-function getCompactTrailingText(
+function buildCompactSummaryLine(
   state: AccountState,
   verifiedText: string
-): string | null {
-  if (verifiedText !== "--" && state.status !== "unauthenticated") {
-    return `${verifiedText} 校验`;
+): { text: string; hasCriticalSubIssue: boolean } {
+  const verifiedPart =
+    verifiedText !== "--" && state.status !== "unauthenticated"
+      ? `${verifiedText} 校验`
+      : null;
+
+  if (state.status === "unauthenticated") {
+    return { text: "尚未授权登录 · 点击展开授权", hasCriticalSubIssue: false };
   }
-  switch (state.status) {
-    case "unauthenticated":
-      return "点击展开授权";
-    case "expired":
-      return "需重新登录";
-    case "error":
-      return "点击查看详情";
-    case "checking":
-    case "authenticated":
-    default:
-      return null;
+
+  if (state.status === "expired") {
+    return {
+      text: verifiedPart
+        ? `登录已失效 · 需重新登录 · ${verifiedPart}`
+        : "登录已失效 · 需重新登录",
+      hasCriticalSubIssue: false,
+    };
   }
+
+  if (state.status === "error") {
+    return { text: "连接异常 · 点击查看详情", hasCriticalSubIssue: false };
+  }
+
+  if (state.status === "checking") {
+    return { text: "正在校验会话", hasCriticalSubIssue: false };
+  }
+
+  // authenticated：若存在子服务，同时展示正常项与失效/未授权项，避免折叠态掩盖需补充授权的子服务
+  const parts: string[] = [];
+  let hasCriticalSubIssue = false;
+
+  if (state.subSessions.length > 0) {
+    const activeLabels: string[] = [];
+    const issueLabels: string[] = [];
+    for (const sub of state.subSessions) {
+      if (sub.status === "authenticated") {
+        if (sub.serviceId === "jwxt") {
+          activeLabels.push("教务");
+        } else if (sub.serviceId === "electricity") {
+          activeLabels.push("电费", "座位");
+        } else {
+          activeLabels.push(sub.label.replace(/会话$/, ""));
+        }
+      } else if (sub.status === "expired") {
+        hasCriticalSubIssue = true;
+        issueLabels.push(
+          `${formatSubServiceShortName(sub.serviceId, sub.label)}已失效`
+        );
+      } else if (sub.status === "error") {
+        hasCriticalSubIssue = true;
+        issueLabels.push(
+          `${formatSubServiceShortName(sub.serviceId, sub.label)}异常`
+        );
+      } else if (sub.status === "unauthenticated") {
+        issueLabels.push(
+          `${formatSubServiceShortName(sub.serviceId, sub.label)}未授权`
+        );
+      }
+    }
+
+    if (activeLabels.length > 0) {
+      parts.push(...activeLabels);
+    }
+    if (issueLabels.length > 0) {
+      parts.push(...issueLabels);
+    }
+    if (parts.length === 0) {
+      parts.push(state.displayName || state.accountIdentifier || "会话有效");
+    }
+  } else {
+    parts.push(state.displayName || state.accountIdentifier || "会话有效");
+  }
+
+  if (verifiedPart) {
+    parts.push(verifiedPart);
+  }
+
+  return { text: parts.join(" · "), hasCriticalSubIssue };
 }
 
 export function AccountCard({
@@ -147,8 +163,7 @@ export function AccountCard({
   const meta = getStatusMeta(state.status);
   const isPortal = provider.id === "portal";
   const verifiedText = formatVerifiedTime(state.lastVerifiedAt, nowMsOverride);
-  const compactIdentText = getCompactIdentText(state);
-  const compactTrailingText = getCompactTrailingText(state, verifiedText);
+  const summary = buildCompactSummaryLine(state, verifiedText);
 
   const hasMetaValues = Boolean(
     state.accountIdentifier || state.displayName || state.lastVerifiedAt
@@ -198,14 +213,19 @@ export function AccountCard({
         data-testid={`account-card-toggle-${provider.id}`}
       >
         <span className="account-card__head-row">
-          <span className="account-card__name">{provider.name}</span>
+          <span className="account-card__title-lead">
+            <span
+              className={`account-status-dot account-status-dot--${state.status}`}
+              aria-hidden="true"
+            />
+            <span className="account-card__name">{provider.name}</span>
+          </span>
 
           <span className="account-card__head-right">
             <span
-              className={`account-status-badge account-status-badge--${state.status}`}
+              className={`account-status-text account-status-text--${state.status}`}
             >
-              {renderStatusIcon(state.status)}
-              <span>{meta.label}</span>
+              {meta.label}
             </span>
             <ChevronDown
               size={16}
@@ -218,37 +238,10 @@ export function AccountCard({
 
         {!expanded && (
           <span
-            className="account-card__compact-row"
+            className={`account-card__summary-line tabular${summary.hasCriticalSubIssue ? " is-critical" : ""}`}
             data-testid={`account-card-summary-${provider.id}`}
           >
-            {state.subSessions.length > 0 ? (
-              <span
-                className="account-card__compact-chips"
-                aria-label="子服务会话状态"
-              >
-                {state.subSessions.map((sub) => (
-                  <span
-                    key={sub.serviceId}
-                    className={`account-subchip account-subchip--${sub.status}`}
-                    data-testid={`subsession-${sub.serviceId}`}
-                    data-status={sub.status}
-                  >
-                    {renderSubChipIcon(sub.status)}
-                    <span>{sub.label}</span>
-                  </span>
-                ))}
-              </span>
-            ) : (
-              <span className="account-card__compact-ident tabular">
-                {compactIdentText}
-              </span>
-            )}
-
-            {compactTrailingText && (
-              <span className="account-card__compact-time tabular">
-                {compactTrailingText}
-              </span>
-            )}
+            {summary.text}
           </span>
         )}
       </button>

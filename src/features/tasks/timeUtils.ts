@@ -66,7 +66,11 @@ export function formatLiveCountdown(
 }
 
 /**
- * 任务列表右侧焦点区使用的紧凑倒计时格式（突出天数/小时，减少扫读噪音）。
+ * 任务列表右侧焦点区使用的分级倒计时格式（对齐 §2.5 信息预算）：
+ * - >7 天：22 天
+ * - 24 小时–7 天：3 天 5 小时
+ * - <24 小时：5 小时 27 分
+ * - 已逾期：已逾期 2 天 / 已逾期 3 小时 / 已逾期 15 分
  */
 export function formatCompactCountdown(
   dueAt: string | null,
@@ -82,23 +86,29 @@ export function formatCompactCountdown(
     const overdueMin = Math.max(1, Math.floor(Math.abs(diffMs) / 60_000));
     const days = Math.floor(overdueMin / 1440);
     if (days > 0) {
-      return `逾期 ${days} 天`;
+      return `已逾期 ${days} 天`;
     }
     const hours = Math.floor(overdueMin / 60);
     if (hours > 0) {
-      return `逾期 ${hours} 小时`;
+      return `已逾期 ${hours} 小时`;
     }
-    return `逾期 ${overdueMin} 分钟`;
+    return `已逾期 ${overdueMin} 分`;
   }
 
   const remainMin = Math.max(1, Math.floor(diffMs / 60_000));
   const days = Math.floor(remainMin / 1440);
   const hours = Math.floor((remainMin % 1440) / 60);
-  if (days > 0) {
-    return hours > 0 ? `剩 ${days} 天 ${hours} 小时` : `剩 ${days} 天`;
+  if (days > 7) {
+    return `${days} 天`;
+  }
+  if (days >= 1) {
+    return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
   }
   const mins = remainMin % 60;
-  return hours > 0 ? `剩 ${hours} 小时 ${mins} 分` : `剩 ${mins} 分钟`;
+  if (hours > 0) {
+    return mins > 0 ? `${hours} 小时 ${mins} 分` : `${hours} 小时`;
+  }
+  return `${mins} 分`;
 }
 
 /**

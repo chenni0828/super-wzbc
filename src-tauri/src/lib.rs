@@ -3,6 +3,7 @@ pub mod shared;
 
 use crate::features::library_seat::auto_engine::AutoSeatManager;
 use crate::features::updater::commands::PendingUpdateState;
+use crate::shared::logger::{init_app_logger, log_info};
 use crate::shared::storage::AppState;
 #[cfg(target_os = "android")]
 use crate::shared::vault::ByteSealer;
@@ -41,6 +42,16 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("无法获取应用数据目录：{}", e))?;
+
+            init_app_logger(&base_dir);
+            log_info(
+                "app",
+                format!(
+                    "SuperWZBC v{} 启动（target={}）",
+                    app.package_info().version,
+                    std::env::consts::OS
+                ),
+            );
 
             #[cfg(target_os = "android")]
             let state = {
@@ -107,6 +118,11 @@ pub fn run() {
             features::updater::commands::updater_check,
             features::updater::commands::updater_install_or_open,
             features::updater::commands::updater_relaunch,
+            // 系统数据清理、诊断日志导出与友情链接接口
+            features::system::commands::system_clear_local_data,
+            features::system::commands::system_export_logs,
+            features::system::commands::system_list_friend_links,
+            features::system::commands::system_open_friend_link,
             // 跨端原生主题同步（Windows 标题栏 / Android 状态栏）
             shared::theme::app_set_native_theme,
         ])

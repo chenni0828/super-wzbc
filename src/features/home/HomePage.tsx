@@ -5,8 +5,6 @@ import {
   readMemorySnapshot,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
-import { formatRelativeSyncTime } from "../../shared/time";
-import { useLiveClock } from "../../shared/useLiveClock";
 import {
   ACCOUNT_PROVIDERS,
   createDefaultAccountState,
@@ -36,10 +34,10 @@ interface HomePageProps {
 
 interface CardReportState {
   urgent: { title: string; detail: string } | null;
-  lastSyncedAt: string | null;
+  hasSeat?: boolean;
 }
 
-const EMPTY_REPORT: CardReportState = { urgent: null, lastSyncedAt: null };
+const EMPTY_REPORT: CardReportState = { urgent: null, hasSeat: false };
 
 const PROVIDER_SHORT_LABELS: Record<AccountProviderId, string> = {
   portal: "智慧门户",
@@ -48,26 +46,10 @@ const PROVIDER_SHORT_LABELS: Record<AccountProviderId, string> = {
 
 function isSameReport(a: CardReportState, b: CardReportState): boolean {
   return (
-    a.lastSyncedAt === b.lastSyncedAt &&
+    a.hasSeat === b.hasSeat &&
     a.urgent?.title === b.urgent?.title &&
     a.urgent?.detail === b.urgent?.detail
   );
-}
-
-function pickLatestIsoTimestamp(
-  timestamps: readonly (string | null | undefined)[]
-): string | null {
-  let bestIso: string | null = null;
-  let bestMs = Number.NEGATIVE_INFINITY;
-  for (const raw of timestamps) {
-    if (!raw) continue;
-    const ms = Date.parse(raw);
-    if (Number.isFinite(ms) && ms > bestMs) {
-      bestMs = ms;
-      bestIso = raw;
-    }
-  }
-  return bestIso;
 }
 
 export function HomePage({
@@ -84,17 +66,29 @@ export function HomePage({
 
   const handleElectricityStatus = useCallback(
     (next: ElectricityCardStatusReport) => {
-      setElectricityReport((prev) => (isSameReport(prev, next) ? prev : next));
+      const normalized: CardReportState = { urgent: next.urgent };
+      setElectricityReport((prev) =>
+        isSameReport(prev, normalized) ? prev : normalized
+      );
     },
     []
   );
 
   const handleTasksStatus = useCallback((next: TasksCardStatusReport) => {
-    setTasksReport((prev) => (isSameReport(prev, next) ? prev : next));
+    const normalized: CardReportState = { urgent: next.urgent };
+    setTasksReport((prev) =>
+      isSameReport(prev, normalized) ? prev : normalized
+    );
   }, []);
 
   const handleSeatStatus = useCallback((next: LibrarySeatCardStatusReport) => {
-    setSeatReport((prev) => (isSameReport(prev, next) ? prev : next));
+    const normalized: CardReportState = {
+      urgent: next.urgent,
+      hasSeat: next.hasSeat,
+    };
+    setSeatReport((prev) =>
+      isSameReport(prev, normalized) ? prev : normalized
+    );
   }, []);
 
   useEffect(() => {
@@ -175,7 +169,7 @@ export function HomePage({
         kind: "account",
         priority: 4,
         title: `${expiredProviders.join("、")}登录已失效`,
-        detail: "前往个人中心重新授权以恢复数据同步",
+        detail: "前往个人中心重新授权",
         onAction: onOpenAccountCenter,
       });
     }
@@ -189,28 +183,7 @@ export function HomePage({
     onOpenAccountCenter,
   ]);
 
-  const latestMetricSyncedAt = useMemo(
-    () =>
-      pickLatestIsoTimestamp([
-        electricityReport.lastSyncedAt,
-        tasksReport.lastSyncedAt,
-        seatReport.lastSyncedAt,
-      ]),
-    [
-      electricityReport.lastSyncedAt,
-      tasksReport.lastSyncedAt,
-      seatReport.lastSyncedAt,
-    ]
-  );
-
-  const syncClockMs = useLiveClock({
-    intervalMs: 60_000,
-    enabled: latestMetricSyncedAt !== null,
-  });
-  const latestSyncRelative = formatRelativeSyncTime(
-    latestMetricSyncedAt,
-    syncClockMs
-  );
+  const hasSeatCard = Boolean(seatReport.hasSeat);
 
   return (
     <div className="home-page">
@@ -227,7 +200,10 @@ export function HomePage({
         </div>
 
         <aside className="home-layout__aside" aria-label="校园状态概览">
-          <section className="home-metrics" aria-label="快捷指标">
+          <section
+            className={`home-metrics${hasSeatCard ? " home-metrics--3col" : ""}`}
+            aria-label="快捷指标"
+          >
             <ElectricityMetricCard
               refreshKey={dataRevision}
               onOpenDetail={() => onOpenToolboxFeature("electricity")}
@@ -238,27 +214,12 @@ export function HomePage({
               onOpenDetail={() => onOpenToolboxFeature("tasks")}
               onStatusChange={handleTasksStatus}
             />
+            <LibrarySeatMetricCard
+              refreshKey={dataRevision}
+              onOpenDetail={() => onOpenToolboxFeature("library-seat")}
+              onStatusChange={handleSeatStatus}
+            />
           </section>
-
-          <LibrarySeatMetricCard
-            refreshKey={dataRevision}
-            onOpenDetail={() => onOpenToolboxFeature("library-seat")}
-            onStatusChange={handleSeatStatus}
-          />
-
-          {latestSyncRelative && (
-            <p
-              className="home-sync-note tabular"
-              title={
-                latestMetricSyncedAt
-                  ? `指标数据最近同步于 ${latestMetricSyncedAt}`
-                  : undefined
-              }
-              data-testid="home-sync-note"
-            >
-              状态同步于 {latestSyncRelative}
-            </p>
-          )}
         </aside>
       </div>
     </div>

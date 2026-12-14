@@ -5,17 +5,21 @@ import "./updater.css";
 
 interface UpdateSectionCardProps {
   updater: UpdaterController;
+  /** 由外层页面统一渲染 FloatingNotice 时设为 true，避免同一页面多条浮层重叠 */
+  suppressNotice?: boolean;
 }
 
-function formatPlatformLabel(platform: UpdaterPlatform | undefined): string {
-  switch (platform) {
-    case "windows":
-      return "Windows";
-    case "android":
-      return "Android";
-    default:
-      return "浏览器预览";
+function formatReleaseTag(
+  platform: UpdaterPlatform | undefined,
+  channel: string | undefined
+): string {
+  if (platform === "other") {
+    return "预览版";
   }
+  const normalized = (channel || "stable").toLowerCase();
+  if (normalized === "stable") return "稳定版";
+  if (normalized === "beta") return "测试版";
+  return channel || "稳定版";
 }
 
 export function formatBytes(bytes: number): string {
@@ -57,7 +61,10 @@ function buildStatusSummary(updater: UpdaterController): string {
   return "启动时自动静默检查，也可随时手动核验最新版本";
 }
 
-export function UpdateSectionCard({ updater }: UpdateSectionCardProps) {
+export function UpdateSectionCard({
+  updater,
+  suppressNotice = false,
+}: UpdateSectionCardProps) {
   const {
     runtimeStatus,
     lastCheck,
@@ -74,8 +81,10 @@ export function UpdateSectionCard({ updater }: UpdateSectionCardProps) {
   const versionText = runtimeStatus?.currentVersion
     ? `v${runtimeStatus.currentVersion}`
     : "--";
-  const platformText = formatPlatformLabel(runtimeStatus?.platform);
-  const channelText = runtimeStatus?.channel || "stable";
+  const releaseTag = formatReleaseTag(
+    runtimeStatus?.platform,
+    runtimeStatus?.channel
+  );
   const hasUpdate = Boolean(lastCheck?.hasUpdate && lastCheck.latestVersion);
   const isReadyToRestart = progress?.stage === "ready";
   const isDownloading =
@@ -86,15 +95,14 @@ export function UpdateSectionCard({ updater }: UpdateSectionCardProps) {
       <div className="updater-card__row">
         <div className="updater-card__info">
           <div className="updater-card__title-line">
-            <h2 className="updater-card__title">应用版本与更新</h2>
+            <h3 className="updater-card__title">SuperWZBC</h3>
             <span
-              className="updater-badge updater-badge--version tabular"
+              className="updater-version-inline tabular"
               data-testid="updater-current-version"
             >
               {versionText}
             </span>
-            <span className="updater-badge">{platformText}</span>
-            <span className="updater-badge">{channelText}</span>
+            <span className="updater-badge">{releaseTag}</span>
           </div>
           <p className="updater-card__desc">{buildStatusSummary(updater)}</p>
         </div>
@@ -180,11 +188,13 @@ export function UpdateSectionCard({ updater }: UpdateSectionCardProps) {
         </div>
       )}
 
-      <FloatingNotice
-        message={!isDownloading ? feedback : null}
-        tone={progress?.stage === "error" ? "error" : "info"}
-        onClose={clearFeedback}
-      />
+      {!suppressNotice && (
+        <FloatingNotice
+          message={!isDownloading ? feedback : null}
+          tone={progress?.stage === "error" ? "error" : "info"}
+          onClose={clearFeedback}
+        />
+      )}
     </div>
   );
 }

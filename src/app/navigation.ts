@@ -1,6 +1,7 @@
 export type NavTabId = "home" | "toolbox" | "account";
 
 export type ToolboxFeatureId =
+  | "courses"
   | "schedule-editor"
   | "exams"
   | "electricity"

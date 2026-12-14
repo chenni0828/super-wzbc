@@ -13,6 +13,7 @@ use crate::features::schedule::parser::StudentProfileInfo;
 use crate::features::schedule::service as schedule_service;
 use crate::features::tasks::models::{TaskSyncScope, TasksRefreshInput};
 use crate::features::tasks::service as tasks_service;
+use crate::shared::logger::log_info;
 use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, now_shanghai_ms};
 use crate::shared::vault::find_cookie_value;
@@ -612,6 +613,7 @@ pub async fn logout(state: &AppState, input: LogoutAccountInput) -> ApiResponse<
             if let Err(err) = save_meta(state, &meta).await {
                 return ApiResponse::internal_error(err);
             }
+            log_info("account", "已退出智慧门户并清理关联缓存与会话");
             ApiResponse::ok(
                 meta.portal,
                 "已退出智慧门户并清除加密会话与课表/考试/电费/座位缓存",
@@ -626,10 +628,22 @@ pub async fn logout(state: &AppState, input: LogoutAccountInput) -> ApiResponse<
             if let Err(err) = save_meta(state, &meta).await {
                 return ApiResponse::internal_error(err);
             }
+            log_info("account", "已退出学习通并清理关联缓存与会话");
             ApiResponse::ok(meta.chaoxing, "已退出学习通并清除加密会话与任务缓存")
         }
         other => ApiResponse::validation_error(format!("未知账号平台标识：{}", other)),
     }
+}
+
+/// 当桌面端 WebView2 隔离目录因窗口刚关闭短暂占用而未能立即删除时，写入最小元信息标记下次打开自动清缓存。
+pub async fn mark_all_webviews_clear_next(state: &AppState) -> Result<(), String> {
+    let meta = StoredAccountMeta {
+        portal: default_portal_state(),
+        chaoxing: default_chaoxing_state(),
+        clear_portal_webview_next: true,
+        clear_chaoxing_webview_next: true,
+    };
+    save_meta(state, &meta).await
 }
 
 fn apply_student_profile(portal: &mut AccountState, profile: Option<&StudentProfileInfo>) {
@@ -1240,6 +1254,13 @@ pub async fn sync_provider_data_with_progress(
     };
     on_progress(&final_snapshot);
 
+    log_info(
+        "account.sync",
+        format!(
+            "provider={} status={:?} summary={}",
+            final_snapshot.provider_id, final_snapshot.status, final_snapshot.summary
+        ),
+    );
     let msg = final_snapshot.summary.clone();
     ApiResponse::ok(final_snapshot, msg)
 }

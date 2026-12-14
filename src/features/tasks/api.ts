@@ -1,13 +1,17 @@
+import { listen } from "@tauri-apps/api/event";
 import type { ApiResponse } from "../../platform/contracts";
-import { invokeBackend } from "../../platform/tauriBridge";
+import { invokeBackend, isTauriRuntime } from "../../platform/tauriBridge";
 import type {
   OpenTaskActionInput,
   TasksListResponse,
   TasksQuery,
   TasksRefreshInput,
   TasksSummary,
+  TasksSyncProgress,
   UpdateTaskIgnoreInput,
 } from "./types";
+
+export const TASKS_SYNC_PROGRESS_EVENT = "tasks://sync-progress";
 
 export function getTasksSummary(): Promise<ApiResponse<TasksSummary>> {
   return invokeBackend<TasksSummary>("tasks_get_summary", undefined, () => ({
@@ -93,4 +97,23 @@ export function openTaskActionUrl(
     message: "请在 Windows 或 Android 客户端内直接打开学习通任务页面",
     data: null,
   }));
+}
+
+export async function subscribeTasksSyncProgress(
+  handler: (payload: TasksSyncProgress) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+
+  try {
+    return await listen<TasksSyncProgress>(
+      TASKS_SYNC_PROGRESS_EVENT,
+      (event) => {
+        handler(event.payload);
+      }
+    );
+  } catch {
+    return () => {};
+  }
 }

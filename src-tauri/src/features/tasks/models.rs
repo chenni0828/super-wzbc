@@ -160,6 +160,19 @@ pub struct TasksRefreshInput {
     pub mode: TaskSyncScope,
 }
 
+/// 学习通手动同步实时进度事件负载（透传逐门课程同步进度）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TasksSyncProgress {
+    pub mode: TaskSyncScope,
+    /// "running" | "completed" | "failed"
+    pub phase: String,
+    pub current: Option<u32>,
+    pub total: Option<u32>,
+    pub percent: Option<u8>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenTaskActionInput {

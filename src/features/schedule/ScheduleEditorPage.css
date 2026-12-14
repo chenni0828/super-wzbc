@@ -17,13 +17,12 @@
 }
 
 .schedule-editor__panel {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-board);
-  padding: var(--space-6);
-  background-color: var(--bg-canvas);
+  border-radius: var(--radius-card);
+  padding: var(--space-5);
+  background-color: var(--bg-surface);
   display: flex;
   flex-direction: column;
-  gap: var(--space-5);
+  gap: var(--space-4);
 }
 
 .schedule-editor__panel--settings {
@@ -241,13 +240,13 @@
 }
 
 .schedule-sheet__btn--danger {
-  /* 破坏性确认：信号色描边样式，与实心普通确认按钮清晰区分 */
+  /* 破坏性确认：白底 + 细红框 + 红字（ink-only，禁止红底） */
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  border: 1.5px solid var(--signal-critical-border);
-  background-color: var(--signal-critical-bg);
+  border: 1px solid var(--signal-critical);
+  background-color: var(--bg-canvas);
   color: var(--signal-critical);
 }
 
@@ -609,7 +608,7 @@
   color: var(--ink-secondary);
   padding: 3px 10px;
   border-radius: var(--radius-pill);
-  background-color: var(--bg-surface);
+  background-color: var(--bg-inset);
 }
 
 .schedule-collapse-head {
@@ -628,10 +627,9 @@
 }
 
 .schedule-editor__empty {
-  padding: var(--space-6) var(--space-5);
-  border-radius: var(--radius-card);
-  border: 1px dashed var(--border-default);
-  background-color: var(--bg-surface);
+  padding: var(--space-5) var(--space-4);
+  border-radius: var(--radius-control);
+  background-color: var(--bg-inset);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -648,13 +646,13 @@
   color: var(--ink-secondary);
 }
 
+/* 课程清单：单一容器内多行 + 1px 细分隔线 */
 .schedule-editor__list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
 }
 
 .schedule-editor__item {
@@ -662,14 +660,19 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: var(--space-4);
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border-subtle);
+  padding: 13px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.schedule-editor__item:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
 }
 
 .schedule-editor__item-name {
   font-size: var(--text-base);
   font-weight: 600;
+  word-break: break-word;
 }
 
 .schedule-editor__item-meta {
@@ -691,6 +694,12 @@
   display: flex;
   align-items: center;
   gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+.schedule-editor__item-actions .btn-ghost {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .schedule-form {
@@ -723,6 +732,13 @@
   transition: border-color var(--transition-fast);
 }
 
+input[type="date"].schedule-form__input,
+input[type="time"].schedule-form__input,
+input[type="datetime-local"].schedule-form__input {
+  height: 40px;
+  padding: 0 12px;
+}
+
 .schedule-form__input:focus {
   border-color: var(--border-strong);
 }
@@ -751,13 +767,289 @@
   gap: var(--space-3);
 }
 
+/* 课程管理页列表行与表单弹窗 */
+.course-list-card {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-radius: var(--radius-card);
+  background-color: var(--bg-surface);
+  overflow: hidden;
+}
+
+.course-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 60px;
+  padding: 12px var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.course-row:last-child {
+  border-bottom: none;
+}
+
+.course-row__main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.course-row__name {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--ink-primary);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.course-row__meta {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.course-row__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.course-row__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-chip);
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.course-row__icon-btn:hover:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  color: var(--ink-primary);
+}
+
+.course-row__icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.course-manager-error {
+  position: relative;
+  overflow: hidden;
+  padding: var(--space-5);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.course-manager-error::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+  pointer-events: none;
+}
+
+.course-manager-error__title {
+  font-size: var(--text-base);
+  font-weight: 700;
+  color: var(--signal-critical);
+}
+
+.course-empty-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.schedule-footnote {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  padding: 0 2px;
+}
+
+/* 新增/编辑课程弹窗表单 */
+.course-form-modal {
+  overflow: hidden;
+}
+
+.course-form-modal__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.course-form-modal__body {
+  gap: var(--space-3);
+}
+
+.course-weekday-pills {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.course-weekday-pill {
+  min-height: 36px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.course-weekday-pill.is-active {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.course-range-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 4px 12px;
+  border-radius: var(--radius-control);
+  background-color: var(--bg-inset);
+  color: var(--ink-primary);
+  font-size: var(--text-base);
+}
+
+.course-range-field__text {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+}
+
+.course-range-field__sep {
+  color: var(--ink-muted);
+}
+
+.course-weeks-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.course-weeks-mode-btn {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-secondary);
+  padding: 2px 8px;
+  border-radius: var(--radius-chip);
+  background-color: var(--bg-surface);
+}
+
+.course-weeks-mode-btn:hover {
+  color: var(--ink-primary);
+  background-color: var(--bg-surface-hover);
+}
+
+.course-weeks-structured {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.course-parity-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-control);
+  background-color: var(--bg-inset);
+}
+
+.course-parity-pill {
+  min-width: 36px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-chip);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.course-parity-pill.is-active {
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+}
+
+.course-more-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.course-more-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 36px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.course-more-toggle:hover {
+  color: var(--ink-primary);
+}
+
+.course-more-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.course-form-modal__footer {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+}
+
 @media (max-width: 767px) {
   .schedule-editor__layout {
     grid-template-columns: 1fr;
   }
 
   .schedule-editor__panel {
-    padding: var(--space-5) var(--space-4);
+    padding: 14px;
   }
 
   .schedule-form__row-2,
@@ -834,6 +1126,12 @@
     min-height: 44px;
   }
 
+  input[type="date"].schedule-form__input,
+  input[type="time"].schedule-form__input,
+  input[type="datetime-local"].schedule-form__input {
+    height: 44px;
+  }
+
   .period-modal__icon-btn {
     width: 44px;
     height: 44px;
@@ -865,7 +1163,8 @@
   }
 
   .schedule-editor__item-actions .btn-ghost {
-    min-width: 44px;
-    min-height: 44px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0 10px;
   }
 }

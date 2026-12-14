@@ -15,7 +15,6 @@ import {
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
-import { formatRelativeSyncTime } from "../../shared/time";
 import { getScheduleSnapshot } from "./api";
 import { getCourseColorIndex } from "./courseColor";
 import { CourseDetailSheet } from "./CourseDetailSheet";
@@ -463,22 +462,6 @@ export function ScheduleBoard({
 
   const showTodayButton = !isSameDay(selectedDate, today);
 
-  const relativeSyncedLabel = formatRelativeSyncTime(
-    snapshot?.lastSyncedAt,
-    effectiveNowMs
-  );
-  const footerNote = snapshot?.semesterLabel
-    ? displayWeek === null && courses.length > 0
-      ? "未设开学周 · 当前展示全学期排课"
-      : relativeSyncedLabel
-        ? `${snapshot.semesterLabel} · 同步于 ${relativeSyncedLabel}`
-        : snapshot.semesterLabel
-    : "等待智慧门户同步与学期设置";
-  const footerTitle =
-    snapshot?.semesterLabel && snapshot?.lastSyncedAt
-      ? `${snapshot.semesterLabel} · 同步于 ${snapshot.lastSyncedAt}`
-      : footerNote;
-
   return (
     <section
       className="schedule-board"
@@ -664,9 +647,6 @@ export function ScheduleBoard({
       )}
 
       <footer className="schedule-board__footer">
-        <span className="schedule-board__sync-note tabular" title={footerTitle}>
-          {footerNote}
-        </span>
         <button
           type="button"
           className="schedule-board__footer-link"
@@ -1046,7 +1026,7 @@ const WeekGridView = memo(function WeekGridView({
                     />
                   )}
                   <div className="week-grid__course-name">{primary.name}</div>
-                  {locationText && (
+                  {span >= 2 && locationText && (
                     <div className="week-grid__course-meta">
                       @{locationText}
                     </div>
@@ -1080,20 +1060,23 @@ const WeekGridView = memo(function WeekGridView({
                     : "授权登录智慧门户同步教务课表，并初始化课程表设置。"}
                 </p>
                 <div className="schedule-empty-card__actions">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={onOpenAccountCenter}
-                  >
-                    前往登录
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={onOpenScheduleEditor}
-                  >
-                    课表与学期设置
-                  </button>
+                  {hasAnyCourses ? (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={onOpenScheduleEditor}
+                    >
+                      课表与学期设置
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={onOpenAccountCenter}
+                    >
+                      前往登录
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

@@ -2,12 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
 import {
   AlertTriangle,
-  ArrowLeft,
   BookOpen,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Clock,
-  ExternalLink,
   EyeOff,
   FolderX,
   Layers,
@@ -22,6 +22,7 @@ import {
   type FloatingNoticeAction,
   type FloatingNoticeTone,
 } from "../../shared/FloatingNotice";
+import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
 import { ModalSheet } from "../../shared/ModalSheet";
 import {
   invalidateMemorySnapshot,
@@ -36,6 +37,7 @@ import {
   listTasks,
   openTaskActionUrl,
   refreshTasks,
+  subscribeTasksSyncProgress,
   updateTaskIgnore,
 } from "./api";
 import {
@@ -72,6 +74,7 @@ import type {
   TaskFilterOption,
   TaskItem,
   TasksListResponse,
+  TasksSyncProgress,
   TaskSyncScope,
   TaskViewMode,
   UpdateTaskIgnoreInput,
@@ -162,6 +165,9 @@ export function TasksDetailPage({
   });
   const [feedback, setFeedback] = useState<string | null>(null);
   const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
+  const [syncProgress, setSyncProgress] = useState<TasksSyncProgress | null>(
+    null
+  );
   const [hasLoadError, setHasLoadError] = useState(false);
   const [loadErrorMessage, setLoadErrorMessage] = useState<string | null>(null);
   /** 首次读取本地任务列表是否已有结论（成功或失败）；有内存快照时首帧即为 true，不显示加载态 */
@@ -180,10 +186,12 @@ export function TasksDetailPage({
   const [undoAction, setUndoAction] = useState<UndoActionState | null>(null);
   const [openingTaskId, setOpeningTaskId] = useState<string | null>(null);
   const [menuTask, setMenuTask] = useState<TaskItem | null>(null);
+  const [syncMenuOpen, setSyncMenuOpen] = useState(false);
   const [popoverDirection, setPopoverDirection] = useState<"down" | "up">(
     "down"
   );
   const activePopoverRef = useRef<HTMLDivElement | null>(null);
+  const syncPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const updating = busyMode !== null;
   const hasTimedActiveTasks = useMemo(
@@ -218,6 +226,31 @@ export function TasksDetailPage({
     }, Math.max(50, nextDelay + 50));
     return () => window.clearTimeout(timer);
   }, [snapshot.items, nowMs, nowMsOverride, hasTimedActiveTasks]);
+
+  useEffect(() => {
+    if (!syncMenuOpen || viewport === "mobile") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSyncMenuOpen(false);
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        syncPopoverRef.current &&
+        target &&
+        !syncPopoverRef.current.contains(target)
+      ) {
+        setSyncMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [syncMenuOpen, viewport]);
 
   useEffect(() => {
     if (!menuTask || viewport === "mobile") return;
@@ -315,36 +348,82 @@ export function TasksDetailPage({
     setLoadErrorMessage(null);
   };
 
+  useEffect(() => {
+    if (listOverride !== undefined) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    void subscribeTasksSyncProgress((payload) => {
+      if (cancelled) return;
+      if (payload.phase === "running") {
+        setSyncProgress(payload);
+      } else {
+        setSyncProgress(null);
+      }
+    }).then((dispose) => {
+      if (cancelled) {
+        dispose();
+      } else {
+        unlisten = dispose;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [listOverride]);
+
   const handleRefresh = (mode: TaskSyncScope) =>
     runAction(mode, async () => {
       setMenuTask(null);
-      const res = await refreshTasks({ mode });
-      if (!mountedRef.current) return;
-      setHasResolvedList(true);
-      if (res.ok) {
-        setAccountStatus("authenticated");
-      } else if (res.code === "SESSION_EXPIRED") {
-        setAccountStatus("expired");
-      } else if (res.code === "UNAUTHENTICATED") {
-        setAccountStatus("unauthenticated");
+      setSyncMenuOpen(false);
+      setSyncProgress({
+        mode,
+        phase: "running",
+        current: null,
+        total: null,
+        percent: mode === "full" ? 8 : null,
+        message:
+          mode === "full"
+            ? "正在获取学习通在修课程列表…"
+            : "正在连接学习通同步近期待办…",
+      });
+      try {
+        const res = await refreshTasks({ mode });
+        if (!mountedRef.current) return;
+        setHasResolvedList(true);
+        if (res.ok) {
+          setAccountStatus("authenticated");
+        } else if (res.code === "SESSION_EXPIRED") {
+          setAccountStatus("expired");
+        } else if (res.code === "UNAUTHENTICATED") {
+          setAccountStatus("unauthenticated");
+        }
+        if (res.data) {
+          const next = normalizeTasksSnapshot(res.data);
+          setSnapshot(next);
+          writeMemorySnapshot(TASKS_SNAPSHOT_CACHE_KEY, next, refreshKey);
+          invalidateMemorySnapshot(TASKS_SUMMARY_CACHE_KEY);
+        }
+        if (
+          res.ok ||
+          res.data != null ||
+          res.code === "SESSION_EXPIRED" ||
+          res.code === "UNAUTHENTICATED"
+        ) {
+          clearLoadError();
+        }
+        setUndoAction(null);
+        setFeedbackTone(res.ok ? "info" : "error");
+        setFeedback(res.message);
+      } finally {
+        if (mountedRef.current) {
+          setSyncProgress(null);
+        }
       }
-      if (res.data) {
-        const next = normalizeTasksSnapshot(res.data);
-        setSnapshot(next);
-        writeMemorySnapshot(TASKS_SNAPSHOT_CACHE_KEY, next, refreshKey);
-        invalidateMemorySnapshot(TASKS_SUMMARY_CACHE_KEY);
-      }
-      if (
-        res.ok ||
-        res.data != null ||
-        res.code === "SESSION_EXPIRED" ||
-        res.code === "UNAUTHENTICATED"
-      ) {
-        clearLoadError();
-      }
-      setUndoAction(null);
-      setFeedbackTone(res.ok ? "info" : "error");
-      setFeedback(res.message);
     });
 
   const handleOpenAction = async (item: TaskItem) => {
@@ -641,12 +720,37 @@ export function TasksDetailPage({
         loadErrorMessage,
       });
 
+  const nearestPendingDueShort = useMemo(() => {
+    let bestMs = Number.POSITIVE_INFINITY;
+    let bestIso: string | null = null;
+    for (const item of activePendingItems) {
+      if (!item.dueAt) continue;
+      const ms = Date.parse(item.dueAt);
+      if (Number.isFinite(ms) && ms < bestMs) {
+        bestMs = ms;
+        bestIso = item.dueAt;
+      }
+    }
+    return bestIso ? formatShortDeadline(bestIso) : null;
+  }, [activePendingItems]);
+
   const subtitleText =
+    activePendingItems.length > 0
+      ? nearestPendingDueShort
+        ? `${activePendingItems.length} 项待完成 · 最近截止 ${nearestPendingDueShort}`
+        : `${activePendingItems.length} 项待完成`
+      : activeOverdueItems.length > 0
+        ? `${activeOverdueItems.length} 项已逾期`
+        : hasSynced
+          ? "当前无待完成任务"
+          : "同步学习通作业与考试";
+
+  const syncStatusSummary =
     syncScope === "full"
-      ? `实时同步（本学期在修课程）${failedCourses > 0 ? ` · ${failedCourses} 门失败` : ""}${formattedSyncedAt ? ` · 上次同步 ${formattedSyncedAt}` : ""}${cacheGenerateTime ? ` · 已融合快捷刷新 ${cacheGenerateTime}` : ""}`
+      ? `实时同步（在修课程）${failedCourses > 0 ? ` · ${failedCourses} 门失败` : ""}${formattedSyncedAt ? ` · ${formattedSyncedAt}` : ""}${cacheGenerateTime ? ` · 聚合 ${cacheGenerateTime}` : ""}`
       : syncScope === "near"
-        ? `临近待办聚合口径 · 缓存更新于 ${cacheGenerateTime ?? "--"}（每 4 小时更新${staleNearCache ? "，可能延迟" : ""}，请勿卡点）`
-        : "聚合临近待办每 4 小时更新一次；点击「完整同步」遍历本学期在修课程获取实时清单";
+        ? `快捷聚合口径 · 缓存 ${cacheGenerateTime ?? "--"}${staleNearCache ? "（可能延迟）" : ""}`
+        : "尚未同步学习通任务";
 
   const hasIgnoredRules =
     ignoredCourses.length > 0 || ignoredTasks.length > 0;
@@ -665,17 +769,21 @@ export function TasksDetailPage({
     const justOverdue = isJustOverdueTask(item, nowMs);
     const showRemainHint =
       !shortDue && item.status !== "completed" && Boolean(item.remainHint);
-    const actionLabel = item.status === "completed" ? "查看" : "去完成";
     const menuOpen = menuTask?.id === item.id;
+    const deadlineText = justOverdue
+      ? "已到截止时间"
+      : shortDue
+        ? `${shortDue} 截止`
+        : showRemainHint
+          ? `参考：${item.remainHint}（以页面为准）`
+          : "无截止时间";
+    const metaParts = [
+      !hideCourseName ? (item.courseName ?? "未分类课程") : null,
+      deadlineText,
+    ].filter(Boolean);
 
-    return (
-      <li
-        key={item.id}
-        className={`tasks-row tasks-row--${item.status}${justOverdue ? " tasks-row--just-overdue" : ""}`}
-        data-testid={`task-row-${item.id}`}
-        data-urgency={urgency}
-        data-just-overdue={justOverdue ? "true" : undefined}
-      >
+    const rowBody = (
+      <>
         <div className="tasks-row__main">
           <div className="tasks-row__title-row">
             <span className={`tasks-type tasks-type--${item.eventType}`}>
@@ -685,17 +793,7 @@ export function TasksDetailPage({
           </div>
 
           <div className="tasks-row__meta tabular">
-            {!hideCourseName && <span>{item.courseName ?? "未分类课程"}</span>}
-            <span>
-              {justOverdue
-                ? "已到截止时间"
-                : shortDue
-                  ? `${shortDue} 截止`
-                  : showRemainHint
-                    ? `参考：${item.remainHint}（以页面为准）`
-                    : "无截止时间"}
-            </span>
-            {item.questionNum != null && <span>{item.questionNum} 题</span>}
+            {metaParts.join(" · ")}
           </div>
         </div>
 
@@ -716,93 +814,114 @@ export function TasksDetailPage({
             </span>
           ) : null}
 
-          <div className="tasks-row__actions">
-            {item.actionUrl && (
-              <button
-                type="button"
-                className="tasks-row__action-btn"
-                disabled={openingTaskId === item.id}
-                data-testid={`task-action-btn-${item.id}`}
-                onClick={() => void handleOpenAction(item)}
-              >
-                <span>{openingTaskId === item.id ? "打开中" : actionLabel}</span>
-                <ExternalLink size={13} strokeWidth={1.9} aria-hidden="true" />
-              </button>
-            )}
+          {item.actionUrl && (
+            <ChevronRight
+              size={15}
+              strokeWidth={1.9}
+              className="tasks-row__chevron"
+              aria-hidden="true"
+            />
+          )}
+        </div>
+      </>
+    );
 
+    return (
+      <li
+        key={item.id}
+        className={`tasks-row tasks-row--${item.status}${justOverdue ? " tasks-row--just-overdue" : ""}`}
+        data-testid={`task-row-${item.id}`}
+        data-urgency={urgency}
+        data-just-overdue={justOverdue ? "true" : undefined}
+      >
+        {item.actionUrl ? (
+          <button
+            type="button"
+            className="tasks-row__trigger"
+            disabled={openingTaskId === item.id}
+            data-testid={`task-action-btn-${item.id}`}
+            aria-label={`${item.status === "completed" ? "查看" : "去完成"}：${item.title}`}
+            onClick={() => void handleOpenAction(item)}
+          >
+            {rowBody}
+          </button>
+        ) : (
+          <div className="tasks-row__trigger tasks-row__trigger--static">
+            {rowBody}
+          </div>
+        )}
+
+        <div
+          className="tasks-more-wrap"
+          ref={menuOpen && viewport === "desktop" ? activePopoverRef : null}
+        >
+          <button
+            type="button"
+            className={`tasks-row__more-btn ${menuOpen ? "is-open" : ""}`}
+            aria-label={`更多操作：${item.title}`}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            disabled={updating}
+            data-testid={`task-more-btn-${item.id}`}
+            onClick={(event) => {
+              if (menuOpen) {
+                setMenuTask(null);
+                return;
+              }
+              if (viewport === "desktop" && typeof window !== "undefined") {
+                const rect = event.currentTarget.getBoundingClientRect();
+                setPopoverDirection(
+                  window.innerHeight - rect.bottom < 140 ? "up" : "down"
+                );
+              } else {
+                setPopoverDirection("down");
+              }
+              setMenuTask(item);
+            }}
+          >
+            <MoreHorizontal size={16} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+
+          {menuOpen && viewport === "desktop" && (
             <div
-              className="tasks-more-wrap"
-              ref={menuOpen && viewport === "desktop" ? activePopoverRef : null}
+              className={`tasks-popover${popoverDirection === "up" ? " tasks-popover--up" : ""}`}
+              role="menu"
+              data-testid={`task-menu-${item.id}`}
             >
               <button
                 type="button"
-                className={`tasks-row__more-btn ${menuOpen ? "is-open" : ""}`}
-                aria-label={`更多操作：${item.title}`}
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
+                role="menuitem"
+                className="tasks-popover__item"
                 disabled={updating}
-                data-testid={`task-more-btn-${item.id}`}
-                onClick={(event) => {
-                  if (menuOpen) {
-                    setMenuTask(null);
-                    return;
-                  }
-                  if (viewport === "desktop" && typeof window !== "undefined") {
-                    const rect = event.currentTarget.getBoundingClientRect();
-                    setPopoverDirection(
-                      window.innerHeight - rect.bottom < 140 ? "up" : "down"
-                    );
-                  } else {
-                    setPopoverDirection("down");
-                  }
-                  setMenuTask(item);
-                }}
+                data-testid={`task-ignore-one-${item.id}`}
+                onClick={() => handleIgnoreSingleTask(item)}
               >
-                <MoreHorizontal size={16} strokeWidth={1.9} aria-hidden="true" />
+                <EyeOff size={14} strokeWidth={1.8} aria-hidden="true" />
+                <span>忽略此任务</span>
               </button>
 
-              {menuOpen && viewport === "desktop" && (
-                <div
-                  className={`tasks-popover${popoverDirection === "up" ? " tasks-popover--up" : ""}`}
-                  role="menu"
-                  data-testid={`task-menu-${item.id}`}
+              {canIgnoreCourse(item) && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tasks-popover__item"
+                  disabled={updating}
+                  data-testid={`task-ignore-course-${item.id}`}
+                  onClick={() =>
+                    handleIgnoreCourse({
+                      courseId: item.courseId,
+                      courseName: item.courseName,
+                    })
+                  }
                 >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="tasks-popover__item"
-                    disabled={updating}
-                    data-testid={`task-ignore-one-${item.id}`}
-                    onClick={() => handleIgnoreSingleTask(item)}
-                  >
-                    <EyeOff size={14} strokeWidth={1.8} aria-hidden="true" />
-                    <span>忽略此任务</span>
-                  </button>
-
-                  {canIgnoreCourse(item) && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="tasks-popover__item"
-                      disabled={updating}
-                      data-testid={`task-ignore-course-${item.id}`}
-                      onClick={() =>
-                        handleIgnoreCourse({
-                          courseId: item.courseId,
-                          courseName: item.courseName,
-                        })
-                      }
-                    >
-                      <FolderX size={14} strokeWidth={1.8} aria-hidden="true" />
-                      <span>
-                        忽略「{item.courseName ?? item.courseId}」全部任务
-                      </span>
-                    </button>
-                  )}
-                </div>
+                  <FolderX size={14} strokeWidth={1.8} aria-hidden="true" />
+                  <span>
+                    忽略「{item.courseName ?? item.courseId}」全部任务
+                  </span>
+                </button>
               )}
             </div>
-          </div>
+          )}
         </div>
       </li>
     );
@@ -810,47 +929,89 @@ export function TasksDetailPage({
 
   return (
     <div className="tasks-detail">
-      <div className="subpage-topbar">
-        <button type="button" className="subpage-topbar__back" onClick={onBack}>
-          <ArrowLeft size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>返回功能</span>
+      <header className="subpage-topbar">
+        <button
+          type="button"
+          className="subpage-topbar__back"
+          onClick={onBack}
+          data-testid="subpage-back-btn"
+        >
+          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+          <span>功能</span>
         </button>
 
-        <div className="tasks-topbar-actions">
+        <h1 className="subpage-topbar__title">临近任务</h1>
+
+        <div
+          className="subpage-topbar__right"
+          ref={syncMenuOpen && viewport === "desktop" ? syncPopoverRef : null}
+        >
           {canSync && (
             <>
               <button
                 type="button"
-                className="btn-secondary"
-                onClick={() => handleRefresh("near")}
+                className="subpage-topbar__action"
+                onClick={() => setSyncMenuOpen((prev) => !prev)}
                 disabled={updating}
-                data-testid="tasks-refresh-near"
+                aria-haspopup="menu"
+                aria-expanded={syncMenuOpen}
+                data-testid="tasks-sync-trigger"
               >
-                <RefreshCw size={15} strokeWidth={1.8} aria-hidden="true" />
-                <span>{busyMode === "near" ? "刷新中" : "快捷刷新"}</span>
+                <RefreshCw size={14} strokeWidth={1.9} aria-hidden="true" />
+                <span>
+                  {busyMode === "near" || busyMode === "full" ? "同步中" : "同步"}
+                </span>
               </button>
 
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => handleRefresh("full")}
-                disabled={updating}
-                data-testid="tasks-refresh-full"
-              >
-                <Layers size={15} strokeWidth={1.8} aria-hidden="true" />
-                <span>{busyMode === "full" ? "完整同步中" : "完整同步"}</span>
-              </button>
+              {syncMenuOpen && viewport === "desktop" && (
+                <div
+                  className="tasks-popover tasks-sync-popover"
+                  role="menu"
+                  data-testid="tasks-sync-menu"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="tasks-popover__item"
+                    disabled={updating}
+                    data-testid="tasks-refresh-near"
+                    onClick={() => handleRefresh("near")}
+                  >
+                    <RefreshCw size={14} strokeWidth={1.8} aria-hidden="true" />
+                    <span>快捷刷新</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="tasks-popover__item"
+                    disabled={updating}
+                    data-testid="tasks-refresh-full"
+                    onClick={() => handleRefresh("full")}
+                  >
+                    <Layers size={14} strokeWidth={1.8} aria-hidden="true" />
+                    <span>完整同步</span>
+                  </button>
+
+                  <div
+                    className="tasks-sync-meta tabular"
+                    data-testid="tasks-sync-status"
+                  >
+                    {syncStatusSummary}
+                  </div>
+                </div>
+              )}
             </>
           )}
 
           {isExpired && (
             <button
               type="button"
-              className="btn-primary"
+              className="subpage-topbar__action subpage-topbar__action--primary"
               onClick={onOpenAccountCenter}
               data-testid="tasks-reauth-btn"
             >
-              <LogIn size={15} strokeWidth={1.9} aria-hidden="true" />
+              <LogIn size={14} strokeWidth={1.9} aria-hidden="true" />
               <span>重新授权</span>
             </button>
           )}
@@ -858,28 +1019,35 @@ export function TasksDetailPage({
           {isUnauthenticated && allItems.length > 0 && (
             <button
               type="button"
-              className="btn-secondary"
+              className="subpage-topbar__action"
               onClick={onOpenAccountCenter}
               data-testid="tasks-auth-btn"
             >
-              <LogIn size={15} strokeWidth={1.9} aria-hidden="true" />
-              <span>去授权登录</span>
+              <LogIn size={14} strokeWidth={1.9} aria-hidden="true" />
+              <span>去授权</span>
             </button>
           )}
         </div>
-      </div>
-
-      <header className="page-header">
-        <div>
-          <h1 className="page-header__title">临近任务</h1>
-          <p
-            className="page-header__subtitle tabular"
-            data-testid="tasks-subtitle"
-          >
-            {subtitleText}
-          </p>
-        </div>
       </header>
+
+      <p className="subpage-subtitle tabular" data-testid="tasks-subtitle">
+        {subtitleText}
+      </p>
+
+      {syncProgress && syncProgress.phase === "running" && (
+        <InlineSyncProgress
+          message={syncProgress.message}
+          percent={syncProgress.percent}
+          counterLabel={
+            syncProgress.current != null &&
+            syncProgress.total != null &&
+            syncProgress.total > 0
+              ? `${syncProgress.current}/${syncProgress.total} 门`
+              : null
+          }
+          testId="tasks-sync-progress"
+        />
+      )}
 
       {isExpired && allItems.length > 0 && (
         <div
@@ -1390,6 +1558,60 @@ export function TasksDetailPage({
           </div>
         )}
       </section>
+
+      <p className="tasks-footnote">来源：学习通作业与考试</p>
+
+      <ModalSheet
+        open={Boolean(syncMenuOpen && viewport === "mobile")}
+        onClose={() => setSyncMenuOpen(false)}
+        disableDismiss={busyMode === "near" || busyMode === "full"}
+        ariaLabel="同步学习通任务"
+        panelTestId="tasks-sync-menu"
+        variant="sheet"
+      >
+        <div className="tasks-sheet__head">
+          <p className="tasks-sheet__title">同步学习通任务</p>
+          <p
+            className="tasks-sheet__subtitle tabular"
+            data-testid="tasks-sync-status"
+          >
+            {syncStatusSummary}
+          </p>
+        </div>
+
+        <div className="tasks-sheet__actions">
+          <button
+            type="button"
+            className="tasks-sheet__btn"
+            disabled={updating}
+            data-testid="tasks-refresh-near"
+            onClick={() => handleRefresh("near")}
+          >
+            <RefreshCw size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span>快捷刷新（临近聚合）</span>
+          </button>
+
+          <button
+            type="button"
+            className="tasks-sheet__btn"
+            disabled={updating}
+            data-testid="tasks-refresh-full"
+            onClick={() => handleRefresh("full")}
+          >
+            <Layers size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span>完整同步（遍历在修课程）</span>
+          </button>
+
+          <button
+            type="button"
+            className="tasks-sheet__cancel"
+            disabled={updating}
+            onClick={() => setSyncMenuOpen(false)}
+          >
+            取消
+          </button>
+        </div>
+      </ModalSheet>
 
       <ModalSheet
         open={Boolean(menuTask && viewport === "mobile")}

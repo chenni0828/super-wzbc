@@ -85,28 +85,23 @@ export function ElectricityMetricCard({
   );
 
   const forecastHint = formatElectricityForecastHint(prediction);
-  const isUrgent =
-    prediction.status === "depleted" ||
-    (prediction.status === "counting" && (prediction.days ?? 0) === 0);
+  // 严格按 §2.1.1 三档严重度：欠费/已用完属紧急（红）；不足 24 小时倒计时属注意（反色胶囊，不用红）
+  const isUrgent = prediction.status === "depleted";
+  const isNotice =
+    prediction.status === "counting" && (prediction.days ?? 0) === 0;
 
   const urgentTitle = (() => {
     if (!isUrgent) return null;
-    if (prediction.status === "depleted") {
-      const isArrears =
-        summary?.remainingKwh != null && summary.remainingKwh < 0;
-      return isArrears ? "宿舍电费已欠费" : "宿舍电量预计已用完";
-    }
-    return "宿舍电量不足 24 小时";
+    const isArrears =
+      summary?.remainingKwh != null && summary.remainingKwh < 0;
+    return isArrears ? "宿舍电费已欠费" : "宿舍电量预计已用完";
   })();
 
   const urgentDetail = (() => {
     if (!isUrgent) return null;
-    if (prediction.status === "depleted") {
-      const isArrears =
-        summary?.remainingKwh != null && summary.remainingKwh < 0;
-      return isArrears ? "请尽快充值以免断电" : "请联网核对并及时充值";
-    }
-    return forecastHint ? `${forecastHint} · 请及时充值` : "请及时充值";
+    const isArrears =
+      summary?.remainingKwh != null && summary.remainingKwh < 0;
+    return isArrears ? "请尽快充值以免断电" : "请联网核对并及时充值";
   })();
 
   const reportedSyncedAt = summary?.lastSyncedAt ?? null;
@@ -199,37 +194,17 @@ export function ElectricityMetricCard({
       const isArrears =
         summary?.remainingKwh != null && summary.remainingKwh < 0;
       return (
-        <div className="metric-card__foot metric-card__foot--meta metric-card__foot--urgent tabular">
-          <span>{isArrears ? "当前已欠费" : "预计已用完"}</span>
-          <span className="metric-card__foot-sep" aria-hidden="true">
-            ·
-          </span>
-          <span>{isArrears ? "请及时充值" : "请联网核对"}</span>
+        <div className="metric-card__foot metric-card__foot--urgent tabular">
+          {isArrears ? "当前已欠费" : "预计已用完"}
         </div>
       );
     }
 
-    const dateLabel = prediction.depletionRelativeDateLabel;
-    const depleteSegment =
-      dateLabel === "今日" || dateLabel === "明日"
-        ? `约${dateLabel}用完`
-        : dateLabel
-          ? `约 ${dateLabel} 用完`
-          : null;
-
     return (
       <div
-        className={`metric-card__foot metric-card__foot--meta tabular${isUrgent ? " metric-card__foot--urgent" : ""}`}
+        className={`metric-card__foot tabular${isNotice ? " metric-card__foot--notice" : ""}`}
       >
-        <span>{forecastHint ?? "按近 7 日估算"}</span>
-        {depleteSegment && (
-          <span className="metric-card__foot-extra">
-            <span className="metric-card__foot-sep" aria-hidden="true">
-              ·
-            </span>
-            <span>{depleteSegment}</span>
-          </span>
-        )}
+        {forecastHint ?? "按近 7 日估算"}
       </div>
     );
   };

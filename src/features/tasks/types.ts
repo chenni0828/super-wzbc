@@ -105,6 +105,15 @@ export interface TasksRefreshInput {
   mode: TaskSyncScope;
 }
 
+export interface TasksSyncProgress {
+  mode: TaskSyncScope;
+  phase: "running" | "completed" | "failed";
+  current: number | null;
+  total: number | null;
+  percent: number | null;
+  message: string;
+}
+
 export interface OpenTaskActionInput {
   url: string;
   title?: string | null;

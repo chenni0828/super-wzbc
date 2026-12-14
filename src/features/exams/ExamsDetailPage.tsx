@@ -1,20 +1,25 @@
-import { useEffect, useRef, useState } from "react";
-import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
-import { ArrowLeft, RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, Filter, RefreshCw, X } from "lucide-react";
+import { useViewportMode } from "../../platform/viewport";
 import {
   FloatingNotice,
   type FloatingNoticeTone,
 } from "../../shared/FloatingNotice";
+import { ModalSheet } from "../../shared/ModalSheet";
+import { SelectField } from "../../shared/SelectField";
+import { writeMemorySnapshot } from "../../shared/snapshotCache";
 import {
   formatShanghaiDateTimeRange,
   getShanghaiCurrentYear,
 } from "../../shared/time";
 import { useLiveClock } from "../../shared/useLiveClock";
+import { useSnapshotRequests } from "../../shared/useSnapshotRequests";
 import { listAccountStates } from "../account/api";
 import type { AccountConnectionStatus } from "../account/types";
 import { TERM_CODE_OPTIONS, type AcademicTermCode } from "../schedule/types";
 import { listExams, refreshExams } from "./api";
-import type { ExamsListResponse } from "./types";
+import type { ExamItem, ExamsListResponse } from "./types";
+import { EXAMS_LIST_CACHE_KEY } from "./useExamsEntryStatus";
 import "./exams.css";
 
 interface ExamsDetailPageProps {
@@ -23,36 +28,109 @@ interface ExamsDetailPageProps {
   onOpenAccountCenter: () => void;
 }
 
-function formatExamWindow(startsAt: string, endsAt: string): string {
-  return formatShanghaiDateTimeRange(startsAt, endsAt);
+const WEEKDAY_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+
+function toShanghaiDate(ms: number): Date {
+  return new Date(ms + 8 * 60 * 60 * 1000);
 }
 
-function formatExamStatusBadge(startsAt: string, endsAt: string, nowMs: number): {
+function getShanghaiDayKey(ms: number): string {
+  return toShanghaiDate(ms).toISOString().slice(0, 10);
+}
+
+function extractExamDateParts(startsAt: string, endsAt: string): {
+  monthKey: string;
+  monthLabel: string;
+  monthDay: string;
+  weekday: string;
+  timeRange: string;
+} {
+  const startMs = Date.parse(startsAt);
+  const endMs = Date.parse(endsAt);
+  if (Number.isNaN(startMs)) {
+    return {
+      monthKey: "9999-99",
+      monthLabel: "待定日期",
+      monthDay: "--",
+      weekday: "待定",
+      timeRange: "时间待定",
+    };
+  }
+  const s = toShanghaiDate(startMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const year = s.getUTCFullYear();
+  const month = s.getUTCMonth() + 1;
+  const day = s.getUTCDate();
+  const startClock = `${pad(s.getUTCHours())}:${pad(s.getUTCMinutes())}`;
+
+  let timeRange = startClock;
+  if (!Number.isNaN(endMs)) {
+    const e = toShanghaiDate(endMs);
+    const endClock = `${pad(e.getUTCHours())}:${pad(e.getUTCMinutes())}`;
+    timeRange = `${startClock}-${endClock}`;
+  }
+
+  return {
+    monthKey: `${year}-${pad(month)}`,
+    monthLabel: `${month} 月`,
+    monthDay: `${pad(month)}-${pad(day)}`,
+    weekday: WEEKDAY_CN[s.getUTCDay()] ?? "",
+    timeRange,
+  };
+}
+
+function formatExamStatusBadge(
+  startsAt: string,
+  endsAt: string,
+  nowMs: number
+): {
   label: string;
   ended: boolean;
+  notice: boolean;
 } {
   const startMs = Date.parse(startsAt);
   const endMs = Date.parse(endsAt);
   if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
-    return { label: "待核对", ended: false };
+    return { label: "待核对", ended: false, notice: false };
   }
   if (nowMs >= endMs) {
-    return { label: "已结束", ended: true };
+    return { label: "已结束", ended: true, notice: false };
   }
   if (nowMs >= startMs) {
-    return { label: "进行中", ended: false };
+    return { label: "进行中", ended: false, notice: true };
   }
+  const isTodayExam = getShanghaiDayKey(startMs) === getShanghaiDayKey(nowMs);
   const diffMin = Math.max(1, Math.floor((startMs - nowMs) / 60_000));
   const days = Math.floor(diffMin / 1440);
   const hours = Math.floor((diffMin % 1440) / 60);
-  if (days > 0) {
-    return { label: `${days} 天 ${hours} 小时后开考`, ended: false };
+  if (days > 7) {
+    return { label: `${days} 天`, ended: false, notice: false };
+  }
+  if (days >= 1) {
+    return {
+      label: hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`,
+      ended: false,
+      notice: isTodayExam,
+    };
   }
   const mins = diffMin % 60;
+  const label =
+    hours > 0
+      ? mins > 0
+        ? `${hours} 小时 ${mins} 分`
+        : `${hours} 小时`
+      : `${mins} 分`;
   return {
-    label: hours > 0 ? `${hours} 小时 ${mins} 分钟后开考` : `${mins} 分钟后开考`,
+    label,
     ended: false,
+    notice: isTodayExam,
   };
+}
+
+interface ExamMonthGroup {
+  key: string;
+  monthLabel: string;
+  items: ExamItem[];
 }
 
 export function ExamsDetailPage({
@@ -60,8 +138,14 @@ export function ExamsDetailPage({
   onBack,
   onOpenAccountCenter,
 }: ExamsDetailPageProps) {
+  const viewport = useViewportMode();
   const [academicYear, setAcademicYear] = useState("");
   const [termCode, setTermCode] = useState<"" | AcademicTermCode>("");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [draftYear, setDraftYear] = useState("");
+  const [draftTerm, setDraftTerm] = useState<"" | AcademicTermCode>("");
+  const [selectedExam, setSelectedExam] = useState<ExamItem | null>(null);
+
   const [jwxtStatus, setJwxtStatus] =
     useState<AccountConnectionStatus>("unauthenticated");
   const [result, setResult] = useState<ExamsListResponse | null>(null);
@@ -69,9 +153,7 @@ export function ExamsDetailPage({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
   const [hasLoadError, setHasLoadError] = useState(false);
-  // 首屏即读取中：避免读取完成前闪现「尚未同步」空态
   const [isLoading, setIsLoading] = useState(true);
-  // 读取失败信息独立于提示条保存，关闭提示条后错误态仍可重试
   const [loadErrorMessage, setLoadErrorMessage] = useState<string | null>(null);
   const loadErrorRef = useRef<string | null>(null);
   const { mountedRef, busyMode, beginRead, runAction, reloadTick, reload } =
@@ -83,7 +165,12 @@ export function ExamsDetailPage({
     enabled: items.length > 0,
   });
   const currentYear = getShanghaiCurrentYear(nowMs);
-  const yearOptions = [currentYear + 1, currentYear, currentYear - 1, currentYear - 2];
+  const yearOptions = [
+    currentYear + 1,
+    currentYear,
+    currentYear - 1,
+    currentYear - 2,
+  ];
 
   useEffect(() => {
     let active = true;
@@ -128,6 +215,9 @@ export function ExamsDetailPage({
       setHasLoadError(false);
       setLoadErrorMessage(null);
       setResult(res.data);
+      if (!academicYear && !termCode && res.data) {
+        writeMemorySnapshot(EXAMS_LIST_CACHE_KEY, res.data, refreshKey);
+      }
     });
   }, [academicYear, termCode, refreshKey, reloadTick, beginRead]);
 
@@ -145,7 +235,12 @@ export function ExamsDetailPage({
       } else if (res.code === "UNAUTHENTICATED") {
         setJwxtStatus("unauthenticated");
       }
-      if (res.data) setResult(res.data);
+      if (res.data) {
+        setResult(res.data);
+        if (!academicYear && !termCode) {
+          writeMemorySnapshot(EXAMS_LIST_CACHE_KEY, res.data, refreshKey);
+        }
+      }
       if (
         res.ok ||
         res.data != null ||
@@ -156,7 +251,6 @@ export function ExamsDetailPage({
         setHasLoadError(false);
         setLoadErrorMessage(null);
       }
-      // 同步期间若读取被取代（失效的读取不会再回来），由同步结果收尾加载态
       setIsLoading(false);
       setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
@@ -169,37 +263,109 @@ export function ExamsDetailPage({
     reload();
   };
 
+  const openFilterSheet = () => {
+    setDraftYear(academicYear);
+    setDraftTerm(termCode);
+    setFilterOpen(true);
+  };
+
+  const applyFilter = (nextYear: string, nextTerm: "" | AcademicTermCode) => {
+    setFilterOpen(false);
+    if (nextYear === academicYear && nextTerm === termCode) return;
+    loadErrorRef.current = null;
+    setResult(null);
+    setFeedback(null);
+    setHasLoadError(false);
+    setLoadErrorMessage(null);
+    setIsLoading(true);
+    setAcademicYear(nextYear);
+    setTermCode(nextTerm);
+  };
+
+  const monthGroups = useMemo<ExamMonthGroup[]>(() => {
+    const sorted = [...items].sort((a, b) => {
+      const aMs = Date.parse(a.startsAt);
+      const bMs = Date.parse(b.startsAt);
+      if (Number.isNaN(aMs) && Number.isNaN(bMs)) return 0;
+      if (Number.isNaN(aMs)) return 1;
+      if (Number.isNaN(bMs)) return -1;
+      return aMs - bMs;
+    });
+
+    const groups = new Map<string, ExamMonthGroup>();
+    for (const exam of sorted) {
+      const parts = extractExamDateParts(exam.startsAt, exam.endsAt);
+      let group = groups.get(parts.monthKey);
+      if (!group) {
+        group = {
+          key: parts.monthKey,
+          monthLabel: parts.monthLabel,
+          items: [],
+        };
+        groups.set(parts.monthKey, group);
+      }
+      group.items.push(exam);
+    }
+    return Array.from(groups.values());
+  }, [items]);
+
+  const hasCustomFilter = Boolean(academicYear || termCode);
   const hasSynced = lastSyncedAt !== null;
+  const subtitleText = semesterLabel
+    ? `${semesterLabel} · 共 ${items.length} 场`
+    : items.length > 0
+      ? `共 ${items.length} 场考试`
+      : "教务期末与分散考试安排";
+
+  const sheetVariant = viewport === "mobile" ? "sheet" : "dialog";
 
   return (
     <div className="exams-detail">
-      <div className="subpage-topbar">
-        <button type="button" className="subpage-topbar__back" onClick={onBack}>
-          <ArrowLeft size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>返回功能</span>
-        </button>
-
+      <header className="subpage-topbar">
         <button
           type="button"
-          className="btn-secondary"
-          onClick={handleRefresh}
-          disabled={busy}
+          className="subpage-topbar__back"
+          onClick={onBack}
+          data-testid="subpage-back-btn"
         >
-          <RefreshCw size={15} strokeWidth={1.8} aria-hidden="true" />
-          <span>{busy ? "同步中" : "同步考试安排"}</span>
+          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+          <span>功能</span>
         </button>
-      </div>
 
-      <header className="page-header">
-        <div>
-          <h1 className="page-header__title">考试安排</h1>
-          <p className="page-header__subtitle tabular">
-            {semesterLabel
-              ? `${semesterLabel}${lastSyncedAt ? `  上次同步 ${lastSyncedAt}` : ""}`
-              : "查询教务系统期末集中考试与分散考试日期、考场与考试方式"}
-          </p>
+        <h1 className="subpage-topbar__title">考试安排</h1>
+
+        <div className="subpage-topbar__right exams-topbar-right">
+          <button
+            type="button"
+            className={`exams-icon-btn${hasCustomFilter ? " is-filtered" : ""}`}
+            onClick={openFilterSheet}
+            disabled={busy}
+            aria-label="筛选学年学期"
+            data-testid="exams-filter-btn"
+          >
+            <Filter size={15} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="exams-icon-btn"
+            onClick={handleRefresh}
+            disabled={busy}
+            aria-label={busy ? "正在同步考试安排" : "同步考试安排"}
+            data-testid="exams-sync-btn"
+          >
+            <RefreshCw
+              size={15}
+              strokeWidth={1.9}
+              className={busy ? "exams-spin" : undefined}
+              aria-hidden="true"
+            />
+          </button>
         </div>
       </header>
+
+      <p className="subpage-subtitle tabular" data-testid="exams-subtitle">
+        {subtitleText}
+      </p>
 
       <FloatingNotice
         message={feedback}
@@ -218,199 +384,312 @@ export function ExamsDetailPage({
         onClose={() => setFeedback(null)}
       />
 
-      <section className="exams-toolbar" aria-label="考试学期筛选">
-        <label className="exams-toolbar__field">
-          <span>学年</span>
-          <select
-            className="exams-toolbar__select tabular"
-            value={academicYear}
-            disabled={busy}
-            onChange={(e) => {
-              loadErrorRef.current = null;
-              setResult(null);
-              setFeedback(null);
-              setHasLoadError(false);
-              setLoadErrorMessage(null);
-              setIsLoading(true);
-              setAcademicYear(e.target.value);
-            }}
-          >
-            <option value="">默认当前学年</option>
-            {yearOptions.map((y) => (
-              <option key={y} value={String(y)}>
-                {y}-{y + 1} 学年
-              </option>
-            ))}
-          </select>
-        </label>
+      {items.length === 0 ? (
+        <section
+          className="exams-empty"
+          aria-label="考试日程列表"
+          aria-busy={isLoading}
+        >
+          {isLoading ? (
+            <>
+              <p className="exams-empty__title">正在读取考试安排</p>
+              <p className="exams-empty__desc">
+                正在读取本地考试数据，请稍候
+              </p>
+            </>
+          ) : hasLoadError ? (
+            <>
+              <p className="exams-empty__title">考试安排读取失败</p>
+              <p className="exams-empty__desc">
+                {loadErrorMessage ?? "读取本地考试安排失败"}
+              </p>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || isLoading}
+                onClick={handleRetryLoad}
+              >
+                重试
+              </button>
+            </>
+          ) : jwxtStatus === "expired" ? (
+            <>
+              <p className="exams-empty__title">教务会话已失效</p>
+              <p className="exams-empty__desc">
+                当前教务登录凭证已过期，请前往个人中心重新授权智慧门户。
+              </p>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={onOpenAccountCenter}
+              >
+                前往个人中心授权
+              </button>
+            </>
+          ) : hasSynced ? (
+            <>
+              <p className="exams-empty__title">当前学期暂无已公布的考试安排</p>
+              <p className="exams-empty__desc">
+                已完成教务考试查询，当前所选学年学期尚未公布考场信息。
+              </p>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy}
+                onClick={handleRefresh}
+              >
+                重新同步
+              </button>
+            </>
+          ) : jwxtStatus === "authenticated" ? (
+            <>
+              <p className="exams-empty__title">已连接教务会话，尚未同步考试</p>
+              <p className="exams-empty__desc">
+                点击下方按钮立即拉取本学期考试安排。
+              </p>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                onClick={handleRefresh}
+              >
+                同步考试
+              </button>
+            </>
+          ) : (
+            <>
+              <p className="exams-empty__title">暂无考试安排数据</p>
+              <p className="exams-empty__desc">
+                请在个人中心授权登录智慧门户后同步考试安排。
+              </p>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={onOpenAccountCenter}
+              >
+                前往个人中心授权
+              </button>
+            </>
+          )}
+        </section>
+      ) : (
+        <div
+          className="exams-groups"
+          aria-label="考试日程列表"
+          aria-busy={isLoading}
+        >
+          {monthGroups.map((group) => (
+            <section key={group.key} className="exams-group">
+              <h2 className="exams-group__head tabular">
+                {group.monthLabel} · {group.items.length} 场
+              </h2>
+              <ul className="exams-list">
+                {group.items.map((exam) => {
+                  const parts = extractExamDateParts(exam.startsAt, exam.endsAt);
+                  const badge = formatExamStatusBadge(
+                    exam.startsAt,
+                    exam.endsAt,
+                    nowMs
+                  );
+                  const place = exam.location || exam.campus || "";
+                  const subLine = place
+                    ? `${parts.timeRange} · ${place}`
+                    : parts.timeRange;
 
-        <label className="exams-toolbar__field">
-          <span>学期</span>
-          <select
-            className="exams-toolbar__select"
-            value={termCode}
-            disabled={busy}
-            onChange={(e) => {
-              loadErrorRef.current = null;
-              setResult(null);
-              setFeedback(null);
-              setHasLoadError(false);
-              setLoadErrorMessage(null);
-              setIsLoading(true);
-              setTermCode(e.target.value as "" | AcademicTermCode);
-            }}
-          >
-            <option value="">默认当前学期</option>
-            {TERM_CODE_OPTIONS.map((term) => (
-              <option key={term.code} value={term.code}>
-                {term.label}
-              </option>
-            ))}
-          </select>
-        </label>
-      </section>
-
-      <section
-        className="exams-panel"
-        aria-label="考试日程列表"
-        aria-busy={isLoading}
-      >
-        {items.length === 0 ? (
-          <div className="exams-empty">
-            {isLoading ? (
-              <>
-                <p className="exams-empty__title">正在读取考试安排</p>
-                <p className="exams-empty__desc">
-                  正在读取本地考试数据，请稍候
-                </p>
-              </>
-            ) : hasLoadError ? (
-              <>
-                <p className="exams-empty__title">考试安排读取失败</p>
-                <p className="exams-empty__desc">
-                  {loadErrorMessage ?? "读取本地考试安排失败"}
-                </p>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={busy || isLoading}
-                  onClick={handleRetryLoad}
-                >
-                  重试
-                </button>
-              </>
-            ) : jwxtStatus === "expired" ? (
-              <>
-                <p className="exams-empty__title">教务会话已失效</p>
-                <p className="exams-empty__desc">
-                  当前教务登录凭证已过期，请前往个人中心重新授权智慧门户。
-                </p>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={onOpenAccountCenter}
-                >
-                  前往个人中心授权
-                </button>
-              </>
-            ) : hasSynced ? (
-              <>
-                <p className="exams-empty__title">当前学期暂无已公布的考试安排</p>
-                <p className="exams-empty__desc">
-                  已完成教务考试查询，当前所选学年学期尚未公布考场信息，可切换学期或稍后重新同步。
-                </p>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={busy}
-                  onClick={handleRefresh}
-                >
-                  重新同步
-                </button>
-              </>
-            ) : jwxtStatus === "authenticated" ? (
-              <>
-                <p className="exams-empty__title">已连接教务会话，尚未同步考试</p>
-                <p className="exams-empty__desc">
-                  智慧门户教务会话有效，点击下方按钮立即拉取本学期考试安排。
-                </p>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={busy}
-                  onClick={handleRefresh}
-                >
-                  立即同步考试安排
-                </button>
-              </>
-            ) : (
-              <>
-                <p className="exams-empty__title">暂无考试安排数据</p>
-                <p className="exams-empty__desc">
-                  考试安排独立于课表与学习通任务。请在个人中心授权登录智慧门户后点击上方同步。
-                </p>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={onOpenAccountCenter}
-                >
-                  前往个人中心授权
-                </button>
-              </>
-            )}
-          </div>
-        ) : (
-          <ul className="exams-list">
-            {items.map((exam) => {
-              const badge = formatExamStatusBadge(exam.startsAt, exam.endsAt, nowMs);
-              const venue = [exam.campus, exam.location].filter(Boolean).join(" ");
-              return (
-                <li
-                  key={exam.id}
-                  className={`exams-card ${badge.ended ? "is-ended" : ""}`}
-                >
-                  <div className="exams-card__top">
-                    <div className="exams-card__title-group">
-                      <h2 className="exams-card__course">{exam.courseName}</h2>
-                      <span className="exams-card__batch">{exam.examName}</span>
-                    </div>
-                    <span
-                      className={`exams-card__status tabular ${badge.ended ? "is-ended" : ""}`}
+                  return (
+                    <li
+                      key={exam.id}
+                      className={`exams-row-wrap${badge.ended ? " is-ended" : ""}`}
                     >
-                      {badge.label}
-                    </span>
-                  </div>
+                      <button
+                        type="button"
+                        className="exams-row"
+                        onClick={() => setSelectedExam(exam)}
+                        data-testid={`exam-row-${exam.id}`}
+                      >
+                        <div className="exams-row__date tabular">
+                          <span className="exams-row__md">{parts.monthDay}</span>
+                          <span className="exams-row__week">{parts.weekday}</span>
+                        </div>
 
-                  <div className="exams-card__time tabular">
-                    {formatExamWindow(exam.startsAt, exam.endsAt)}
-                  </div>
+                        <div className="exams-row__main">
+                          <span className="exams-row__course">
+                            {exam.courseName}
+                          </span>
+                          <span className="exams-row__meta tabular">
+                            {subLine}
+                          </span>
+                        </div>
 
-                  <dl className="exams-card__meta">
-                    <div>
-                      <dt>考场地点</dt>
-                      <dd>{venue || "--"}</dd>
-                    </div>
-                    <div>
-                      <dt>考试方式</dt>
-                      <dd>{exam.examMethod ?? "--"}</dd>
-                    </div>
-                    <div>
-                      <dt>课程号</dt>
-                      <dd className="tabular">{exam.courseCode ?? "--"}</dd>
-                    </div>
-                    <div>
-                      <dt>重修标记</dt>
-                      <dd>{exam.retakeFlag ?? "--"}</dd>
-                    </div>
-                  </dl>
+                        <span
+                          className={`exams-card__status tabular${badge.notice ? " exams-card__status--notice" : ""}${badge.ended ? " is-ended" : ""}`}
+                        >
+                          {badge.label}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ))}
+        </div>
+      )}
 
-                  {exam.note && <p className="exams-card__note">{exam.note}</p>}
-                </li>
-              );
-            })}
-          </ul>
+      <p className="exams-footnote tabular">
+        来源：教务系统考试安排
+        {lastSyncedAt ? ` · 同步于 ${lastSyncedAt}` : ""}
+      </p>
+
+      {/* 学期筛选底部抽屉 / 居中弹窗 */}
+      <ModalSheet
+        open={filterOpen}
+        onClose={() => setFilterOpen(false)}
+        labelledBy="exams-filter-modal-title"
+        panelTestId="exams-filter-modal"
+        variant={sheetVariant}
+      >
+        <div className="shared-modal__head">
+          <div className="shared-modal__head-text">
+            <h2 id="exams-filter-modal-title" className="shared-modal__title">
+              筛选学年学期
+            </h2>
+          </div>
+          <button
+            type="button"
+            className="shared-modal__close"
+            onClick={() => setFilterOpen(false)}
+            aria-label="关闭"
+          >
+            <X size={18} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="exams-filter-sheet__fields">
+          <label className="exams-toolbar__field">
+            <span>学年</span>
+            <SelectField
+              className="tabular"
+              ariaLabel="学年"
+              value={draftYear}
+              options={[
+                { value: "", label: "默认当前学年" },
+                ...yearOptions.map((y) => ({
+                  value: String(y),
+                  label: `${y}-${y + 1} 学年`,
+                })),
+              ]}
+              onChange={setDraftYear}
+              testId="exams-filter-year"
+            />
+          </label>
+
+          <label className="exams-toolbar__field">
+            <span>学期</span>
+            <SelectField
+              ariaLabel="学期"
+              value={draftTerm}
+              options={[
+                { value: "", label: "默认当前学期" },
+                ...TERM_CODE_OPTIONS.map((term) => ({
+                  value: term.code,
+                  label: term.label,
+                })),
+              ]}
+              onChange={(nextVal) =>
+                setDraftTerm(nextVal as "" | AcademicTermCode)
+              }
+              testId="exams-filter-term"
+            />
+          </label>
+        </div>
+
+        <div className="exams-filter-sheet__actions">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => applyFilter("", "")}
+          >
+            重置
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => applyFilter(draftYear, draftTerm)}
+            data-testid="exams-filter-apply"
+          >
+            完成
+          </button>
+        </div>
+      </ModalSheet>
+
+      {/* L3 考试详情抽屉 */}
+      <ModalSheet
+        open={Boolean(selectedExam)}
+        onClose={() => setSelectedExam(null)}
+        labelledBy="exam-detail-sheet-title"
+        panelTestId="exam-detail-sheet"
+        variant={sheetVariant}
+      >
+        {selectedExam && (
+          <>
+            <div className="shared-modal__head">
+              <div className="shared-modal__head-text">
+                <h2 id="exam-detail-sheet-title" className="shared-modal__title">
+                  {selectedExam.courseName}
+                </h2>
+                <p className="shared-modal__subtitle">{selectedExam.examName}</p>
+              </div>
+              <button
+                type="button"
+                className="shared-modal__close"
+                onClick={() => setSelectedExam(null)}
+                aria-label="关闭"
+              >
+                <X size={18} strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
+
+            <dl className="exam-detail-list">
+              <div className="exam-detail-list__row">
+                <dt>考试时间</dt>
+                <dd className="tabular">
+                  {formatShanghaiDateTimeRange(
+                    selectedExam.startsAt,
+                    selectedExam.endsAt
+                  )}
+                </dd>
+              </div>
+              <div className="exam-detail-list__row">
+                <dt>考场全称</dt>
+                <dd>
+                  {[selectedExam.campus, selectedExam.location]
+                    .filter(Boolean)
+                    .join(" ") || "--"}
+                </dd>
+              </div>
+              <div className="exam-detail-list__row">
+                <dt>考试方式</dt>
+                <dd>{selectedExam.examMethod ?? "--"}</dd>
+              </div>
+              <div className="exam-detail-list__row">
+                <dt>课程号</dt>
+                <dd className="tabular">{selectedExam.courseCode ?? "--"}</dd>
+              </div>
+              <div className="exam-detail-list__row">
+                <dt>重修标记</dt>
+                <dd>{selectedExam.retakeFlag ?? "--"}</dd>
+              </div>
+              {selectedExam.note && (
+                <div className="exam-detail-list__row">
+                  <dt>备注</dt>
+                  <dd className="tabular">{selectedExam.note}</dd>
+                </div>
+              )}
+            </dl>
+          </>
         )}
-      </section>
+      </ModalSheet>
     </div>
   );
 }

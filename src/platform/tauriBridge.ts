@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { recordClientLog } from "../shared/clientLogger";
 import type { ApiResponse } from "./contracts";
 
 /**
@@ -16,9 +17,18 @@ export async function invokeBackend<T>(
   }
 
   try {
-    return await invoke<ApiResponse<T>>(command, args);
+    const res = await invoke<ApiResponse<T>>(command, args);
+    if (!res.ok) {
+      recordClientLog(
+        "WARN",
+        `ipc.${command}`,
+        `code=${res.code} message=${res.message}`
+      );
+    }
+    return res;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+    recordClientLog("ERROR", `ipc.${command}`, detail);
     return {
       ok: false,
       code: "INTERNAL_ERROR",

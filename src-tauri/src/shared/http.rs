@@ -1,3 +1,4 @@
+use crate::shared::logger::{log_warn, sanitize_url_for_log};
 use crate::shared::vault::StoredCookie;
 use chrono::DateTime;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, DATE, LOCATION, REFERER, USER_AGENT};
@@ -109,6 +110,9 @@ impl HttpClient {
         let mut current_referer = initial_referer.map(ToOwned::to_owned);
         let mut pending_form = initial_form;
 
+        let method = if initial_form.is_some() { "POST" } else { "GET" };
+        let initial_safe_url = sanitize_url_for_log(initial_url.as_str());
+
         for hop in 0..=MAX_REDIRECTS {
             let is_xhr = pending_form.is_some();
             let headers = build_request_headers(
@@ -127,10 +131,11 @@ impl HttpClient {
                 None => self.client.get(current_url.clone()).headers(headers),
             };
 
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("网络请求失败：{}", e))?;
+            let resp = req.send().await.map_err(|e| {
+                let msg = format!("网络请求失败：{}", e);
+                log_warn("http", format!("{} {} 失败（hop={}）：{}", method, sanitize_url_for_log(current_url.as_str()), hop, e));
+                msg
+            })?;
 
             let status = resp.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -142,6 +147,7 @@ impl HttpClient {
                     .filter(|s| !s.is_empty())
                 {
                     if hop >= MAX_REDIRECTS {
+                        log_warn("http", format!("{} {} 重定向次数超限（>{}）", method, initial_safe_url, MAX_REDIRECTS));
                         return Err(format!(
                             "网络请求重定向次数超过上限（{} 次）",
                             MAX_REDIRECTS
@@ -175,7 +181,19 @@ impl HttpClient {
                 }
             }
 
-            return extract_response(resp).await;
+            let extracted = extract_response(resp).await?;
+            if extracted.status >= 400 {
+                log_warn(
+                    "http",
+                    format!(
+                        "{} {} 返回 HTTP {}",
+                        method,
+                        sanitize_url_for_log(&extracted.final_url),
+                        extracted.status
+                    ),
+                );
+            }
+            return Ok(extracted);
         }
 
         Err(format!(

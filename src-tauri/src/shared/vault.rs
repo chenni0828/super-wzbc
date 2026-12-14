@@ -122,6 +122,36 @@ impl CookieVault {
         }
         Ok(())
     }
+
+    /// 统计当前存在的加密会话文件数（用于诊断摘要，不含凭据）。
+    pub fn count_vault_files(&self) -> usize {
+        let Ok(entries) = fs::read_dir(&self.vault_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .count()
+    }
+
+    /// 清空加密保险库目录下全部会话密文与临时文件，返回已删除文件数。
+    pub fn clear_all(&self) -> Result<usize, String> {
+        if !self.vault_dir.exists() {
+            return Ok(0);
+        }
+        let entries = fs::read_dir(&self.vault_dir)
+            .map_err(|e| format!("读取安全会话目录失败：{}", e))?;
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("删除加密会话文件 {} 失败：{}", path.display(), e))?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 pub fn find_cookie_value<'a>(cookies: &'a [StoredCookie], name: &str) -> Option<&'a str> {

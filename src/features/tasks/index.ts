@@ -1,4 +1,5 @@
 export { TasksMetricCard, type TasksCardStatusReport } from "./TasksMetricCard";
+export { useTasksEntryStatus } from "./useTasksEntryStatus";
 export {
   TasksDetailPage,
   resolveTasksEmptyView,

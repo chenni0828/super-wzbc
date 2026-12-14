@@ -68,4 +68,5 @@ export interface UpdaterController {
   openModal: () => void;
   closeModal: () => void;
   clearFeedback: () => void;
+  resetState?: () => void;
 }

@@ -10,6 +10,7 @@ interface AppShellProps {
   activeTab: NavTabId;
   resolvedTheme: ResolvedTheme;
   wideContent?: boolean;
+  hideMobileTabbar?: boolean;
   onSelectTab: (tab: NavTabId) => void;
   onToggleTheme: () => void;
   children: ReactNode;
@@ -32,15 +33,17 @@ export function AppShell({
   activeTab,
   resolvedTheme,
   wideContent = false,
+  hideMobileTabbar = false,
   onSelectTab,
   onToggleTheme,
   children,
 }: AppShellProps) {
   const isDesktop = viewport === "desktop";
+  const showMobileTabbar = !isDesktop && !hideMobileTabbar;
 
   return (
     <div
-      className={`app-shell ${isDesktop ? "app-shell--desktop" : "app-shell--mobile"}`}
+      className={`app-shell ${isDesktop ? "app-shell--desktop" : "app-shell--mobile"}${!showMobileTabbar && !isDesktop ? " app-shell--no-tabbar" : ""}`}
       data-viewport={viewport}
     >
       {isDesktop && (
@@ -122,7 +125,7 @@ export function AppShell({
         </div>
       </main>
 
-      {!isDesktop && (
+      {showMobileTabbar && (
         <nav className="mobile-tabbar" aria-label="底部主导航">
           {PRIMARY_NAV_ITEMS.map((item) => {
             const active = item.id === activeTab;

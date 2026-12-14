@@ -1,9 +1,8 @@
-/* 个人中心「应用版本与更新」卡片 */
+/* 个人中心「应用版本与更新」卡片：统一灰填充、无描边 */
 .updater-card {
-  padding: var(--space-5) var(--space-6);
-  border-radius: var(--radius-board);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
+  padding: 16px 18px;
+  border-radius: var(--radius-card);
+  background-color: var(--bg-surface);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -36,6 +35,12 @@
   font-weight: 700;
 }
 
+.updater-version-inline {
+  font-size: var(--text-md);
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
 .updater-card__desc {
   font-size: var(--text-sm);
   color: var(--ink-secondary);
@@ -54,8 +59,7 @@
   align-items: center;
   padding: 2px 9px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-surface);
+  background-color: var(--bg-inset);
   color: var(--ink-secondary);
   font-size: var(--text-xs);
   font-weight: 600;
@@ -63,9 +67,8 @@
 }
 
 .updater-badge--version {
-  border-color: var(--border-strong);
   color: var(--ink-primary);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-inset);
 }
 
 .updater-badge--solid {

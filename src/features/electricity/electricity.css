@@ -34,10 +34,9 @@
   color: var(--ink-secondary);
 }
 
-/* 一体式紧凑核心指标概览卡 */
+/* 一体式紧凑核心指标概览卡：统一灰填充无描边 */
 .electricity-hero {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-board);
+  border-radius: var(--radius-card);
   background-color: var(--bg-surface);
   overflow: hidden;
 }
@@ -99,15 +98,13 @@
 .electricity-hero__sub {
   font-size: var(--text-xs);
   color: var(--ink-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.35;
 }
 
 .electricity-hero__foot {
   padding: 9px var(--space-5);
   border-top: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
+  background-color: transparent;
   font-size: var(--text-xs);
   color: var(--ink-muted);
   display: flex;
@@ -132,10 +129,9 @@
 }
 
 .electricity-panel {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-board);
+  border-radius: var(--radius-card);
   padding: var(--space-5);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-surface);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -161,7 +157,7 @@
   gap: 4px;
   padding: 3px;
   border-radius: var(--radius-control);
-  background-color: var(--bg-surface);
+  background-color: var(--bg-inset);
 }
 
 .electricity-tabs__item {
@@ -267,7 +263,7 @@
 .electricity-chart__canvas {
   width: 100%;
   border-radius: var(--radius-control);
-  background-color: var(--bg-surface);
+  background-color: var(--bg-inset);
   padding: 8px 6px 4px;
 }
 
@@ -427,9 +423,8 @@
 
 .electricity-chart-empty {
   padding: var(--space-5) var(--space-4);
-  border-radius: var(--radius-card);
-  border: 1px dashed var(--border-default);
-  background-color: var(--bg-surface);
+  border-radius: var(--radius-control);
+  background-color: var(--bg-inset);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -444,9 +439,8 @@
 
 .electricity-empty {
   padding: var(--space-6) var(--space-4);
-  border-radius: var(--radius-card);
-  border: 1px dashed var(--border-default);
-  background-color: var(--bg-surface);
+  border-radius: var(--radius-control);
+  background-color: var(--bg-inset);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -463,16 +457,29 @@
   color: var(--ink-secondary);
 }
 
-/* 本地电费数据读取失败且无可展示数据时的独立错误态（信号色边框与底色） */
+/* 本地电费数据读取失败且无可展示数据时的独立错误态（白底 + 3px 红左条 + 红标题） */
 .electricity-error {
+  position: relative;
+  overflow: hidden;
   padding: var(--space-6) var(--space-4);
   border-radius: var(--radius-card);
-  border: 1px solid var(--signal-critical-border);
-  background-color: var(--signal-critical-bg);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: var(--space-3);
+}
+
+.electricity-error::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+  pointer-events: none;
 }
 
 .electricity-error__title {
@@ -486,13 +493,13 @@
   color: var(--ink-secondary);
 }
 
+/* 电费记录：单一容器内多行 + 1px 分隔线 */
 .electricity-records {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
 }
 
 .electricity-records__item {
@@ -500,9 +507,13 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border-subtle);
+  padding: 12px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.electricity-records__item:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
 }
 
 .electricity-records__kind {
@@ -614,7 +625,13 @@
 
   .electricity-panel {
     border-radius: var(--radius-card);
-    padding: var(--space-4);
+    padding: 14px;
+  }
+
+  .electricity-empty,
+  .electricity-chart-empty {
+    padding: var(--space-4) var(--space-2);
+    background-color: transparent;
   }
 
   .electricity-chart__canvas {

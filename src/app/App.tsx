@@ -112,6 +112,7 @@ export function App() {
         activeTab={route.tab}
         resolvedTheme={resolvedTheme}
         wideContent={route.tab === "home"}
+        hideMobileTabbar={route.toolboxFeature !== null}
         onSelectTab={handleSelectTab}
         onToggleTheme={toggleTheme}
       >

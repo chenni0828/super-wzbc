@@ -4,7 +4,6 @@
   min-height: 126px;
   padding: var(--space-5);
   border-radius: var(--radius-card);
-  border: 1px solid var(--border-subtle);
   background-color: var(--bg-surface);
   color: var(--ink-primary);
   text-align: left;
@@ -12,24 +11,32 @@
   flex-direction: column;
   justify-content: space-between;
   gap: var(--space-3);
-  transition:
-    border-color var(--transition-fast),
-    background-color var(--transition-fast);
+  transition: background-color var(--transition-fast);
 }
 
 .metric-card:hover {
-  border-color: var(--border-strong);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-surface-hover);
 }
 
 .metric-card--urgent {
-  border-color: var(--signal-critical-border);
-  background-color: var(--signal-critical-bg);
+  position: relative;
+  overflow: hidden;
+  background-color: var(--bg-surface);
+}
+
+.metric-card--urgent::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+  pointer-events: none;
 }
 
 .metric-card--urgent:hover {
-  border-color: var(--signal-critical);
-  background-color: var(--signal-critical-bg);
+  background-color: var(--bg-surface-hover);
 }
 
 .metric-card__head {
@@ -74,6 +81,11 @@
   line-height: 1.1;
 }
 
+.metric-card__value--status {
+  font-size: 22px;
+  letter-spacing: -0.02em;
+}
+
 .metric-card__prefix,
 .metric-card__unit {
   font-size: 13px;
@@ -84,9 +96,7 @@
 .metric-card__foot {
   font-size: var(--text-sm);
   color: var(--ink-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.35;
 }
 
 /* 首页双段副文案：桌面端单行展示预计可用与耗尽日期，移动端仅保留核心提示防拥挤 */
@@ -105,6 +115,23 @@
 .metric-card__foot--urgent {
   color: var(--signal-critical);
   font-weight: 600;
+}
+
+.metric-card__foot--notice {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-inverted);
+  color: var(--ink-inverted);
+  font-weight: 600;
+}
+
+.metric-card__foot--notice .metric-card__foot-sep {
+  color: var(--ink-inverted);
+  opacity: 0.55;
 }
 
 .metric-card__foot-extra {

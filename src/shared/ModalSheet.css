@@ -22,6 +22,14 @@
   overflow: hidden;
 }
 
+/* 桌面端遮罩保持全屏，内容居中基准扣除左侧常驻导航栏宽度，避免弹窗视觉偏左 */
+@media (min-width: 768px) {
+  .shared-modal-backdrop,
+  .shared-modal-backdrop--safe {
+    padding-left: calc(var(--rail-width) + var(--space-4) + var(--safe-left));
+  }
+}
+
 .shared-modal-panel:focus {
   outline: none;
 }
@@ -34,7 +42,7 @@
   max-height: calc(100dvh - var(--space-8) - var(--safe-top) - var(--safe-bottom));
   padding: var(--space-6);
   border-radius: var(--radius-board);
-  border: 1.5px solid var(--border-strong);
+  border: 1px solid var(--border-default);
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
   display: flex;

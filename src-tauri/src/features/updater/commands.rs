@@ -4,6 +4,7 @@ use crate::features::updater::models::{
 #[cfg(desktop)]
 use crate::features::updater::models::{InstallStrategy, UpdateCheckStatus};
 use crate::features::updater::service;
+use crate::shared::logger::{log_info, log_warn};
 use crate::shared::storage::AppState;
 use crate::shared::ApiResponse;
 use tauri::{AppHandle, Emitter, State};
@@ -41,6 +42,22 @@ pub struct PendingUpdateState {
     desktop_update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
     #[cfg(target_os = "android")]
     android_pending: tokio::sync::Mutex<Option<PendingAndroidUpdate>>,
+}
+
+impl PendingUpdateState {
+    /// 清除内存中的待安装更新缓存句柄（供全量清理本地数据时同步调用）。
+    pub async fn clear(&self) {
+        #[cfg(desktop)]
+        {
+            let mut guard = self.desktop_update.lock().await;
+            *guard = None;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let mut guard = self.android_pending.lock().await;
+            *guard = None;
+        }
+    }
 }
 
 #[cfg(desktop)]
@@ -142,6 +159,7 @@ pub async fn updater_check(
                 let mut guard = pending.desktop_update.lock().await;
                 *guard = Some(update);
 
+                log_info("updater", format!("桌面端发现新版本 v{}", latest_version));
                 Ok(ApiResponse::ok(
                     UpdateCheckResult {
                         status: UpdateCheckStatus::Available,
@@ -167,10 +185,13 @@ pub async fn updater_check(
                     InstallStrategy::InApp,
                 ))
             }
-            Err(err) => Ok(ApiResponse::internal_error(format!(
-                "检查桌面端更新失败：{}",
-                err
-            ))),
+            Err(err) => {
+                log_warn("updater", format!("桌面端检查更新失败：{}", err));
+                Ok(ApiResponse::internal_error(format!(
+                    "检查桌面端更新失败：{}",
+                    err
+                )))
+            }
         }
     }
 
@@ -214,6 +235,11 @@ pub async fn updater_check(
             (_, next) => next,
         };
 
+        if response.ok {
+            log_info("updater", format!("Android 检查更新完成：{}", response.message));
+        } else {
+            log_warn("updater", format!("Android 检查更新失败：{}", response.message));
+        }
         Ok(response)
     }
 
