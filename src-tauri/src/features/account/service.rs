@@ -79,8 +79,26 @@ pub fn default_chaoxing_state() -> AccountState {
     }
 }
 
+/// 将存量 account_meta.json 中的智慧门户子会话标签与域名对齐到最新版本，
+/// 避免升级后仍停留在旧版文案（如「电费会话」未同步更新为「电费 / 座位会话」）。
+fn sync_portal_subsession_metadata(portal: &mut AccountState) {
+    let defaults = default_portal_state().sub_sessions;
+    for def in defaults {
+        if let Some(existing) = portal
+            .sub_sessions
+            .iter_mut()
+            .find(|s| s.service_id == def.service_id)
+        {
+            existing.label = def.label;
+            existing.host = def.host;
+        } else {
+            portal.sub_sessions.push(def);
+        }
+    }
+}
+
 async fn load_meta(state: &AppState) -> StoredAccountMeta {
-    state
+    let mut meta = state
         .read_json::<StoredAccountMeta>(ACCOUNT_META_FILE)
         .await
         .ok()
@@ -90,7 +108,9 @@ async fn load_meta(state: &AppState) -> StoredAccountMeta {
             chaoxing: default_chaoxing_state(),
             clear_portal_webview_next: false,
             clear_chaoxing_webview_next: false,
-        })
+        });
+    sync_portal_subsession_metadata(&mut meta.portal);
+    meta
 }
 
 async fn save_meta(state: &AppState, meta: &StoredAccountMeta) -> Result<(), String> {

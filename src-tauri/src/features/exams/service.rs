@@ -4,7 +4,9 @@ use crate::features::exams::models::{ExamsListResponse, ExamsQuery};
 use crate::features::exams::parser::parse_exams_json;
 use crate::features::schedule::models::ScheduleSettings;
 use crate::features::schedule::parser::infer_term_by_date;
-use crate::features::schedule::service::{default_settings, SCHEDULE_SETTINGS_FILE};
+use crate::features::schedule::service::{
+    default_settings, format_term_display, SCHEDULE_SETTINGS_FILE,
+};
 use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, today_shanghai};
 use crate::shared::ApiResponse;
@@ -172,10 +174,14 @@ pub async fn refresh_exams(
     }
 
     let count = parsed.items.len();
+    let term_display = format_term_display(&xnm, &xqm, parsed.semester_label.as_deref());
     if count == 0 {
-        ApiResponse::ok(parsed, "当前学年学期暂无已公布的考试安排")
+        ApiResponse::ok(parsed, format!("{} 暂无已公布的考试安排", term_display))
     } else {
-        ApiResponse::ok(parsed, format!("考试安排同步成功，共 {} 场考试", count))
+        ApiResponse::ok(
+            parsed,
+            format!("已同步 {} 考试安排，共 {} 场考试", term_display, count),
+        )
     }
 }
 
