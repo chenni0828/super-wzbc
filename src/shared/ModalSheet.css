@@ -127,6 +127,11 @@
   gap: var(--space-4);
 }
 
+/* 防止带 overflow: hidden/auto 的直接子区块因 min-height: auto 退化为 0 而被纵向压扁 */
+.shared-modal__scroll > * {
+  flex-shrink: 0;
+}
+
 .shared-modal__actions {
   flex-shrink: 0;
   display: flex;
