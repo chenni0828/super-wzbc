@@ -8,6 +8,7 @@ use crate::features::schedule::parser::{
     compute_current_week, infer_term_by_date, parse_default_term_from_html,
     parse_jwxt_schedule_json, ParsedJwxtSchedule,
 };
+use crate::features::schedule::repository as repo;
 use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, today_shanghai};
 use crate::shared::ApiResponse;
@@ -18,10 +19,6 @@ pub const JWXT_SCHEDULE_INDEX_URL: &str =
     "https://eas.wzbc.edu.cn/jwglxt/kbcx/xskbcx_cxXskbcxIndex.html?gnmkdm=N2151&layout=default";
 pub const JWXT_SCHEDULE_DATA_URL: &str =
     "https://eas.wzbc.edu.cn/jwglxt/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151";
-
-pub const SCHEDULE_SETTINGS_FILE: &str = "schedule_settings.json";
-pub const SCHEDULE_CACHE_FILE: &str = "schedule_jwxt_cache.json";
-pub const SCHEDULE_LOCAL_EDITS_FILE: &str = "schedule_local_edits.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -77,10 +74,7 @@ fn parse_hhmm_minutes(raw: &str) -> Option<u16> {
 }
 
 pub async fn get_settings(state: &AppState) -> ApiResponse<ScheduleSettings> {
-    match state
-        .read_json::<ScheduleSettings>(SCHEDULE_SETTINGS_FILE)
-        .await
-    {
+    match repo::load_settings(&state.db).await {
         Ok(Some(settings)) => ApiResponse::ok(settings, "已加载学期时间轴配置"),
         Ok(None) => ApiResponse::empty(default_settings(), "尚未初始化当前学期时间轴参数"),
         Err(err) => ApiResponse::internal_error(err),
@@ -171,28 +165,14 @@ pub async fn save_settings(
     normalized_times.sort_by_key(|s| s.section);
     settings.period_times = normalized_times;
 
-    if let Err(err) = state
-        .write_json_atomic(SCHEDULE_SETTINGS_FILE, &settings)
-        .await
-    {
+    if let Err(err) = repo::save_settings(&state.db, settings.clone()).await {
         return ApiResponse::internal_error(err);
     }
     ApiResponse::ok(settings, "课程表设置已保存")
 }
 
 pub async fn build_merged_snapshot(state: &AppState) -> Result<(ScheduleSnapshot, bool), String> {
-    let settings = state
-        .read_json::<ScheduleSettings>(SCHEDULE_SETTINGS_FILE)
-        .await?
-        .unwrap_or_else(default_settings);
-    let cache = state
-        .read_json::<ScheduleJwxtCache>(SCHEDULE_CACHE_FILE)
-        .await?
-        .unwrap_or_default();
-    let edits = state
-        .read_json::<ScheduleLocalEdits>(SCHEDULE_LOCAL_EDITS_FILE)
-        .await?
-        .unwrap_or_default();
+    let (settings, cache, edits) = repo::load_snapshot_bundle(&state.db).await?;
 
     let hidden_set: HashSet<&str> = edits
         .hidden_course_ids
@@ -269,15 +249,6 @@ pub async fn upsert_local_course(
         return ApiResponse::validation_error("节次范围无效（需在 1 到 20 节之间）");
     }
 
-    let mut edits = match state
-        .read_json::<ScheduleLocalEdits>(SCHEDULE_LOCAL_EDITS_FILE)
-        .await
-    {
-        Ok(Some(e)) => e,
-        Ok(None) => ScheduleLocalEdits::default(),
-        Err(err) => return ApiResponse::internal_error(err),
-    };
-
     let course_id = input
         .id
         .as_deref()
@@ -285,23 +256,6 @@ pub async fn upsert_local_course(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("local-{}", crate::shared::time::now_shanghai_ms()));
-
-    // 编辑已有课程（尤其是教务同步课程）时保留其原有课程号、学分、课程性质与教学班元信息
-    let inherited_meta = edits
-        .custom_courses
-        .iter()
-        .find(|c| c.id == course_id)
-        .cloned()
-        .or_else(|| None);
-    let inherited_meta = match inherited_meta {
-        Some(found) => Some(found),
-        None => state
-            .read_json::<ScheduleJwxtCache>(SCHEDULE_CACHE_FILE)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|cache| cache.courses.into_iter().find(|c| c.id == course_id)),
-    };
 
     let mut normalized_weeks = input.weeks;
     normalized_weeks.sort_unstable();
@@ -318,21 +272,17 @@ pub async fn upsert_local_course(
     });
 
     let item = CourseItem {
-        id: course_id.clone(),
+        id: course_id,
         name: input.name.trim().to_string(),
         teacher: input.teacher.and_then(trim_non_empty),
         location: input.location.and_then(trim_non_empty),
         campus: input.campus.and_then(trim_non_empty),
-        course_code: inherited_meta.as_ref().and_then(|c| c.course_code.clone()),
+        course_code: None,
         course_mark: input.course_mark.and_then(trim_non_empty),
         course_mark_label,
-        credits: inherited_meta.as_ref().and_then(|c| c.credits.clone()),
-        course_nature: inherited_meta
-            .as_ref()
-            .and_then(|c| c.course_nature.clone()),
-        teaching_class: inherited_meta
-            .as_ref()
-            .and_then(|c| c.teaching_class.clone()),
+        credits: None,
+        course_nature: None,
+        teaching_class: None,
         weekday: input.weekday,
         start_section: input.start_section,
         end_section: input.end_section,
@@ -341,17 +291,7 @@ pub async fn upsert_local_course(
         note: input.note.and_then(trim_non_empty),
     };
 
-    edits.hidden_course_ids.retain(|id| id != &course_id);
-    if let Some(existing) = edits.custom_courses.iter_mut().find(|c| c.id == course_id) {
-        *existing = item;
-    } else {
-        edits.custom_courses.push(item);
-    }
-
-    if let Err(err) = state
-        .write_json_atomic(SCHEDULE_LOCAL_EDITS_FILE, &edits)
-        .await
-    {
+    if let Err(err) = repo::upsert_local_course_atomic(&state.db, item).await {
         return ApiResponse::internal_error(err);
     }
 
@@ -364,27 +304,7 @@ pub async fn delete_local_course(state: &AppState, course_id: String) -> ApiResp
         return ApiResponse::validation_error("课程 ID 不能为空");
     }
 
-    let mut edits = match state
-        .read_json::<ScheduleLocalEdits>(SCHEDULE_LOCAL_EDITS_FILE)
-        .await
-    {
-        Ok(Some(e)) => e,
-        Ok(None) => ScheduleLocalEdits::default(),
-        Err(err) => return ApiResponse::internal_error(err),
-    };
-
-    let before_len = edits.custom_courses.len();
-    edits.custom_courses.retain(|c| c.id != trimmed);
-    let was_local_only = trimmed.starts_with("local-") && edits.custom_courses.len() < before_len;
-
-    if !was_local_only && !edits.hidden_course_ids.iter().any(|id| id == trimmed) {
-        edits.hidden_course_ids.push(trimmed.to_string());
-    }
-
-    if let Err(err) = state
-        .write_json_atomic(SCHEDULE_LOCAL_EDITS_FILE, &edits)
-        .await
-    {
+    if let Err(err) = repo::delete_local_course_atomic(&state.db, trimmed.to_string()).await {
         return ApiResponse::internal_error(err);
     }
 
@@ -557,11 +477,7 @@ pub async fn persist_synced_schedule(
     let sjk_count = parsed.unscheduled_courses.len();
     let term_display = format_term_display(&xnm, &xqm, parsed.semester_label.as_deref());
 
-    let existing_cache = state
-        .read_json::<ScheduleJwxtCache>(SCHEDULE_CACHE_FILE)
-        .await
-        .ok()
-        .flatten();
+    let existing_cache = repo::load_jwxt_cache(&state.db).await.ok().flatten();
     let existing_has_courses = existing_cache
         .as_ref()
         .is_some_and(|c| !c.courses.is_empty() || !c.unscheduled_courses.is_empty());
@@ -608,7 +524,7 @@ pub async fn persist_synced_schedule(
         unscheduled_courses: parsed.unscheduled_courses,
         last_synced_at: Some(now),
     };
-    if let Err(err) = state.write_json_atomic(SCHEDULE_CACHE_FILE, &cache).await {
+    if let Err(err) = repo::save_jwxt_cache(&state.db, cache).await {
         return ApiResponse::internal_error(err);
     }
 
@@ -643,8 +559,7 @@ pub async fn sync_from_jwxt(
         }
     }
 
-    let settings = state
-        .read_json::<ScheduleSettings>(SCHEDULE_SETTINGS_FILE)
+    let settings = repo::load_settings(&state.db)
         .await
         .ok()
         .flatten()
@@ -693,7 +608,7 @@ pub async fn sync_from_jwxt(
 }
 
 pub async fn clear_cache(state: &AppState) -> Result<(), String> {
-    state.remove_data_file(SCHEDULE_CACHE_FILE).await
+    repo::clear_jwxt_cache(&state.db).await
 }
 
 fn trim_non_empty(s: String) -> Option<String> {

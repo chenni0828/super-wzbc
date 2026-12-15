@@ -1,4 +1,6 @@
+pub mod db;
 pub mod http;
+pub mod legacy_migration;
 pub mod logger;
 pub mod storage;
 pub mod theme;

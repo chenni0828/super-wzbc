@@ -93,7 +93,7 @@ pub async fn build_diagnostic_log_content(
     frontend_logs: &[FrontendLogEntry],
 ) -> (String, usize) {
     let exported_at = now_iso_shanghai();
-    let data_file_count = state.count_data_files().await;
+    let db_summary = state.db.storage_summary().await;
     let vault_file_count = state.vault.count_vault_files();
     let backend_lines = read_backend_logs(&state.base_dir);
 
@@ -103,8 +103,11 @@ pub async fn build_diagnostic_log_content(
     lines.push(format!("Platform: {}", sanitize_log_text(platform_label)));
     lines.push(format!("Exported At: {}", exported_at));
     lines.push(format!(
-        "Local Storage Summary: dataFiles={}, encryptedVaults={}",
-        data_file_count, vault_file_count
+        "Local Storage Summary: dbSchemaVersion={}, dbSizeBytes={}, activeTables={}, encryptedVaults={}",
+        db_summary.schema_version,
+        db_summary.db_size_bytes,
+        db_summary.non_empty_tables,
+        vault_file_count
     ));
     lines.push(
         "Privacy Notice: Cookie, SessionID, Token, Password and account identifiers are redacted."
@@ -206,8 +209,8 @@ pub async fn clear_local_data_core(
         sessions.chaoxing = sessions.chaoxing.saturating_add(1);
     }
 
-    // 2. 清空全部业务 JSON 与偏好文件
-    let cleared_data_files = state.clear_all_data_files().await?;
+    // 2. 在事务内清空全部 SQLite 业务表（WAL checkpoint + VACUUM）及可能残留的历史 JSON 文件
+    let cleared_data_files = state.clear_all_local_data().await?;
 
     // 3. 清空全部加密会话 Cookie
     let cleared_vault_files = state.vault.clear_all()?;

@@ -2,12 +2,15 @@ use crate::features::account::models::AccountConnectionStatus;
 use crate::features::account::service as account_service;
 use crate::features::library_seat::models::{
     LibrarySeatSnapshot, LibrarySeatSyncProgress, MySeatSnapshot, SeatItem, SeatStatus,
-    StoredLibrarySeatCache, ZoneSeatsSnapshot, ZoneSummary,
+    ZoneSeatsSnapshot, ZoneSummary,
 };
 use crate::features::library_seat::parser::{
     building_for_zone, compute_service_window, empty_my_seat, is_excluded_test_area,
     is_valid_library_zone, parse_my_seat_response, parse_seat_action_response,
     parse_zone_seats_response, LibrarySeatApiOutcome, VALID_LIBRARY_ZONES,
+};
+use crate::features::library_seat::repository::{
+    self as repo, LibrarySeatMutation, LoadedLibrarySeatState,
 };
 use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms};
@@ -23,7 +26,6 @@ pub const LIBRARY_SEAT_SSO_URL: &str = "http://qd.wzbc.edu.cn/index.php/auth2/li
 pub const LIBRARY_SEAT_MAIN_URL: &str = "http://qd.wzbc.edu.cn/index.php/view/library/seat/main";
 pub const LIBRARY_SEAT_API_URL: &str =
     "http://qd.wzbc.edu.cn/index.php/data/library/seat/index?opt=operation_seat_reserve";
-pub const LIBRARY_SEAT_CACHE_FILE: &str = "library_seat_cache.json";
 pub const WRITE_DEDUP_WINDOW_MS: i64 = 5_000;
 const ZONE_REFRESH_PACE_MS: u64 = 120;
 
@@ -86,156 +88,44 @@ pub struct ZoneFetchResult {
     pub local_received_ms: i64,
 }
 
-fn default_zone_summaries(cached_zones: &[ZoneSeatsSnapshot]) -> Vec<ZoneSummary> {
-    VALID_LIBRARY_ZONES
-        .iter()
-        .map(|(zone, building)| {
-            if let Some(found) = cached_zones.iter().find(|z| z.zone == *zone) {
-                ZoneSummary {
-                    zone: (*zone).to_string(),
-                    building: found.building.clone(),
-                    available_count: Some(found.available_count),
-                    total_count: Some(found.total_count),
-                    fetched_at: Some(found.fetched_at.clone()),
-                }
-            } else {
-                ZoneSummary {
-                    zone: (*zone).to_string(),
-                    building: (*building).to_string(),
-                    available_count: None,
-                    total_count: None,
-                    fetched_at: None,
-                }
-            }
-        })
-        .collect()
-}
-
-/// 若 `my_seat` 已持座但服务端未返回 `seat_id`，尝试从已缓存的区域座位图中匹配 `SeatStatus::Mine` 或三元组补全 `seat_id`。
-fn enrich_my_seat_id(my_seat: &mut MySeatSnapshot, zones: &[ZoneSeatsSnapshot]) {
-    if !my_seat.has_seat || my_seat.seat_id.is_some() {
-        return;
-    }
-    for zone in zones {
-        for sub in &zone.subareas {
-            for desk in &sub.desks {
-                for seat in &desk.seats {
-                    if seat.status == SeatStatus::Mine {
-                        my_seat.seat_id = Some(seat.seat_id.clone());
-                        return;
-                    }
-                    let same_zone = my_seat.zone.as_deref() == Some(seat.zone.as_str());
-                    let same_sub = my_seat.subarea.as_deref() == Some(seat.subarea.as_str());
-                    let same_num = my_seat.seat_number.as_deref() == Some(seat.seat_number.as_str());
-                    if same_zone && same_sub && same_num {
-                        my_seat.seat_id = Some(seat.seat_id.clone());
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn upsert_zone_in_cache(cache: &mut StoredLibrarySeatCache, snapshot: ZoneSeatsSnapshot) {
-    if is_excluded_test_area(&snapshot.zone, None) {
-        return;
-    }
-    if let Some(existing) = cache.zones.iter_mut().find(|z| z.zone == snapshot.zone) {
-        *existing = snapshot;
-    } else {
-        cache.zones.push(snapshot);
-    }
-}
-
-fn build_snapshot(
-    mut cache: StoredLibrarySeatCache,
-    preferred_zone: Option<&str>,
-) -> LibrarySeatSnapshot {
-    cache
-        .zones
-        .retain(|z| !is_excluded_test_area(&z.zone, None) && is_valid_library_zone(&z.zone));
-    enrich_my_seat_id(&mut cache.my_seat, &cache.zones);
-
-    let chosen_zone_name = preferred_zone
-        .map(str::trim)
-        .filter(|z| is_valid_library_zone(z))
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            cache
-                .last_selected_zone
-                .clone()
-                .filter(|z| is_valid_library_zone(z))
-        })
-        .or_else(|| {
-            cache
-                .my_seat
-                .zone
-                .clone()
-                .filter(|z| is_valid_library_zone(z))
-        })
-        .or_else(|| cache.zones.first().map(|z| z.zone.clone()));
-
-    let active_zone = chosen_zone_name
-        .as_deref()
-        .and_then(|name| cache.zones.iter().find(|z| z.zone == name).cloned());
-
-    let zones = default_zone_summaries(&cache.zones);
-
+fn build_snapshot_from_loaded(loaded: LoadedLibrarySeatState) -> LibrarySeatSnapshot {
     LibrarySeatSnapshot {
-        my_seat: cache.my_seat,
-        zones,
-        active_zone,
+        my_seat: loaded.my_seat,
+        zones: loaded.zones,
+        active_zone: loaded.active_zone,
         open_window: compute_service_window(now_shanghai()),
-        last_synced_at: cache.last_synced_at,
+        last_synced_at: loaded.last_synced_at,
     }
 }
 
 pub fn empty_snapshot() -> LibrarySeatSnapshot {
     LibrarySeatSnapshot {
         my_seat: empty_my_seat(None),
-        zones: default_zone_summaries(&[]),
+        zones: list_valid_zone_summaries(),
         active_zone: None,
         open_window: compute_service_window(now_shanghai()),
         last_synced_at: None,
     }
 }
 
-async fn load_cache(state: &AppState) -> Result<Option<StoredLibrarySeatCache>, String> {
-    state
-        .read_json::<StoredLibrarySeatCache>(LIBRARY_SEAT_CACHE_FILE)
-        .await
-}
-
-async fn save_cache(state: &AppState, cache: &StoredLibrarySeatCache) -> Result<(), String> {
-    state
-        .write_json_atomic(LIBRARY_SEAT_CACHE_FILE, cache)
-        .await
-}
-
-/// 锁外读盘与内存合并，仅在最终原子落盘的极短临界区内复核 `sessions.portal` 版本号，
-/// 既减少持锁阻塞并发账号操作，又杜绝登出清理缓存后被迟到异步请求复活旧缓存。
-async fn commit_cache_if_session_matches<F>(
+/// 在 `sessions.portal` 版本复核临界区内执行单事务按区增量落库，
+/// 既防止登出清理后被迟到异步请求复活旧数据，又彻底消除跨楼层并发 RMW 覆写。
+async fn commit_mutation_if_session_matches(
     state: &AppState,
     expected_version: u64,
-    mutate: F,
-) -> Result<StoredLibrarySeatCache, String>
-where
-    F: FnOnce(&mut StoredLibrarySeatCache),
-{
-    if state.sessions.lock().await.portal != expected_version {
-        return Err("账号已切换，已丢弃旧会话的结果".to_string());
-    }
-    let mut cache = load_cache(state).await.ok().flatten().unwrap_or_default();
-    mutate(&mut cache);
-    enrich_my_seat_id(&mut cache.my_seat, &cache.zones);
-
+    mutation: LibrarySeatMutation,
+    preferred_zone: Option<&str>,
+) -> Result<LoadedLibrarySeatState, String> {
     let session = state.sessions.lock().await;
     if session.portal != expected_version {
         return Err("账号已切换，已丢弃旧会话的结果".to_string());
     }
-    save_cache(state, &cache).await?;
-    Ok(cache)
+    repo::apply_mutation_and_load(
+        &state.db,
+        mutation,
+        preferred_zone.map(ToOwned::to_owned),
+    )
+    .await
 }
 
 fn load_qd_cookies(state: &AppState) -> Result<Vec<StoredCookie>, String> {
@@ -383,7 +273,7 @@ pub async fn mark_qd_session_authenticated(state: &AppState) {
     .await;
 }
 
-/// 供监控引擎将最新拉取到的区域快照原子并入本地缓存（锁外读盘与合并）。
+/// 供监控引擎将最新拉取到的区域快照原子并入本地数据库。
 pub async fn persist_zone_snapshot_from_assist(
     state: &AppState,
     expected_portal_version: u64,
@@ -392,30 +282,45 @@ pub async fn persist_zone_snapshot_from_assist(
 ) -> Result<(), String> {
     let fetched_at = zone_snap.fetched_at.clone();
     let zone_name = zone_snap.zone.clone();
-    let _ = commit_cache_if_session_matches(state, expected_portal_version, |cache| {
-        upsert_zone_in_cache(cache, zone_snap);
-        if update_selected_zone {
-            cache.last_selected_zone = Some(zone_name);
-        }
-        cache.last_synced_at = Some(fetched_at);
-    })
+    let _ = commit_mutation_if_session_matches(
+        state,
+        expected_portal_version,
+        LibrarySeatMutation {
+            my_seat: None,
+            zones: vec![zone_snap],
+            last_selected_zone: if update_selected_zone {
+                Some(zone_name)
+            } else {
+                None
+            },
+            set_selected_if_none: false,
+            last_synced_at: Some(fetched_at),
+        },
+        None,
+    )
     .await?;
     Ok(())
 }
 
-/// 供监控引擎将最新验活的「我的座位」写入本地缓存（锁外读盘与合并）。
+/// 供监控引擎将最新验活的「我的座位」写入本地数据库。
 pub async fn persist_my_seat_from_assist(
     state: &AppState,
     expected_portal_version: u64,
     my_seat: MySeatSnapshot,
 ) -> Result<(), String> {
     let synced_at = my_seat.last_synced_at.clone();
-    let _ = commit_cache_if_session_matches(state, expected_portal_version, |cache| {
-        cache.my_seat = my_seat;
-        if synced_at.is_some() {
-            cache.last_synced_at = synced_at;
-        }
-    })
+    let _ = commit_mutation_if_session_matches(
+        state,
+        expected_portal_version,
+        LibrarySeatMutation {
+            my_seat: Some(my_seat),
+            zones: Vec::new(),
+            last_selected_zone: None,
+            set_selected_if_none: false,
+            last_synced_at: synced_at,
+        },
+        None,
+    )
     .await?;
     Ok(())
 }
@@ -425,19 +330,16 @@ pub async fn get_snapshot(
     state: &AppState,
     preferred_zone: Option<&str>,
 ) -> ApiResponse<LibrarySeatSnapshot> {
-    match load_cache(state).await {
-        Ok(Some(cache)) => {
-            let has_any = cache.last_synced_at.is_some()
-                || cache.my_seat.last_synced_at.is_some()
-                || !cache.zones.is_empty();
-            let snap = build_snapshot(cache, preferred_zone);
+    match repo::load_state(&state.db, preferred_zone.map(ToOwned::to_owned)).await {
+        Ok(loaded) => {
+            let has_any = loaded.has_any;
+            let snap = build_snapshot_from_loaded(loaded);
             if has_any {
                 ApiResponse::ok(snap, "已加载本地图书馆座位缓存")
             } else {
                 ApiResponse::empty(snap, "尚未同步图书馆座位数据")
             }
         }
-        Ok(None) => ApiResponse::empty(empty_snapshot(), "尚未同步图书馆座位数据"),
         Err(err) => ApiResponse::internal_error(err),
     }
 }
@@ -486,10 +388,18 @@ pub async fn refresh_my_seat(state: &AppState) -> ApiResponse<LibrarySeatSnapsho
     let has_seat = fetched.my_seat.has_seat;
     let checked_in = fetched.my_seat.checked_in_today;
     let seat_label = fetched.my_seat.seat_label.clone();
-    let cache = match commit_cache_if_session_matches(state, version, |cache| {
-        cache.my_seat = fetched.my_seat;
-        cache.last_synced_at = synced_at;
-    })
+    let loaded = match commit_mutation_if_session_matches(
+        state,
+        version,
+        LibrarySeatMutation {
+            my_seat: Some(fetched.my_seat),
+            zones: Vec::new(),
+            last_selected_zone: None,
+            set_selected_if_none: false,
+            last_synced_at: synced_at,
+        },
+        None,
+    )
     .await
     {
         Ok(c) => c,
@@ -509,7 +419,7 @@ pub async fn refresh_my_seat(state: &AppState) -> ApiResponse<LibrarySeatSnapsho
         "当前暂无已预约的固定座位".to_string()
     };
 
-    ApiResponse::ok(build_snapshot(cache, None), msg)
+    ApiResponse::ok(build_snapshot_from_loaded(loaded), msg)
 }
 
 /// 刷新单个有效区域的全部座位（同步刷新我的座位概要，确保状态一致）。
@@ -577,14 +487,18 @@ pub async fn refresh_zone(state: &AppState, zone: &str) -> ApiResponse<LibrarySe
     let avail = zone_fetched.zone.available_count;
     let total = zone_fetched.zone.total_count;
     let synced_at = zone_fetched.zone.fetched_at.clone();
-    let cache = match commit_cache_if_session_matches(state, version, |cache| {
-        if let Some(my_seat) = my_seat_opt {
-            cache.my_seat = my_seat;
-        }
-        upsert_zone_in_cache(cache, zone_fetched.zone);
-        cache.last_selected_zone = Some(trimmed.to_string());
-        cache.last_synced_at = Some(synced_at);
-    })
+    let loaded = match commit_mutation_if_session_matches(
+        state,
+        version,
+        LibrarySeatMutation {
+            my_seat: my_seat_opt,
+            zones: vec![zone_fetched.zone],
+            last_selected_zone: Some(trimmed.to_string()),
+            set_selected_if_none: false,
+            last_synced_at: Some(synced_at),
+        },
+        Some(trimmed),
+    )
     .await
     {
         Ok(c) => c,
@@ -594,7 +508,7 @@ pub async fn refresh_zone(state: &AppState, zone: &str) -> ApiResponse<LibrarySe
     mark_qd_session_authenticated(state).await;
 
     ApiResponse::ok(
-        build_snapshot(cache, Some(trimmed)),
+        build_snapshot_from_loaded(loaded),
         format!("{} 已更新：{} / {} 座可预约", trimmed, avail, total),
     )
 }
@@ -746,23 +660,18 @@ pub async fn refresh_all_zones_with_progress(
         .map(str::trim)
         .filter(|z| is_valid_library_zone(z))
         .map(ToOwned::to_owned);
-    let cache = match commit_cache_if_session_matches(state, version, |cache| {
-        cache.my_seat = my_seat_fetched;
-        for z in fetched_zones {
-            upsert_zone_in_cache(cache, z);
-        }
-        if let Some(pref) = pref_owned {
-            cache.last_selected_zone = Some(pref);
-        } else if cache.last_selected_zone.is_none() {
-            cache.last_selected_zone = cache
-                .my_seat
-                .zone
-                .clone()
-                .filter(|z| is_valid_library_zone(z))
-                .or_else(|| Some(VALID_LIBRARY_ZONES[0].0.to_string()));
-        }
-        cache.last_synced_at = Some(synced_at);
-    })
+    let loaded = match commit_mutation_if_session_matches(
+        state,
+        version,
+        LibrarySeatMutation {
+            my_seat: Some(my_seat_fetched),
+            zones: fetched_zones,
+            last_selected_zone: pref_owned,
+            set_selected_if_none: true,
+            last_synced_at: Some(synced_at),
+        },
+        preferred_zone,
+    )
     .await
     {
         Ok(c) => c,
@@ -774,8 +683,12 @@ pub async fn refresh_all_zones_with_progress(
 
     mark_qd_session_authenticated(state).await;
 
-    let total_avail: u32 = cache.zones.iter().map(|z| z.available_count).sum();
-    let total_seats: u32 = cache.zones.iter().map(|z| z.total_count).sum();
+    let total_avail: u32 = loaded
+        .zones
+        .iter()
+        .filter_map(|z| z.available_count)
+        .sum();
+    let total_seats: u32 = loaded.zones.iter().filter_map(|z| z.total_count).sum();
     let msg = if failed_zones.is_empty() {
         format!(
             "已刷新全部 {} 个区域，当前共 {} / {} 座可预约",
@@ -802,7 +715,7 @@ pub async fn refresh_all_zones_with_progress(
         latest_zone: None,
     });
 
-    ApiResponse::ok(build_snapshot(cache, preferred_zone), msg)
+    ApiResponse::ok(build_snapshot_from_loaded(loaded), msg)
 }
 
 fn validate_seat_id(raw: &str) -> Result<String, String> {
@@ -951,22 +864,24 @@ pub async fn reserve_seat(
                 None => None,
             };
 
-            let target_zone_for_cache = target_zone.clone();
-            let cache = match commit_cache_if_session_matches(state, version, |cache| {
-                if let Some(mut seat) = authoritative_seat {
-                    if seat.seat_id.is_none() {
-                        seat.seat_id = Some(seat_id.clone());
-                    }
-                    cache.my_seat = seat;
+            let next_my_seat = authoritative_seat.map(|mut seat| {
+                if seat.seat_id.is_none() {
+                    seat.seat_id = Some(seat_id.clone());
                 }
-                if let Some(z_snap) = refreshed_zone {
-                    upsert_zone_in_cache(cache, z_snap);
-                }
-                if let Some(z_name) = target_zone_for_cache {
-                    cache.last_selected_zone = Some(z_name);
-                }
-                cache.last_synced_at = Some(synced_at);
-            })
+                seat
+            });
+            let loaded = match commit_mutation_if_session_matches(
+                state,
+                version,
+                LibrarySeatMutation {
+                    my_seat: next_my_seat,
+                    zones: refreshed_zone.into_iter().collect(),
+                    last_selected_zone: target_zone.clone(),
+                    set_selected_if_none: false,
+                    last_synced_at: Some(synced_at),
+                },
+                target_zone.as_deref(),
+            )
             .await
             {
                 Ok(c) => c,
@@ -975,13 +890,13 @@ pub async fn reserve_seat(
 
             mark_qd_session_authenticated(state).await;
 
-            let label = cache
+            let label = loaded
                 .my_seat
                 .seat_label
                 .clone()
                 .unwrap_or_else(|| format!("座位 #{}", seat_id));
             ApiResponse::ok(
-                build_snapshot(cache, target_zone.as_deref()),
+                build_snapshot_from_loaded(loaded),
                 format!(
                     "{}（{}）。请于每日 07:00~21:00 在对应区域现场扫码签到，30 天内需出勤满 22 天",
                     server_msg, label
@@ -1030,21 +945,22 @@ pub async fn cancel_seat(
         .map(ToOwned::to_owned);
 
     if resolved_seat_id.is_empty() {
-        let cached = load_cache(state).await.ok().flatten().unwrap_or_default();
+        let cached_my_seat = repo::load_my_seat(&state.db)
+            .await
+            .unwrap_or_else(|_| empty_my_seat(None));
         if resolved_zone.is_none() {
-            resolved_zone = cached
-                .my_seat
+            resolved_zone = cached_my_seat
                 .zone
                 .clone()
                 .filter(|z| is_valid_library_zone(z));
         }
-        if let Some(id) = cached.my_seat.seat_id {
+        if let Some(id) = cached_my_seat.seat_id {
             resolved_seat_id = id;
         } else if let Some(ref z_name) = resolved_zone {
             if let Ok(LibrarySeatApiOutcome::Ok(zone_res)) =
                 fetch_zone_seats_raw(state, &cookies, z_name).await
             {
-                if let Some(mine) = find_my_seat_in_zone(&zone_res.zone, &cached.my_seat) {
+                if let Some(mine) = find_my_seat_in_zone(&zone_res.zone, &cached_my_seat) {
                     resolved_seat_id = mine.seat_id;
                 }
             }
@@ -1121,13 +1037,18 @@ pub async fn cancel_seat(
                 None => None,
             };
 
-            let cache = match commit_cache_if_session_matches(state, version, |cache| {
-                cache.my_seat = authoritative_seat;
-                if let Some(z_snap) = refreshed_zone {
-                    upsert_zone_in_cache(cache, z_snap);
-                }
-                cache.last_synced_at = Some(synced_at);
-            })
+            let loaded = match commit_mutation_if_session_matches(
+                state,
+                version,
+                LibrarySeatMutation {
+                    my_seat: Some(authoritative_seat),
+                    zones: refreshed_zone.into_iter().collect(),
+                    last_selected_zone: None,
+                    set_selected_if_none: false,
+                    last_synced_at: Some(synced_at),
+                },
+                resolved_zone.as_deref(),
+            )
             .await
             {
                 Ok(c) => c,
@@ -1137,7 +1058,7 @@ pub async fn cancel_seat(
             mark_qd_session_authenticated(state).await;
 
             ApiResponse::ok(
-                build_snapshot(cache, resolved_zone.as_deref()),
+                build_snapshot_from_loaded(loaded),
                 format!("{}。提示：今天主动取消的座位当日无法再次预约", server_msg),
             )
         }
@@ -1176,18 +1097,25 @@ async fn refresh_zone_after_conflict(
         _ => return None,
     };
     let synced_at = refreshed.fetched_at.clone();
-    let cache = commit_cache_if_session_matches(state, version, |cache| {
-        upsert_zone_in_cache(cache, refreshed);
-        cache.last_selected_zone = Some(target_zone.to_string());
-        cache.last_synced_at = Some(synced_at);
-    })
+    let loaded = commit_mutation_if_session_matches(
+        state,
+        version,
+        LibrarySeatMutation {
+            my_seat: None,
+            zones: vec![refreshed],
+            last_selected_zone: Some(target_zone.to_string()),
+            set_selected_if_none: false,
+            last_synced_at: Some(synced_at),
+        },
+        Some(target_zone),
+    )
     .await
     .ok()?;
-    Some(build_snapshot(cache, Some(target_zone)))
+    Some(build_snapshot_from_loaded(loaded))
 }
 
 pub async fn clear_cache(state: &AppState) -> Result<(), String> {
-    state.remove_data_file(LIBRARY_SEAT_CACHE_FILE).await
+    repo::clear_all(&state.db).await
 }
 
 pub fn list_valid_zone_summaries() -> Vec<ZoneSummary> {

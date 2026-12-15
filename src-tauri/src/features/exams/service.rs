@@ -2,62 +2,21 @@ use crate::features::account::models::AccountConnectionStatus;
 use crate::features::account::service as account_service;
 use crate::features::exams::models::{ExamsListResponse, ExamsQuery};
 use crate::features::exams::parser::parse_exams_json;
-use crate::features::schedule::models::ScheduleSettings;
+use crate::features::exams::repository as repo;
 use crate::features::schedule::parser::infer_term_by_date;
-use crate::features::schedule::service::{
-    default_settings, format_term_display, SCHEDULE_SETTINGS_FILE,
-};
+use crate::features::schedule::repository as schedule_repo;
+use crate::features::schedule::service::{default_settings, format_term_display};
 use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, today_shanghai};
 use crate::shared::ApiResponse;
-use serde::Deserialize;
-use std::collections::BTreeMap;
 
 pub const JWXT_EXAM_INDEX_URL: &str =
     "https://eas.wzbc.edu.cn/jwglxt/kwgl/kscx_cxXsksxxIndex.html?gnmkdm=N358105&layout=default";
 pub const JWXT_EXAM_QUERY_URL: &str =
     "https://eas.wzbc.edu.cn/jwglxt/kwgl/kscx_cxXsksxxIndex.html?doType=query";
-pub const EXAMS_CACHE_FILE: &str = "exams_cache.json";
-
-type ExamsCache = BTreeMap<String, ExamsListResponse>;
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StoredExams {
-    ByTerm(ExamsCache),
-    Legacy(ExamsListResponse),
-}
-
-async fn read_cache(state: &AppState) -> Result<ExamsCache, String> {
-    let mut cache = ExamsCache::new();
-    match state.read_json::<StoredExams>(EXAMS_CACHE_FILE).await? {
-        Some(StoredExams::ByTerm(entries)) => return Ok(entries),
-        Some(StoredExams::Legacy(data)) => {
-            // 旧版只保存一份结果，仅迁移能从教务标签确定学期的记录。
-            if let Some((years, term)) = data
-                .semester_label
-                .as_deref()
-                .and_then(|v| v.split_once("学年第"))
-            {
-                let code = match term {
-                    "1学期" => Some("3"),
-                    "2学期" => Some("12"),
-                    "3学期" => Some("16"),
-                    _ => None,
-                };
-                if let (Some((year, _)), Some(code)) = (years.split_once('-'), code) {
-                    cache.insert(format!("{year}:{code}:"), data);
-                }
-            }
-        }
-        None => {}
-    }
-    Ok(cache)
-}
 
 async fn resolve_query(state: &AppState, query: Option<ExamsQuery>) -> (String, String, String) {
-    let settings = state
-        .read_json::<ScheduleSettings>(SCHEDULE_SETTINGS_FILE)
+    let settings = schedule_repo::load_settings(&state.db)
         .await
         .ok()
         .flatten()
@@ -76,18 +35,16 @@ pub async fn list_exams(
     query: Option<ExamsQuery>,
 ) -> ApiResponse<ExamsListResponse> {
     let (year, term, kind) = resolve_query(state, query).await;
-    match read_cache(state).await {
-        Ok(mut cache) => match cache.remove(&format!("{year}:{term}:{kind}")) {
-            Some(data) => ApiResponse::ok(data, "已加载本地考试安排缓存"),
-            None => ApiResponse::empty(
-                ExamsListResponse {
-                    semester_label: None,
-                    items: Vec::new(),
-                    last_synced_at: None,
-                },
-                "该学期尚未同步教务考试安排数据",
-            ),
-        },
+    match repo::load_scope(&state.db, year, term, kind).await {
+        Ok(Some(data)) => ApiResponse::ok(data, "已加载本地考试安排缓存"),
+        Ok(None) => ApiResponse::empty(
+            ExamsListResponse {
+                semester_label: None,
+                items: Vec::new(),
+                last_synced_at: None,
+            },
+            "该学期尚未同步教务考试安排数据",
+        ),
         Err(err) => ApiResponse::internal_error(err),
     }
 }
@@ -164,12 +121,15 @@ pub async fn refresh_exams(
         Err(err) => return ApiResponse::internal_error(err),
     };
 
-    let mut cache = match read_cache(state).await {
-        Ok(cache) => cache,
-        Err(err) => return ApiResponse::internal_error(err),
-    };
-    cache.insert(format!("{xnm}:{xqm}:{exam_type_id}"), parsed.clone());
-    if let Err(err) = state.write_json_atomic(EXAMS_CACHE_FILE, &cache).await {
+    if let Err(err) = repo::save_scope(
+        &state.db,
+        xnm.clone(),
+        xqm.clone(),
+        exam_type_id.clone(),
+        parsed.clone(),
+    )
+    .await
+    {
         return ApiResponse::internal_error(err);
     }
 
@@ -186,5 +146,5 @@ pub async fn refresh_exams(
 }
 
 pub async fn clear_cache(state: &AppState) -> Result<(), String> {
-    state.remove_data_file(EXAMS_CACHE_FILE).await
+    repo::clear_all(&state.db).await
 }

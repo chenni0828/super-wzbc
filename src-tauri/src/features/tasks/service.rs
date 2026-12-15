@@ -17,6 +17,7 @@ use crate::features::tasks::parser::{
     parse_work_list_next_page, refresh_overdue_statuses, resolve_ignored_task, sort_tasks,
     ChaoxingNearOutcome, CourseCardRef, CourseDetailTokens,
 };
+use crate::features::tasks::repository as repo;
 use crate::shared::http::{HttpClient, HttpResponseData};
 use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms};
@@ -39,14 +40,6 @@ pub const CHAOXING_COURSE_MIDDLE_URL: &str = "https://mooc1.chaoxing.com/visit/s
 pub const CHAOXING_WORK_LIST_URL: &str = "https://mooc1.chaoxing.com/mooc2/work/list";
 pub const CHAOXING_EXAM_LIST_URL: &str =
     "https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list";
-
-/// 拆分双口径缓存文件，防止快捷刷新（near）覆盖完整同步（full）的已完成历史（v1.1 §12.2 P1-3）
-pub const TASKS_CACHE_NEAR_FILE: &str = "tasks_cache_near.json";
-pub const TASKS_CACHE_FULL_FILE: &str = "tasks_cache_full.json";
-/// 兼容 v0.1.2 旧版单缓存文件名（仅只读迁移与清理）
-pub const TASKS_CACHE_FILE: &str = "tasks_cache.json";
-/// 持久化用户双粒度忽略规则（单条任务 + 整门课程），不随重新同步丢失
-pub const TASKS_IGNORE_RULES_FILE: &str = "tasks_ignore_rules.json";
 
 /// v1.1 §5.8 / §7.3：逐课兜底并发不超过 2，请求间加 300–800ms 抖动
 const FULL_SYNC_CONCURRENCY: usize = 2;
@@ -272,39 +265,12 @@ pub fn validate_chaoxing_action_url(raw_url: &str) -> Result<String, String> {
     Ok(parsed.to_string())
 }
 
-async fn read_near_cache(state: &AppState) -> Result<Option<TasksListResponse>, String> {
-    if let Some(near) = state
-        .read_json::<TasksListResponse>(TASKS_CACHE_NEAR_FILE)
-        .await?
-    {
-        return Ok(Some(near));
-    }
-    if let Some(legacy) = state.read_json::<TasksListResponse>(TASKS_CACHE_FILE).await? {
-        if matches!(legacy.sync_scope, Some(TaskSyncScope::Near)) {
-            return Ok(Some(legacy));
-        }
-    }
-    Ok(None)
-}
-
 async fn read_full_cache(state: &AppState) -> Result<Option<TasksListResponse>, String> {
-    if let Some(full) = state
-        .read_json::<TasksListResponse>(TASKS_CACHE_FULL_FILE)
-        .await?
-    {
-        return Ok(Some(full));
-    }
-    if let Some(legacy) = state.read_json::<TasksListResponse>(TASKS_CACHE_FILE).await? {
-        if matches!(legacy.sync_scope, Some(TaskSyncScope::Full)) {
-            return Ok(Some(legacy));
-        }
-    }
-    Ok(None)
+    repo::load_scope_cache(&state.db, TaskSyncScope::Full).await
 }
 
 async fn load_effective_cache(state: &AppState) -> Result<Option<TasksListResponse>, String> {
-    let near = read_near_cache(state).await?;
-    let full = read_full_cache(state).await?;
+    let (near, full) = repo::load_near_and_full_caches(&state.db).await?;
     Ok(merge_near_and_full_caches(
         near.as_ref(),
         full.as_ref(),
@@ -313,17 +279,12 @@ async fn load_effective_cache(state: &AppState) -> Result<Option<TasksListRespon
 }
 
 pub async fn load_ignore_rules(state: &AppState) -> Result<TaskIgnoreRules, String> {
-    let raw = state
-        .read_json::<TaskIgnoreRules>(TASKS_IGNORE_RULES_FILE)
-        .await?
-        .unwrap_or_default();
+    let raw = repo::load_ignore_rules(&state.db).await?;
     Ok(deduplicate_ignore_rules(&raw))
 }
 
 async fn save_ignore_rules(state: &AppState, rules: &TaskIgnoreRules) -> Result<(), String> {
-    state
-        .write_json_atomic(TASKS_IGNORE_RULES_FILE, rules)
-        .await
+    repo::save_ignore_rules(&state.db, rules.clone()).await
 }
 
 fn build_empty_list_response(rules: &TaskIgnoreRules) -> TasksListResponse {
@@ -860,9 +821,8 @@ pub async fn refresh_tasks_with_endpoints(
         now_ms,
     );
 
-    if let Err(err) = state
-        .write_json_atomic(TASKS_CACHE_NEAR_FILE, &near_list)
-        .await
+    if let Err(err) =
+        repo::save_scope_cache(&state.db, TaskSyncScope::Near, near_list.clone()).await
     {
         return ApiResponse::internal_error(err);
     }
@@ -1000,7 +960,9 @@ pub async fn refresh_tasks_with_endpoints(
                 None
             };
 
-            if let Err(err) = state.write_json_atomic(TASKS_CACHE_FULL_FILE, &list).await {
+            if let Err(err) =
+                repo::save_scope_cache(&state.db, TaskSyncScope::Full, list.clone()).await
+            {
                 return ApiResponse::internal_error(err);
             }
 
@@ -1750,8 +1712,5 @@ async fn fetch_course_work_and_exams(
 
 pub async fn clear_cache(state: &AppState) -> Result<(), String> {
     clear_runtime_caches();
-    let _ = state.remove_data_file(TASKS_CACHE_NEAR_FILE).await;
-    let _ = state.remove_data_file(TASKS_CACHE_FULL_FILE).await;
-    let _ = state.remove_data_file(TASKS_IGNORE_RULES_FILE).await;
-    state.remove_data_file(TASKS_CACHE_FILE).await
+    repo::clear_all(&state.db).await
 }

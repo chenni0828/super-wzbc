@@ -476,7 +476,7 @@ fn parse_seat_status(raw: Option<String>) -> SeatStatus {
     }
 }
 
-fn compare_numeric_str(a: &str, b: &str) -> Ordering {
+pub(crate) fn compare_numeric_str(a: &str, b: &str) -> Ordering {
     match (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
         (Ok(na), Ok(nb)) => na.cmp(&nb).then_with(|| a.cmp(b)),
         _ => a.cmp(b),

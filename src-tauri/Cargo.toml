@@ -25,6 +25,7 @@ scraper = "0.23"
 regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 url = "2"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"

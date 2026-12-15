@@ -3,6 +3,7 @@ use crate::features::account::models::{
     LogoutAccountInput, SubServiceSession, SyncOverallStatus, SyncStepProgress, SyncStepStatus,
     WebViewLoginInput,
 };
+use crate::features::account::repository::{self as repo, StoredAccountMeta};
 use crate::features::account::webview_auth::{
     self, ChaoxingWebViewOutcome, PortalWebViewOutcome, VerifiedPortalCapture,
 };
@@ -18,24 +19,11 @@ use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, now_shanghai_ms};
 use crate::shared::vault::find_cookie_value;
 use crate::shared::{ApiCode, ApiResponse};
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 
-pub const ACCOUNT_META_FILE: &str = "account_meta.json";
 pub const ACCOUNT_SYNC_PROGRESS_EVENT: &str = "account://sync-progress";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StoredAccountMeta {
-    portal: AccountState,
-    chaoxing: AccountState,
-    #[serde(default)]
-    clear_portal_webview_next: bool,
-    #[serde(default)]
-    clear_chaoxing_webview_next: bool,
-}
 
 pub fn default_portal_state() -> AccountState {
     AccountState {
@@ -80,9 +68,9 @@ pub fn default_chaoxing_state() -> AccountState {
     }
 }
 
-/// 将存量 account_meta.json 中的智慧门户子会话标签与域名对齐到最新版本，
+/// 将存量账号元数据中的智慧门户子会话标签与域名对齐到最新版本，
 /// 避免升级后仍停留在旧版文案（如「电费会话」未同步更新为「电费 / 座位会话」）。
-fn sync_portal_subsession_metadata(portal: &mut AccountState) {
+pub(crate) fn sync_portal_subsession_metadata(portal: &mut AccountState) {
     let defaults = default_portal_state().sub_sessions;
     for def in defaults {
         if let Some(existing) = portal
@@ -99,8 +87,7 @@ fn sync_portal_subsession_metadata(portal: &mut AccountState) {
 }
 
 async fn load_meta(state: &AppState) -> StoredAccountMeta {
-    let mut meta = state
-        .read_json::<StoredAccountMeta>(ACCOUNT_META_FILE)
+    let mut meta = repo::load_meta(&state.db, default_portal_state, default_chaoxing_state)
         .await
         .ok()
         .flatten()
@@ -115,7 +102,7 @@ async fn load_meta(state: &AppState) -> StoredAccountMeta {
 }
 
 async fn save_meta(state: &AppState, meta: &StoredAccountMeta) -> Result<(), String> {
-    state.write_json_atomic(ACCOUNT_META_FILE, meta).await
+    repo::save_meta(&state.db, meta.clone()).await
 }
 
 fn recompute_portal_overall(portal: &mut AccountState) {

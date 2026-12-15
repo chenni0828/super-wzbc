@@ -1,11 +1,11 @@
+use crate::shared::db::{Database, DB_FILENAME};
 use crate::shared::http::HttpClient;
+use crate::shared::legacy_migration::migrate_legacy_json_if_needed;
 use crate::shared::vault::{ByteSealer, CookieVault};
-use serde::de::DeserializeOwned;
-use serde::Serialize;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
 /// 只在切换会话和提交结果时加锁，网络请求期间不阻塞退出。
 #[derive(Default)]
@@ -14,15 +14,15 @@ pub(crate) struct SessionVersions {
     pub chaoxing: u64,
 }
 
-/// 全局应用共享状态：负责数据目录读写、加密 Cookie 保险库和复用 HTTP 客户端。
+/// 全局应用共享状态：负责统一 SQLite 数据库引擎、加密 Cookie 保险库和复用 HTTP 客户端。
 #[derive(Clone)]
 pub struct AppState {
     pub base_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub db: Database,
     pub vault: CookieVault,
     pub http: HttpClient,
     pub(crate) sessions: Arc<Mutex<SessionVersions>>,
-    io_lock: Arc<RwLock<()>>,
 }
 
 impl AppState {
@@ -42,78 +42,34 @@ impl AppState {
     fn with_vault(base_dir: PathBuf, vault: CookieVault) -> Result<Self, String> {
         let data_dir = base_dir.join("data");
         fs::create_dir_all(&data_dir).map_err(|e| format!("初始化数据目录失败：{}", e))?;
+        let db = Database::open(data_dir.join(DB_FILENAME))?;
+        migrate_legacy_json_if_needed(&data_dir, &db)?;
         let http = HttpClient::new()?;
         Ok(Self {
             base_dir,
             data_dir,
+            db,
             vault,
             http,
             sessions: Arc::new(Mutex::default()),
-            io_lock: Arc::new(RwLock::new(())),
         })
     }
 
-    fn data_file_path(&self, filename: &str) -> PathBuf {
-        self.data_dir.join(filename)
+    /// 统计当前存在业务数据的非空 SQLite 表数量（仅返回计数，不含任何业务内容）。
+    pub async fn count_data_tables(&self) -> usize {
+        self.db.storage_summary().await.non_empty_tables
     }
 
-    pub async fn read_json<T: DeserializeOwned>(&self, filename: &str) -> Result<Option<T>, String> {
-        let _guard = self.io_lock.read().await;
-        let path = self.data_file_path(filename);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let content = fs::read_to_string(&path)
-            .map_err(|e| format!("读取本地文件 {} 失败：{}", filename, e))?;
-        if content.trim().is_empty() {
-            return Ok(None);
-        }
-        let parsed = serde_json::from_str(&content)
-            .map_err(|e| format!("解析本地文件 {} 失败：{}", filename, e))?;
-        Ok(Some(parsed))
+    /// 清空全部 SQLite 业务表（保留迁移标记并执行 WAL checkpoint + VACUUM），
+    /// 同时清理 `<app_data_dir>/data/` 下可能遗留的历史 `.json` / `.tmp` 文件（绝不删除正在打开的 `.db` 文件）。
+    /// 返回已清理的非空业务表与遗留文件总数。
+    pub async fn clear_all_local_data(&self) -> Result<usize, String> {
+        let cleared_tables = self.db.clear_all_business_data().await?;
+        let cleared_stray_files = self.clear_stray_legacy_files()?;
+        Ok(cleared_tables.saturating_add(cleared_stray_files))
     }
 
-    pub async fn write_json_atomic<T: Serialize>(
-        &self,
-        filename: &str,
-        value: &T,
-    ) -> Result<(), String> {
-        let _guard = self.io_lock.write().await;
-        fs::create_dir_all(&self.data_dir)
-            .map_err(|e| format!("创建数据目录失败：{}", e))?;
-        let target = self.data_file_path(filename);
-        let tmp = tmp_path_for(&target);
-        let content = serde_json::to_string_pretty(value)
-            .map_err(|e| format!("序列化 {} 失败：{}", filename, e))?;
-        fs::write(&tmp, content).map_err(|e| format!("写入临时文件 {} 失败：{}", filename, e))?;
-        fs::rename(&tmp, &target).map_err(|e| format!("原子落盘 {} 失败：{}", filename, e))?;
-        Ok(())
-    }
-
-    pub async fn remove_data_file(&self, filename: &str) -> Result<(), String> {
-        let _guard = self.io_lock.write().await;
-        let path = self.data_file_path(filename);
-        if path.exists() {
-            fs::remove_file(&path).map_err(|e| format!("删除缓存文件 {} 失败：{}", filename, e))?;
-        }
-        Ok(())
-    }
-
-    /// 统计数据目录中当前持久化文件数量（仅返回计数，不含任何文件内容）。
-    pub async fn count_data_files(&self) -> usize {
-        let _guard = self.io_lock.read().await;
-        let Ok(entries) = fs::read_dir(&self.data_dir) else {
-            return 0;
-        };
-        entries
-            .flatten()
-            .filter(|entry| entry.path().is_file())
-            .count()
-    }
-
-    /// 在全局写锁保护下清空 `<app_data_dir>/data/` 中的全部本地数据文件，返回已删除文件数。
-    pub async fn clear_all_data_files(&self) -> Result<usize, String> {
-        let _guard = self.io_lock.write().await;
+    fn clear_stray_legacy_files(&self) -> Result<usize, String> {
         if !self.data_dir.exists() {
             return Ok(0);
         }
@@ -122,18 +78,27 @@ impl AppState {
         let mut removed = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() {
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // 保护主数据库文件及其 WAL/SHM 伴生文件，仅清扫历史遗留的 JSON 或临时文件。
+            if name == DB_FILENAME
+                || name.starts_with(&format!("{}-", DB_FILENAME))
+                || name.ends_with(".db")
+                || name.ends_with(".db-wal")
+                || name.ends_with(".db-shm")
+            {
+                continue;
+            }
+            if name.ends_with(".json") || name.ends_with(".tmp") {
                 fs::remove_file(&path)
-                    .map_err(|e| format!("删除本地数据文件 {} 失败：{}", path.display(), e))?;
+                    .map_err(|e| format!("删除历史数据文件 {} 失败：{}", path.display(), e))?;
                 removed += 1;
             }
         }
         Ok(removed)
     }
-}
-
-fn tmp_path_for(target: &Path) -> PathBuf {
-    let mut os = target.as_os_str().to_os_string();
-    os.push(".tmp");
-    PathBuf::from(os)
 }

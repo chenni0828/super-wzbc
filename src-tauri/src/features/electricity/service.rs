@@ -6,6 +6,7 @@ use crate::features::electricity::models::{
 use crate::features::electricity::parser::{
     hydrate_summary_prediction, parse_recharge_page, parse_usage_response, ElectricityApiOutcome,
 };
+use crate::features::electricity::repository as repo;
 use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, now_shanghai_ms};
 use crate::shared::ApiResponse;
@@ -14,8 +15,6 @@ use std::collections::HashSet;
 pub const ELECTRICITY_MAIN_URL: &str = "http://qd.wzbc.edu.cn/index.php/view/service/electric/main";
 pub const ELECTRICITY_API_URL: &str =
     "http://qd.wzbc.edu.cn/index.php/data/service/electric/index?opt=operation_elec";
-pub const ELECTRICITY_CACHE_FILE: &str = "electricity_cache.json";
-pub const ELECTRICITY_PREFS_FILE: &str = "electricity_prefs.json";
 const MAX_RECHARGE_PAGES: u32 = 50;
 
 pub fn empty_summary() -> ElectricitySummary {
@@ -51,21 +50,13 @@ fn apply_preferences(
 }
 
 pub async fn get_summary(state: &AppState) -> ApiResponse<ElectricitySummary> {
-    let prefs = state
-        .read_json::<ElectricityPreferencesInput>(ELECTRICITY_PREFS_FILE)
-        .await
-        .ok()
-        .flatten();
-    match state
-        .read_json::<ElectricityDetail>(ELECTRICITY_CACHE_FILE)
-        .await
-    {
-        Ok(Some(detail)) => {
-            let mut summary = apply_preferences(detail.summary, prefs.as_ref());
+    match repo::load_summary_with_preferences(&state.db).await {
+        Ok((Some(base_summary), prefs)) => {
+            let mut summary = apply_preferences(base_summary, prefs.as_ref());
             hydrate_summary_prediction(&mut summary, now_shanghai_ms());
             ApiResponse::ok(summary, "已加载本地电费摘要")
         }
-        Ok(None) => ApiResponse::empty(
+        Ok((None, prefs)) => ApiResponse::empty(
             apply_preferences(empty_summary(), prefs.as_ref()),
             "尚未同步宿舍电费数据",
         ),
@@ -74,21 +65,13 @@ pub async fn get_summary(state: &AppState) -> ApiResponse<ElectricitySummary> {
 }
 
 pub async fn get_detail(state: &AppState) -> ApiResponse<ElectricityDetail> {
-    let prefs = state
-        .read_json::<ElectricityPreferencesInput>(ELECTRICITY_PREFS_FILE)
-        .await
-        .ok()
-        .flatten();
-    match state
-        .read_json::<ElectricityDetail>(ELECTRICITY_CACHE_FILE)
-        .await
-    {
-        Ok(Some(mut detail)) => {
+    match repo::load_detail_with_preferences(&state.db).await {
+        Ok((Some(mut detail), prefs)) => {
             detail.summary = apply_preferences(detail.summary, prefs.as_ref());
             hydrate_summary_prediction(&mut detail.summary, now_shanghai_ms());
             ApiResponse::ok(detail, "已加载本地电费详情")
         }
-        Ok(None) => ApiResponse::empty(
+        Ok((None, prefs)) => ApiResponse::empty(
             ElectricityDetail {
                 summary: apply_preferences(empty_summary(), prefs.as_ref()),
                 usage_records: Vec::new(),
@@ -120,20 +103,13 @@ pub async fn save_preferences(
         tariff_cny_per_kwh: input.tariff_cny_per_kwh,
     };
 
-    if let Err(err) = state
-        .write_json_atomic(ELECTRICITY_PREFS_FILE, &normalized)
+    let base_summary = match repo::save_preferences_and_load_summary(&state.db, normalized.clone())
         .await
     {
-        return ApiResponse::internal_error(err);
-    }
-
-    let base_summary = state
-        .read_json::<ElectricityDetail>(ELECTRICITY_CACHE_FILE)
-        .await
-        .ok()
-        .flatten()
-        .map(|d| d.summary)
-        .unwrap_or_else(empty_summary);
+        Ok(Some(summary)) => summary,
+        Ok(None) => empty_summary(),
+        Err(err) => return ApiResponse::internal_error(err),
+    };
 
     let mut summary = apply_preferences(base_summary, Some(&normalized));
     hydrate_summary_prediction(&mut summary, now_shanghai_ms());
@@ -323,11 +299,7 @@ where
     if session.portal != version {
         return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
     }
-    let prefs = state
-        .read_json::<ElectricityPreferencesInput>(ELECTRICITY_PREFS_FILE)
-        .await
-        .ok()
-        .flatten();
+    let prefs = repo::load_preferences(&state.db).await.ok().flatten();
 
     let mut detail = ElectricityDetail {
         summary: apply_preferences(parsed_usage.summary, prefs.as_ref()),
@@ -335,10 +307,7 @@ where
         recharge_records,
     };
 
-    if let Err(err) = state
-        .write_json_atomic(ELECTRICITY_CACHE_FILE, &detail)
-        .await
-    {
+    if let Err(err) = repo::save_detail(&state.db, detail.clone()).await {
         return ApiResponse::internal_error(err);
     }
 
@@ -360,5 +329,5 @@ where
 }
 
 pub async fn clear_cache(state: &AppState) -> Result<(), String> {
-    state.remove_data_file(ELECTRICITY_CACHE_FILE).await
+    repo::clear_cache(&state.db).await
 }
