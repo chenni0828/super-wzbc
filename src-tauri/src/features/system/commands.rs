@@ -54,7 +54,9 @@ pub async fn system_clear_local_data(
     pending_update: State<'_, PendingUpdateState>,
     input: Option<ClearLocalDataInput>,
 ) -> Result<ApiResponse<ClearLocalDataResult>, String> {
-    let include_logs = input.and_then(|i| i.include_logs).unwrap_or(true);
+    let req = input.unwrap_or_default();
+    let include_logs = req.include_logs.unwrap_or(true);
+    let include_question_banks = req.include_question_banks.unwrap_or(false);
 
     // 1. 停止后台图书馆半自动监控并同步广播停止事件
     let app_for_emit = app.clone();
@@ -95,15 +97,21 @@ pub async fn system_clear_local_data(
         &state,
         cache_dir.as_deref(),
         include_logs,
+        include_question_banks,
         android_webview_cleared,
     )
     .await
     {
         Ok(res) => {
-            let message = if res.webview_deferred_clear {
-                "已清除全部本地账号、缓存与课表数据；内置网页登录态将在下次授权时自动重置"
-            } else {
-                "已清除全部本地账号、缓存、课表与浏览数据"
+            let message = match (res.question_banks_cleared, res.webview_deferred_clear) {
+                (true, true) => {
+                    "已清除本地账号、缓存、课表与题库数据；内置网页登录态将在下次授权时自动重置"
+                }
+                (true, false) => "已清除全部本地账号、缓存、课表、题库与浏览数据",
+                (false, true) => {
+                    "已清除本地账号、缓存与课表数据（本地题库已保留）；内置网页登录态将在下次授权时自动重置"
+                }
+                (false, false) => "已清除本地账号、缓存、课表与浏览数据（本地题库与刷题记录已保留）",
             };
             Ok(ApiResponse::ok(res, message))
         }

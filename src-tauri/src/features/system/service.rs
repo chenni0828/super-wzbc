@@ -195,11 +195,13 @@ pub fn cleanup_old_export_files(export_dir: &Path, keep_name: Option<&str>) -> u
     removed
 }
 
-/// 清理 `<base_dir>` 与可选缓存目录下的全部业务数据、加密会话、桌面 WebView 隔离目录及日志。
+/// 清理 `<base_dir>` 与可选缓存目录下的业务数据、加密会话、桌面 WebView 隔离目录及日志。
+/// 当 `include_question_banks` 为 `false` 时，默认保护用户长期学习资产（题库与刷题记录）。
 pub async fn clear_local_data_core(
     state: &AppState,
     cache_dir: Option<&Path>,
     include_logs: bool,
+    include_question_banks: bool,
     android_webview_cleared: Option<bool>,
 ) -> Result<ClearLocalDataResult, String> {
     // 1. 递增会话版本，使在途同步请求返回时不会把旧数据写回磁盘
@@ -209,8 +211,8 @@ pub async fn clear_local_data_core(
         sessions.chaoxing = sessions.chaoxing.saturating_add(1);
     }
 
-    // 2. 在事务内清空全部 SQLite 业务表（WAL checkpoint + VACUUM）及可能残留的历史 JSON 文件
-    let cleared_data_files = state.clear_all_local_data().await?;
+    // 2. 在事务内清空 SQLite 业务表（WAL checkpoint + VACUUM）及可能残留的历史 JSON 文件
+    let cleared_data_files = state.clear_all_local_data(include_question_banks).await?;
 
     // 3. 清空全部加密会话 Cookie
     let cleared_vault_files = state.vault.clear_all()?;
@@ -251,11 +253,12 @@ pub async fn clear_local_data_core(
     log_info(
         "system",
         format!(
-            "已执行清除本地所有数据（dataFiles={}, vaults={}, cacheFiles={}, logs={}, webviewCleared={}, deferred={}）",
+            "已执行清除本地数据（dataFiles={}, vaults={}, cacheFiles={}, logs={}, qbCleared={}, webviewCleared={}, deferred={}）",
             cleared_data_files,
             cleared_vault_files,
             cleared_cache_files,
             cleared_log_files,
+            include_question_banks,
             webview_cleared,
             webview_deferred_clear
         ),
@@ -268,6 +271,7 @@ pub async fn clear_local_data_core(
         cleared_cache_files,
         webview_cleared,
         webview_deferred_clear,
+        question_banks_cleared: include_question_banks,
         cleared_at: now_iso_shanghai(),
     })
 }

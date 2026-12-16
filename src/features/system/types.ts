@@ -2,6 +2,7 @@ import type { ClientLogEntry } from "../../shared/clientLogger";
 
 export interface ClearLocalDataInput {
   includeLogs?: boolean;
+  includeQuestionBanks?: boolean;
 }
 
 export interface ClearLocalDataResult {
@@ -11,6 +12,7 @@ export interface ClearLocalDataResult {
   clearedCacheFiles: number;
   webviewCleared: boolean;
   webviewDeferredClear: boolean;
+  questionBanksCleared?: boolean;
   clearedAt: string;
 }
 

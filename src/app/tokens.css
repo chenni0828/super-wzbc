@@ -445,6 +445,8 @@ p {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  max-width: 100%;
+  min-width: 0;
   min-height: 36px;
   padding: 0 var(--space-2) 0 2px;
   margin-left: -4px;
@@ -453,7 +455,19 @@ p {
   font-weight: 600;
   font-size: var(--text-base);
   white-space: nowrap;
+  overflow: hidden;
   transition: background-color var(--transition-fast);
+}
+
+.subpage-topbar__back svg {
+  flex-shrink: 0;
+}
+
+.subpage-topbar__back span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .subpage-topbar__back:hover {
@@ -462,12 +476,15 @@ p {
 
 .subpage-topbar__title {
   justify-self: center;
+  max-width: 100%;
   font-size: var(--text-lg);
   font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.25;
   color: var(--ink-primary);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-align: center;
 }
 

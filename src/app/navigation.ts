@@ -6,7 +6,8 @@ export type ToolboxFeatureId =
   | "exams"
   | "electricity"
   | "library-seat"
-  | "tasks";
+  | "tasks"
+  | "question-bank";
 
 export interface AppRoute {
   tab: NavTabId;

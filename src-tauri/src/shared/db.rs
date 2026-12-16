@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 pub const DB_FILENAME: &str = "superwzbc.db";
 
 /// 当前最新 Schema 版本号（通过 `PRAGMA user_version` 维护）。
-/// 后续新增题库/刷题等业务表时，直接追加 `MIGRATION_V2` 并递增此处即可。
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// V1：既有校园业务 21 表；V2：题库与刷题模块（7 张实体表 + FTS5 全文搜题索引）。
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// 账号同步缓存表清单（随账号退出或全量清理删除）。
 pub const ACCOUNT_CACHE_TABLES: &[&str] = &[
@@ -39,9 +39,18 @@ pub const USER_CONFIG_TABLES: &[&str] = &[
     "electricity_preferences",
 ];
 
-/// 未来用户长期学习资产表清单（如题库、作答记录、错题本、收藏夹）。
-/// 账号登出时永不清除；后续系统清理可按选项单独控制并支持 `VACUUM INTO` 热备份。
-pub const USER_ASSET_TABLES: &[&str] = &[];
+/// 用户长期学习资产表清单（题库、作答记录、错题本、收藏夹、模拟考）。
+/// 账号登出时永不清除；系统「清除本地所有数据」默认保留，仅在用户显式勾选时一并清空。
+/// 按子表在前、父表在后排序，确保外键约束与 FTS5 触发器干净同步。
+pub const USER_ASSET_TABLES: &[&str] = &[
+    "qb_review_logs",
+    "qb_exam_items",
+    "qb_exam_sessions",
+    "qb_practice_sessions",
+    "qb_question_states",
+    "qb_questions",
+    "qb_banks",
+];
 
 /// 用于诊断日志摘要与「清除全部本地数据」扫描的全部业务表（按子表在前、父表在后排序）。
 pub const ALL_BUSINESS_TABLES: &[&str] = &[
@@ -100,10 +109,16 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: SCHEMA_V1_SQL,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: SCHEMA_V1_SQL,
+    },
+    Migration {
+        version: 2,
+        sql: SCHEMA_V2_SQL,
+    },
+];
 
 impl Database {
     /// 打开（或首次创建）文件型 SQLite 数据库，配置 PRAGMA 并自动执行增量迁移。
@@ -261,10 +276,11 @@ impl Database {
         .unwrap_or_default()
     }
 
-    /// 安全清空全部业务表数据（保留 `app_meta` 迁移标记），并执行 WAL checkpoint 与 `VACUUM`
+    /// 安全清空业务表数据（保留 `app_meta` 迁移标记），并执行 WAL checkpoint 与 `VACUUM`
     /// 以彻底回收空间、擦除磁盘已删页并避免 Windows/Android 删除打开中文件句柄冲突。
+    /// 当 `include_user_assets` 为 `false` 时默认保护 `USER_ASSET_TABLES`（题库与刷题记录）。
     /// 返回本次实际清除了数据的非空业务表数量。
-    pub async fn clear_all_business_data(&self) -> Result<usize, String> {
+    pub async fn clear_all_business_data(&self, include_user_assets: bool) -> Result<usize, String> {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut guard = conn
@@ -276,16 +292,24 @@ impl Database {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| format!("开启清空数据事务失败：{}", e))?;
                 let mut touched = 0usize;
-                for table in ALL_BUSINESS_TABLES
-                    .iter()
-                    .chain(USER_ASSET_TABLES.iter())
-                {
+                for table in ALL_BUSINESS_TABLES.iter() {
                     let sql = format!("DELETE FROM {}", table);
                     let deleted = tx
                         .execute(&sql, [])
                         .map_err(|e| format!("清空数据表 {} 失败：{}", table, e))?;
                     if deleted > 0 {
                         touched += 1;
+                    }
+                }
+                if include_user_assets {
+                    for table in USER_ASSET_TABLES.iter() {
+                        let sql = format!("DELETE FROM {}", table);
+                        let deleted = tx
+                            .execute(&sql, [])
+                            .map_err(|e| format!("清空学习资产表 {} 失败：{}", table, e))?;
+                        if deleted > 0 {
+                            touched += 1;
+                        }
                     }
                 }
                 tx.commit()
@@ -684,4 +708,197 @@ CREATE INDEX IF NOT EXISTS idx_library_seats_zone_status
 
 CREATE INDEX IF NOT EXISTS idx_library_seats_lookup
     ON library_seats(zone, subarea, seat_number);
+"#;
+
+const SCHEMA_V2_SQL: &str = r#"
+-- =====================================================================
+-- 7. 题库与刷题模块（question_bank · 用户长期学习资产）
+-- =====================================================================
+
+-- 7.1 题库主表
+CREATE TABLE IF NOT EXISTS qb_banks (
+    id                        TEXT PRIMARY KEY,
+    name                      TEXT NOT NULL,
+    description               TEXT,
+    course_name               TEXT,
+    target_exam_date          TEXT,
+    shuffle_options_default   INTEGER NOT NULL DEFAULT 0,
+    wrong_auto_resolve_streak INTEGER NOT NULL DEFAULT 2,
+    created_at                TEXT NOT NULL,
+    updated_at                TEXT NOT NULL
+);
+
+-- 7.2 题目主表（5 种通用交互内核 + 开放业务题型名 type_label + 两级章节 + SHA256 指纹去重 + 配图预留）
+CREATE TABLE IF NOT EXISTS qb_questions (
+    id            TEXT PRIMARY KEY,
+    bank_id       TEXT NOT NULL REFERENCES qb_banks(id) ON DELETE CASCADE,
+    question_type TEXT NOT NULL CHECK (question_type IN (
+        'single_choice', 'multiple_choice', 'true_false',
+        'fill_blank', 'open_ended'
+    )),
+    type_label    TEXT NOT NULL DEFAULT '',
+    chapter       TEXT NOT NULL DEFAULT '',
+    section       TEXT NOT NULL DEFAULT '',
+    order_in_bank INTEGER NOT NULL DEFAULT 0,
+    stem          TEXT NOT NULL,
+    options_json  TEXT,
+    answer_json   TEXT NOT NULL,
+    explanation   TEXT,
+    user_note     TEXT,
+    media_json    TEXT,
+    fingerprint   TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_qb_questions_bank_fp
+    ON qb_questions(bank_id, fingerprint);
+CREATE INDEX IF NOT EXISTS idx_qb_questions_bank_order
+    ON qb_questions(bank_id, order_in_bank);
+CREATE INDEX IF NOT EXISTS idx_qb_questions_filter
+    ON qb_questions(bank_id, question_type, type_label, chapter, section);
+
+-- 7.3 FTS5 全文搜题虚表（trigram 支持中英文连续子串检索；1-2 字短词由仓储层自动回退 LIKE）
+CREATE VIRTUAL TABLE IF NOT EXISTS qb_questions_fts USING fts5(
+    stem,
+    options_json,
+    explanation,
+    user_note,
+    content='qb_questions',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_qb_questions_ai AFTER INSERT ON qb_questions BEGIN
+    INSERT INTO qb_questions_fts(rowid, stem, options_json, explanation, user_note)
+    VALUES (
+        new.rowid,
+        new.stem,
+        COALESCE(new.options_json, ''),
+        COALESCE(new.explanation, ''),
+        COALESCE(new.user_note, '')
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_qb_questions_ad AFTER DELETE ON qb_questions BEGIN
+    INSERT INTO qb_questions_fts(qb_questions_fts, rowid, stem, options_json, explanation, user_note)
+    VALUES (
+        'delete',
+        old.rowid,
+        old.stem,
+        COALESCE(old.options_json, ''),
+        COALESCE(old.explanation, ''),
+        COALESCE(old.user_note, '')
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_qb_questions_au AFTER UPDATE ON qb_questions BEGIN
+    INSERT INTO qb_questions_fts(qb_questions_fts, rowid, stem, options_json, explanation, user_note)
+    VALUES (
+        'delete',
+        old.rowid,
+        old.stem,
+        COALESCE(old.options_json, ''),
+        COALESCE(old.explanation, ''),
+        COALESCE(old.user_note, '')
+    );
+    INSERT INTO qb_questions_fts(rowid, stem, options_json, explanation, user_note)
+    VALUES (
+        new.rowid,
+        new.stem,
+        COALESCE(new.options_json, ''),
+        COALESCE(new.explanation, ''),
+        COALESCE(new.user_note, '')
+    );
+END;
+
+-- 7.4 单题学习进度、错题本、收藏夹与艾宾浩斯×改良 SM-2 调度状态
+CREATE TABLE IF NOT EXISTS qb_question_states (
+    question_id          TEXT PRIMARY KEY REFERENCES qb_questions(id) ON DELETE CASCADE,
+    bank_id              TEXT NOT NULL REFERENCES qb_banks(id) ON DELETE CASCADE,
+    attempts_count       INTEGER NOT NULL DEFAULT 0,
+    correct_count        INTEGER NOT NULL DEFAULT 0,
+    wrong_count          INTEGER NOT NULL DEFAULT 0,
+    consecutive_correct  INTEGER NOT NULL DEFAULT 0,
+    is_wrong             INTEGER NOT NULL DEFAULT 0,
+    is_favorite          INTEGER NOT NULL DEFAULT 0,
+    last_result          TEXT,
+    last_answered_at     TEXT,
+    srs_stage            INTEGER NOT NULL DEFAULT 0,
+    srs_ease             REAL NOT NULL DEFAULT 2.5,
+    srs_interval_minutes INTEGER NOT NULL DEFAULT 0,
+    srs_due_at           TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_qb_states_due ON qb_question_states(bank_id, srs_due_at);
+CREATE INDEX IF NOT EXISTS idx_qb_states_wrong ON qb_question_states(bank_id, is_wrong);
+CREATE INDEX IF NOT EXISTS idx_qb_states_fav ON qb_question_states(bank_id, is_favorite);
+
+-- 7.5 练习 / 背题 / 错题 / 收藏 / 艾宾浩斯断点续做会话
+CREATE TABLE IF NOT EXISTS qb_practice_sessions (
+    id                TEXT PRIMARY KEY,
+    bank_id           TEXT NOT NULL REFERENCES qb_banks(id) ON DELETE CASCADE,
+    mode              TEXT NOT NULL CHECK (mode IN (
+        'sequential', 'random', 'topic', 'memorize', 'wrong', 'favorite', 'ebbinghaus'
+    )),
+    filter_json       TEXT,
+    question_ids_json TEXT NOT NULL,
+    current_index     INTEGER NOT NULL DEFAULT 0,
+    answered_count    INTEGER NOT NULL DEFAULT 0,
+    correct_count     INTEGER NOT NULL DEFAULT 0,
+    status            TEXT NOT NULL CHECK (status IN ('active', 'completed')),
+    started_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_qb_practice_bank_mode
+    ON qb_practice_sessions(bank_id, mode, status, updated_at DESC);
+
+-- 7.6 模拟考试主表
+CREATE TABLE IF NOT EXISTS qb_exam_sessions (
+    id               TEXT PRIMARY KEY,
+    bank_id          TEXT NOT NULL REFERENCES qb_banks(id) ON DELETE CASCADE,
+    title            TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    total_score      REAL NOT NULL,
+    earned_score     REAL,
+    config_json      TEXT NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('in_progress', 'pending_self_grade', 'completed')),
+    started_at       TEXT NOT NULL,
+    submitted_at     TEXT,
+    elapsed_seconds  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_qb_exam_bank_time
+    ON qb_exam_sessions(bank_id, started_at DESC);
+
+-- 7.7 模拟考试逐题明细
+CREATE TABLE IF NOT EXISTS qb_exam_items (
+    exam_id          TEXT NOT NULL REFERENCES qb_exam_sessions(id) ON DELETE CASCADE,
+    question_id      TEXT NOT NULL REFERENCES qb_questions(id) ON DELETE CASCADE,
+    item_order       INTEGER NOT NULL,
+    max_score        REAL NOT NULL,
+    user_answer_json TEXT,
+    is_flagged       INTEGER NOT NULL DEFAULT 0,
+    is_correct       INTEGER,
+    earned_score     REAL,
+    PRIMARY KEY (exam_id, question_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_qb_exam_items_order
+    ON qb_exam_items(exam_id, item_order ASC);
+
+-- 7.8 作答与复习精简日志
+CREATE TABLE IF NOT EXISTS qb_review_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    bank_id     TEXT NOT NULL REFERENCES qb_banks(id) ON DELETE CASCADE,
+    question_id TEXT NOT NULL REFERENCES qb_questions(id) ON DELETE CASCADE,
+    source_mode TEXT NOT NULL,
+    rating      INTEGER NOT NULL,
+    is_correct  INTEGER NOT NULL,
+    answered_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_qb_logs_bank_time
+    ON qb_review_logs(bank_id, answered_at DESC);
 "#;

@@ -40,16 +40,19 @@ export function clearFrontendLocalStorage(includeLogs = true): void {
 }
 
 export function clearAllLocalData(
-  input: ClearLocalDataInput = { includeLogs: true }
+  input: ClearLocalDataInput = { includeLogs: true, includeQuestionBanks: false }
 ): Promise<ApiResponse<ClearLocalDataResult>> {
   const includeLogs = input.includeLogs ?? true;
+  const includeQuestionBanks = input.includeQuestionBanks ?? false;
   return invokeBackend<ClearLocalDataResult>(
     "system_clear_local_data",
-    { input: { includeLogs } },
+    { input: { includeLogs, includeQuestionBanks } },
     () => ({
       ok: true,
       code: "OK",
-      message: "已清除当前浏览器预览环境中的本地数据",
+      message: includeQuestionBanks
+        ? "已清除当前浏览器预览环境中的全部本地数据（含题库）"
+        : "已清除当前浏览器预览环境中的本地数据（已保留本地题库）",
       data: {
         clearedDataFiles: 0,
         clearedVaultFiles: 0,
@@ -57,6 +60,7 @@ export function clearAllLocalData(
         clearedCacheFiles: 0,
         webviewCleared: true,
         webviewDeferredClear: false,
+        questionBanksCleared: includeQuestionBanks,
         clearedAt: new Date().toISOString(),
       },
     })

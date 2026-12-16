@@ -21,6 +21,10 @@ import {
   LibrarySeatMetricCard,
   type LibrarySeatCardStatusReport,
 } from "../library-seat";
+import {
+  QuestionBankMetricCard,
+  type QuestionBankCardStatusReport,
+} from "../question-bank";
 import { ScheduleBoard } from "../schedule";
 import { TasksMetricCard, type TasksCardStatusReport } from "../tasks";
 import { HomeMetricsDeck } from "./HomeMetricsDeck";
@@ -30,7 +34,10 @@ import "./HomePage.css";
 interface HomePageProps {
   viewport: ViewportMode;
   dataRevision?: number;
-  onOpenToolboxFeature: (featureId: ToolboxFeatureId) => void;
+  onOpenToolboxFeature: (
+    featureId: ToolboxFeatureId,
+    options?: { questionBankId?: string | null }
+  ) => void;
   onOpenAccountCenter: () => void;
 }
 
@@ -64,6 +71,7 @@ export function HomePage({
     useState<CardReportState>(EMPTY_REPORT);
   const [tasksReport, setTasksReport] = useState<CardReportState>(EMPTY_REPORT);
   const [seatReport, setSeatReport] = useState<CardReportState>(EMPTY_REPORT);
+  const [hasQuestionBanks, setHasQuestionBanks] = useState(false);
   const [expiredProviders, setExpiredProviders] = useState<string[]>([]);
 
   const handleElectricityStatus = useCallback(
@@ -92,6 +100,15 @@ export function HomePage({
       isSameReport(prev, normalized) ? prev : normalized
     );
   }, []);
+
+  const handleQuestionBankStatus = useCallback(
+    (next: QuestionBankCardStatusReport) => {
+      setHasQuestionBanks((prev) =>
+        prev === next.hasBanks ? prev : next.hasBanks
+      );
+    },
+    []
+  );
 
   useEffect(() => {
     const extractExpiredLabels = (
@@ -186,7 +203,8 @@ export function HomePage({
   ]);
 
   const hasSeatCard = Boolean(seatReport.hasSeat);
-  const metricCardCount = hasSeatCard ? 4 : 3;
+  const metricCardCount =
+    3 + (hasSeatCard ? 1 : 0) + (hasQuestionBanks ? 1 : 0);
 
   return (
     <div className="home-page">
@@ -222,6 +240,15 @@ export function HomePage({
             <ExamsMetricCard
               refreshKey={dataRevision}
               onOpenDetail={() => onOpenToolboxFeature("exams")}
+            />
+            <QuestionBankMetricCard
+              refreshKey={dataRevision}
+              onOpenDetail={(primaryBankId) =>
+                onOpenToolboxFeature("question-bank", {
+                  questionBankId: primaryBankId ?? null,
+                })
+              }
+              onStatusChange={handleQuestionBankStatus}
             />
           </HomeMetricsDeck>
         </aside>

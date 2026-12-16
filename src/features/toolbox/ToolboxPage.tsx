@@ -4,6 +4,7 @@ import {
   BookOpen,
   ChevronRight,
   ClipboardCheck,
+  LibraryBig,
   ListChecks,
   Zap,
 } from "lucide-react";
@@ -11,6 +12,7 @@ import type { ToolboxFeatureId } from "../../app/navigation";
 import { ElectricityDetailPage } from "../electricity";
 import { ExamsDetailPage } from "../exams";
 import { LibrarySeatDetailPage } from "../library-seat";
+import { QuestionBankPage } from "../question-bank";
 import { CourseManagerPage, useScheduleHeaderMeta } from "../schedule";
 import { TasksDetailPage } from "../tasks";
 import {
@@ -23,6 +25,7 @@ import "./ToolboxPage.css";
 interface ToolboxPageProps {
   activeFeature: ToolboxFeatureId | null;
   dataRevision?: number;
+  initialQuestionBankId?: string | null;
   onSelectFeature: (feature: ToolboxFeatureId | null) => void;
   onOpenAccountCenter: () => void;
 }
@@ -31,6 +34,7 @@ interface ToolboxFeatureBinding {
   renderIcon: () => ReactNode;
   renderPage: (ctx: {
     dataRevision: number;
+    initialQuestionBankId?: string | null;
     onBack: () => void;
     onOpenAccountCenter: () => void;
   }) => ReactNode;
@@ -107,6 +111,18 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
         refreshKey={dataRevision}
         onBack={onBack}
         onOpenAccountCenter={onOpenAccountCenter}
+      />
+    ),
+  },
+  "question-bank": {
+    renderIcon: () => (
+      <LibraryBig size={18} strokeWidth={1.8} aria-hidden="true" />
+    ),
+    renderPage: ({ dataRevision, initialQuestionBankId, onBack }) => (
+      <QuestionBankPage
+        refreshKey={dataRevision}
+        initialBankId={initialQuestionBankId}
+        onBack={onBack}
       />
     ),
   },
@@ -214,6 +230,7 @@ function ToolboxOverview({
 export function ToolboxPage({
   activeFeature,
   dataRevision = 0,
+  initialQuestionBankId = null,
   onSelectFeature,
   onOpenAccountCenter,
 }: ToolboxPageProps) {
@@ -224,6 +241,7 @@ export function ToolboxPage({
         <>
           {binding.renderPage({
             dataRevision,
+            initialQuestionBankId,
             onBack: () => onSelectFeature(null),
             onOpenAccountCenter,
           })}

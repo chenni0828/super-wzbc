@@ -62,6 +62,9 @@ export function App() {
   const accountSync = useAccountSync();
 
   const [sessionRevision, setSessionRevision] = useState(0);
+  const [initialQuestionBankId, setInitialQuestionBankId] = useState<
+    string | null
+  >(null);
   const dataRevision = accountSync.dataRevision + sessionRevision;
   const [routeState, setRouteState] = useState<RouteViewState>({
     route: {
@@ -87,15 +90,26 @@ export function App() {
   }, [showRoute]);
 
   const handleSelectTab = useCallback((tab: NavTabId) => {
+    setInitialQuestionBankId(null);
     navigate({ tab, toolboxFeature: null });
   }, [navigate]);
 
-  const handleOpenToolboxFeature = useCallback((feature: ToolboxFeatureId) => {
-    navigate({ tab: "toolbox", toolboxFeature: feature });
-  }, [navigate]);
+  const handleOpenToolboxFeature = useCallback(
+    (
+      feature: ToolboxFeatureId,
+      options?: { questionBankId?: string | null }
+    ) => {
+      setInitialQuestionBankId(
+        feature === "question-bank" ? (options?.questionBankId ?? null) : null
+      );
+      navigate({ tab: "toolbox", toolboxFeature: feature });
+    },
+    [navigate]
+  );
 
   const handleSelectToolboxFeature = useCallback(
     (feature: ToolboxFeatureId | null) => {
+      setInitialQuestionBankId(null);
       navigate({ tab: "toolbox", toolboxFeature: feature }, true);
     },
     [navigate]
@@ -139,6 +153,7 @@ export function App() {
                 key={sessionRevision}
                 activeFeature={route.toolboxFeature}
                 dataRevision={dataRevision}
+                initialQuestionBankId={initialQuestionBankId}
                 onSelectFeature={handleSelectToolboxFeature}
                 onOpenAccountCenter={handleOpenAccountCenter}
               />

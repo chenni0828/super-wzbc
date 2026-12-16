@@ -60,11 +60,12 @@ impl AppState {
         self.db.storage_summary().await.non_empty_tables
     }
 
-    /// 清空全部 SQLite 业务表（保留迁移标记并执行 WAL checkpoint + VACUUM），
+    /// 清空 SQLite 业务表（保留迁移标记并执行 WAL checkpoint + VACUUM），
     /// 同时清理 `<app_data_dir>/data/` 下可能遗留的历史 `.json` / `.tmp` 文件（绝不删除正在打开的 `.db` 文件）。
+    /// `include_user_assets` 为 `false` 时默认保留个人学习资产表（题库与刷题记录）。
     /// 返回已清理的非空业务表与遗留文件总数。
-    pub async fn clear_all_local_data(&self) -> Result<usize, String> {
-        let cleared_tables = self.db.clear_all_business_data().await?;
+    pub async fn clear_all_local_data(&self, include_user_assets: bool) -> Result<usize, String> {
+        let cleared_tables = self.db.clear_all_business_data(include_user_assets).await?;
         let cleared_stray_files = self.clear_stray_legacy_files()?;
         Ok(cleared_tables.saturating_add(cleared_stray_files))
     }

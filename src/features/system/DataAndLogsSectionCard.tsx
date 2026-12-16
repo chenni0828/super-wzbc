@@ -41,6 +41,7 @@ export function DataAndLogsSectionCard({
   const [exporting, setExporting] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [includeQuestionBanks, setIncludeQuestionBanks] = useState(false);
   const [lastExportContent, setLastExportContent] = useState<string | null>(
     null
   );
@@ -120,12 +121,16 @@ export function DataAndLogsSectionCard({
     if (clearing) return;
     setClearing(true);
     try {
-      const res = await clearAllLocalData({ includeLogs: true });
+      const res = await clearAllLocalData({
+        includeLogs: true,
+        includeQuestionBanks,
+      });
       if (!mountedRef.current) return;
       if (res.ok) {
         clearFrontendLocalStorage(true);
         setLastExportContent(null);
         setConfirmClearOpen(false);
+        setIncludeQuestionBanks(false);
         onLocalDataCleared?.();
         emitNotice(res.message || "已清除全部本地数据", "info");
       } else {
@@ -191,7 +196,7 @@ export function DataAndLogsSectionCard({
           <div className="system-row__info">
             <span className="system-row__title">清除本地所有数据</span>
             <span className="system-row__desc">
-              退出全部账号并清空课表、考试、电费、座位、任务、内置网页登录态与日志（保留外观主题）
+              退出全部账号并清空课表、考试、电费、座位、任务、内置网页登录态与日志（默认保留外观主题与本地题库）
             </span>
           </div>
           <div className="system-row__actions">
@@ -200,7 +205,10 @@ export function DataAndLogsSectionCard({
               className="system-btn system-btn--danger"
               data-testid="system-clear-data-btn"
               disabled={clearing || exporting}
-              onClick={() => setConfirmClearOpen(true)}
+              onClick={() => {
+                setIncludeQuestionBanks(false);
+                setConfirmClearOpen(true);
+              }}
             >
               <Trash2 size={15} strokeWidth={1.9} aria-hidden="true" />
               <span>清除数据</span>
@@ -256,8 +264,19 @@ export function DataAndLogsSectionCard({
             <li>学习通任务缓存、忽略规则、更新包缓存与本地诊断日志</li>
           </ul>
           <p className="system-clear-note">
-            当前外观主题偏好（浅色 / 深色 / 跟随系统）将被保留，不影响界面阅读习惯。
+            当前外观主题偏好与本地题库学习资产将默认保留，避免重置账号缓存时误删个人题库。
           </p>
+          <label className="system-clear-optin">
+            <input
+              type="checkbox"
+              className="system-clear-optin__checkbox"
+              checked={includeQuestionBanks}
+              disabled={clearing}
+              onChange={(e) => setIncludeQuestionBanks(e.target.checked)}
+              data-testid="system-clear-include-qb-checkbox"
+            />
+            <span>同时清空本地题库、错题本与刷题进度（不可恢复）</span>
+          </label>
         </div>
 
         <div className="system-modal-actions">

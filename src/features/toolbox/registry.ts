@@ -3,6 +3,7 @@ import type { EntryStatus } from "../../shared/entryStatus";
 import { useElectricityEntryStatus } from "../electricity";
 import { useExamsEntryStatus } from "../exams";
 import { useLibrarySeatEntryStatus } from "../library-seat";
+import { useQuestionBankEntryStatus } from "../question-bank";
 import { useScheduleEntryStatus } from "../schedule";
 import { useTasksEntryStatus } from "../tasks";
 
@@ -52,6 +53,14 @@ export const TOOLBOX_FEATURES: readonly ToolboxFeatureDescriptor[] = [
     useEntryStatus: useTasksEntryStatus,
     description: "跟进学习通作业与考试，实时倒计时并支持忽略管理",
     sourceLabel: "学习通",
+  },
+  {
+    id: "question-bank",
+    title: "题库",
+    group: "study",
+    useEntryStatus: useQuestionBankEntryStatus,
+    description: "本地刷题、背题、模拟考试、错题本与艾宾浩斯记忆曲线复习",
+    sourceLabel: "本地题库",
   },
   {
     id: "electricity",

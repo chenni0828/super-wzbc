@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub struct ClearLocalDataInput {
     /// 是否同时清理本地诊断日志（默认 true）
     pub include_logs: Option<bool>,
+    /// 是否同时清空本地题库与刷题学习资产（默认 false，防止重置账号缓存时误删个人题库）
+    pub include_question_banks: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,6 +18,7 @@ pub struct ClearLocalDataResult {
     pub cleared_cache_files: usize,
     pub webview_cleared: bool,
     pub webview_deferred_clear: bool,
+    pub question_banks_cleared: bool,
     pub cleared_at: String,
 }
 
