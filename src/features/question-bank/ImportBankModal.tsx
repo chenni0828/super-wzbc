@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } f
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
   ClipboardPaste,
   Copy,
   Download,
@@ -80,6 +83,122 @@ const QUESTION_TYPE_SELECT_OPTIONS: readonly SelectFieldOption[] =
     label: QUESTION_TYPE_INTERACTION_LABELS[qt],
   }));
 
+interface TargetBankFieldProps {
+  existingBankOptions: readonly SelectFieldOption[];
+  isCreatingNew: boolean;
+  selectedBankId: string;
+  newBankName: string;
+  existingLabel: string;
+  inputId: string;
+  inputPlaceholder: string;
+  inputTestId: string;
+  selectTestId: string;
+  toggleTestId: string;
+  selectAriaLabel: string;
+  onBankIdChange: (bankId: string) => void;
+  onNewBankNameChange: (name: string) => void;
+  onSwitchToCreate: () => void;
+  onSwitchToExisting: () => void;
+}
+
+function TargetBankField({
+  existingBankOptions,
+  isCreatingNew,
+  selectedBankId,
+  newBankName,
+  existingLabel,
+  inputId,
+  inputPlaceholder,
+  inputTestId,
+  selectTestId,
+  toggleTestId,
+  selectAriaLabel,
+  onBankIdChange,
+  onNewBankNameChange,
+  onSwitchToCreate,
+  onSwitchToExisting,
+}: TargetBankFieldProps) {
+  const hasExistingBanks = existingBankOptions.length > 0;
+
+  if (!hasExistingBanks) {
+    return (
+      <div className="qb-field">
+        <label className="qb-field__label" htmlFor={inputId}>
+          题库名称
+        </label>
+        <input
+          id={inputId}
+          type="text"
+          className="qb-input"
+          placeholder={inputPlaceholder}
+          value={newBankName}
+          onChange={(e) => onNewBankNameChange(e.target.value)}
+          data-testid={inputTestId}
+        />
+      </div>
+    );
+  }
+
+  if (isCreatingNew) {
+    return (
+      <div className="qb-field">
+        <div className="qb-section-head">
+          <label className="qb-field__label" htmlFor={inputId}>
+            新题库名称
+          </label>
+          <button
+            type="button"
+            className="qb-field-switch"
+            onClick={onSwitchToExisting}
+            data-testid={toggleTestId}
+          >
+            <span>选择已有题库</span>
+            <ChevronRight
+              size={13}
+              strokeWidth={2}
+              className="qb-field-switch__chevron"
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+        <input
+          id={inputId}
+          type="text"
+          className="qb-input"
+          placeholder={inputPlaceholder}
+          value={newBankName}
+          onChange={(e) => onNewBankNameChange(e.target.value)}
+          data-testid={inputTestId}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="qb-field">
+      <div className="qb-section-head">
+        <label className="qb-field__label">{existingLabel}</label>
+        <button
+          type="button"
+          className="qb-field-switch"
+          onClick={onSwitchToCreate}
+          data-testid={toggleTestId}
+        >
+          <Plus size={13} strokeWidth={2} aria-hidden="true" />
+          <span>新建题库</span>
+        </button>
+      </div>
+      <SelectField
+        value={selectedBankId}
+        options={existingBankOptions}
+        onChange={onBankIdChange}
+        ariaLabel={selectAriaLabel}
+        testId={selectTestId}
+      />
+    </div>
+  );
+}
+
 export function ImportBankModal({
   open,
   initialTab = "import",
@@ -98,11 +217,15 @@ export function ImportBankModal({
   const [targetBankValue, setTargetBankValue] = useState<string>(
     defaultBankId || CREATE_NEW_BANK_VALUE
   );
+  const [lastExistingImportBankId, setLastExistingImportBankId] = useState<
+    string | null
+  >(defaultBankId);
   const [newBankName, setNewBankName] = useState("");
   const [targetExamDate, setTargetExamDate] = useState("");
   const [formatHint, setFormatHint] = useState<ImportFormat>("auto");
   const [duplicateStrategy, setDuplicateStrategy] =
     useState<DuplicateStrategy>("skip");
+  const [showImportMoreOptions, setShowImportMoreOptions] = useState(false);
   const [rawText, setRawText] = useState("");
   const [preview, setPreview] = useState<ImportPreviewResult | null>(null);
   const [warningsExpanded, setWarningsExpanded] = useState(false);
@@ -127,6 +250,13 @@ export function ImportBankModal({
   const [manualBankValue, setManualBankValue] = useState<string>(
     defaultBankId || CREATE_NEW_BANK_VALUE
   );
+  const [lastExistingManualBankId, setLastExistingManualBankId] = useState<
+    string | null
+  >(defaultBankId);
+  const [createdBankFallback, setCreatedBankFallback] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
   const [manualNewBankName, setManualNewBankName] = useState("");
   const [manualType, setManualType] = useState<QuestionType>("single_choice");
   const [manualTypeLabel, setManualTypeLabel] = useState("");
@@ -152,8 +282,12 @@ export function ImportBankModal({
     setSourceMode(initialSourceMode);
     setPreviewPromptOpen(false);
     setWarningsExpanded(false);
+    setShowImportMoreOptions(false);
     setTargetBankValue(defaultBankId || CREATE_NEW_BANK_VALUE);
+    setLastExistingImportBankId(defaultBankId);
     setManualBankValue(defaultBankId || CREATE_NEW_BANK_VALUE);
+    setLastExistingManualBankId(defaultBankId);
+    setCreatedBankFallback(null);
     setManualNewBankName("");
     setManualType("single_choice");
     setManualTypeLabel("");
@@ -185,19 +319,49 @@ export function ImportBankModal({
     return () => window.clearTimeout(timer);
   }, [modalNotice]);
 
-  const bankSelectOptions = useMemo<SelectFieldOption[]>(
-    () => [
-      { value: CREATE_NEW_BANK_VALUE, label: "＋ 新建题库" },
-      ...banks.map((b) => ({
-        value: b.id,
-        label: `${b.name}（${b.totalQuestions} 题）`,
-      })),
-    ],
-    [banks]
+  const existingBankOptions = useMemo<SelectFieldOption[]>(() => {
+    const opts = banks.map((b) => ({
+      value: b.id,
+      label: `${b.name}（${b.totalQuestions} 题）`,
+    }));
+    if (
+      createdBankFallback &&
+      !banks.some((b) => b.id === createdBankFallback.id)
+    ) {
+      opts.unshift({
+        value: createdBankFallback.id,
+        label: createdBankFallback.name,
+      });
+    }
+    return opts;
+  }, [banks, createdBankFallback]);
+
+  const hasExistingBanks = existingBankOptions.length > 0;
+  const isCreatingNew =
+    !hasExistingBanks || targetBankValue === CREATE_NEW_BANK_VALUE;
+  const isManualCreatingNew =
+    !hasExistingBanks || manualBankValue === CREATE_NEW_BANK_VALUE;
+
+  const pickExistingBankId = useCallback(
+    (preferredId?: string | null) => {
+      if (
+        preferredId &&
+        existingBankOptions.some((opt) => opt.value === preferredId)
+      ) {
+        return preferredId;
+      }
+      return existingBankOptions[0]?.value ?? CREATE_NEW_BANK_VALUE;
+    },
+    [existingBankOptions]
   );
 
-  const isCreatingNew = targetBankValue === CREATE_NEW_BANK_VALUE;
-  const isManualCreatingNew = manualBankValue === CREATE_NEW_BANK_VALUE;
+  const importMoreOptionsSummary = isCreatingNew
+    ? targetExamDate
+      ? `更多选项（考试日 ${targetExamDate}）`
+      : "更多选项（目标考试日）"
+    : duplicateStrategy === "overwrite_meta"
+      ? "更多选项（重复题覆盖解析与章节）"
+      : "更多选项（重复题默认跳过）";
   const sampleJsonl = prompts[0]?.sampleOutput ?? FALLBACK_AI_PROMPTS[0].sampleOutput;
   const promptSelectOptions = useMemo<SelectFieldOption[]>(
     () =>
@@ -306,7 +470,7 @@ export function ImportBankModal({
       return;
     }
     if (isCreatingNew && !newBankName.trim()) {
-      setFormError("请填写新题库名称");
+      setFormError(hasExistingBanks ? "请填写新题库名称" : "请填写题库名称");
       return;
     }
     setCommitting(true);
@@ -382,7 +546,7 @@ export function ImportBankModal({
       return;
     }
     if (isManualCreatingNew && !manualNewBankName.trim()) {
-      setFormError("请填写新题库名称");
+      setFormError(hasExistingBanks ? "请填写新题库名称" : "请填写题库名称");
       return;
     }
 
@@ -462,12 +626,16 @@ export function ImportBankModal({
         setManualExplanation("");
         if (keepOpen) {
           // 连续录题：保留所属题库（若为新建则自动切换至刚创建的库）、题型与章节
+          const savedBankName =
+            res.data.bankName || manualNewBankName.trim() || "题库";
+          setCreatedBankFallback({ id: res.data.bankId, name: savedBankName });
           setManualBankValue(res.data.bankId);
+          setLastExistingManualBankId(res.data.bankId);
           setManualNewBankName("");
           setModalNotice("已保存 1 道题，可继续录入下一题");
           onImported({
             bankId: res.data.bankId,
-            bankName: res.data.bankName || manualNewBankName.trim() || "题库",
+            bankName: savedBankName,
             message: "已新增 1 道题目",
             stayOpen: true,
           });
@@ -683,62 +851,40 @@ export function ImportBankModal({
               </div>
             )}
 
-            <div className="qb-field">
-              <label className="qb-field__label">导入目标</label>
-              <SelectField
-                value={targetBankValue}
-                options={bankSelectOptions}
-                onChange={(val) => {
-                  setTargetBankValue(val);
-                  setPreview(null);
-                }}
-                ariaLabel="选择目标题库"
-                testId="qb-import-target-select"
-              />
-            </div>
-
-            {isCreatingNew ? (
-              <div className="qb-field-row">
-                <div className="qb-field">
-                  <label className="qb-field__label" htmlFor="qb-new-bank-name">
-                    新题库名称
-                  </label>
-                  <input
-                    id="qb-new-bank-name"
-                    type="text"
-                    className="qb-input"
-                    placeholder="如：计算机组成原理"
-                    value={newBankName}
-                    onChange={(e) => setNewBankName(e.target.value)}
-                    data-testid="qb-import-bank-name"
-                  />
-                </div>
-                <div className="qb-field">
-                  <label className="qb-field__label" htmlFor="qb-new-exam-date">
-                    目标考试日（选填）
-                  </label>
-                  <input
-                    id="qb-new-exam-date"
-                    type="date"
-                    className="qb-input"
-                    value={targetExamDate}
-                    onChange={(e) => setTargetExamDate(e.target.value)}
-                  />
-                </div>
-              </div>
-            ) : (
-              <div className="qb-field">
-                <label className="qb-field__label">重复题处理</label>
-                <SelectField
-                  value={duplicateStrategy}
-                  options={DUPLICATE_OPTIONS}
-                  onChange={(val) =>
-                    setDuplicateStrategy(val as DuplicateStrategy)
-                  }
-                  ariaLabel="重复题处理策略"
-                />
-              </div>
-            )}
+            <TargetBankField
+              existingBankOptions={existingBankOptions}
+              isCreatingNew={isCreatingNew}
+              selectedBankId={targetBankValue}
+              newBankName={newBankName}
+              existingLabel="目标题库"
+              inputId="qb-new-bank-name"
+              inputPlaceholder="如：计算机组成原理"
+              inputTestId="qb-import-bank-name"
+              selectTestId="qb-import-target-select"
+              toggleTestId="qb-import-target-mode-toggle"
+              selectAriaLabel="选择目标题库"
+              onBankIdChange={(val) => {
+                setTargetBankValue(val);
+                setLastExistingImportBankId(val);
+                setPreview(null);
+                setFormError(null);
+              }}
+              onNewBankNameChange={setNewBankName}
+              onSwitchToCreate={() => {
+                setTargetBankValue(CREATE_NEW_BANK_VALUE);
+                setPreview(null);
+                setFormError(null);
+              }}
+              onSwitchToExisting={() => {
+                const nextId = pickExistingBankId(lastExistingImportBankId);
+                setTargetBankValue(nextId);
+                if (nextId !== CREATE_NEW_BANK_VALUE) {
+                  setLastExistingImportBankId(nextId);
+                }
+                setPreview(null);
+                setFormError(null);
+              }}
+            />
 
             <div className="qb-field">
               <div className="qb-section-head">
@@ -897,34 +1043,113 @@ export function ImportBankModal({
                 )}
               </div>
             )}
+
+            <div
+              className="qb-more-options"
+              data-testid="qb-import-more-options"
+            >
+              <button
+                type="button"
+                className="qb-more-options__toggle"
+                aria-expanded={showImportMoreOptions}
+                onClick={() => setShowImportMoreOptions((v) => !v)}
+                data-testid="qb-import-more-options-toggle"
+              >
+                <span>{importMoreOptionsSummary}</span>
+                {showImportMoreOptions ? (
+                  <ChevronUp size={14} strokeWidth={2} aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={14} strokeWidth={2} aria-hidden="true" />
+                )}
+              </button>
+              {showImportMoreOptions && (
+                <div
+                  className="qb-more-options__body"
+                  data-testid="qb-import-more-options-panel"
+                >
+                  {isCreatingNew ? (
+                    <div className="qb-field">
+                      <label
+                        className="qb-field__label"
+                        htmlFor="qb-new-exam-date"
+                      >
+                        目标考试日（选填）
+                      </label>
+                      <input
+                        id="qb-new-exam-date"
+                        type="date"
+                        className="qb-input"
+                        value={targetExamDate}
+                        onChange={(e) => setTargetExamDate(e.target.value)}
+                        data-testid="qb-import-exam-date"
+                      />
+                    </div>
+                  ) : (
+                    <div className="qb-field">
+                      <label className="qb-field__label">重复题处理</label>
+                      <SelectField
+                        value={duplicateStrategy}
+                        options={DUPLICATE_OPTIONS}
+                        onChange={(val) =>
+                          setDuplicateStrategy(val as DuplicateStrategy)
+                        }
+                        ariaLabel="重复题处理策略"
+                        testId="qb-import-duplicate-select"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
         {tab === "manual" && (
           <div className="qb-modal-stack">
-            <div className="qb-field-row">
-              <div className="qb-field">
-                <label className="qb-field__label">所属题库</label>
-                <SelectField
-                  value={manualBankValue}
-                  options={bankSelectOptions}
-                  onChange={setManualBankValue}
-                  ariaLabel="选择所属题库"
-                />
-              </div>
-              <div className="qb-field">
-                <label className="qb-field__label">答题交互</label>
-                <SelectField
-                  value={manualType}
-                  options={QUESTION_TYPE_SELECT_OPTIONS}
-                  onChange={(val) => {
-                    const nextType = val as QuestionType;
-                    setManualType(nextType);
-                    setManualTypeLabel("");
-                  }}
-                  ariaLabel="选择答题交互类型"
-                />
-              </div>
+            <TargetBankField
+              existingBankOptions={existingBankOptions}
+              isCreatingNew={isManualCreatingNew}
+              selectedBankId={manualBankValue}
+              newBankName={manualNewBankName}
+              existingLabel="所属题库"
+              inputId="qb-manual-bank-name"
+              inputPlaceholder="如：操作系统期末重点"
+              inputTestId="qb-manual-bank-name"
+              selectTestId="qb-manual-target-select"
+              toggleTestId="qb-manual-target-mode-toggle"
+              selectAriaLabel="选择所属题库"
+              onBankIdChange={(val) => {
+                setManualBankValue(val);
+                setLastExistingManualBankId(val);
+                setFormError(null);
+              }}
+              onNewBankNameChange={setManualNewBankName}
+              onSwitchToCreate={() => {
+                setManualBankValue(CREATE_NEW_BANK_VALUE);
+                setFormError(null);
+              }}
+              onSwitchToExisting={() => {
+                const nextId = pickExistingBankId(lastExistingManualBankId);
+                setManualBankValue(nextId);
+                if (nextId !== CREATE_NEW_BANK_VALUE) {
+                  setLastExistingManualBankId(nextId);
+                }
+                setFormError(null);
+              }}
+            />
+
+            <div className="qb-field">
+              <label className="qb-field__label">答题交互</label>
+              <SelectField
+                value={manualType}
+                options={QUESTION_TYPE_SELECT_OPTIONS}
+                onChange={(val) => {
+                  const nextType = val as QuestionType;
+                  setManualType(nextType);
+                  setManualTypeLabel("");
+                }}
+                ariaLabel="选择答题交互类型"
+              />
             </div>
 
             <div className="qb-field">
@@ -957,22 +1182,6 @@ export function ImportBankModal({
                 ))}
               </div>
             </div>
-
-            {isManualCreatingNew && (
-              <div className="qb-field">
-                <label className="qb-field__label" htmlFor="qb-manual-bank-name">
-                  新题库名称
-                </label>
-                <input
-                  id="qb-manual-bank-name"
-                  type="text"
-                  className="qb-input"
-                  placeholder="如：操作系统期末重点"
-                  value={manualNewBankName}
-                  onChange={(e) => setManualNewBankName(e.target.value)}
-                />
-              </div>
-            )}
 
             <div className="qb-field">
               <label className="qb-field__label" htmlFor="qb-manual-stem">

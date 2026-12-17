@@ -1276,6 +1276,89 @@
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--ink-secondary);
+  min-width: 0;
+}
+
+.qb-field-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 28px;
+  padding: 0 7px;
+  margin-right: -7px;
+  border-radius: var(--radius-chip);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.qb-field-switch:hover:not(:disabled) {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.qb-field-switch__chevron {
+  flex-shrink: 0;
+  transition: transform var(--transition-fast);
+}
+
+.qb-field-switch:hover:not(:disabled) .qb-field-switch__chevron {
+  transform: translateX(2px);
+}
+
+.qb-more-options {
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.qb-more-options__toggle {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--ink-secondary);
+  text-align: left;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.qb-more-options__toggle:hover {
+  background-color: var(--bg-surface-hover);
+  color: var(--ink-primary);
+}
+
+.qb-more-options__toggle[aria-expanded="true"] {
+  color: var(--ink-primary);
+}
+
+.qb-more-options__toggle span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.qb-more-options__toggle svg {
+  flex-shrink: 0;
+}
+
+.qb-more-options__body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
 }
 
 .qb-field-row {
@@ -2051,11 +2134,19 @@
   .qb-source-option {
     padding: 8px 10px;
   }
+
+  .qb-field-switch {
+    min-height: 32px;
+    padding: 0 8px;
+    margin-right: -8px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .qb-pane,
-  .qb-dock-btn__fill {
+  .qb-dock-btn__fill,
+  .qb-field-switch__chevron {
     animation: none;
+    transition: none;
   }
 }
