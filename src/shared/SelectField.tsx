@@ -34,6 +34,7 @@ interface MenuCoords {
   bottom?: number;
   left: number;
   minWidth: number;
+  maxWidth: number;
   maxHeight: number;
   placement: "down" | "up";
 }
@@ -68,7 +69,18 @@ export function SelectField({
     const rect = trigger.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const minWidth = Math.max(rect.width, size === "sm" ? 88 : rect.width);
+    const maxWidth = Math.max(0, vw - VIEWPORT_MARGIN * 2);
+    const minWidth = Math.min(
+      maxWidth,
+      Math.max(rect.width, size === "sm" ? 88 : rect.width)
+    );
+    const menuRect = menuRef.current?.getBoundingClientRect();
+    const measuredWidth =
+      menuRect && menuRect.width > 0 ? Math.ceil(menuRect.width) : minWidth;
+    const effectiveWidth = Math.min(
+      maxWidth,
+      Math.max(minWidth, measuredWidth)
+    );
     const spaceBelow = vh - rect.bottom - MENU_GAP - VIEWPORT_MARGIN;
     const spaceAbove = rect.top - MENU_GAP - VIEWPORT_MARGIN;
     const estimatedHeight = Math.min(
@@ -77,28 +89,49 @@ export function SelectField({
     );
     const shouldFlipUp =
       spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
+    // 菜单宽度超出触发器右侧可用空间时，优先贴齐触发器右边缘并夹紧在视口安全边距内
+    const preferredLeft =
+      rect.left + effectiveWidth > vw - VIEWPORT_MARGIN
+        ? rect.right - effectiveWidth
+        : rect.left;
     const clampedLeft = Math.max(
       VIEWPORT_MARGIN,
-      Math.min(rect.left, vw - minWidth - VIEWPORT_MARGIN)
+      Math.min(preferredLeft, vw - effectiveWidth - VIEWPORT_MARGIN)
     );
 
-    if (shouldFlipUp) {
-      setCoords({
-        bottom: vh - rect.top + MENU_GAP,
-        left: clampedLeft,
-        minWidth,
-        maxHeight: Math.max(120, Math.min(MAX_MENU_HEIGHT, spaceAbove)),
-        placement: "up",
-      });
-    } else {
-      setCoords({
-        top: rect.bottom + MENU_GAP,
-        left: clampedLeft,
-        minWidth,
-        maxHeight: Math.max(120, Math.min(MAX_MENU_HEIGHT, spaceBelow)),
-        placement: "down",
-      });
-    }
+    const nextCoords: MenuCoords = shouldFlipUp
+      ? {
+          bottom: vh - rect.top + MENU_GAP,
+          left: clampedLeft,
+          minWidth,
+          maxWidth,
+          maxHeight: Math.max(120, Math.min(MAX_MENU_HEIGHT, spaceAbove)),
+          placement: "up",
+        }
+      : {
+          top: rect.bottom + MENU_GAP,
+          left: clampedLeft,
+          minWidth,
+          maxWidth,
+          maxHeight: Math.max(120, Math.min(MAX_MENU_HEIGHT, spaceBelow)),
+          placement: "down",
+        };
+
+    setCoords((prev) => {
+      if (
+        prev &&
+        prev.top === nextCoords.top &&
+        prev.bottom === nextCoords.bottom &&
+        prev.left === nextCoords.left &&
+        prev.minWidth === nextCoords.minWidth &&
+        prev.maxWidth === nextCoords.maxWidth &&
+        prev.maxHeight === nextCoords.maxHeight &&
+        prev.placement === nextCoords.placement
+      ) {
+        return prev;
+      }
+      return nextCoords;
+    });
   }, [options.length, size]);
 
   const openMenu = useCallback(() => {
@@ -123,10 +156,18 @@ export function SelectField({
     [onChange, closeMenu]
   );
 
+  const menuMounted = open && coords !== null;
+
   useLayoutEffect(() => {
     if (!open) return;
     updateCoords();
   }, [open, updateCoords]);
+
+  // 菜单 Portal 挂载或选项变化后，按真实渲染宽度同步做二次夹紧（绘制前完成）
+  useLayoutEffect(() => {
+    if (!menuMounted) return;
+    updateCoords();
+  }, [menuMounted, options, updateCoords]);
 
   // 菜单展开后将当前选中项滚动进视野
   useEffect(() => {
@@ -223,6 +264,7 @@ export function SelectField({
         bottom: coords.bottom,
         left: coords.left,
         minWidth: coords.minWidth,
+        maxWidth: coords.maxWidth,
         maxHeight: coords.maxHeight,
       }
     : undefined;
