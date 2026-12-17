@@ -3,6 +3,7 @@ import { invokeBackend } from "../../platform/tauriBridge";
 import type {
   AiPromptTemplate,
   BankDetailResponse,
+  BankMemoryAnalytics,
   ExamConfigInput,
   ExamSessionDetail,
   ExamSessionSummary,
@@ -154,6 +155,16 @@ export function getQuestionBankDetail(
     "qb_get_bank_detail",
     { input: { bankId } },
     () => previewUnavailable("读取题库详情")
+  );
+}
+
+export function getBankMemoryAnalytics(
+  bankId: string
+): Promise<ApiResponse<BankMemoryAnalytics>> {
+  return invokeBackend<BankMemoryAnalytics>(
+    "qb_get_bank_memory_analytics",
+    { input: { bankId } },
+    () => previewUnavailable("读取艾宾浩斯记忆曲线")
   );
 }
 

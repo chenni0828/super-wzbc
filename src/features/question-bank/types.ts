@@ -115,6 +115,7 @@ export interface QuestionItem {
   createdAt: string;
   updatedAt: string;
   state: QuestionStateView;
+  ratingPreviews?: RatingIntervalPreview[];
 }
 
 export interface QuestionBankSummary {
@@ -393,6 +394,15 @@ export interface SubmitAnswerResult {
   state: QuestionStateView;
   nextReviewHint: string;
   ratingPreviews: RatingIntervalPreview[];
+  reviewLogId?: number | null;
+}
+
+export interface SrsBaseSnapshot {
+  stage: number;
+  ease: number;
+  intervalMinutes: number;
+  consecutiveCorrect: number;
+  isWrong: boolean;
 }
 
 export interface RateMemoryInput {
@@ -401,6 +411,8 @@ export interface RateMemoryInput {
   sourceMode: PracticeMode;
   rating: 1 | 2 | 3 | 4;
   overrideAsCorrect?: boolean;
+  baseSnapshot?: SrsBaseSnapshot;
+  replaceLogId?: number | null;
 }
 
 export interface RateMemoryResult {
@@ -408,6 +420,61 @@ export interface RateMemoryResult {
   rating: number;
   state: QuestionStateView;
   nextReviewHint: string;
+  reviewLogId?: number | null;
+  ratingPreviews?: RatingIntervalPreview[];
+}
+
+export interface ReviewForecastPoint {
+  date: string;
+  label: string;
+  dueCount: number;
+  overdueCount: number;
+  dueNowCount: number;
+  isExamDay: boolean;
+}
+
+export interface DailyReviewTrendPoint {
+  date: string;
+  label: string;
+  totalCount: number;
+  newCount: number;
+  reviewCount: number;
+  passCount: number;
+  accuracyPct: number | null;
+}
+
+export interface ForgettingCurvePoint {
+  key: string;
+  label: string;
+  intervalMinutes: number;
+  standardRetention: number;
+  estimatedRetention: number | null;
+  observedRecall: number | null;
+  sampleCount: number;
+}
+
+export interface MemoryStageDistribution {
+  unseen: number;
+  shortTerm: number;
+  mediumTerm: number;
+  longTerm: number;
+}
+
+export interface BankMemoryAnalytics {
+  bankId: string;
+  totalQuestions: number;
+  learnedCount: number;
+  dueNowCount: number;
+  dueTodayCount: number;
+  overdueCount: number;
+  currentRetentionPct: number | null;
+  targetExamDate: string | null;
+  daysUntilExam: number | null;
+  forecast14d: ReviewForecastPoint[];
+  dailyTrend30d: DailyReviewTrendPoint[];
+  forgettingCurve: ForgettingCurvePoint[];
+  stageDistribution: MemoryStageDistribution;
+  totalReviewPairs: number;
 }
 
 export interface ExamTypeRule {

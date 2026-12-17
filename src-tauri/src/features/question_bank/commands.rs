@@ -1,13 +1,13 @@
 use crate::features::question_bank::models::{
-    AiPromptTemplate, BankDetailResponse, BankIdInput, ExamConfigInput, ExamIdInput,
-    ExamSessionDetail, ExamSessionSummary, ExportBankInput, ExportBankResult, ExportFormat,
-    GradeExamSubjectiveInput, ImportCommitInput, ImportCommitResult, ImportPreviewInput,
-    ImportPreviewResult, PracticeSessionDetail, QuestionBankOverviewSummary, QuestionBankSummary,
-    QuestionIdInput, QuestionItem, QuestionStateView, RateMemoryInput, RateMemoryResult,
-    ResetBankProgressInput, SaveExamAnswerInput, SearchQuestionsInput, SearchQuestionsResult,
-    SessionIdInput, StartPracticeInput, SubmitAnswerInput, SubmitAnswerResult, SubmitExamInput,
-    ToggleFavoriteInput, UpdateBankInput, UpdateNoteInput, UpdateSessionCursorInput,
-    UpsertQuestionInput,
+    AiPromptTemplate, BankDetailResponse, BankIdInput, BankMemoryAnalytics, ExamConfigInput,
+    ExamIdInput, ExamSessionDetail, ExamSessionSummary, ExportBankInput, ExportBankResult,
+    ExportFormat, GradeExamSubjectiveInput, ImportCommitInput, ImportCommitResult,
+    ImportPreviewInput, ImportPreviewResult, PracticeSessionDetail, QuestionBankOverviewSummary,
+    QuestionBankSummary, QuestionIdInput, QuestionItem, QuestionStateView, RateMemoryInput,
+    RateMemoryResult, ResetBankProgressInput, SaveExamAnswerInput, SearchQuestionsInput,
+    SearchQuestionsResult, SessionIdInput, StartPracticeInput, SubmitAnswerInput,
+    SubmitAnswerResult, SubmitExamInput, ToggleFavoriteInput, UpdateBankInput, UpdateNoteInput,
+    UpdateSessionCursorInput, UpsertQuestionInput,
 };
 use crate::features::question_bank::service;
 use crate::shared::logger::log_info;
@@ -42,6 +42,14 @@ pub async fn qb_get_bank_detail(
     input: BankIdInput,
 ) -> Result<ApiResponse<BankDetailResponse>, String> {
     Ok(service::get_bank_detail(&state, input.bank_id).await)
+}
+
+#[tauri::command]
+pub async fn qb_get_bank_memory_analytics(
+    state: State<'_, AppState>,
+    input: BankIdInput,
+) -> Result<ApiResponse<BankMemoryAnalytics>, String> {
+    Ok(service::get_bank_memory_analytics(&state, input.bank_id).await)
 }
 
 #[tauri::command]

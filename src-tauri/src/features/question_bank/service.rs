@@ -1,12 +1,12 @@
 use crate::features::question_bank::models::{
-    AiPromptTemplate, BankDetailResponse, DuplicateStrategy, ExamConfigInput, ExamSessionDetail,
-    ExamSessionSummary, ExportBankResult, ExportFormat, GradeExamSubjectiveInput,
-    ImportCommitInput, ImportCommitResult, ImportFormat, ImportPreviewInput, ImportPreviewResult,
-    ImportSampleItem, PracticeSessionDetail, QuestionBankOverviewSummary, QuestionBankSummary,
-    QuestionItem, QuestionStateView, QuestionType, RateMemoryInput, RateMemoryResult,
-    ResetBankProgressInput, SaveExamAnswerInput, SearchQuestionsInput, SearchQuestionsResult,
-    StartPracticeInput, SubmitAnswerInput, SubmitAnswerResult, UpdateBankInput,
-    UpdateSessionCursorInput, UpsertQuestionInput,
+    AiPromptTemplate, BankDetailResponse, BankMemoryAnalytics, DuplicateStrategy, ExamConfigInput,
+    ExamSessionDetail, ExamSessionSummary, ExportBankResult, ExportFormat,
+    GradeExamSubjectiveInput, ImportCommitInput, ImportCommitResult, ImportFormat,
+    ImportPreviewInput, ImportPreviewResult, ImportSampleItem, PracticeSessionDetail,
+    QuestionBankOverviewSummary, QuestionBankSummary, QuestionItem, QuestionStateView,
+    QuestionType, RateMemoryInput, RateMemoryResult, ResetBankProgressInput, SaveExamAnswerInput,
+    SearchQuestionsInput, SearchQuestionsResult, StartPracticeInput, SubmitAnswerInput,
+    SubmitAnswerResult, UpdateBankInput, UpdateSessionCursorInput, UpsertQuestionInput,
 };
 use crate::features::question_bank::parser::{
     builtin_ai_prompt_templates, count_by_question_type, parse_import_payload,
@@ -66,6 +66,20 @@ pub async fn get_bank_detail(
     }
     match repository::get_bank_detail(&state.db, bank_id).await {
         Ok(Some(detail)) => ApiResponse::ok(detail, "已加载题库工作台详情"),
+        Ok(None) => ApiResponse::validation_error("未找到该题库，可能已被删除"),
+        Err(err) => ApiResponse::internal_error(err),
+    }
+}
+
+pub async fn get_bank_memory_analytics(
+    state: &AppState,
+    bank_id: String,
+) -> ApiResponse<BankMemoryAnalytics> {
+    if bank_id.trim().is_empty() {
+        return ApiResponse::validation_error("题库标识不能为空");
+    }
+    match repository::get_bank_memory_analytics(&state.db, bank_id).await {
+        Ok(Some(analytics)) => ApiResponse::ok(analytics, "已加载艾宾浩斯记忆曲线分析"),
         Ok(None) => ApiResponse::validation_error("未找到该题库，可能已被删除"),
         Err(err) => ApiResponse::internal_error(err),
     }

@@ -122,6 +122,7 @@ pub fn run() {
             features::question_bank::commands::qb_get_overview_summary,
             features::question_bank::commands::qb_list_banks,
             features::question_bank::commands::qb_get_bank_detail,
+            features::question_bank::commands::qb_get_bank_memory_analytics,
             features::question_bank::commands::qb_update_bank,
             features::question_bank::commands::qb_delete_bank,
             features::question_bank::commands::qb_reset_bank_progress,

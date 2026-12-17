@@ -181,6 +181,9 @@ pub struct QuestionItem {
     pub created_at: String,
     pub updated_at: String,
     pub state: QuestionStateView,
+    /// 当前题目在题库考前策略下的 3 档记忆自评间隔预览（会话加载时动态计算）。
+    #[serde(default)]
+    pub rating_previews: Vec<RatingIntervalPreview>,
 }
 
 /// 解析阶段的标准草稿题目（尚未入库）。
@@ -605,6 +608,19 @@ pub struct SubmitAnswerResult {
     pub state: QuestionStateView,
     pub next_review_hint: String,
     pub rating_previews: Vec<RatingIntervalPreview>,
+    #[serde(default)]
+    pub review_log_id: Option<i64>,
+}
+
+/// 用于幂等调整/改选记忆难度时传入的作答前 SRS 状态快照。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SrsBaseSnapshot {
+    pub stage: u32,
+    pub ease: f64,
+    pub interval_minutes: i64,
+    pub consecutive_correct: u32,
+    pub is_wrong: bool,
 }
 
 /// 记忆曲线反馈（主观题自评 / 客观题微调 / 填空题手动纠偏「我答对了」）。
@@ -614,10 +630,16 @@ pub struct RateMemoryInput {
     pub session_id: Option<String>,
     pub question_id: String,
     pub source_mode: PracticeMode,
-    /// 1 = 忘了/答错，2 = 模糊，3 = 记住/已掌握，4 = 简单
+    /// 1 = 忘了/答错，2 = 模糊，3 = 记住/已掌握（后端兼容历史 4 = 简单）
     pub rating: u8,
     /// 为 true 时表示对刚判错的填空题执行「我答对了」纠偏，修正正误计数。
     pub override_as_correct: Option<bool>,
+    /// 同一槽位微调或改选档位时传入的作答前 SRS 基准快照，防止阶段二次叠加。
+    #[serde(default)]
+    pub base_snapshot: Option<SrsBaseSnapshot>,
+    /// 同一槽位微调或改选档位时需就地覆写的 `qb_review_logs.id`，避免日志重复写入。
+    #[serde(default)]
+    pub replace_log_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -627,6 +649,81 @@ pub struct RateMemoryResult {
     pub rating: u8,
     pub state: QuestionStateView,
     pub next_review_hint: String,
+    #[serde(default)]
+    pub review_log_id: Option<i64>,
+    #[serde(default)]
+    pub rating_previews: Vec<RatingIntervalPreview>,
+}
+
+/// 未来单日待复习规划点（用于「复习规划」折线图）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewForecastPoint {
+    pub date: String,
+    pub label: String,
+    /// 该日计划到期题量（首日包含历史已逾期堆积题量）
+    pub due_count: u32,
+    /// 仅首日可能 > 0：其中属于今日之前已逾期的堆积题量
+    pub overdue_count: u32,
+    /// 仅首日有意义：当前时刻已到期、立即可复习的题量
+    pub due_now_count: u32,
+    pub is_exam_day: bool,
+}
+
+/// 历史单日学习与复习趋势点（用于「学习趋势」折线图）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyReviewTrendPoint {
+    pub date: String,
+    pub label: String,
+    pub total_count: u32,
+    pub new_count: u32,
+    pub review_count: u32,
+    pub pass_count: u32,
+    pub accuracy_pct: Option<u32>,
+}
+
+/// 艾宾浩斯遗忘曲线刻度点（对比经典艾宾浩斯参考、本题库推演曲线与历史日志实测召回率）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgettingCurvePoint {
+    pub key: String,
+    pub label: String,
+    pub interval_minutes: i64,
+    pub standard_retention: f64,
+    pub estimated_retention: Option<f64>,
+    pub observed_recall: Option<f64>,
+    pub sample_count: u32,
+}
+
+/// 记忆阶段分布汇总（用于曲线页底部 4 阶段掌握度进度条）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryStageDistribution {
+    pub unseen: u32,
+    pub short_term: u32,
+    pub medium_term: u32,
+    pub long_term: u32,
+}
+
+/// 单题库艾宾浩斯记忆分析响应（供工作台「曲线」分段渲染）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankMemoryAnalytics {
+    pub bank_id: String,
+    pub total_questions: u32,
+    pub learned_count: u32,
+    pub due_now_count: u32,
+    pub due_today_count: u32,
+    pub overdue_count: u32,
+    pub current_retention_pct: Option<u32>,
+    pub target_exam_date: Option<String>,
+    pub days_until_exam: Option<i64>,
+    pub forecast_14d: Vec<ReviewForecastPoint>,
+    pub daily_trend_30d: Vec<DailyReviewTrendPoint>,
+    pub forgetting_curve: Vec<ForgettingCurvePoint>,
+    pub stage_distribution: MemoryStageDistribution,
+    pub total_review_pairs: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -1,4 +1,4 @@
-use crate::features::question_bank::models::RatingIntervalPreview;
+use crate::features::question_bank::models::{ForgettingCurvePoint, RatingIntervalPreview};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate};
 
 /// 经典艾宾浩斯复习阶梯（天）：第 1~5 阶为 1d -> 2d -> 4d -> 7d -> 15d。
@@ -165,14 +165,15 @@ pub fn schedule_review(
     }
 }
 
-/// 为当前题目生成 4 档反馈的下次间隔预览文案，便于前端按钮直接标注时间。
+/// 为当前题目生成 3 档（忘了 / 模糊 / 记住）反馈的下次间隔预览文案，便于前端按钮直接标注时间。
+/// 注：`schedule_review` 仍保留对历史 `rating = 4` 的兼容处理。
 pub fn preview_rating_intervals(
     current: SrsSnapshot,
     wrong_auto_resolve_streak: u32,
     target_exam_date: Option<&str>,
     now: DateTime<FixedOffset>,
 ) -> Vec<RatingIntervalPreview> {
-    let specs: &[(u8, &str)] = &[(1, "忘了"), (2, "模糊"), (3, "记住"), (4, "简单")];
+    let specs: &[(u8, &str)] = &[(1, "忘了"), (2, "模糊"), (3, "记住")];
     specs
         .iter()
         .map(|&(rating, label)| {
@@ -190,6 +191,122 @@ pub fn preview_rating_intervals(
             }
         })
         .collect()
+}
+
+/// 艾宾浩斯遗忘曲线 8 个标准时间刻度（对应本引擎 10m / 12h / 1d / 2d / 4d / 7d / 15d 阶梯并延伸至 30d）
+/// 经典参考保持率源自艾宾浩斯无复习衰减经验锚点。
+const FORGETTING_CURVE_NODES: &[(&str, &str, i64, f64)] = &[
+    ("10m", "10分", 10, 65.0),
+    ("12h", "12时", 12 * 60, 36.0),
+    ("1d", "1天", MINUTES_PER_DAY, 33.7),
+    ("2d", "2天", 2 * MINUTES_PER_DAY, 27.8),
+    ("4d", "4天", 4 * MINUTES_PER_DAY, 25.4),
+    ("7d", "7天", 7 * MINUTES_PER_DAY, 23.0),
+    ("15d", "15天", 15 * MINUTES_PER_DAY, 21.1),
+    ("30d", "30天", 30 * MINUTES_PER_DAY, 18.5),
+];
+
+/// 将相邻两次作答的真实时间间隔（分钟）映射到 8 个遗忘曲线时间桶；小于 1 分钟的同秒噪声忽略。
+pub fn forgetting_bucket_index(elapsed_minutes: f64) -> Option<usize> {
+    if !elapsed_minutes.is_finite() || elapsed_minutes < 1.0 {
+        return None;
+    }
+    if elapsed_minutes < 120.0 {
+        Some(0) // [1m, 2h) -> 10分
+    } else if elapsed_minutes < 18.0 * 60.0 {
+        Some(1) // [2h, 18h) -> 12时
+    } else if elapsed_minutes < 36.0 * 60.0 {
+        Some(2) // [18h, 36h) -> 1天
+    } else if elapsed_minutes < 3.0 * MINUTES_PER_DAY as f64 {
+        Some(3) // [36h, 3d) -> 2天
+    } else if elapsed_minutes < 5.5 * MINUTES_PER_DAY as f64 {
+        Some(4) // [3d, 5.5d) -> 4天
+    } else if elapsed_minutes < 11.0 * MINUTES_PER_DAY as f64 {
+        Some(5) // [5.5d, 11d) -> 7天
+    } else if elapsed_minutes < 22.0 * MINUTES_PER_DAY as f64 {
+        Some(6) // [11d, 22d) -> 15天
+    } else {
+        Some(7) // [22d, +inf) -> 30天
+    }
+}
+
+/// 根据单题当前调度间隔与难度因子，推演其在流逝 `elapsed_minutes` 后的记忆保持率（0.0..=100.0）。
+/// 约定：流逝时间达到有效稳定度 `S` 时，目标记忆保持率为 80%。
+pub fn estimate_item_retention(interval_minutes: i64, ease: f64, elapsed_minutes: f64) -> f64 {
+    if !elapsed_minutes.is_finite() || elapsed_minutes <= 0.0 {
+        return 100.0;
+    }
+    let safe_ease = if ease.is_finite() {
+        ease.clamp(MIN_EASE, MAX_EASE)
+    } else {
+        2.5
+    };
+    let base_interval = interval_minutes.max(10) as f64;
+    let stability = (base_interval * (safe_ease / 2.5_f64).powf(0.35)).max(1.0);
+    let retention = 100.0 * 0.8_f64.powf(elapsed_minutes / stability);
+    retention.clamp(0.0, 100.0)
+}
+
+/// 构造 8 节点艾宾浩斯遗忘曲线数据：
+/// - `learned_items`：当前题库已学题目的 `(srs_interval_minutes, srs_ease)`；
+/// - `review_pairs`：同题相邻两次复习日志的 `(elapsed_minutes, passed)`。
+/// 返回 `(曲线节点数组, 有效复习间隔对总数)`。
+pub fn build_forgetting_curve(
+    learned_items: &[(i64, f64)],
+    review_pairs: &[(f64, bool)],
+) -> (Vec<ForgettingCurvePoint>, u32) {
+    let mut bucket_total = [0u32; 8];
+    let mut bucket_pass = [0u32; 8];
+    let mut total_pairs = 0u32;
+
+    for &(elapsed_minutes, passed) in review_pairs {
+        if let Some(idx) = forgetting_bucket_index(elapsed_minutes) {
+            bucket_total[idx] = bucket_total[idx].saturating_add(1);
+            if passed {
+                bucket_pass[idx] = bucket_pass[idx].saturating_add(1);
+            }
+            total_pairs = total_pairs.saturating_add(1);
+        }
+    }
+
+    let points = FORGETTING_CURVE_NODES
+        .iter()
+        .enumerate()
+        .map(|(idx, &(key, label, interval_minutes, standard_retention))| {
+            let estimated_retention = if learned_items.is_empty() {
+                None
+            } else {
+                let sum: f64 = learned_items
+                    .iter()
+                    .map(|&(itv, ease)| {
+                        estimate_item_retention(itv, ease, interval_minutes as f64)
+                    })
+                    .sum();
+                let avg = sum / learned_items.len() as f64;
+                Some((avg * 10.0).round() / 10.0)
+            };
+
+            let sample_count = bucket_total[idx];
+            let observed_recall = if sample_count > 0 {
+                let pct = (bucket_pass[idx] as f64 / sample_count as f64) * 100.0;
+                Some((pct * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+
+            ForgettingCurvePoint {
+                key: key.to_string(),
+                label: label.to_string(),
+                interval_minutes,
+                standard_retention,
+                estimated_retention,
+                observed_recall,
+                sample_count,
+            }
+        })
+        .collect();
+
+    (points, total_pairs)
 }
 
 pub fn format_interval_minutes(minutes: i64, exam_capped: bool) -> String {

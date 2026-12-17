@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   BookOpen,
@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import { registerBackLayer } from "../../shared/backStack";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
+import { getBankMemoryAnalytics } from "./api";
+import { BankMemoryChart } from "./BankMemoryChart";
 import { BankQuestionsPanel } from "./BankQuestionsPanel";
 import { BankSettingsModal } from "./BankSettingsModal";
 import { ExamConfigModal } from "./ExamConfigModal";
@@ -25,12 +27,13 @@ import { PracticeConfigModal } from "./PracticeConfigModal";
 import {
   PRACTICE_MODE_LABELS,
   type BankDetailResponse,
+  type BankMemoryAnalytics,
   type ExamConfigInput,
   type PracticeFilter,
   type PracticeMode,
 } from "./types";
 
-type WorkspaceTab = "study" | "questions";
+type WorkspaceTab = "study" | "curve" | "questions";
 
 interface BankWorkspaceViewProps {
   detail: BankDetailResponse | null;
@@ -73,6 +76,10 @@ export function BankWorkspaceView({
   const [expandedChapters, setExpandedChapters] = useState<
     Record<string, boolean>
   >({});
+  const [analytics, setAnalytics] = useState<BankMemoryAnalytics | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const analyticsSeqRef = useRef(0);
 
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
@@ -82,6 +89,35 @@ export function BankWorkspaceView({
   }, []);
 
   const bank = detail?.bank;
+  const bankId = bank?.id ?? null;
+
+  const loadAnalytics = useCallback(async (targetBankId: string) => {
+    const seq = ++analyticsSeqRef.current;
+    setAnalyticsLoading(true);
+    setAnalyticsError(null);
+    const res = await getBankMemoryAnalytics(targetBankId);
+    if (seq !== analyticsSeqRef.current) return;
+    setAnalyticsLoading(false);
+    if (!res.ok || !res.data) {
+      setAnalyticsError(res.message || "加载记忆曲线失败");
+      return;
+    }
+    setAnalytics(res.data);
+  }, []);
+
+  // 切换题库或题库详情刷新时，同步失效/重载曲线分析，保证展示数据与最新刷题进度一致
+  useEffect(() => {
+    if (!bankId) {
+      setAnalytics(null);
+      setAnalyticsError(null);
+      return;
+    }
+    if (activeTab === "curve") {
+      void loadAnalytics(bankId);
+    } else {
+      setAnalytics((prev) => (prev?.bankId === bankId ? null : prev));
+    }
+  }, [bankId, detail, activeTab, loadAnalytics]);
   const inProgressExam =
     detail?.recentExams.find((ex) => ex.status === "in_progress") ?? null;
   const latestResume = detail?.activeSessions[0] ?? null;
@@ -175,6 +211,16 @@ export function BankWorkspaceView({
               <button
                 type="button"
                 role="tab"
+                aria-selected={activeTab === "curve"}
+                className={`qb-segmented__btn${activeTab === "curve" ? " is-active" : ""}`}
+                onClick={() => setActiveTab("curve")}
+                data-testid="qb-workspace-tab-curve"
+              >
+                曲线
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={activeTab === "questions"}
                 className={`qb-segmented__btn tabular${activeTab === "questions" ? " is-active" : ""}`}
                 onClick={() => setActiveTab("questions")}
@@ -194,6 +240,16 @@ export function BankWorkspaceView({
               onOpenAppend={onOpenImportAppend}
               onQuestionsChanged={onBankUpdated}
             />
+          ) : activeTab === "curve" ? (
+            <div key="curve" className="qb-pane" data-testid="qb-workspace-curve-pane">
+              <BankMemoryChart
+                analytics={analytics?.bankId === bank.id ? analytics : null}
+                loading={analyticsLoading}
+                error={analyticsError}
+                onReload={() => void loadAnalytics(bank.id)}
+                onStartReview={() => onStartPractice("ebbinghaus")}
+              />
+            </div>
           ) : bank.totalQuestions === 0 ? (
             <div className="qb-pane">
               <EmptyStateCard

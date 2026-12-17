@@ -38,7 +38,9 @@ import {
   type PracticeSessionDetail,
   type QuestionItem,
   type QuestionOption,
+  type QuestionStateView,
   type RatingIntervalPreview,
+  type SrsBaseSnapshot,
   type SubmitAnswerResult,
   type UserAnswer,
 } from "./types";
@@ -81,6 +83,18 @@ interface LocalQuestionFeedback {
   nextReviewHint: string | null;
   ratedValue: number | null;
   ratingPreviews: RatingIntervalPreview[];
+  preRateSnapshot: SrsBaseSnapshot | null;
+  reviewLogId: number | null;
+}
+
+function toSrsBaseSnapshot(state: QuestionStateView): SrsBaseSnapshot {
+  return {
+    stage: state.srsStage,
+    ease: state.srsEase,
+    intervalMinutes: state.srsIntervalMinutes,
+    consecutiveCorrect: state.consecutiveCorrect,
+    isWrong: state.isWrong,
+  };
 }
 
 const DISPLAY_LETTERS = ["A", "B", "C", "D", "E", "F", "G", "H"];
@@ -122,7 +136,6 @@ const DEFAULT_RATING_PREVIEWS: RatingIntervalPreview[] = [
   { rating: 1, label: "忘了", intervalText: "10 分钟后" },
   { rating: 2, label: "模糊", intervalText: "12 小时后" },
   { rating: 3, label: "记住", intervalText: "1 天后" },
-  { rating: 4, label: "简单", intervalText: "3 天后" },
 ];
 
 export function PracticeSessionView({
@@ -466,6 +479,11 @@ export function PracticeSessionView({
       const slotKeyAtSubmit = currentSlot.slotKey;
       const indexAtSubmit = currentIndex;
       const totalAtSubmit = slots.length;
+      const preRateSnapshot = toSrsBaseSnapshot(currentQuestion.state);
+      const fallbackPreviews =
+        currentQuestion.ratingPreviews && currentQuestion.ratingPreviews.length > 0
+          ? currentQuestion.ratingPreviews
+          : DEFAULT_RATING_PREVIEWS;
 
       setSubmitting(true);
       try {
@@ -492,7 +510,9 @@ export function PracticeSessionView({
               ratingPreviews:
                 data.ratingPreviews.length > 0
                   ? data.ratingPreviews
-                  : DEFAULT_RATING_PREVIEWS,
+                  : fallbackPreviews,
+              preRateSnapshot,
+              reviewLogId: data.reviewLogId ?? null,
             },
           }));
           onDataMutated();
@@ -637,6 +657,20 @@ export function PracticeSessionView({
       clearAutoNext();
       const slotKeyAtRate = currentSlot.slotKey;
       const indexAtRate = currentIndex;
+      const existingFeedback = feedbackMap[slotKeyAtRate];
+      const isAdjustment = Boolean(existingFeedback?.submitted);
+      const preRateSnapshot =
+        existingFeedback?.preRateSnapshot ??
+        toSrsBaseSnapshot(currentQuestion.state);
+      const replaceLogId = isAdjustment
+        ? (existingFeedback?.reviewLogId ?? undefined)
+        : undefined;
+      const fallbackPreviews =
+        existingFeedback?.ratingPreviews ??
+        (currentQuestion.ratingPreviews && currentQuestion.ratingPreviews.length > 0
+          ? currentQuestion.ratingPreviews
+          : DEFAULT_RATING_PREVIEWS);
+
       setSubmitting(true);
       try {
         const res = await rateQuestionMemory({
@@ -645,6 +679,8 @@ export function PracticeSessionView({
           sourceMode: session.mode,
           rating,
           overrideAsCorrect,
+          baseSnapshot: isAdjustment ? preRateSnapshot : undefined,
+          replaceLogId,
         });
         if (res.ok && res.data) {
           patchQuestion(currentQuestion.id, (q) => ({
@@ -653,17 +689,26 @@ export function PracticeSessionView({
           }));
           setFeedbackMap((prev) => {
             const old = prev[slotKeyAtRate];
+            const nextPreviews =
+              res.data!.ratingPreviews && res.data!.ratingPreviews.length > 0
+                ? res.data!.ratingPreviews
+                : old?.ratingPreviews ?? fallbackPreviews;
             return {
               ...prev,
               [slotKeyAtRate]: {
                 submitted: true,
                 isCorrect: overrideAsCorrect
                   ? true
-                  : old?.isCorrect ?? rating >= 3,
+                  : isObjective && !isMemorizeMode && old?.isCorrect != null
+                    ? old.isCorrect
+                    : rating >= 3,
                 canOverrideCorrect: false,
                 nextReviewHint: res.data!.nextReviewHint,
                 ratedValue: rating,
-                ratingPreviews: old?.ratingPreviews ?? DEFAULT_RATING_PREVIEWS,
+                ratingPreviews: nextPreviews,
+                preRateSnapshot: old?.preRateSnapshot ?? preRateSnapshot,
+                reviewLogId:
+                  res.data!.reviewLogId ?? old?.reviewLogId ?? null,
               },
             };
           });
@@ -674,6 +719,7 @@ export function PracticeSessionView({
           if (overrideAsCorrect) {
             onNotice("已按「我答对了」纠偏并更新记忆曲线", "info");
           } else if (
+            !isAdjustment &&
             (!isObjective || isMemorizeMode) &&
             prefs.autoNextOnRate
           ) {
@@ -706,6 +752,7 @@ export function PracticeSessionView({
       currentQuestion,
       currentSlot,
       currentIndex,
+      feedbackMap,
       slots.length,
       isObjective,
       isMemorizeMode,
@@ -885,10 +932,10 @@ export function PracticeSessionView({
 
       const upper = event.key.toUpperCase();
 
-      // 答案已展开后，按 1-4 直达 4 档记忆自评（对齐 Anki 键盘肌肉记忆）
-      if (isAnswerRevealed && ["1", "2", "3", "4"].includes(event.key)) {
+      // 答案已展开后，按 1-3 直达 3 档记忆自评（忘了 / 模糊 / 记住）
+      if (isAnswerRevealed && ["1", "2", "3"].includes(event.key)) {
         event.preventDefault();
-        void handleRateMemory(Number(event.key) as 1 | 2 | 3 | 4);
+        void handleRateMemory(Number(event.key) as 1 | 2 | 3);
         return;
       }
 
@@ -1090,7 +1137,14 @@ export function PracticeSessionView({
 
   const isLast = currentIndex + 1 >= slots.length;
   const ratingButtons =
-    currentFeedback?.ratingPreviews ?? DEFAULT_RATING_PREVIEWS;
+    currentFeedback?.ratingPreviews ??
+    (currentQuestion.ratingPreviews && currentQuestion.ratingPreviews.length > 0
+      ? currentQuestion.ratingPreviews
+      : DEFAULT_RATING_PREVIEWS);
+  const showSrsBarDirectly =
+    !isObjective ||
+    (isMemorizeMode && memorizeMaskEnabled) ||
+    srsAdjustExpanded;
 
   const renderPrefsToggles = () => (
     <div className="qb-side-toggles">
@@ -1546,7 +1600,7 @@ export function PracticeSessionView({
                   )}
                 </div>
 
-                {!isObjective || isMemorizeMode || srsAdjustExpanded ? (
+                {showSrsBarDirectly ? (
                   <div className="qb-answer-box__block">
                     <span className="qb-answer-box__label">
                       {!isObjective || isMemorizeMode
@@ -1584,7 +1638,9 @@ export function PracticeSessionView({
                 ) : (
                   <div className="qb-srs-collapsed-row">
                     <span className="qb-srs-collapsed-row__hint">
-                      已按判定自动排入复习曲线
+                      {isMemorizeMode
+                        ? "速览模式 · 未自动排入复习"
+                        : "已按判定自动排入复习曲线"}
                     </span>
                     <button
                       type="button"
@@ -1592,7 +1648,9 @@ export function PracticeSessionView({
                       onClick={() => setSrsAdjustExpanded(true)}
                       data-testid="qb-srs-adjust-toggle"
                     >
-                      <span>调整记忆难度</span>
+                      <span>
+                        {isMemorizeMode ? "记录掌握度" : "调整记忆难度"}
+                      </span>
                       <ChevronRight
                         size={13}
                         strokeWidth={2}
@@ -1649,7 +1707,7 @@ export function PracticeSessionView({
           </article>
 
           <p className="qb-kbd-hint">
-            快捷键：1-4 / A-D 选答或自评 · Enter 提交或下一题 · Space 展开答案 · F 收藏 · ← → 切题
+            快捷键：1-4 / A-D 选答 · 展开后 1-3 记忆自评 · Enter 提交或下一题 · Space 展开答案 · F 收藏 · ← → 切题
           </p>
         </div>
 
