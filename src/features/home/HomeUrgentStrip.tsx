@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 
 export type HomeUrgentKind = "library-seat" | "electricity" | "tasks" | "account";
@@ -23,12 +23,14 @@ interface HomeUrgentStripProps {
  */
 export function HomeUrgentStrip({ items }: HomeUrgentStripProps) {
   const [expanded, setExpanded] = useState(false);
+  const moreId = useId();
 
   if (items.length === 0) {
     return null;
   }
 
   const [primary, ...rest] = items;
+  const moreLabel = `另有 ${rest.length} 项`;
 
   return (
     <section
@@ -65,10 +67,16 @@ export function HomeUrgentStrip({ items }: HomeUrgentStripProps) {
             type="button"
             className="home-urgent-strip__toggle tabular"
             aria-expanded={expanded}
+            aria-controls={moreId}
             onClick={() => setExpanded((prev) => !prev)}
             data-testid="home-urgent-more-toggle"
           >
-            <span>{expanded ? "收起" : `另有 ${rest.length} 项`}</span>
+            <span className="home-urgent-strip__toggle-label">
+              <span aria-hidden="true" className="home-urgent-strip__toggle-width">
+                {moreLabel}
+              </span>
+              <span>{expanded ? "收起" : moreLabel}</span>
+            </span>
             {expanded ? (
               <ChevronUp size={13} strokeWidth={2} aria-hidden="true" />
             ) : (
@@ -78,8 +86,13 @@ export function HomeUrgentStrip({ items }: HomeUrgentStripProps) {
         )}
       </div>
 
-      {expanded && rest.length > 0 && (
-        <div className="home-urgent-strip__more" data-testid="home-urgent-more-list">
+      {rest.length > 0 && (
+        <div
+          id={moreId}
+          className="home-urgent-strip__more"
+          hidden={!expanded}
+          data-testid={expanded ? "home-urgent-more-list" : undefined}
+        >
           {rest.map((item) => (
             <button
               key={item.id}

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub const EXAMS_PAGE_SIZE: usize = 50;
+
 /// 教务系统期末/分散考试安排条目（来自 kscx_cxXsksxxIndex.html?doType=query）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +31,18 @@ pub struct ExamItem {
     pub college: Option<String>,
     /// 补充说明（如 场地简称 cdjc / 考试编号 sjbh）
     pub note: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub exam_number: Option<String>,
+}
+
+/// 考试缓存中的一条记录，学年、学期和类别属于其身份的一部分。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExamReference {
+    pub academic_year: String,
+    pub term_code: String,
+    pub exam_type_id: String,
+    pub exam_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,4 +59,6 @@ pub struct ExamsListResponse {
     pub semester_label: Option<String>,
     pub items: Vec<ExamItem>,
     pub last_synced_at: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub can_match_rescheduled: bool,
 }

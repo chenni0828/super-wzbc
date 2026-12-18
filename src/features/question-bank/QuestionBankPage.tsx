@@ -35,6 +35,7 @@ import {
   updateQuestionNote,
 } from "./api";
 import { BankWorkspaceView } from "./BankWorkspaceView";
+import { BankLearningAnalysisView } from "./BankLearningAnalysisView";
 import { ExamSessionView } from "./ExamSessionView";
 import { ImportBankModal, type ImportModalTab } from "./ImportBankModal";
 import { PracticeSessionView } from "./PracticeSessionView";
@@ -71,6 +72,7 @@ type OverviewTab = "banks" | "search";
 type ActiveScreen =
   | { kind: "overview" }
   | { kind: "workspace"; bankId: string }
+  | { kind: "analysis"; bankId: string }
   | {
       kind: "practice";
       bankId: string;
@@ -143,6 +145,7 @@ export function QuestionBankPage({
   } | null>(null);
 
   const mountedRef = useRef(true);
+  const startingPracticeRef = useRef(false);
   const searchSeqRef = useRef(0);
   const consumedInitialBankRef = useRef<string | null>(null);
 
@@ -327,26 +330,27 @@ export function QuestionBankPage({
       resumeSessionId?: string,
       returnTo: "workspace" | "overview" = "workspace"
     ) => {
-      const res = await startOrResumePractice({
-        bankId,
-        mode,
-        filter,
-        forceNew,
-        resumeSessionId,
-      });
-      if (!mountedRef.current) return;
-      if (res.ok && res.data) {
-        if (res.data.resumed) {
-          showNotice(res.message, "info");
-        }
-        setScreen({
-          kind: "practice",
+      if (startingPracticeRef.current) return;
+      startingPracticeRef.current = true;
+      try {
+        const res = await startOrResumePractice({
           bankId,
-          returnTo,
-          session: res.data,
+          mode,
+          filter,
+          forceNew,
+          resumeSessionId,
         });
-      } else {
-        showNotice(res.message || "无法开始练习", "error");
+        if (!mountedRef.current) return;
+        if (res.ok && res.data) {
+          if (res.data.resumed) {
+            showNotice(res.message, "info");
+          }
+          setScreen({ kind: "practice", bankId, returnTo, session: res.data });
+        } else {
+          showNotice(res.message || "无法开始练习", "error");
+        }
+      } finally {
+        startingPracticeRef.current = false;
       }
     },
     [showNotice]
@@ -416,6 +420,7 @@ export function QuestionBankPage({
 
       {screen.kind === "practice" ? (
         <PracticeSessionView
+          key={screen.session.id}
           session={screen.session}
           onExit={() => {
             const bid = screen.bankId;
@@ -423,13 +428,30 @@ export function QuestionBankPage({
               setScreen({ kind: "overview" });
               void loadBanks();
             } else {
-              setScreen({ kind: "workspace", bankId: bid });
+              setScreen({ kind: screen.returnTo, bankId: bid });
               void loadWorkspace(bid);
               void loadBanks();
             }
           }}
           onNotice={showNotice}
           onDataMutated={handleDataMutated}
+          onRetryWrong={(questionIds) =>
+            void handleStartPractice(
+              screen.bankId,
+              "wrong",
+              { customQuestionIds: questionIds },
+              true,
+              undefined,
+              screen.returnTo
+            )
+          }
+        />
+      ) : screen.kind === "analysis" ? (
+        <BankLearningAnalysisView
+          key={screen.bankId}
+          bankId={screen.bankId}
+          bankName={workspaceDetail?.bank.name ?? ""}
+          onBack={() => setScreen({ kind: "workspace", bankId: screen.bankId })}
         />
       ) : screen.kind === "exam" ? (
         <ExamSessionView
@@ -457,6 +479,9 @@ export function QuestionBankPage({
             void loadBanks();
           }}
           onOpenImportAppend={() => openImportModal("import", screen.bankId)}
+          onOpenLearningAnalysis={() =>
+            setScreen({ kind: "analysis", bankId: screen.bankId })
+          }
           onStartPractice={(mode, filter, forceNew, resumeSessionId) =>
             void handleStartPractice(
               screen.bankId,
@@ -782,7 +807,9 @@ export function QuestionBankPage({
                           {item.bankName && <span>{item.bankName}</span>}
                           {item.chapter && <span>· {item.chapter}</span>}
                           {item.state.isWrong && (
-                            <span className="qb-pill">错题</span>
+                            <span className="qb-pill">
+                              {item.state.wrongReason === "unknown" ? "不会" : "错题"}
+                            </span>
                           )}
                         </div>
                         <div className="qb-search-row__stem">{item.stem}</div>

@@ -88,6 +88,7 @@ export interface QuestionStateView {
   wrongCount: number;
   consecutiveCorrect: number;
   isWrong: boolean;
+  wrongReason: "wrong" | "unknown" | null;
   isFavorite: boolean;
   lastResult: string | null;
   lastAnsweredAt: string | null;
@@ -171,11 +172,40 @@ export interface ChapterStats {
   typeCounts?: TypeCountItem[];
 }
 
+export interface ExamReference {
+  academicYear: string;
+  termCode: string;
+  examTypeId: string;
+  examId: string;
+}
+
 export interface LinkedExamCandidate {
+  reference: ExamReference;
   courseName: string;
   examName: string;
   examDate: string;
-  daysLeft: number;
+  startsAt: string;
+  endsAt: string;
+}
+
+export interface BankExamLink {
+  reference: ExamReference;
+  courseName: string;
+  examName: string;
+  startsAt: string;
+  endsAt: string;
+  confirmedAt: string;
+  needsReview: boolean;
+}
+
+export interface BankDailyStudyPlan {
+  reviewDue: number;
+  overdue: number;
+  newRemaining: number;
+  newTarget: number;
+  newCompleted: number;
+  unseen: number;
+  tomorrowReviewDue: number;
 }
 
 export type PracticeMode =
@@ -188,7 +218,7 @@ export type PracticeMode =
   | "ebbinghaus";
 
 export const PRACTICE_MODE_LABELS: Record<PracticeMode, string> = {
-  ebbinghaus: "艾宾浩斯复习",
+  ebbinghaus: "今日学习",
   sequential: "顺序刷题",
   random: "随机刷题",
   topic: "专项刷题",
@@ -205,6 +235,7 @@ export interface ActiveSessionBrief {
   answeredCount: number;
   updatedAt: string;
   filterSummary?: string | null;
+  filter?: PracticeFilter | null;
 }
 
 export interface BankDetailResponse {
@@ -214,6 +245,8 @@ export interface BankDetailResponse {
   activeSessions: ActiveSessionBrief[];
   recentExams: ExamSessionSummary[];
   linkedExamCandidates: LinkedExamCandidate[];
+  examLink: BankExamLink | null;
+  dailyStudyPlan: BankDailyStudyPlan;
 }
 
 export interface UpdateBankInput {
@@ -222,6 +255,7 @@ export interface UpdateBankInput {
   description?: string;
   courseName?: string;
   targetExamDate?: string;
+  linkedExam?: ExamReference;
   shuffleOptionsDefault?: boolean;
   wrongAutoResolveStreak?: number;
 }
@@ -363,6 +397,20 @@ export interface RatingIntervalPreview {
   intervalText: string;
 }
 
+export type PracticeSlotResult = "correct" | "wrong" | "unknown" | "partial";
+
+export interface PracticeSessionSlot {
+  id: string;
+  questionId: string;
+  isRetry: boolean;
+  userAnswer: UserAnswer | null;
+  result: PracticeSlotResult | null;
+  ratedValue: number | null;
+  canOverrideCorrect: boolean;
+  reviewLogId: number | null;
+  revealed: boolean;
+}
+
 export interface PracticeSessionDetail {
   id: string;
   bankId: string;
@@ -371,15 +419,22 @@ export interface PracticeSessionDetail {
   mode: PracticeMode;
   shuffleOptions: boolean;
   currentIndex: number;
+  currentSlotId: string | null;
   answeredCount: number;
   correctCount: number;
+  unknownCount: number;
+  legacyAnsweredCount: number;
+  legacyCorrectCount: number;
   status: string;
   resumed: boolean;
   questions: QuestionItem[];
+  slots: PracticeSessionSlot[];
 }
 
 export interface SubmitAnswerInput {
   sessionId?: string;
+  slotId?: string;
+  enqueueRetry?: boolean;
   questionId: string;
   sourceMode: PracticeMode;
   userAnswer: UserAnswer;
@@ -395,6 +450,7 @@ export interface SubmitAnswerResult {
   nextReviewHint: string;
   ratingPreviews: RatingIntervalPreview[];
   reviewLogId?: number | null;
+  slots?: PracticeSessionSlot[];
 }
 
 export interface SrsBaseSnapshot {
@@ -407,6 +463,8 @@ export interface SrsBaseSnapshot {
 
 export interface RateMemoryInput {
   sessionId?: string;
+  slotId?: string;
+  enqueueRetry?: boolean;
   questionId: string;
   sourceMode: PracticeMode;
   rating: 1 | 2 | 3 | 4;
@@ -422,6 +480,19 @@ export interface RateMemoryResult {
   nextReviewHint: string;
   reviewLogId?: number | null;
   ratingPreviews?: RatingIntervalPreview[];
+  slots?: PracticeSessionSlot[];
+}
+
+export interface SavePracticeSlotInput {
+  sessionId: string;
+  slotId: string;
+  userAnswer?: UserAnswer | null;
+  revealed?: boolean;
+}
+
+export interface PracticeAnswerChangeResult {
+  state: QuestionStateView;
+  slots: PracticeSessionSlot[];
 }
 
 export interface ReviewForecastPoint {

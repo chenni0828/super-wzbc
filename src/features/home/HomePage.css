@@ -70,6 +70,19 @@
   color: var(--ink-primary);
 }
 
+.home-urgent-strip__toggle-label {
+  display: grid;
+  justify-items: center;
+}
+
+.home-urgent-strip__toggle-label > span {
+  grid-area: 1 / 1;
+}
+
+.home-urgent-strip__toggle-width {
+  visibility: hidden;
+}
+
 .home-urgent-strip__primary:hover {
   border-color: var(--border-default);
   background-color: var(--bg-surface);
@@ -120,6 +133,10 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.home-urgent-strip__more[hidden] {
+  display: none;
 }
 
 .home-urgent-strip__chip {

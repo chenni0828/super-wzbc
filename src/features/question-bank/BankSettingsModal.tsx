@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Calendar, Copy, RotateCcw, Share2, Trash2, X } from "lucide-react";
+import { Brain, Copy, RotateCcw, Share2, Trash2, X } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
+import { formatShanghaiDateTimeRange } from "../../shared/time";
 import { copyTextToClipboard } from "../system/api";
 import {
   deleteQuestionBank,
@@ -12,6 +13,7 @@ import {
   updateQuestionBank,
 } from "./api";
 import type {
+  BankExamLink,
   ExportFormat,
   LinkedExamCandidate,
   QuestionBankSummary,
@@ -21,7 +23,9 @@ interface BankSettingsModalProps {
   open: boolean;
   bank: QuestionBankSummary;
   linkedExamCandidates: readonly LinkedExamCandidate[];
+  examLink: BankExamLink | null;
   onClose: () => void;
+  onOpenLearningAnalysis: () => void;
   onUpdated: (message: string) => void;
   onDeleted: (message: string) => void;
 }
@@ -37,7 +41,9 @@ export function BankSettingsModal({
   open,
   bank,
   linkedExamCandidates,
+  examLink,
   onClose,
+  onOpenLearningAnalysis,
   onUpdated,
   onDeleted,
 }: BankSettingsModalProps) {
@@ -47,6 +53,7 @@ export function BankSettingsModal({
   const [targetExamDate, setTargetExamDate] = useState(
     bank.targetExamDate ?? ""
   );
+  const [examSource, setExamSource] = useState(examLink ? "current" : "manual");
   const [shuffleDefault, setShuffleDefault] = useState(
     bank.shuffleOptionsDefault
   );
@@ -69,13 +76,33 @@ export function BankSettingsModal({
     setName(bank.name);
     setCourseName(bank.courseName ?? "");
     setTargetExamDate(bank.targetExamDate ?? "");
+    setExamSource(examLink ? "current" : "manual");
     setShuffleDefault(bank.shuffleOptionsDefault);
     setWrongStreak(String(bank.wrongAutoResolveStreak));
     setConfirmDelete(false);
     setConfirmReset(false);
     setError(null);
     setModalNotice(null);
-  }, [open, bank]);
+  }, [open, bank, examLink]);
+
+  const currentExamKey = examLink ? JSON.stringify(examLink.reference) : null;
+  const examOptions: SelectFieldOption[] = [
+    { value: "manual", label: "手动设置日期" },
+  ];
+  if (examLink) {
+    examOptions.push({ value: "current", label: `当前关联 · ${examLink.courseName}` });
+  }
+  for (const exam of linkedExamCandidates) {
+    const value = JSON.stringify(exam.reference);
+    if (value === currentExamKey && !examLink?.needsReview) continue;
+    examOptions.push({
+      value,
+      label: `${exam.courseName} · ${exam.examName} · ${formatShanghaiDateTimeRange(exam.startsAt, exam.endsAt)}`,
+    });
+  }
+  const selectedExam = linkedExamCandidates.find(
+    (exam) => JSON.stringify(exam.reference) === examSource
+  );
 
   useEffect(() => {
     if (!modalNotice) return;
@@ -89,6 +116,10 @@ export function BankSettingsModal({
       setError("题库名称不能为空");
       return;
     }
+    if (examSource !== "manual" && examSource !== "current" && !selectedExam) {
+      setError("考试安排已变化，请重新选择");
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -96,7 +127,11 @@ export function BankSettingsModal({
         bankId: bank.id,
         name: name.trim(),
         courseName: courseName.trim(),
-        targetExamDate: targetExamDate.trim(),
+        ...(selectedExam
+          ? { linkedExam: selectedExam.reference }
+          : examSource === "manual"
+            ? { targetExamDate: targetExamDate.trim() }
+            : {}),
         shuffleOptionsDefault: shuffleDefault,
         wrongAutoResolveStreak: Number(wrongStreak) || 2,
       });
@@ -191,7 +226,7 @@ export function BankSettingsModal({
             题库设置与分享
           </h2>
           <p className="shared-modal__subtitle">
-            配置考前艾宾浩斯截断日期、刷题偏好或导出题库包给同学
+            设置考试目标、刷题偏好和题库分享
           </p>
         </div>
         <button
@@ -255,48 +290,60 @@ export function BankSettingsModal({
           </div>
 
           <div className="qb-field">
-            <div className="qb-section-head">
-              <label className="qb-field__label" htmlFor="qb-set-exam-date">
-                目标考试日（距考试 30 天内自动压缩艾宾浩斯复习间隔）
-              </label>
-              {targetExamDate && (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => setTargetExamDate("")}
-                >
-                  清除日期
-                </button>
-              )}
-            </div>
-            <input
-              id="qb-set-exam-date"
-              type="date"
-              className="qb-input"
-              value={targetExamDate}
-              onChange={(e) => setTargetExamDate(e.target.value)}
+            <span className="qb-field__label">目标考试</span>
+            <SelectField
+              value={examSource}
+              options={examOptions}
+              ariaLabel="目标考试"
+              testId="qb-set-exam-source"
+              onChange={(value) => {
+                setExamSource(value);
+                const exam = linkedExamCandidates.find(
+                  (candidate) => JSON.stringify(candidate.reference) === value
+                );
+                if (exam && !courseName.trim()) setCourseName(exam.courseName);
+              }}
             />
-            {linkedExamCandidates.length > 0 && (
-              <div className="qb-inline-actions">
-                {linkedExamCandidates.slice(0, 4).map((cand) => (
-                  <button
-                    key={`${cand.courseName}-${cand.examDate}`}
-                    type="button"
-                    className={`qb-chip-btn${targetExamDate === cand.examDate ? " is-active" : ""}`}
-                    onClick={() => {
-                      setTargetExamDate(cand.examDate);
-                      if (!courseName.trim()) {
-                        setCourseName(cand.courseName);
-                      }
-                    }}
-                  >
-                    <Calendar size={12} strokeWidth={1.9} aria-hidden="true" />
-                    <span>
-                      {cand.courseName} · {cand.examDate}（{cand.daysLeft}天）
-                    </span>
-                  </button>
-                ))}
-              </div>
+            {examSource === "manual" ? (
+              <>
+                <div className="qb-section-head">
+                  <label className="qb-field__label" htmlFor="qb-set-exam-date">
+                    目标考试日
+                  </label>
+                  {targetExamDate && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => setTargetExamDate("")}
+                    >
+                      清除日期
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="qb-set-exam-date"
+                  type="date"
+                  className="qb-input"
+                  value={targetExamDate}
+                  onChange={(e) => setTargetExamDate(e.target.value)}
+                />
+                {linkedExamCandidates.length === 0 && (
+                  <p className="subpage-subtitle">在「考试」页同步教务安排后，可选择关联具体考试。</p>
+                )}
+              </>
+            ) : examSource === "current" && examLink ? (
+              <>
+                <p className="subpage-subtitle tabular">
+                  {examLink.examName} · {formatShanghaiDateTimeRange(examLink.startsAt, examLink.endsAt)}
+                </p>
+                {examLink.needsReview && (
+                  <p className="subpage-subtitle">
+                    暂按上次确认的考试时间排计划。请同步教务考试安排并核对关联场次。
+                  </p>
+                )}
+              </>
+            ) : (
+              <p className="subpage-subtitle">同步教务考试后，学习计划会随已确认的考试时间更新。</p>
             )}
           </div>
 
@@ -323,6 +370,19 @@ export function BankSettingsModal({
               onChange={setWrongStreak}
               ariaLabel="错题自动移出阈值"
             />
+          </div>
+
+          <div className="qb-inline-actions">
+            <button
+              type="button"
+              className="qb-light-btn"
+              disabled={saving || exporting}
+              onClick={onOpenLearningAnalysis}
+              data-testid="qb-settings-learning-analysis"
+            >
+              <Brain size={14} strokeWidth={1.9} aria-hidden="true" />
+              <span>学习分析</span>
+            </button>
           </div>
 
           <div className="qb-field">

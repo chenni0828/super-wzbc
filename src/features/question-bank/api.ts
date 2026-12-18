@@ -14,7 +14,9 @@ import type {
   ImportCommitResult,
   ImportPreviewInput,
   ImportPreviewResult,
+  PracticeAnswerChangeResult,
   PracticeSessionDetail,
+  PracticeSessionSlot,
   QuestionBankOverviewSummary,
   QuestionBankSummary,
   QuestionItem,
@@ -22,6 +24,7 @@ import type {
   RateMemoryInput,
   RateMemoryResult,
   SaveExamAnswerInput,
+  SavePracticeSlotInput,
   SearchQuestionsInput,
   SearchQuestionsResult,
   StartPracticeInput,
@@ -328,12 +331,47 @@ export function rateQuestionMemory(
 export function updatePracticeCursor(
   sessionId: string,
   currentIndex: number,
-  markCompleted?: boolean
+  markCompleted?: boolean,
+  slotId?: string
 ): Promise<ApiResponse<null>> {
   return invokeBackend<null>(
     "qb_update_session_cursor",
-    { input: { sessionId, currentIndex, markCompleted } },
+    { input: { sessionId, currentIndex, markCompleted, slotId } },
     () => ({ ok: true, code: "OK", message: "", data: null })
+  );
+}
+
+export function savePracticeSlot(
+  input: SavePracticeSlotInput
+): Promise<ApiResponse<PracticeSessionSlot>> {
+  return invokeBackend<PracticeSessionSlot>(
+    "qb_save_practice_slot",
+    { input },
+    () => previewUnavailable("保存练习进度")
+  );
+}
+
+export function markPracticeUnknown(
+  sessionId: string,
+  slotId: string,
+  enqueueRetry: boolean
+): Promise<ApiResponse<PracticeAnswerChangeResult>> {
+  return invokeBackend<PracticeAnswerChangeResult>(
+    "qb_mark_practice_unknown",
+    { input: { sessionId, slotId, enqueueRetry } },
+    () => previewUnavailable("标记不会")
+  );
+}
+
+export function undoPracticeAnswer(
+  sessionId: string,
+  slotId: string,
+  expectedReviewLogId: number
+): Promise<ApiResponse<PracticeAnswerChangeResult>> {
+  return invokeBackend<PracticeAnswerChangeResult>(
+    "qb_undo_practice_answer",
+    { input: { sessionId, slotId, expectedReviewLogId } },
+    () => previewUnavailable("撤销作答")
   );
 }
 

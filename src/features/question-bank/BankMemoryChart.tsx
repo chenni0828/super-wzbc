@@ -36,7 +36,6 @@ interface BankMemoryChartProps {
   loading: boolean;
   error: string | null;
   onReload: () => void;
-  onStartReview: () => void;
 }
 
 const VIEW_WIDTH = 420;
@@ -51,7 +50,6 @@ export const BankMemoryChart = memo(function BankMemoryChart({
   loading,
   error,
   onReload,
-  onStartReview,
 }: BankMemoryChartProps) {
   const gradientId = useId();
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -422,15 +420,7 @@ export const BankMemoryChart = memo(function BankMemoryChart({
         icon={<Brain size={17} strokeWidth={1.8} />}
         testId="qb-curve-empty"
         title="尚未形成记忆曲线"
-        description="完成首批练习或艾宾浩斯复习后，将自动绘制复习规划、遗忘曲线与学习趋势"
-        actions={[
-          {
-            label: "开始复习建曲线",
-            variant: "primary",
-            onClick: onStartReview,
-            testId: "qb-curve-empty-start-btn",
-          },
-        ]}
+        description="完成今日学习或其他练习后，就能查看复习规划与学习趋势"
       />
     );
   }

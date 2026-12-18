@@ -2,12 +2,13 @@ use crate::features::question_bank::models::{
     AiPromptTemplate, BankDetailResponse, BankIdInput, BankMemoryAnalytics, ExamConfigInput,
     ExamIdInput, ExamSessionDetail, ExamSessionSummary, ExportBankInput, ExportBankResult,
     ExportFormat, GradeExamSubjectiveInput, ImportCommitInput, ImportCommitResult,
-    ImportPreviewInput, ImportPreviewResult, PracticeSessionDetail, QuestionBankOverviewSummary,
+    ImportPreviewInput, ImportPreviewResult, MarkPracticeUnknownInput, PracticeMutationResult,
+    PracticeSessionDetail, PracticeSessionSlot, QuestionBankOverviewSummary,
     QuestionBankSummary, QuestionIdInput, QuestionItem, QuestionStateView, RateMemoryInput,
-    RateMemoryResult, ResetBankProgressInput, SaveExamAnswerInput, SearchQuestionsInput,
+    RateMemoryResult, ResetBankProgressInput, SaveExamAnswerInput, SavePracticeSlotInput, SearchQuestionsInput,
     SearchQuestionsResult, SessionIdInput, StartPracticeInput, SubmitAnswerInput,
     SubmitAnswerResult, SubmitExamInput, ToggleFavoriteInput, UpdateBankInput, UpdateNoteInput,
-    UpdateSessionCursorInput, UpsertQuestionInput,
+    UndoPracticeAnswerInput, UpdateSessionCursorInput, UpsertQuestionInput,
 };
 use crate::features::question_bank::service;
 use crate::shared::logger::log_info;
@@ -175,6 +176,30 @@ pub async fn qb_update_session_cursor(
     input: UpdateSessionCursorInput,
 ) -> Result<ApiResponse<()>, String> {
     Ok(service::update_session_cursor(&state, input).await)
+}
+
+#[tauri::command]
+pub async fn qb_save_practice_slot(
+    state: State<'_, AppState>,
+    input: SavePracticeSlotInput,
+) -> Result<ApiResponse<PracticeSessionSlot>, String> {
+    Ok(service::save_practice_slot(&state, input).await)
+}
+
+#[tauri::command]
+pub async fn qb_mark_practice_unknown(
+    state: State<'_, AppState>,
+    input: MarkPracticeUnknownInput,
+) -> Result<ApiResponse<PracticeMutationResult>, String> {
+    Ok(service::mark_practice_unknown(&state, input).await)
+}
+
+#[tauri::command]
+pub async fn qb_undo_practice_answer(
+    state: State<'_, AppState>,
+    input: UndoPracticeAnswerInput,
+) -> Result<ApiResponse<PracticeMutationResult>, String> {
+    Ok(service::undo_practice_answer(&state, input).await)
 }
 
 #[tauri::command]

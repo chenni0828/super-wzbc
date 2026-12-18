@@ -190,44 +190,52 @@ export function BankQuestionsPanel({
       </div>
 
       <div className="qb-browser-filters">
-        {chapters.length > 1 && (
-          <div className="qb-browser-filters__select">
-            <SelectField
-              value={chapterFilter}
-              options={chapterOptions}
-              size="sm"
-              onChange={setChapterFilter}
-              ariaLabel="按章节筛选"
-              testId="qb-bank-questions-chapter-filter"
-            />
+        {(chapters.length > 1 || typeCounts.length > 1) && (
+          <div className="qb-browser-filters__group">
+            {chapters.length > 1 && (
+              <div className="qb-browser-filters__select">
+                <SelectField
+                  value={chapterFilter}
+                  options={chapterOptions}
+                  size="sm"
+                  onChange={setChapterFilter}
+                  ariaLabel="按章节筛选"
+                  testId="qb-bank-questions-chapter-filter"
+                />
+              </div>
+            )}
+            {typeCounts.length > 1 && (
+              <div className="qb-browser-filters__select">
+                <SelectField
+                  value={typeFilter}
+                  options={typeOptions}
+                  size="sm"
+                  onChange={setTypeFilter}
+                  ariaLabel="按题型筛选"
+                  testId="qb-bank-questions-type-filter"
+                />
+              </div>
+            )}
           </div>
         )}
-        {typeCounts.length > 1 && (
-          <div className="qb-browser-filters__select">
-            <SelectField
-              value={typeFilter}
-              options={typeOptions}
-              size="sm"
-              onChange={setTypeFilter}
-              ariaLabel="按题型筛选"
-              testId="qb-bank-questions-type-filter"
-            />
-          </div>
-        )}
-        <button
-          type="button"
-          className={`qb-chip-btn${onlyWrong ? " is-active" : ""}`}
-          onClick={() => setOnlyWrong((v) => !v)}
-        >
-          仅错题
-        </button>
-        <button
-          type="button"
-          className={`qb-chip-btn${onlyFavorite ? " is-active" : ""}`}
-          onClick={() => setOnlyFavorite((v) => !v)}
-        >
-          仅收藏
-        </button>
+        <div className="qb-browser-filters__group">
+          <button
+            type="button"
+            className={`qb-chip-btn${onlyWrong ? " is-active" : ""}`}
+            aria-pressed={onlyWrong}
+            onClick={() => setOnlyWrong((v) => !v)}
+          >
+            仅错题
+          </button>
+          <button
+            type="button"
+            className={`qb-chip-btn${onlyFavorite ? " is-active" : ""}`}
+            aria-pressed={onlyFavorite}
+            onClick={() => setOnlyFavorite((v) => !v)}
+          >
+            仅收藏
+          </button>
+        </div>
         {hasActiveFilter && (
           <button
             type="button"
@@ -304,7 +312,9 @@ export function BankQuestionsPanel({
                     {item.chapter && <span>{item.chapter}</span>}
                     {item.section && <span>· {item.section}</span>}
                     {item.state.isWrong && (
-                      <span className="qb-pill">错题</span>
+                      <span className="qb-pill">
+                        {item.state.wrongReason === "unknown" ? "不会" : "错题"}
+                      </span>
                     )}
                     {item.state.isFavorite && (
                       <Star

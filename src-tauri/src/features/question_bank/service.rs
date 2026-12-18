@@ -2,9 +2,11 @@ use crate::features::question_bank::models::{
     AiPromptTemplate, BankDetailResponse, BankMemoryAnalytics, DuplicateStrategy, ExamConfigInput,
     ExamSessionDetail, ExamSessionSummary, ExportBankResult, ExportFormat,
     GradeExamSubjectiveInput, ImportCommitInput, ImportCommitResult, ImportFormat,
-    ImportPreviewInput, ImportPreviewResult, ImportSampleItem, PracticeSessionDetail,
+    ImportPreviewInput, ImportPreviewResult, ImportSampleItem, MarkPracticeUnknownInput,
+    PracticeMutationResult, PracticeSessionDetail, PracticeSessionSlot,
     QuestionBankOverviewSummary, QuestionBankSummary, QuestionItem, QuestionStateView,
     QuestionType, RateMemoryInput, RateMemoryResult, ResetBankProgressInput, SaveExamAnswerInput,
+    SavePracticeSlotInput, UndoPracticeAnswerInput,
     SearchQuestionsInput, SearchQuestionsResult, StartPracticeInput, SubmitAnswerInput,
     SubmitAnswerResult, UpdateBankInput, UpdateSessionCursorInput, UpsertQuestionInput,
 };
@@ -490,10 +492,10 @@ pub async fn start_or_resume_session(
                 format!(
                     "已恢复上次进度（第 {}/{} 题）",
                     session.current_index + 1,
-                    session.questions.len()
+                    session.slots.len()
                 )
             } else {
-                format!("已准备好 {} 道题目", session.questions.len())
+                format!("已准备好 {} 道题目", session.slots.len())
             };
             ApiResponse::ok(session, msg)
         }
@@ -547,6 +549,27 @@ pub async fn update_session_cursor(
     match repository::update_session_cursor(&state.db, input).await {
         Ok(()) => ApiResponse::ok((), "已保存练习进度"),
         Err(err) => ApiResponse::internal_error(err),
+    }
+}
+
+pub async fn save_practice_slot(state: &AppState, input: SavePracticeSlotInput) -> ApiResponse<PracticeSessionSlot> {
+    match repository::save_practice_slot(&state.db, input).await {
+        Ok(slot) => ApiResponse::ok(slot, "已保存练习草稿"),
+        Err(err) => ApiResponse::validation_error(err),
+    }
+}
+
+pub async fn mark_practice_unknown(state: &AppState, input: MarkPracticeUnknownInput) -> ApiResponse<PracticeMutationResult> {
+    match repository::mark_practice_unknown(&state.db, input).await {
+        Ok(result) => ApiResponse::ok(result, "已标记为不会并加入复习"),
+        Err(err) => ApiResponse::validation_error(err),
+    }
+}
+
+pub async fn undo_practice_answer(state: &AppState, input: UndoPracticeAnswerInput) -> ApiResponse<PracticeMutationResult> {
+    match repository::undo_practice_answer(&state.db, input).await {
+        Ok(result) => ApiResponse::ok(result, "已撤销本题作答"),
+        Err(err) => ApiResponse::validation_error(err),
     }
 }
 

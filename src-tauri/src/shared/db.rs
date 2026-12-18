@@ -8,7 +8,7 @@ pub const DB_FILENAME: &str = "superwzbc.db";
 
 /// 当前最新 Schema 版本号（通过 `PRAGMA user_version` 维护）。
 /// V1：既有校园业务 21 表；V2：题库与刷题模块（7 张实体表 + FTS5 全文搜题索引）。
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// 账号同步缓存表清单（随账号退出或全量清理删除）。
 pub const ACCOUNT_CACHE_TABLES: &[&str] = &[
@@ -43,12 +43,14 @@ pub const USER_CONFIG_TABLES: &[&str] = &[
 /// 账号登出时永不清除；系统「清除本地所有数据」默认保留，仅在用户显式勾选时一并清空。
 /// 按子表在前、父表在后排序，确保外键约束与 FTS5 触发器干净同步。
 pub const USER_ASSET_TABLES: &[&str] = &[
+    "qb_practice_slots",
     "qb_review_logs",
     "qb_exam_items",
     "qb_exam_sessions",
     "qb_practice_sessions",
     "qb_question_states",
     "qb_questions",
+    "qb_bank_exam_links",
     "qb_banks",
 ];
 
@@ -118,7 +120,43 @@ const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: SCHEMA_V2_SQL,
     },
+    Migration {
+        version: 3,
+        sql: SCHEMA_V3_SQL,
+    },
+    Migration {
+        version: 4,
+        sql: SCHEMA_V4_SQL,
+    },
 ];
+
+const SCHEMA_V4_SQL: &str = r#"
+ALTER TABLE exam_items ADD COLUMN exam_number TEXT;
+ALTER TABLE exam_sync_scopes ADD COLUMN account_key TEXT;
+ALTER TABLE exam_sync_scopes ADD COLUMN can_match_rescheduled INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE qb_bank_exam_links (
+    bank_id          TEXT PRIMARY KEY REFERENCES qb_banks(id) ON DELETE CASCADE,
+    account_key      TEXT NOT NULL,
+    academic_year    TEXT NOT NULL,
+    term_code        TEXT NOT NULL,
+    exam_type_id     TEXT NOT NULL,
+    exam_id          TEXT NOT NULL,
+    exam_number      TEXT,
+    course_name      TEXT NOT NULL,
+    course_code      TEXT,
+    exam_name        TEXT NOT NULL,
+    teaching_class   TEXT,
+    retake_flag      TEXT,
+    starts_at        TEXT NOT NULL,
+    ends_at          TEXT NOT NULL,
+    confirmed_at     TEXT NOT NULL,
+    needs_review     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX idx_qb_review_logs_question_time
+    ON qb_review_logs(bank_id, question_id, answered_at);
+"#;
 
 impl Database {
     /// 打开（或首次创建）文件型 SQLite 数据库，配置 PRAGMA 并自动执行增量迁移。
@@ -901,4 +939,41 @@ CREATE TABLE IF NOT EXISTS qb_review_logs (
 
 CREATE INDEX IF NOT EXISTS idx_qb_logs_bank_time
     ON qb_review_logs(bank_id, answered_at DESC);
+"#;
+
+const SCHEMA_V3_SQL: &str = r#"
+ALTER TABLE qb_question_states ADD COLUMN wrong_reason TEXT
+    CHECK (wrong_reason IN ('wrong', 'unknown'));
+UPDATE qb_question_states SET wrong_reason = 'wrong' WHERE is_wrong = 1;
+
+ALTER TABLE qb_review_logs ADD COLUMN result TEXT
+    CHECK (result IN ('correct', 'wrong', 'unknown', 'partial'));
+ALTER TABLE qb_review_logs ADD COLUMN is_in_session_retry INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX idx_qb_logs_question_id ON qb_review_logs(question_id, id DESC);
+
+ALTER TABLE qb_practice_sessions ADD COLUMN current_slot_id TEXT;
+ALTER TABLE qb_practice_sessions ADD COLUMN slots_initialized INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE qb_practice_sessions ADD COLUMN effective_shuffle_options INTEGER;
+ALTER TABLE qb_practice_sessions ADD COLUMN legacy_answered_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE qb_practice_sessions ADD COLUMN legacy_correct_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE qb_practice_sessions ADD COLUMN unknown_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE qb_practice_slots (
+    session_id        TEXT NOT NULL REFERENCES qb_practice_sessions(id) ON DELETE CASCADE,
+    slot_id           TEXT NOT NULL,
+    question_id       TEXT NOT NULL REFERENCES qb_questions(id) ON DELETE CASCADE,
+    position          INTEGER NOT NULL,
+    retry_of          TEXT,
+    user_answer_json  TEXT,
+    result            TEXT CHECK (result IN ('correct', 'wrong', 'unknown', 'partial')),
+    rated_value       INTEGER,
+    can_override      INTEGER NOT NULL DEFAULT 0,
+    revealed          INTEGER NOT NULL DEFAULT 0,
+    review_log_id     INTEGER REFERENCES qb_review_logs(id) ON DELETE SET NULL,
+    prior_state_json  TEXT,
+    applied_state_json TEXT,
+    PRIMARY KEY (session_id, slot_id)
+);
+CREATE INDEX idx_qb_practice_slot_position ON qb_practice_slots(session_id, position);
+CREATE INDEX idx_qb_practice_slot_question ON qb_practice_slots(question_id);
 "#;
