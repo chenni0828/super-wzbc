@@ -3,13 +3,13 @@ export interface PracticePreferences {
   instantJudgeSingle: boolean;
   /** 答对后短暂停留（450ms）自动跳到下一题；答错自动停留展解析 */
   autoNextOnCorrect: boolean;
-  /** 主观题与背题模式下，点击 4 档记忆自评后自动跳到下一题（Anki 单步闭环） */
+  /** 主观题与背题模式下，完成记忆自评后自动跳到下一题 */
   autoNextOnRate: boolean;
-  /** 艾宾浩斯 / 错题模式下，答错或选「忘了」自动插入本轮后续再考一次 */
+  /** 今日学习和错题练习中，答错或选「不会」自动插入本轮后续再考一次 */
   requeueWrongInSession: boolean;
 }
 
-const STORAGE_KEY = "superwzbc.qb.practicePrefs";
+const STORAGE_KEY = "superwzbc.qb.practicePrefs.v2";
 
 export const DEFAULT_PRACTICE_PREFS: PracticePreferences = {
   instantJudgeSingle: true,

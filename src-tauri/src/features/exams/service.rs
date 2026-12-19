@@ -1,6 +1,6 @@
 use crate::features::account::models::AccountConnectionStatus;
 use crate::features::account::service as account_service;
-use crate::features::exams::models::{ExamsListResponse, ExamsQuery};
+use crate::features::exams::models::{ExamsListResponse, ExamsQuery, EXAMS_PAGE_SIZE};
 use crate::features::exams::parser::parse_exams_json;
 use crate::features::exams::repository as repo;
 use crate::features::schedule::parser::infer_term_by_date;
@@ -42,6 +42,7 @@ pub async fn list_exams(
                 semester_label: None,
                 items: Vec::new(),
                 last_synced_at: None,
+                can_match_rescheduled: false,
             },
             "该学期尚未同步教务考试安排数据",
         ),
@@ -64,6 +65,7 @@ pub async fn refresh_exams(
         Err(err) => return ApiResponse::internal_error(err),
     };
 
+    let page_size = EXAMS_PAGE_SIZE.to_string();
     let form = [
         ("xnm", xnm.as_str()),
         ("xqm", xqm.as_str()),
@@ -74,7 +76,7 @@ pub async fn refresh_exams(
         ("kkbm_id", ""),
         ("zd_fzdm", "N358105-xs"),
         ("page", "1"),
-        ("rows", "50"),
+        ("rows", page_size.as_str()),
         ("sidx", ""),
         ("sord", "asc"),
     ];

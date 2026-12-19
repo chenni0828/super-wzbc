@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import { useBankModalNotice } from "./useBankNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
 import { deleteQuestion, upsertQuestion } from "./api";
@@ -81,7 +82,7 @@ export function QuestionEditModal({
 
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { noticeHost, setError } = useBankModalNotice(open);
 
   useEffect(() => {
     if (!open || !question) return;
@@ -225,7 +226,7 @@ export function QuestionEditModal({
       panelTestId="qb-edit-question-modal"
       variant={viewport === "mobile" ? "sheet" : "dialog"}
     >
-      <div className="shared-modal__head">
+      <div className="shared-modal__head" ref={noticeHost}>
         <div className="shared-modal__head-text">
           <h2 id="qb-edit-question-title" className="shared-modal__title">
             编辑本题
@@ -246,12 +247,6 @@ export function QuestionEditModal({
       </div>
 
       <div className="shared-modal__scroll">
-        {error && (
-          <div className="feedback-banner feedback-banner--error" role="alert">
-            {error}
-          </div>
-        )}
-
         <div className="qb-modal-stack">
           <div className="qb-field-row">
             <div className="qb-field">

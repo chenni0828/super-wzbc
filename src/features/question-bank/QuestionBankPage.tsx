@@ -1,7 +1,9 @@
+import { QuestionFilterButtons } from "./QuestionFilterButtons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   BookOpen,
+  ChartNoAxesCombined,
   ChevronLeft,
   ChevronRight,
   Pencil,
@@ -13,10 +15,8 @@ import {
 } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
-import {
-  FloatingNotice,
-  type FloatingNoticeTone,
-} from "../../shared/FloatingNotice";
+import { FloatingNotice } from "../../shared/FloatingNotice";
+import { BankNoticeContext, useBankNotice } from "./useBankNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
 import {
@@ -35,6 +35,7 @@ import {
   updateQuestionNote,
 } from "./api";
 import { BankWorkspaceView } from "./BankWorkspaceView";
+import { BankLearningAnalysisView } from "./BankLearningAnalysisView";
 import { ExamSessionView } from "./ExamSessionView";
 import { ImportBankModal, type ImportModalTab } from "./ImportBankModal";
 import { PracticeSessionView } from "./PracticeSessionView";
@@ -71,6 +72,7 @@ type OverviewTab = "banks" | "search";
 type ActiveScreen =
   | { kind: "overview" }
   | { kind: "workspace"; bankId: string }
+  | { kind: "analysis"; bankId: string; fromBankId?: string }
   | {
       kind: "practice";
       bankId: string;
@@ -137,13 +139,12 @@ export function QuestionBankPage({
   const [savingInspectNote, setSavingInspectNote] = useState(false);
 
   // 同页唯一顶部悬浮通知
-  const [notice, setNotice] = useState<{
-    message: string;
-    tone: FloatingNoticeTone;
-  } | null>(null);
+  const { notice, showNotice, dismiss } = useBankNotice();
 
   const mountedRef = useRef(true);
+  const startingPracticeRef = useRef(false);
   const searchSeqRef = useRef(0);
+  const workspaceSeqRef = useRef(0);
   const consumedInitialBankRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -152,13 +153,6 @@ export function QuestionBankPage({
       mountedRef.current = false;
     };
   }, []);
-
-  const showNotice = useCallback(
-    (message: string, tone: FloatingNoticeTone = "info") => {
-      setNotice({ message, tone });
-    },
-    []
-  );
 
   const loadBanks = useCallback(async () => {
     setLoadingBanks(true);
@@ -176,10 +170,11 @@ export function QuestionBankPage({
   }, [refreshKey]);
 
   const loadWorkspace = useCallback(async (bankId: string) => {
+    const seq = ++workspaceSeqRef.current;
     setLoadingWorkspace(true);
     setWorkspaceError(null);
     const res = await getQuestionBankDetail(bankId);
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || seq !== workspaceSeqRef.current) return;
     setLoadingWorkspace(false);
     if (!res.ok || !res.data) {
       setWorkspaceError(res.message || "读取题库详情失败");
@@ -327,26 +322,27 @@ export function QuestionBankPage({
       resumeSessionId?: string,
       returnTo: "workspace" | "overview" = "workspace"
     ) => {
-      const res = await startOrResumePractice({
-        bankId,
-        mode,
-        filter,
-        forceNew,
-        resumeSessionId,
-      });
-      if (!mountedRef.current) return;
-      if (res.ok && res.data) {
-        if (res.data.resumed) {
-          showNotice(res.message, "info");
-        }
-        setScreen({
-          kind: "practice",
+      if (startingPracticeRef.current) return;
+      startingPracticeRef.current = true;
+      try {
+        const res = await startOrResumePractice({
           bankId,
-          returnTo,
-          session: res.data,
+          mode,
+          filter,
+          forceNew,
+          resumeSessionId,
         });
-      } else {
-        showNotice(res.message || "无法开始练习", "error");
+        if (!mountedRef.current) return;
+        if (res.ok && res.data) {
+          if (res.data.resumed) {
+            showNotice(res.message, "info");
+          }
+          setScreen({ kind: "practice", bankId, returnTo, session: res.data });
+        } else {
+          showNotice(res.message || "无法开始练习", "error");
+        }
+      } finally {
+        startingPracticeRef.current = false;
       }
     },
     [showNotice]
@@ -407,15 +403,17 @@ export function QuestionBankPage({
   const totalDue = banks.reduce((sum, b) => sum + b.dueCount, 0);
 
   return (
-    <>
+    <BankNoticeContext.Provider value={showNotice}>
       <FloatingNotice
         message={notice?.message ?? null}
         tone={notice?.tone ?? "info"}
-        onClose={() => setNotice(null)}
+        portalTarget={notice?.portalTarget}
+        onClose={dismiss}
       />
 
       {screen.kind === "practice" ? (
         <PracticeSessionView
+          key={screen.session.id}
           session={screen.session}
           onExit={() => {
             const bid = screen.bankId;
@@ -423,13 +421,45 @@ export function QuestionBankPage({
               setScreen({ kind: "overview" });
               void loadBanks();
             } else {
-              setScreen({ kind: "workspace", bankId: bid });
+              setScreen({ kind: screen.returnTo, bankId: bid });
               void loadWorkspace(bid);
               void loadBanks();
             }
           }}
           onNotice={showNotice}
           onDataMutated={handleDataMutated}
+          onRetryWrong={(questionIds) =>
+            void handleStartPractice(
+              screen.bankId,
+              "wrong",
+              { customQuestionIds: questionIds },
+              true,
+              undefined,
+              screen.returnTo
+            )
+          }
+        />
+      ) : screen.kind === "analysis" ? (
+        <BankLearningAnalysisView
+          bankId={screen.bankId || banks[0]?.id || ""}
+          banks={banks}
+          detail={workspaceDetail}
+          loadError={workspaceError}
+          onLoad={loadWorkspace}
+          onSelect={(bankId) => setScreen({ ...screen, bankId })}
+          onBack={() => {
+            if (screen.fromBankId) handleOpenWorkspace(screen.fromBankId);
+            else setScreen({ kind: "overview" });
+          }}
+          onChanged={(message, deleted) => {
+            invalidateQuestionBankSnapshots();
+            showNotice(message);
+            void loadBanks();
+            if (deleted) {
+              setWorkspaceDetail(null);
+              setScreen({ kind: "overview" });
+            }
+          }}
         />
       ) : screen.kind === "exam" ? (
         <ExamSessionView
@@ -457,6 +487,9 @@ export function QuestionBankPage({
             void loadBanks();
           }}
           onOpenImportAppend={() => openImportModal("import", screen.bankId)}
+          onOpenLearningAnalysis={() =>
+            setScreen({ kind: "analysis", bankId: screen.bankId, fromBankId: screen.bankId })
+          }
           onStartPractice={(mode, filter, forceNew, resumeSessionId) =>
             void handleStartPractice(
               screen.bankId,
@@ -517,33 +550,44 @@ export function QuestionBankPage({
           <div className="qb-subhead">
             <p className="subpage-subtitle tabular">
               {banks.length === 0
-                ? "本地离线刷题 · 艾宾浩斯复习"
+                ? "本地离线刷题 · 每日学习计划"
                 : `${banks.length} 个题库 · 共 ${totalQuestions} 题${totalDue > 0 ? ` · 待复习 ${totalDue}` : ""}`}
             </p>
-            <div
-              className="qb-segmented"
-              role="tablist"
-              aria-label="题库视图切换"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={overviewTab === "banks"}
-                className={`qb-segmented__btn${overviewTab === "banks" ? " is-active" : ""}`}
-                onClick={() => setOverviewTab("banks")}
-                data-testid="qb-tab-banks"
+            <div className="qb-overview-tools">
+              <div
+                className="qb-segmented"
+                role="tablist"
+                aria-label="题库视图切换"
               >
-                题库列表
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={overviewTab === "search"}
-                className={`qb-segmented__btn${overviewTab === "search" ? " is-active" : ""}`}
-                onClick={() => setOverviewTab("search")}
-                data-testid="qb-tab-search"
-              >
-                全库搜题
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={overviewTab === "banks"}
+                  className={`qb-segmented__btn${overviewTab === "banks" ? " is-active" : ""}`}
+                  onClick={() => setOverviewTab("banks")}
+                  data-testid="qb-tab-banks"
+                >
+                  题库列表
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={overviewTab === "search"}
+                  className={`qb-segmented__btn${overviewTab === "search" ? " is-active" : ""}`}
+                  onClick={() => setOverviewTab("search")}
+                  data-testid="qb-tab-search"
+                >
+                  全库搜题
+                </button>
+              </div>
+              <button type="button" className="qb-field-switch" data-testid="qb-root-analysis"
+                onClick={() => setScreen({
+                  kind: "analysis",
+                  bankId: banks.find((bank) => bank.id === workspaceDetail?.bank.id)?.id ?? banks[0]?.id ?? "",
+                })}>
+                <ChartNoAxesCombined size={16} aria-hidden="true" />
+                学习与个性化
+                <ChevronRight size={14} aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -693,20 +737,8 @@ export function QuestionBankPage({
                     testId="qb-search-type-filter"
                   />
                 </div>
-                <button
-                  type="button"
-                  className={`qb-chip-btn${searchWrongOnly ? " is-active" : ""}`}
-                  onClick={() => setSearchWrongOnly((v) => !v)}
-                >
-                  仅看错题
-                </button>
-                <button
-                  type="button"
-                  className={`qb-chip-btn${searchFavOnly ? " is-active" : ""}`}
-                  onClick={() => setSearchFavOnly((v) => !v)}
-                >
-                  仅看收藏
-                </button>
+                <QuestionFilterButtons wrong={searchWrongOnly} favorite={searchFavOnly}
+                  onWrong={setSearchWrongOnly} onFavorite={setSearchFavOnly} />
               </div>
 
               {searching ? (
@@ -782,7 +814,9 @@ export function QuestionBankPage({
                           {item.bankName && <span>{item.bankName}</span>}
                           {item.chapter && <span>· {item.chapter}</span>}
                           {item.state.isWrong && (
-                            <span className="qb-pill">错题</span>
+                            <span className="qb-pill">
+                              {item.state.wrongReason === "unknown" ? "不会" : "错题"}
+                            </span>
                           )}
                         </div>
                         <div className="qb-search-row__stem">{item.stem}</div>
@@ -1039,6 +1073,6 @@ export function QuestionBankPage({
           showNotice("已删除该题目", "info");
         }}
       />
-    </>
+    </BankNoticeContext.Provider>
   );
 }

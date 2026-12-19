@@ -1,5 +1,6 @@
 import type { ApiResponse } from "../../platform/contracts";
 import { invokeBackend } from "../../platform/tauriBridge";
+import { invalidateQuestionBankSnapshots } from "../question-bank/useQuestionBankEntryStatus";
 import type { ExamsListResponse, ExamsQuery } from "./types";
 
 export function listExams(
@@ -21,10 +22,10 @@ export function listExams(
   );
 }
 
-export function refreshExams(
+export async function refreshExams(
   query?: ExamsQuery
 ): Promise<ApiResponse<ExamsListResponse>> {
-  return invokeBackend<ExamsListResponse>(
+  const result = await invokeBackend<ExamsListResponse>(
     "exams_refresh",
     query ? { query } : undefined,
     () => ({
@@ -34,4 +35,6 @@ export function refreshExams(
       data: null,
     })
   );
+  if (result.ok) invalidateQuestionBankSnapshots();
+  return result;
 }

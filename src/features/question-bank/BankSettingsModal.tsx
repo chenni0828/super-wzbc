@@ -1,8 +1,13 @@
 import { useEffect, useState } from "react";
-import { Calendar, Copy, RotateCcw, Share2, Trash2, X } from "lucide-react";
+import { ChartNoAxesCombined, ChevronRight, Copy, RotateCcw, Share2, Trash2, X } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import { useBankModalNotice } from "./useBankNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
+import { formatShanghaiDateTimeRange, getShanghaiParts } from "../../shared/time";
+import { invalidateMemorySnapshot } from "../../shared/snapshotCache";
+import { refreshExams } from "../exams/api";
+import { EXAMS_LIST_CACHE_KEY } from "../exams/useExamsEntryStatus";
 import { copyTextToClipboard } from "../system/api";
 import {
   deleteQuestionBank,
@@ -12,6 +17,9 @@ import {
   updateQuestionBank,
 } from "./api";
 import type {
+  BankDailyStudyPlan,
+  BankExamLink,
+  ExamReference,
   ExportFormat,
   LinkedExamCandidate,
   QuestionBankSummary,
@@ -21,9 +29,17 @@ interface BankSettingsModalProps {
   open: boolean;
   bank: QuestionBankSummary;
   linkedExamCandidates: readonly LinkedExamCandidate[];
+  examLink: BankExamLink | null;
+  plan: BankDailyStudyPlan;
+  onSynced: () => void;
+  onOpenLearningAnalysis?: () => void;
   onClose: () => void;
   onUpdated: (message: string) => void;
   onDeleted: (message: string) => void;
+}
+
+function examKey(ref: ExamReference) {
+  return JSON.stringify([ref.academicYear, ref.termCode, ref.examTypeId, ref.examId]);
 }
 
 const STREAK_OPTIONS: readonly SelectFieldOption[] = [
@@ -37,6 +53,10 @@ export function BankSettingsModal({
   open,
   bank,
   linkedExamCandidates,
+  examLink,
+  plan,
+  onSynced,
+  onOpenLearningAnalysis,
   onClose,
   onUpdated,
   onDeleted,
@@ -47,6 +67,20 @@ export function BankSettingsModal({
   const [targetExamDate, setTargetExamDate] = useState(
     bank.targetExamDate ?? ""
   );
+  const [source, setSource] = useState<"manual" | "linked">(examLink ? "linked" : "manual");
+  const [picked, setPicked] = useState("");
+  const [syncing, setSyncing] = useState(false);
+  const [dailyLimit, setDailyLimit] = useState(String(plan.dailyNewLimit));
+  const selectedExam = linkedExamCandidates.find((item) => examKey(item.reference) === picked);
+  const linked = selectedExam ?? (!picked ? examLink : null);
+  const effectiveDate = source === "linked" ? linked?.startsAt.slice(0, 10) : targetExamDate;
+  const { year, month, day } = getShanghaiParts(Date.now());
+  const daysLeft = effectiveDate
+    ? (Date.parse(effectiveDate) - Date.UTC(year, month - 1, day)) / 86400000
+    : null;
+  const suggested = daysLeft != null && daysLeft >= 0
+    ? daysLeft === 0 ? 0 : Math.ceil((plan.unseen + plan.newCompleted) / daysLeft)
+    : Math.min(Number(dailyLimit) || 0, plan.unseen + plan.newCompleted);
   const [shuffleDefault, setShuffleDefault] = useState(
     bank.shuffleOptionsDefault
   );
@@ -61,8 +95,7 @@ export function BankSettingsModal({
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [modalNotice, setModalNotice] = useState<string | null>(null);
+  const { noticeHost, setError, setModalNotice } = useBankModalNotice(open);
 
   useEffect(() => {
     if (!open) return;
@@ -70,21 +103,49 @@ export function BankSettingsModal({
     setCourseName(bank.courseName ?? "");
     setTargetExamDate(bank.targetExamDate ?? "");
     setShuffleDefault(bank.shuffleOptionsDefault);
+    setSource(examLink ? "linked" : "manual");
+    setPicked("");
+    setDailyLimit(String(plan.dailyNewLimit));
     setWrongStreak(String(bank.wrongAutoResolveStreak));
     setConfirmDelete(false);
     setConfirmReset(false);
     setError(null);
     setModalNotice(null);
-  }, [open, bank]);
+    // 同步考试会刷新详情，此时要保留用户正在编辑的设置。
+  }, [open, bank.id]);
 
-  useEffect(() => {
-    if (!modalNotice) return;
-    const timer = window.setTimeout(() => setModalNotice(null), 3600);
-    return () => window.clearTimeout(timer);
-  }, [modalNotice]);
+  const handleSync = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    setError(null);
+    const ref = linked?.reference;
+    const term = ref?.termCode;
+    try {
+      const result = await refreshExams(ref && (term === "3" || term === "12" || term === "16")
+        ? { academicYear: ref.academicYear, termCode: term, examTypeId: ref.examTypeId }
+        : undefined);
+      if (!result.ok) {
+        setError(result.message || "同步失败，请重试");
+        return;
+      }
+      invalidateMemorySnapshot(EXAMS_LIST_CACHE_KEY);
+      setModalNotice(result.message);
+      onSynced();
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const handleSave = async () => {
-    if (saving) return;
+    if (saving || syncing) return;
+    if (source === "linked" && !linked) {
+      setError("请选择教务考试，或改为手动设置");
+      return;
+    }
+    if (!/^\d+$/.test(dailyLimit) || Number(dailyLimit) > 500) {
+      setError("每日新题量请填写 0 到 500 的整数");
+      return;
+    }
     if (!name.trim()) {
       setError("题库名称不能为空");
       return;
@@ -96,7 +157,9 @@ export function BankSettingsModal({
         bankId: bank.id,
         name: name.trim(),
         courseName: courseName.trim(),
-        targetExamDate: targetExamDate.trim(),
+        targetExamDate: source === "manual" ? targetExamDate.trim() : undefined,
+        linkedExam: source === "linked" ? selectedExam?.reference : undefined,
+        dailyNewLimit: Number(dailyLimit),
         shuffleOptionsDefault: shuffleDefault,
         wrongAutoResolveStreak: Number(wrongStreak) || 2,
       });
@@ -178,26 +241,26 @@ export function BankSettingsModal({
     <ModalSheet
       open={open}
       onClose={() => {
-        if (!saving && !exporting) onClose();
+        if (!saving && !exporting && !syncing) onClose();
       }}
-      disableDismiss={saving || exporting}
+      disableDismiss={saving || exporting || syncing}
       labelledBy="qb-settings-modal-title"
       panelTestId="qb-settings-modal"
       variant={viewport === "mobile" ? "sheet" : "dialog"}
     >
-      <div className="shared-modal__head">
+      <div className="shared-modal__head" ref={noticeHost}>
         <div className="shared-modal__head-text">
           <h2 id="qb-settings-modal-title" className="shared-modal__title">
             题库设置与分享
           </h2>
           <p className="shared-modal__subtitle">
-            配置考前艾宾浩斯截断日期、刷题偏好或导出题库包给同学
+            管理备考计划、刷题偏好和题库导出
           </p>
         </div>
         <button
           type="button"
           className="shared-modal__close"
-          disabled={saving || exporting}
+          disabled={saving || exporting || syncing}
           onClick={onClose}
           aria-label="关闭设置弹窗"
         >
@@ -206,26 +269,15 @@ export function BankSettingsModal({
       </div>
 
       <div className="shared-modal__scroll">
-        {error && (
-          <div className="feedback-banner feedback-banner--error" role="alert">
-            {error}
-          </div>
-        )}
-        {modalNotice && (
-          <div className="qb-modal-notice" role="status">
-            <span>{modalNotice}</span>
-            <button
-              type="button"
-              className="qb-modal-notice__close"
-              onClick={() => setModalNotice(null)}
-              aria-label="关闭提示"
-            >
-              <X size={14} strokeWidth={2} aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
         <div className="qb-modal-stack">
+          {onOpenLearningAnalysis && (
+            <button type="button" className="qb-analysis-link" disabled={saving || syncing || exporting}
+              onClick={onOpenLearningAnalysis} data-testid="qb-analysis-link">
+              <ChartNoAxesCombined size={18} aria-hidden="true" />
+              <span>学习与个性化</span>
+              <ChevronRight size={16} aria-hidden="true" />
+            </button>
+          )}
           <div className="qb-field-row">
             <div className="qb-field">
               <label className="qb-field__label" htmlFor="qb-set-name">
@@ -256,48 +308,76 @@ export function BankSettingsModal({
 
           <div className="qb-field">
             <div className="qb-section-head">
-              <label className="qb-field__label" htmlFor="qb-set-exam-date">
-                目标考试日（距考试 30 天内自动压缩艾宾浩斯复习间隔）
-              </label>
-              {targetExamDate && (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => setTargetExamDate("")}
-                >
-                  清除日期
-                </button>
-              )}
-            </div>
-            <input
-              id="qb-set-exam-date"
-              type="date"
-              className="qb-input"
-              value={targetExamDate}
-              onChange={(e) => setTargetExamDate(e.target.value)}
-            />
-            {linkedExamCandidates.length > 0 && (
-              <div className="qb-inline-actions">
-                {linkedExamCandidates.slice(0, 4).map((cand) => (
-                  <button
-                    key={`${cand.courseName}-${cand.examDate}`}
-                    type="button"
-                    className={`qb-chip-btn${targetExamDate === cand.examDate ? " is-active" : ""}`}
-                    onClick={() => {
-                      setTargetExamDate(cand.examDate);
-                      if (!courseName.trim()) {
-                        setCourseName(cand.courseName);
-                      }
-                    }}
-                  >
-                    <Calendar size={12} strokeWidth={1.9} aria-hidden="true" />
-                    <span>
-                      {cand.courseName} · {cand.examDate}（{cand.daysLeft}天）
-                    </span>
+              <span className="qb-field__label">目标考试日</span>
+              <div role="group" aria-label="考试日期来源" className="qb-segmented">
+                {(["manual", "linked"] as const).map((kind) => (
+                  <button key={kind} type="button" aria-pressed={source === kind}
+                    className={`qb-segmented__btn${source === kind ? " is-active" : ""}`}
+                    onClick={() => setSource(kind)}>
+                    {kind === "manual" ? "手动" : "教务联动"}
                   </button>
                 ))}
               </div>
+            </div>
+            {source === "linked" ? (
+              <>
+                <div className="qb-exam-picker">
+                  <SelectField
+                    ariaLabel="关联教务考试"
+                    testId="qb-linked-exam"
+                    disabled={syncing || !linkedExamCandidates.length}
+                    value={picked || (examLink ? examKey(examLink.reference) : "")}
+                    placeholder={examLink?.courseName ?? (linkedExamCandidates.length ? "选择一场考试" : "暂无可关联考试")}
+                    options={linkedExamCandidates.map((item) => ({
+                      value: examKey(item.reference),
+                      label: `${item.startsAt.slice(5, 16).replace("T", " ")} · ${item.courseName} · ${item.examName}`,
+                    }))}
+                    onChange={(key) => {
+                      setPicked(key);
+                      const exam = linkedExamCandidates.find((item) => examKey(item.reference) === key);
+                      if (exam && !courseName.trim()) setCourseName(exam.courseName);
+                      setError(null);
+                    }}
+                  />
+                  <button type="button" className="qb-light-btn" disabled={syncing || saving}
+                    onClick={() => void handleSync()}>{syncing ? "同步中" : "同步考试"}</button>
+                </div>
+                <div className="qb-daily__hint tabular">
+                  {picked && !selectedExam ? "所选场次已变更，请重新选择。" : linked ? (
+                    <>
+                      <div>{linked.courseName} · {linked.examName}</div>
+                      <div>{formatShanghaiDateTimeRange(linked.startsAt, linked.endsAt)}</div>
+                      {examLink?.needsReview && !picked
+                        ? "请核对场次，当前沿用上次确认的日期。"
+                        : "教务同步后自动跟随改期。"}
+                    </>
+                  ) : "同步教务考试后选择场次，保存后将跟随改期。"}
+                </div>
+              </>
+            ) : (
+              <div className="qb-exam-picker">
+                <input id="qb-set-exam-date" type="date" aria-label="目标考试日"
+                  className="qb-input tabular" value={targetExamDate}
+                  onChange={(e) => setTargetExamDate(e.target.value)} />
+                {targetExamDate && (
+                  <button type="button" className="qb-light-btn" onClick={() => setTargetExamDate("")}>清除</button>
+                )}
+              </div>
             )}
+            {source === "manual" && examLink && <span className="qb-daily__hint">保存后解除教务联动。</span>}
+            {(daysLeft === null || daysLeft < 0 || !/^\d+$/.test(dailyLimit) || Number(dailyLimit) > 500) && (
+              <label className="qb-limit-row">
+                <span>每日新题量</span>
+                <input type="number" inputMode="numeric" min={0} max={500} value={dailyLimit}
+                  className="qb-input tabular" onChange={(event) => setDailyLimit(event.target.value)} />
+              </label>
+            )}
+            <div className="qb-daily__hint tabular" aria-live="polite">
+              {daysLeft != null && daysLeft > 0
+                ? `考前还有 ${daysLeft} 天，按考前一天学完安排。`
+                : daysLeft === 0 ? "今天考试，只安排复习。" : daysLeft != null ? "考期已过，恢复日常计划。" : ""}
+              {`今日复习 ${plan.reviewDue} 题，还需新学 ${Math.max(0, suggested - plan.newCompleted)} 题。`}
+            </div>
           </div>
 
           <label className="qb-switch-row">
@@ -378,7 +458,7 @@ export function BankSettingsModal({
                 <button
                   type="button"
                   className="qb-light-btn"
-                  disabled={saving}
+                  disabled={saving || syncing}
                   onClick={() => {
                     setConfirmReset(true);
                     setConfirmDelete(false);
@@ -391,7 +471,7 @@ export function BankSettingsModal({
                 <button
                   type="button"
                   className="qb-light-btn qb-light-btn--danger"
-                  disabled={saving}
+                  disabled={saving || syncing}
                   onClick={() => void handleResetProgress()}
                 >
                   <span>确认清空全部作答与记忆曲线</span>
@@ -402,7 +482,7 @@ export function BankSettingsModal({
                 <button
                   type="button"
                   className="qb-light-btn qb-light-btn--danger"
-                  disabled={saving}
+                  disabled={saving || syncing}
                   onClick={() => {
                     setConfirmDelete(true);
                     setConfirmReset(false);
@@ -416,7 +496,7 @@ export function BankSettingsModal({
                 <button
                   type="button"
                   className="qb-light-btn qb-light-btn--danger"
-                  disabled={saving}
+                  disabled={saving || syncing}
                   onClick={() => void handleDelete()}
                   data-testid="qb-delete-bank-confirm"
                 >
@@ -432,7 +512,7 @@ export function BankSettingsModal({
         <button
           type="button"
           className="btn-secondary"
-          disabled={saving}
+          disabled={saving || syncing}
           onClick={onClose}
         >
           取消
@@ -440,7 +520,7 @@ export function BankSettingsModal({
         <button
           type="button"
           className="btn-primary"
-          disabled={saving}
+          disabled={saving || syncing}
           onClick={() => void handleSave()}
           data-testid="qb-settings-save-btn"
         >

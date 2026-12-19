@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import { useBankModalNotice } from "./useBankNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
 import { copyTextToClipboard } from "../system/api";
@@ -231,8 +232,7 @@ export function ImportBankModal({
   const [warningsExpanded, setWarningsExpanded] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [committing, setCommitting] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [modalNotice, setModalNotice] = useState<string | null>(null);
+  const { noticeHost, setError: setFormError, setModalNotice } = useBankModalNotice(open);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastPreviewSigRef = useRef<string>("");
 
@@ -312,12 +312,6 @@ export function ImportBankModal({
       }
     });
   }, [open, initialTab, initialSourceMode, defaultBankId]);
-
-  useEffect(() => {
-    if (!modalNotice) return;
-    const timer = window.setTimeout(() => setModalNotice(null), 3600);
-    return () => window.clearTimeout(timer);
-  }, [modalNotice]);
 
   const existingBankOptions = useMemo<SelectFieldOption[]>(() => {
     const opts = banks.map((b) => ({
@@ -668,7 +662,7 @@ export function ImportBankModal({
       panelTestId="qb-import-modal"
       variant={viewport === "mobile" ? "sheet" : "dialog"}
     >
-      <div className="shared-modal__head">
+      <div className="shared-modal__head" ref={noticeHost}>
         <div className="shared-modal__head-text">
           <h2 id="qb-import-modal-title" className="shared-modal__title">
             导入与建题
@@ -722,29 +716,6 @@ export function ImportBankModal({
       </div>
 
       <div className="shared-modal__scroll">
-        {formError && (
-          <div className="feedback-banner feedback-banner--error" role="alert">
-            {formError}
-          </div>
-        )}
-        {modalNotice && (
-          <div
-            className="qb-modal-notice"
-            role="status"
-            data-testid="qb-modal-notice"
-          >
-            <span>{modalNotice}</span>
-            <button
-              type="button"
-              className="qb-modal-notice__close"
-              onClick={() => setModalNotice(null)}
-              aria-label="关闭提示"
-            >
-              <X size={14} strokeWidth={2} aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
         {tab === "import" && (
           <div className="qb-modal-stack">
             <div className="qb-field">

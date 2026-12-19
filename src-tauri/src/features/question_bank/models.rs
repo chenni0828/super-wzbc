@@ -123,7 +123,7 @@ pub enum UserAnswer {
 }
 
 /// 单题学习进度、错题/收藏与艾宾浩斯记忆曲线状态。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionStateView {
     pub attempts_count: u32,
@@ -131,6 +131,8 @@ pub struct QuestionStateView {
     pub wrong_count: u32,
     pub consecutive_correct: u32,
     pub is_wrong: bool,
+    #[serde(default)]
+    pub wrong_reason: Option<WrongReason>,
     pub is_favorite: bool,
     pub last_result: Option<String>,
     pub last_answered_at: Option<String>,
@@ -149,6 +151,7 @@ impl Default for QuestionStateView {
             wrong_count: 0,
             consecutive_correct: 0,
             is_wrong: false,
+            wrong_reason: None,
             is_favorite: false,
             last_result: None,
             last_answered_at: None,
@@ -157,6 +160,32 @@ impl Default for QuestionStateView {
             srs_interval_minutes: 0,
             srs_due_at: None,
             is_due: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WrongReason {
+    Wrong,
+    Unknown,
+}
+
+impl WrongReason {
+    pub fn from_db(value: Option<&str>, is_wrong: bool) -> Option<Self> {
+        if !is_wrong {
+            return None;
+        }
+        Some(match value {
+            Some("unknown") => Self::Unknown,
+            _ => Self::Wrong,
+        })
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Wrong => "wrong",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -181,9 +210,6 @@ pub struct QuestionItem {
     pub created_at: String,
     pub updated_at: String,
     pub state: QuestionStateView,
-    /// 当前题目在题库考前策略下的 3 档记忆自评间隔预览（会话加载时动态计算）。
-    #[serde(default)]
-    pub rating_previews: Vec<RatingIntervalPreview>,
 }
 
 /// 解析阶段的标准草稿题目（尚未入库）。
@@ -274,10 +300,38 @@ pub struct ChapterStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkedExamCandidate {
+    pub reference: crate::features::exams::models::ExamReference,
     pub course_name: String,
     pub exam_name: String,
     pub exam_date: String,
-    pub days_left: i64,
+    pub starts_at: String,
+    pub ends_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankExamLink {
+    pub reference: crate::features::exams::models::ExamReference,
+    pub course_name: String,
+    pub exam_name: String,
+    pub starts_at: String,
+    pub ends_at: String,
+    pub confirmed_at: String,
+    pub needs_review: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankDailyStudyPlan {
+    pub review_due: u32,
+    pub overdue: u32,
+    pub new_remaining: u32,
+    pub new_target: u32,
+    pub new_completed: u32,
+    pub unseen: u32,
+    pub tomorrow_review_due: u32,
+    pub tomorrow_new_target: u32,
+    pub daily_new_limit: u32,
 }
 
 /// 活跃练习会话摘要（用于工作台显示「继续上次进度」）。
@@ -291,6 +345,7 @@ pub struct ActiveSessionBrief {
     pub answered_count: usize,
     pub updated_at: String,
     pub filter_summary: Option<String>,
+    pub filter: Option<PracticeFilter>,
 }
 
 /// 单题库工作台详情响应。
@@ -303,6 +358,8 @@ pub struct BankDetailResponse {
     pub active_sessions: Vec<ActiveSessionBrief>,
     pub recent_exams: Vec<ExamSessionSummary>,
     pub linked_exam_candidates: Vec<LinkedExamCandidate>,
+    pub exam_link: Option<BankExamLink>,
+    pub daily_study_plan: BankDailyStudyPlan,
 }
 
 /// 题库元数据更新输入。
@@ -315,6 +372,8 @@ pub struct UpdateBankInput {
     pub course_name: Option<String>,
     /// 传入 `Some("")` 表示清空考试日期；传入 `Some("YYYY-MM-DD")` 表示更新；`None` 表示不改。
     pub target_exam_date: Option<String>,
+    pub linked_exam: Option<crate::features::exams::models::ExamReference>,
+    pub daily_new_limit: Option<u32>,
     pub shuffle_options_default: Option<bool>,
     pub wrong_auto_resolve_streak: Option<u32>,
 }
@@ -565,14 +624,6 @@ pub struct StartPracticeInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RatingIntervalPreview {
-    pub rating: u8,
-    pub label: String,
-    pub interval_text: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PracticeSessionDetail {
     pub id: String,
     pub bank_id: String,
@@ -583,15 +634,104 @@ pub struct PracticeSessionDetail {
     pub current_index: usize,
     pub answered_count: usize,
     pub correct_count: usize,
+    pub unknown_count: usize,
+    pub current_slot_id: Option<String>,
     pub status: String,
     pub resumed: bool,
     pub questions: Vec<QuestionItem>,
+    pub slots: Vec<PracticeSessionSlot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PracticeResult {
+    Correct,
+    Wrong,
+    Unknown,
+    Partial,
+}
+
+impl PracticeResult {
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "correct" => Some(Self::Correct),
+            "wrong" => Some(Self::Wrong),
+            "unknown" => Some(Self::Unknown),
+            "partial" => Some(Self::Partial),
+            _ => None,
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Correct => "correct",
+            Self::Wrong => "wrong",
+            Self::Unknown => "unknown",
+            Self::Partial => "partial",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PracticeSessionSlot {
+    pub id: String,
+    pub question_id: String,
+    pub is_retry: bool,
+    pub user_answer: Option<UserAnswer>,
+    pub result: Option<PracticeResult>,
+    pub rated_value: Option<u8>,
+    pub can_override_correct: bool,
+    pub revealed: bool,
+    pub review_log_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavePracticeSlotInput {
+    pub session_id: String,
+    pub slot_id: String,
+    #[serde(default, deserialize_with = "deserialize_user_answer_patch")]
+    pub user_answer: Option<Option<UserAnswer>>,
+    pub revealed: Option<bool>,
+}
+
+fn deserialize_user_answer_patch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<UserAnswer>>, D::Error> {
+    Option::<UserAnswer>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkPracticeUnknownInput {
+    pub replace_log_id: Option<i64>,
+    pub session_id: String,
+    pub slot_id: String,
+    pub enqueue_retry: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoPracticeAnswerInput {
+    pub session_id: String,
+    pub slot_id: String,
+    pub expected_review_log_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PracticeMutationResult {
+    pub slots: Vec<PracticeSessionSlot>,
+    pub state: QuestionStateView,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitAnswerInput {
-    pub session_id: Option<String>,
+    pub session_id: String,
+    pub slot_id: String,
+    pub enqueue_retry: Option<bool>,
     pub question_id: String,
     pub source_mode: PracticeMode,
     pub user_answer: UserAnswer,
@@ -606,37 +746,23 @@ pub struct SubmitAnswerResult {
     pub expected_answer: QuestionAnswer,
     pub explanation: Option<String>,
     pub state: QuestionStateView,
-    pub next_review_hint: String,
-    pub rating_previews: Vec<RatingIntervalPreview>,
-    #[serde(default)]
-    pub review_log_id: Option<i64>,
-}
-
-/// 用于幂等调整/改选记忆难度时传入的作答前 SRS 状态快照。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SrsBaseSnapshot {
-    pub stage: u32,
-    pub ease: f64,
-    pub interval_minutes: i64,
-    pub consecutive_correct: u32,
-    pub is_wrong: bool,
+    pub review_log_id: i64,
+    pub slots: Vec<PracticeSessionSlot>,
 }
 
 /// 记忆曲线反馈（主观题自评 / 客观题微调 / 填空题手动纠偏「我答对了」）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateMemoryInput {
-    pub session_id: Option<String>,
+    pub session_id: String,
+    pub slot_id: String,
+    pub enqueue_retry: Option<bool>,
     pub question_id: String,
     pub source_mode: PracticeMode,
-    /// 1 = 忘了/答错，2 = 模糊，3 = 记住/已掌握（后端兼容历史 4 = 简单）
+    /// 1 = 忘了/答错，2 = 模糊，3 = 记住/已掌握
     pub rating: u8,
     /// 为 true 时表示对刚判错的填空题执行「我答对了」纠偏，修正正误计数。
     pub override_as_correct: Option<bool>,
-    /// 同一槽位微调或改选档位时传入的作答前 SRS 基准快照，防止阶段二次叠加。
-    #[serde(default)]
-    pub base_snapshot: Option<SrsBaseSnapshot>,
     /// 同一槽位微调或改选档位时需就地覆写的 `qb_review_logs.id`，避免日志重复写入。
     #[serde(default)]
     pub replace_log_id: Option<i64>,
@@ -648,11 +774,8 @@ pub struct RateMemoryResult {
     pub question_id: String,
     pub rating: u8,
     pub state: QuestionStateView,
-    pub next_review_hint: String,
-    #[serde(default)]
-    pub review_log_id: Option<i64>,
-    #[serde(default)]
-    pub rating_previews: Vec<RatingIntervalPreview>,
+    pub review_log_id: i64,
+    pub slots: Vec<PracticeSessionSlot>,
 }
 
 /// 未来单日待复习规划点（用于「复习规划」折线图）。
@@ -724,13 +847,14 @@ pub struct BankMemoryAnalytics {
     pub forgetting_curve: Vec<ForgettingCurvePoint>,
     pub stage_distribution: MemoryStageDistribution,
     pub total_review_pairs: u32,
+    pub interval_scale: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSessionCursorInput {
     pub session_id: String,
-    pub current_index: usize,
+    pub slot_id: String,
     pub mark_completed: Option<bool>,
 }
 

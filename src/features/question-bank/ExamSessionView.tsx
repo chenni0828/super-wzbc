@@ -700,6 +700,7 @@ export function ExamSessionView({
       <div className="qb-session-layout">
         <div className="qb-session-main">
           <article
+            key={q.id}
             className="qb-question-card"
             onTouchStart={swipeHandlers.onTouchStart}
             onTouchEnd={swipeHandlers.onTouchEnd}

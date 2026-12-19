@@ -14,6 +14,8 @@ export interface FloatingNoticeAction {
 
 export interface FloatingNoticeProps {
   message: string | null;
+  /** 在业务弹窗内反馈时保留该弹窗的层级与键盘焦点。 */
+  portalTarget?: HTMLElement;
   tone?: FloatingNoticeTone;
   actions?: readonly FloatingNoticeAction[];
   /** 毫秒数；传 null 表示不自动关闭。默认：无动作的普通提示 3600ms，错误或含动作提示常驻。 */
@@ -31,6 +33,7 @@ const DEFAULT_AUTO_DISMISS_MS = 3600;
  */
 export function FloatingNotice({
   message,
+  portalTarget,
   tone = "info",
   actions,
   autoDismissMs,
@@ -120,5 +123,5 @@ export function FloatingNotice({
     return content;
   }
 
-  return createPortal(content, document.body);
+  return createPortal(content, portalTarget ?? document.body);
 }

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import { useBankModalNotice } from "./useBankNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
 import {
@@ -84,7 +85,7 @@ export function ExamConfigModal({
     Record<string, { count: number; score: number }>
   >({});
   const [starting, setStarting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { noticeHost, setError } = useBankModalNotice(open);
 
   // 根据所选章节实时计算各业务题型可用题数（未选章节时使用全库统计）
   const effectiveTypeCounts = useMemo<TypeCountItem[]>(() => {
@@ -225,7 +226,7 @@ export function ExamConfigModal({
       panelTestId="qb-exam-config-modal"
       variant={viewport === "mobile" ? "sheet" : "dialog"}
     >
-      <div className="shared-modal__head">
+      <div className="shared-modal__head" ref={noticeHost}>
         <div className="shared-modal__head-text">
           <h2 id="qb-exam-config-title" className="shared-modal__title">
             模拟考试组卷
@@ -247,12 +248,6 @@ export function ExamConfigModal({
       </div>
 
       <div className="shared-modal__scroll">
-        {error && (
-          <div className="feedback-banner feedback-banner--error" role="alert">
-            {error}
-          </div>
-        )}
-
         <div className="qb-modal-stack">
           <div className="qb-field">
             <label className="qb-field__label">组卷预设</label>

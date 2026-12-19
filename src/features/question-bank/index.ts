@@ -56,7 +56,6 @@ export type {
   ReviewForecastPoint,
   SearchQuestionsInput,
   SearchQuestionsResult,
-  SrsBaseSnapshot,
   SubmitAnswerInput,
   SubmitAnswerResult,
   TypeCountItem,

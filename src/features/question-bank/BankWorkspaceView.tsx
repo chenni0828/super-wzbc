@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   BookOpen,
@@ -18,8 +18,6 @@ import {
 } from "lucide-react";
 import { registerBackLayer } from "../../shared/backStack";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
-import { getBankMemoryAnalytics } from "./api";
-import { BankMemoryChart } from "./BankMemoryChart";
 import { BankQuestionsPanel } from "./BankQuestionsPanel";
 import { BankSettingsModal } from "./BankSettingsModal";
 import { ExamConfigModal } from "./ExamConfigModal";
@@ -27,13 +25,12 @@ import { PracticeConfigModal } from "./PracticeConfigModal";
 import {
   PRACTICE_MODE_LABELS,
   type BankDetailResponse,
-  type BankMemoryAnalytics,
   type ExamConfigInput,
   type PracticeFilter,
   type PracticeMode,
 } from "./types";
 
-type WorkspaceTab = "study" | "curve" | "questions";
+type WorkspaceTab = "study" | "questions";
 
 interface BankWorkspaceViewProps {
   detail: BankDetailResponse | null;
@@ -42,6 +39,7 @@ interface BankWorkspaceViewProps {
   onReload: () => void;
   onBack: () => void;
   onOpenImportAppend: () => void;
+  onOpenLearningAnalysis: () => void;
   onStartPractice: (
     mode: PracticeMode,
     filter?: PracticeFilter,
@@ -62,6 +60,7 @@ export function BankWorkspaceView({
   onReload,
   onBack,
   onOpenImportAppend,
+  onOpenLearningAnalysis,
   onStartPractice,
   onAbandonSession,
   onStartExam,
@@ -76,11 +75,6 @@ export function BankWorkspaceView({
   const [expandedChapters, setExpandedChapters] = useState<
     Record<string, boolean>
   >({});
-  const [analytics, setAnalytics] = useState<BankMemoryAnalytics | null>(null);
-  const [analyticsLoading, setAnalyticsLoading] = useState(false);
-  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
-  const analyticsSeqRef = useRef(0);
-
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
   useEffect(() => {
@@ -89,38 +83,13 @@ export function BankWorkspaceView({
   }, []);
 
   const bank = detail?.bank;
-  const bankId = bank?.id ?? null;
-
-  const loadAnalytics = useCallback(async (targetBankId: string) => {
-    const seq = ++analyticsSeqRef.current;
-    setAnalyticsLoading(true);
-    setAnalyticsError(null);
-    const res = await getBankMemoryAnalytics(targetBankId);
-    if (seq !== analyticsSeqRef.current) return;
-    setAnalyticsLoading(false);
-    if (!res.ok || !res.data) {
-      setAnalyticsError(res.message || "加载记忆曲线失败");
-      return;
-    }
-    setAnalytics(res.data);
-  }, []);
-
-  // 切换题库或题库详情刷新时，同步失效/重载曲线分析，保证展示数据与最新刷题进度一致
-  useEffect(() => {
-    if (!bankId) {
-      setAnalytics(null);
-      setAnalyticsError(null);
-      return;
-    }
-    if (activeTab === "curve") {
-      void loadAnalytics(bankId);
-    } else {
-      setAnalytics((prev) => (prev?.bankId === bankId ? null : prev));
-    }
-  }, [bankId, detail, activeTab, loadAnalytics]);
+  const plan = detail?.dailyStudyPlan;
+  const dailySession = detail?.activeSessions.find((s) => s.mode === "ebbinghaus");
+  const remaining = plan ? plan.reviewDue + plan.newRemaining : 0;
+  const dailyActive = remaining > 0 || Boolean(dailySession);
   const inProgressExam =
     detail?.recentExams.find((ex) => ex.status === "in_progress") ?? null;
-  const latestResume = detail?.activeSessions[0] ?? null;
+  const latestResume = detail?.activeSessions.find((s) => s.mode !== "ebbinghaus");
 
   return (
     <div className="qb-page" data-testid="qb-bank-workspace">
@@ -211,16 +180,6 @@ export function BankWorkspaceView({
               <button
                 type="button"
                 role="tab"
-                aria-selected={activeTab === "curve"}
-                className={`qb-segmented__btn${activeTab === "curve" ? " is-active" : ""}`}
-                onClick={() => setActiveTab("curve")}
-                data-testid="qb-workspace-tab-curve"
-              >
-                曲线
-              </button>
-              <button
-                type="button"
-                role="tab"
                 aria-selected={activeTab === "questions"}
                 className={`qb-segmented__btn tabular${activeTab === "questions" ? " is-active" : ""}`}
                 onClick={() => setActiveTab("questions")}
@@ -240,16 +199,6 @@ export function BankWorkspaceView({
               onOpenAppend={onOpenImportAppend}
               onQuestionsChanged={onBankUpdated}
             />
-          ) : activeTab === "curve" ? (
-            <div key="curve" className="qb-pane" data-testid="qb-workspace-curve-pane">
-              <BankMemoryChart
-                analytics={analytics?.bankId === bank.id ? analytics : null}
-                loading={analyticsLoading}
-                error={analyticsError}
-                onReload={() => void loadAnalytics(bank.id)}
-                onStartReview={() => onStartPractice("ebbinghaus")}
-              />
-            </div>
           ) : bank.totalQuestions === 0 ? (
             <div className="qb-pane">
               <EmptyStateCard
@@ -302,14 +251,13 @@ export function BankWorkspaceView({
                 >
                   <div className="qb-resume-bar__text">
                     <span className="qb-resume-bar__title">
-                      上次进度：{PRACTICE_MODE_LABELS[latestResume.mode]}
+                      {PRACTICE_MODE_LABELS[latestResume.mode]}
                       {latestResume.filterSummary
                         ? ` · ${latestResume.filterSummary}`
                         : ""}
                     </span>
                     <span className="qb-resume-bar__meta tabular">
-                      停在第 {latestResume.currentIndex + 1} /{" "}
-                      {latestResume.totalCount} 题
+                      已答 {latestResume.answeredCount}/{latestResume.totalCount} · 第 {latestResume.currentIndex + 1} 题
                     </span>
                   </div>
                   <div className="qb-resume-bar__actions">
@@ -347,49 +295,52 @@ export function BankWorkspaceView({
                 </div>
               ) : null}
 
-              {/* 唯一固定视觉锚点：艾宾浩斯复习主行动卡 */}
-              <button
-                type="button"
-                className="qb-hero-card"
-                onClick={() => onStartPractice("ebbinghaus")}
-                data-testid="qb-mode-ebbinghaus"
-              >
-                <div className="qb-hero-card__main">
-                  <div className="qb-hero-card__kicker">
-                    <Brain size={15} strokeWidth={2} aria-hidden="true" />
-                    <span>艾宾浩斯复习</span>
-                    {bank.dueCount > 0 && (
-                      <span className="qb-pill qb-pill--notice tabular">
-                        {bank.dueCount} 待复习
+              {plan && (
+                <section className="qb-daily tabular" aria-label="今日学习计划">
+                  <button
+                    type="button"
+                    className="qb-daily__start"
+                    onClick={() => onStartPractice("ebbinghaus")}
+                    disabled={!dailyActive}
+                    data-testid="qb-mode-ebbinghaus"
+                  >
+                    <span className="qb-daily__body">
+                      <span className="qb-daily__title">
+                        <Brain size={16} aria-hidden="true" />今日学习
+                      </span>
+                      <strong className="qb-daily__count">
+                        {remaining > 0
+                          ? `复习 ${plan.reviewDue} · 新学 ${plan.newRemaining}`
+                          : dailySession && dailySession.answeredCount < dailySession.totalCount
+                            ? "继续本轮巩固"
+                            : "今日计划已完成"}
+                      </strong>
+                      <span className="qb-daily__hint">
+                        今日已新学 {plan.newCompleted} 题
+                        {plan.newTarget > 0 && ` · 目标 ${plan.newTarget} 题`}
+                        {plan.overdue > 0 && ` · 逾期 ${plan.overdue} 题`}
+                      </span>
+                    </span>
+                    {dailyActive && (
+                      <span className="qb-daily__go">
+                        {!dailySession ? "开始" : remaining === 0 && dailySession.answeredCount === dailySession.totalCount ? "查看" : "继续"}
+                        <ChevronRight size={15} aria-hidden="true" />
                       </span>
                     )}
+                  </button>
+                  <div className="qb-daily__footer">
+                    <span>明日复习 {plan.tomorrowReviewDue} · 预计新学 {plan.tomorrowNewTarget}</span>
+                    <button type="button" className="qb-field-switch" onClick={() => setSettingsOpen(true)}>
+                      {detail.examLink?.needsReview
+                        ? "核对考期"
+                        : bank.targetExamDate && bank.daysUntilExam != null && bank.daysUntilExam >= 0
+                          ? `${bank.targetExamDate.slice(5)}${detail.examLink ? " " + detail.examLink.startsAt.slice(11,16) : ""} 开考`
+                          : "设置考期"}
+                      <ChevronRight size={14} aria-hidden="true" />
+                    </button>
                   </div>
-                  <div className="qb-hero-card__headline tabular">
-                    {bank.dueCount > 0
-                      ? `今日待复习 ${bank.dueCount} 题`
-                      : bank.answeredCount < bank.totalQuestions
-                        ? "今日到期已清 · 学习新题"
-                        : "今日复习已清零"}
-                  </div>
-                  <div className="qb-hero-card__sub tabular">
-                    {bank.dueCount > 0
-                      ? "按记忆曲线优先巩固薄弱题"
-                      : bank.answeredCount < bank.totalQuestions
-                        ? `剩余 ${bank.totalQuestions - bank.answeredCount} 题未学，抽取 ${Math.min(20, bank.totalQuestions - bank.answeredCount)} 题建曲线`
-                        : `连对 ${bank.wrongAutoResolveStreak} 次自动消错`}
-                  </div>
-                </div>
-                <span className="qb-hero-card__cta">
-                  <span>
-                    {bank.dueCount > 0
-                      ? "开始复习"
-                      : bank.answeredCount < bank.totalQuestions
-                        ? "抽新题"
-                        : "巩固练习"}
-                  </span>
-                  <ChevronRight size={15} strokeWidth={2} aria-hidden="true" />
-                </span>
-              </button>
+                </section>
+              )}
 
               {/* 4 格精简高频入口（顺序 / 背题 / 自由组合含随机 / 模拟考试） */}
               <section className="qb-quick-grid" aria-label="刷题模式">
@@ -576,7 +527,7 @@ export function BankWorkspaceView({
                                     onStartPractice(
                                       "topic",
                                       { chapters: [ch.chapter] },
-                                      true
+                                      false
                                     )
                                   }
                                 >
@@ -590,7 +541,7 @@ export function BankWorkspaceView({
                                     onStartPractice(
                                       "memorize",
                                       { chapters: [ch.chapter] },
-                                      true
+                                      false
                                     )
                                   }
                                 >
@@ -608,7 +559,7 @@ export function BankWorkspaceView({
                                           chapters: [ch.chapter],
                                           onlyWrong: true,
                                         },
-                                        true
+                                        false
                                       )
                                     }
                                   >
@@ -632,7 +583,7 @@ export function BankWorkspaceView({
                                             chapters: [ch.chapter],
                                             sections: [sec.section],
                                           },
-                                          true
+                                          false
                                         )
                                       }
                                     >
@@ -720,6 +671,10 @@ export function BankWorkspaceView({
             open={settingsOpen}
             bank={bank}
             linkedExamCandidates={detail.linkedExamCandidates}
+            examLink={detail.examLink}
+            plan={detail.dailyStudyPlan}
+            onSynced={onReload}
+            onOpenLearningAnalysis={onOpenLearningAnalysis}
             onClose={() => setSettingsOpen(false)}
             onUpdated={onBankUpdated}
             onDeleted={onBankDeleted}
@@ -732,7 +687,7 @@ export function BankWorkspaceView({
             typeCounts={detail.typeCounts}
             defaultShuffleOptions={bank.shuffleOptionsDefault}
             onClose={() => setTopicModalOpen(false)}
-            onStart={(mode, filter) => onStartPractice(mode, filter, true)}
+            onStart={(mode, filter) => onStartPractice(mode, filter)}
           />
 
           <ExamConfigModal

@@ -1,3 +1,4 @@
+import { QuestionFilterButtons } from "./QuestionFilterButtons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Pencil, Search, Star, X } from "lucide-react";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
@@ -214,20 +215,14 @@ export function BankQuestionsPanel({
             />
           </div>
         )}
-        <button
-          type="button"
-          className={`qb-chip-btn${onlyWrong ? " is-active" : ""}`}
-          onClick={() => setOnlyWrong((v) => !v)}
-        >
-          仅错题
-        </button>
-        <button
-          type="button"
-          className={`qb-chip-btn${onlyFavorite ? " is-active" : ""}`}
-          onClick={() => setOnlyFavorite((v) => !v)}
-        >
-          仅收藏
-        </button>
+        <QuestionFilterButtons wrong={onlyWrong} favorite={onlyFavorite}
+          onWrong={setOnlyWrong} onFavorite={setOnlyFavorite} />
+      </div>
+
+      <div className="qb-section-head">
+        <span className="qb-section-title tabular" data-testid="qb-bank-questions-count">
+          {loading ? "正在加载题目…" : `共 ${totalMatched} 题`}
+        </span>
         {hasActiveFilter && (
           <button
             type="button"
@@ -237,12 +232,6 @@ export function BankQuestionsPanel({
             重置
           </button>
         )}
-      </div>
-
-      <div className="qb-section-head">
-        <span className="qb-section-title tabular" data-testid="qb-bank-questions-count">
-          {loading ? "正在加载题目…" : `共 ${totalMatched} 题`}
-        </span>
       </div>
 
       {loading && items.length === 0 ? (
@@ -304,7 +293,7 @@ export function BankQuestionsPanel({
                     {item.chapter && <span>{item.chapter}</span>}
                     {item.section && <span>· {item.section}</span>}
                     {item.state.isWrong && (
-                      <span className="qb-pill">错题</span>
+                      <span className="qb-pill">{item.state.wrongReason === "unknown" ? "不会" : "错题"}</span>
                     )}
                     {item.state.isFavorite && (
                       <Star
