@@ -120,6 +120,7 @@ pub fn run() {
             features::updater::commands::updater_relaunch,
             // 题库与刷题模块接口（本地优先 + FTS5 搜题 + 艾宾浩斯曲线 + 模拟考试 + 双端分享）
             features::question_bank::commands::qb_get_overview_summary,
+            features::question_bank::commands::qb_import_exam_candidates,
             features::question_bank::commands::qb_list_banks,
             features::question_bank::commands::qb_get_bank_detail,
             features::question_bank::commands::qb_get_bank_memory_analytics,

@@ -287,6 +287,8 @@ pub async fn commit_import(
         input.description,
         input.course_name,
         input.target_exam_date,
+        input.linked_exam,
+        input.exam_account_key,
         parsed.questions,
         strategy,
         parsed.truncated_tail_ignored,

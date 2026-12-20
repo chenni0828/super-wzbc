@@ -1,3 +1,5 @@
+import { BankExamField, examKey, syncBankExams } from "./BankExamField";
+import type { LinkedExamCandidate } from "./types";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import {
   AlertTriangle,
@@ -20,6 +22,7 @@ import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
 import { copyTextToClipboard } from "../system/api";
 import {
   commitBankImport,
+  importExamCandidates,
   FALLBACK_AI_PROMPTS,
   listAiPrompts,
   previewBankImport,
@@ -223,6 +226,13 @@ export function ImportBankModal({
   >(defaultBankId);
   const [newBankName, setNewBankName] = useState("");
   const [targetExamDate, setTargetExamDate] = useState("");
+  const [source, setSource] = useState<"manual" | "linked">("manual");
+  const [picked, setPicked] = useState("");
+  const [scope, setScope] = useState<[string | null, LinkedExamCandidate[]]>([null, []]);
+  const [syncing, setSyncing] = useState(false);
+  const [loadingExams, setLoadingExams] = useState(false);
+  const [revision, reload] = useState(0);
+  const selected = scope[1].find(item => examKey(item.reference) === picked);
   const [formatHint, setFormatHint] = useState<ImportFormat>("auto");
   const [duplicateStrategy, setDuplicateStrategy] =
     useState<DuplicateStrategy>("skip");
@@ -283,6 +293,9 @@ export function ImportBankModal({
     setPreviewPromptOpen(false);
     setWarningsExpanded(false);
     setShowImportMoreOptions(false);
+    setSource("manual");
+    setPicked("");
+    setScope([null, []]);
     setTargetBankValue(defaultBankId || CREATE_NEW_BANK_VALUE);
     setLastExistingImportBankId(defaultBankId);
     setManualBankValue(defaultBankId || CREATE_NEW_BANK_VALUE);
@@ -349,13 +362,56 @@ export function ImportBankModal({
     [existingBankOptions]
   );
 
-  const importMoreOptionsSummary = isCreatingNew
-    ? targetExamDate
-      ? `更多选项（考试日 ${targetExamDate}）`
-      : "更多选项（目标考试日）"
-    : duplicateStrategy === "overwrite_meta"
-      ? "更多选项（重复题覆盖解析与章节）"
-      : "更多选项（重复题默认跳过）";
+  const linking = isCreatingNew && source === "linked";
+  useEffect(() => {
+    if (!open || !linking) return;
+    let active = true;
+    setLoadingExams(true);
+    importExamCandidates().then(res => {
+      if (!active) return;
+      if (!res.ok || !res.data) {
+        setScope([null, []]);
+        setFormError(res.message || "读取考试失败");
+        return;
+      }
+      if (scope[0] !== res.data[0]) setPicked("");
+      setScope(res.data);
+    }).catch(() => {
+      if (active) {
+        setScope([null, []]);
+        setFormError("读取考试失败，请重试或改用手动日期");
+      }
+    }).finally(() => {
+      if (active) setLoadingExams(false);
+    });
+    return () => { active = false; };
+  }, [open, linking, revision]);
+
+  const syncExams = async () => {
+    setSyncing(true);
+    try {
+      const res = await syncBankExams(selected?.reference);
+      if (!res.ok) setFormError(res.message || "同步失败，请重试");
+      else {
+        setModalNotice(res.message);
+        reload(n => n + 1);
+      }
+    } catch {
+      setFormError("同步失败，请重试或改用手动日期");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const importMoreOptionsSummary = linking
+    ? (selected ? "教务联动（" + selected.examDate + "）" : "更多选项（请选择考试）")
+    : isCreatingNew
+      ? targetExamDate
+        ? `更多选项（考试日 ${targetExamDate}）`
+        : "更多选项（目标考试日）"
+      : duplicateStrategy === "overwrite_meta"
+        ? "更多选项（重复题覆盖解析与章节）"
+        : "更多选项（重复题默认跳过）";
   const sampleJsonl = prompts[0]?.sampleOutput ?? FALLBACK_AI_PROMPTS[0].sampleOutput;
   const promptSelectOptions = useMemo<SelectFieldOption[]>(
     () =>
@@ -467,13 +523,20 @@ export function ImportBankModal({
       setFormError(hasExistingBanks ? "请填写新题库名称" : "请填写题库名称");
       return;
     }
+    if (linking && (loadingExams || syncing || !selected || !scope[0])) {
+      setFormError("请选择教务考试，或改为手动设置");
+      setShowImportMoreOptions(true);
+      return;
+    }
     setCommitting(true);
     setFormError(null);
     try {
       const res = await commitBankImport({
         bankId: isCreatingNew ? undefined : targetBankValue,
         newBankName: isCreatingNew ? newBankName.trim() : undefined,
-        targetExamDate: isCreatingNew && targetExamDate.trim() ? targetExamDate.trim() : undefined,
+        linkedExam: linking ? selected?.reference : undefined,
+        examAccountKey: linking ? scope[0] ?? undefined : undefined,
+        targetExamDate: isCreatingNew && !linking && targetExamDate.trim() ? targetExamDate.trim() : undefined,
         rawText,
         formatHint,
         duplicateStrategy,
@@ -490,8 +553,11 @@ export function ImportBankModal({
         });
         onClose();
       } else {
+        if (linking) reload(n => n + 1);
         setFormError(res.message || "导入题库失败");
       }
+    } catch {
+      setFormError("导入失败，请检查题库后重试");
     } finally {
       setCommitting(false);
     }
@@ -1040,19 +1106,12 @@ export function ImportBankModal({
                 >
                   {isCreatingNew ? (
                     <div className="qb-field">
-                      <label
-                        className="qb-field__label"
-                        htmlFor="qb-new-exam-date"
-                      >
-                        目标考试日（选填）
-                      </label>
-                      <input
-                        id="qb-new-exam-date"
-                        type="date"
-                        className="qb-input"
-                        value={targetExamDate}
-                        onChange={(e) => setTargetExamDate(e.target.value)}
-                        data-testid="qb-import-exam-date"
+                      <BankExamField importing
+                        source={source} setSource={setSource}
+                        targetExamDate={targetExamDate} setTargetExamDate={setTargetExamDate}
+                        picked={picked} setPicked={setPicked}
+                        linkedExamCandidates={scope[1]}
+                        syncing={syncing} saving={committing || loadingExams} handleSync={syncExams}
                       />
                     </div>
                   ) : (
@@ -1342,7 +1401,7 @@ export function ImportBankModal({
           <button
             type="button"
             className="btn-primary"
-            disabled={committing || !rawText.trim()}
+            disabled={committing || !rawText.trim() || (linking && (loadingExams || syncing))}
             onClick={() => void handleCommitImport()}
             data-testid="qb-import-commit-btn"
           >

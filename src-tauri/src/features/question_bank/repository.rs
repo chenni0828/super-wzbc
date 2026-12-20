@@ -527,6 +527,16 @@ fn format_practice_filter_summary(filter_json: Option<&str>) -> Option<String> {
     }
 }
 
+pub async fn import_exam_candidates(
+    db: &Database,
+) -> Result<(Option<String>, Vec<LinkedExamCandidate>), String> {
+    db.read(|conn| {
+        let key = portal_account_key(conn)?;
+        let exams = load_linked_exam_candidates(conn, key.as_deref(), &now_iso_shanghai())?;
+        Ok((key, exams))
+    }).await
+}
+
 fn load_linked_exam_candidates(
     conn: &Connection,
     account_key: Option<&str>,
@@ -743,6 +753,8 @@ pub async fn commit_import_questions(
     description: Option<String>,
     course_name: Option<String>,
     target_exam_date: Option<String>,
+    linked_exam: Option<ExamReference>,
+    exam_account_key: Option<String>,
     questions: Vec<DraftQuestion>,
     duplicate_strategy: DuplicateStrategy,
     truncated_tail_ignored: bool,
@@ -793,6 +805,12 @@ pub async fn commit_import_questions(
                 params![bid, clean_name, clean_desc, clean_course, clean_date, now_iso],
             )
             .map_err(|e| format!("创建题库失败：{}", e))?;
+            if let Some(exam) = linked_exam {
+                if exam_account_key.is_none() || exam_account_key != portal_account_key(tx)? {
+                    return Err("教务账号已变更，请重新选择考试".into());
+                }
+                exams::bind_bank_exam_on_tx(tx, &bid, &exam, &now_iso)?;
+            }
             (bid, clean_name)
         };
 

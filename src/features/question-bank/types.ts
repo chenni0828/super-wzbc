@@ -319,6 +319,8 @@ export interface ImportPreviewResult {
 }
 
 export interface ImportCommitInput {
+  linkedExam?: ExamReference;
+  examAccountKey?: string;
   bankId?: string;
   newBankName?: string;
   description?: string;

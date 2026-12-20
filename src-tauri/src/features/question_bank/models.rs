@@ -468,6 +468,8 @@ pub struct ImportPreviewResult {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportCommitInput {
+    pub linked_exam: Option<crate::features::exams::models::ExamReference>,
+    pub exam_account_key: Option<String>,
     pub bank_id: Option<String>,
     pub new_bank_name: Option<String>,
     pub description: Option<String>,

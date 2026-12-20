@@ -141,6 +141,13 @@ export function getQuestionBankOverview(): Promise<
   );
 }
 
+export function importExamCandidates() {
+  return invokeBackend<[string | null, import("./types").LinkedExamCandidate[]]>(
+    "qb_import_exam_candidates", undefined,
+    () => ({ ok: true, code: "EMPTY", message: "暂无可关联考试", data: [null, []] })
+  );
+}
+
 export function listQuestionBanks(): Promise<
   ApiResponse<QuestionBankSummary[]>
 > {

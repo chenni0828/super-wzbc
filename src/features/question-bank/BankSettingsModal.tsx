@@ -4,10 +4,8 @@ import { useViewportMode } from "../../platform/viewport";
 import { useBankModalNotice } from "./useBankNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
-import { formatShanghaiDateTimeRange, getShanghaiParts } from "../../shared/time";
-import { invalidateMemorySnapshot } from "../../shared/snapshotCache";
-import { refreshExams } from "../exams/api";
-import { EXAMS_LIST_CACHE_KEY } from "../exams/useExamsEntryStatus";
+import { getShanghaiParts } from "../../shared/time";
+import { BankExamField, examKey, syncBankExams } from "./BankExamField";
 import { copyTextToClipboard } from "../system/api";
 import {
   deleteQuestionBank,
@@ -19,7 +17,6 @@ import {
 import type {
   BankDailyStudyPlan,
   BankExamLink,
-  ExamReference,
   ExportFormat,
   LinkedExamCandidate,
   QuestionBankSummary,
@@ -36,10 +33,6 @@ interface BankSettingsModalProps {
   onClose: () => void;
   onUpdated: (message: string) => void;
   onDeleted: (message: string) => void;
-}
-
-function examKey(ref: ExamReference) {
-  return JSON.stringify([ref.academicYear, ref.termCode, ref.examTypeId, ref.examId]);
 }
 
 const STREAK_OPTIONS: readonly SelectFieldOption[] = [
@@ -118,17 +111,12 @@ export function BankSettingsModal({
     if (syncing) return;
     setSyncing(true);
     setError(null);
-    const ref = linked?.reference;
-    const term = ref?.termCode;
     try {
-      const result = await refreshExams(ref && (term === "3" || term === "12" || term === "16")
-        ? { academicYear: ref.academicYear, termCode: term, examTypeId: ref.examTypeId }
-        : undefined);
+      const result = await syncBankExams(linked?.reference);
       if (!result.ok) {
         setError(result.message || "同步失败，请重试");
         return;
       }
-      invalidateMemorySnapshot(EXAMS_LIST_CACHE_KEY);
       setModalNotice(result.message);
       onSynced();
     } finally {
@@ -307,63 +295,17 @@ export function BankSettingsModal({
           </div>
 
           <div className="qb-field">
-            <div className="qb-section-head">
-              <span className="qb-field__label">目标考试日</span>
-              <div role="group" aria-label="考试日期来源" className="qb-segmented">
-                {(["manual", "linked"] as const).map((kind) => (
-                  <button key={kind} type="button" aria-pressed={source === kind}
-                    className={`qb-segmented__btn${source === kind ? " is-active" : ""}`}
-                    onClick={() => setSource(kind)}>
-                    {kind === "manual" ? "手动" : "教务联动"}
-                  </button>
-                ))}
-              </div>
-            </div>
-            {source === "linked" ? (
-              <>
-                <div className="qb-exam-picker">
-                  <SelectField
-                    ariaLabel="关联教务考试"
-                    testId="qb-linked-exam"
-                    disabled={syncing || !linkedExamCandidates.length}
-                    value={picked || (examLink ? examKey(examLink.reference) : "")}
-                    placeholder={examLink?.courseName ?? (linkedExamCandidates.length ? "选择一场考试" : "暂无可关联考试")}
-                    options={linkedExamCandidates.map((item) => ({
-                      value: examKey(item.reference),
-                      label: `${item.startsAt.slice(5, 16).replace("T", " ")} · ${item.courseName} · ${item.examName}`,
-                    }))}
-                    onChange={(key) => {
-                      setPicked(key);
-                      const exam = linkedExamCandidates.find((item) => examKey(item.reference) === key);
-                      if (exam && !courseName.trim()) setCourseName(exam.courseName);
-                      setError(null);
-                    }}
-                  />
-                  <button type="button" className="qb-light-btn" disabled={syncing || saving}
-                    onClick={() => void handleSync()}>{syncing ? "同步中" : "同步考试"}</button>
-                </div>
-                <div className="qb-daily__hint tabular">
-                  {picked && !selectedExam ? "所选场次已变更，请重新选择。" : linked ? (
-                    <>
-                      <div>{linked.courseName} · {linked.examName}</div>
-                      <div>{formatShanghaiDateTimeRange(linked.startsAt, linked.endsAt)}</div>
-                      {examLink?.needsReview && !picked
-                        ? "请核对场次，当前沿用上次确认的日期。"
-                        : "教务同步后自动跟随改期。"}
-                    </>
-                  ) : "同步教务考试后选择场次，保存后将跟随改期。"}
-                </div>
-              </>
-            ) : (
-              <div className="qb-exam-picker">
-                <input id="qb-set-exam-date" type="date" aria-label="目标考试日"
-                  className="qb-input tabular" value={targetExamDate}
-                  onChange={(e) => setTargetExamDate(e.target.value)} />
-                {targetExamDate && (
-                  <button type="button" className="qb-light-btn" onClick={() => setTargetExamDate("")}>清除</button>
-                )}
-              </div>
-            )}
+            <BankExamField
+              source={source} setSource={setSource}
+              targetExamDate={targetExamDate} setTargetExamDate={setTargetExamDate}
+              picked={picked} setPicked={setPicked}
+              linkedExamCandidates={linkedExamCandidates} examLink={examLink}
+              syncing={syncing} saving={saving} handleSync={handleSync}
+              onPick={(exam) => {
+                if (!courseName.trim()) setCourseName(exam.courseName);
+                setError(null);
+              }}
+            />
             {source === "manual" && examLink && <span className="qb-daily__hint">保存后解除教务联动。</span>}
             {(daysLeft === null || daysLeft < 0 || !/^\d+$/.test(dailyLimit) || Number(dailyLimit) > 500) && (
               <label className="qb-limit-row">

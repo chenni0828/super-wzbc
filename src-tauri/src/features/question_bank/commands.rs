@@ -31,6 +31,16 @@ pub async fn qb_get_overview_summary(
 }
 
 #[tauri::command]
+pub async fn qb_import_exam_candidates(
+    state: State<'_, AppState>,
+) -> Result<ApiResponse<(Option<String>, Vec<super::models::LinkedExamCandidate>)>, String> {
+    Ok(match super::repository::import_exam_candidates(&state.db).await {
+        Ok(data) => ApiResponse::ok(data, "已读取可关联考试"),
+        Err(err) => ApiResponse::internal_error(err),
+    })
+}
+
+#[tauri::command]
 pub async fn qb_list_banks(
     state: State<'_, AppState>,
 ) -> Result<ApiResponse<Vec<QuestionBankSummary>>, String> {
