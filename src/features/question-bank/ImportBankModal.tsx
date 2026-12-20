@@ -63,7 +63,7 @@ interface ImportBankModalProps {
 }
 
 const CREATE_NEW_BANK_VALUE = "__new__";
-const CHOICE_LETTERS = ["A", "B", "C", "D", "E", "F"];
+import { LETTERS as CHOICE_LETTERS, remapChoice, remapMultiple } from "./options";
 
 const FORMAT_OPTIONS: readonly SelectFieldOption[] = [
   { value: "auto", label: IMPORT_FORMAT_LABELS.auto },
@@ -1228,15 +1228,8 @@ export function ImportBankModal({
                           onClick={() => {
                             const next = manualOptions.filter((_, i) => i !== idx);
                             setManualOptions(next);
-                            const validSet = new Set(
-                              CHOICE_LETTERS.slice(0, next.length)
-                            );
-                            if (!validSet.has(manualSingleAns)) {
-                              setManualSingleAns("A");
-                            }
-                            setManualMultiAns((prev) =>
-                              prev.filter((k) => validSet.has(k))
-                            );
+                            setManualSingleAns(prev => remapChoice(prev, idx));
+                            setManualMultiAns(prev => remapMultiple(prev, idx));
                           }}
                         >
                           <X size={13} strokeWidth={2} aria-hidden="true" />

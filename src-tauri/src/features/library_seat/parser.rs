@@ -137,6 +137,35 @@ pub fn normalize_check_in_time(raw: Option<String>) -> Option<String> {
     None
 }
 
+fn check_in_matches_day(stamp: &str, synced_at: &str) -> bool {
+    let zone = FixedOffset::east_opt(8 * 3600).unwrap();
+    let Ok(sync) = DateTime::parse_from_rfc3339(synced_at) else {
+        return false;
+    };
+    let day = sync.with_timezone(&zone).date_naive();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(stamp) {
+        return dt.with_timezone(&zone).date_naive() == day;
+    }
+    if let Ok(n) = stamp.parse::<i64>() {
+        let ms = match stamp.len() {
+            10 => n * 1000,
+            13 => n,
+            _ => return false,
+        };
+        return DateTime::from_timestamp_millis(ms)
+            .is_some_and(|dt| dt.with_timezone(&zone).date_naive() == day);
+    }
+    for fmt in ["%H:%M", "%H:%M:%S"] {
+        if chrono::NaiveTime::parse_from_str(stamp, fmt).is_ok() {
+            return true;
+        }
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(stamp, &format!("%Y-%m-%d {fmt}")) {
+            return dt.date() == day;
+        }
+    }
+    false
+}
+
 pub fn empty_my_seat(last_synced_at: Option<String>) -> MySeatSnapshot {
     MySeatSnapshot {
         has_seat: false,
@@ -263,7 +292,9 @@ pub fn parse_my_seat_response(
     );
     let remaining_absence_quota =
         absence_days.map(|abs| SEAT_MAX_SAFE_ABSENCE_DAYS.saturating_sub(abs));
-    let checked_in_today = check_in_time.is_some();
+    let checked_in_today = check_in_time
+        .as_deref()
+        .is_some_and(|stamp| check_in_matches_day(stamp, &synced_at));
 
     Ok(LibrarySeatApiOutcome::Ok(MySeatSnapshot {
         has_seat: true,

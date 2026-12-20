@@ -1,8 +1,7 @@
 use crate::features::exams::models::{ExamItem, ExamReference, ExamsListResponse};
-use crate::shared::db::Database;
+use crate::shared::db::{portal_account_key, Database};
 use chrono::DateTime;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use sha2::{Digest, Sha256};
 
 pub fn load_scope_on_conn(
     conn: &Connection,
@@ -14,8 +13,9 @@ pub fn load_scope_on_conn(
         .query_row(
             "SELECT semester_label, last_synced_at, can_match_rescheduled
              FROM exam_sync_scopes
-             WHERE academic_year = ?1 AND term_code = ?2 AND exam_type_id = ?3",
-            params![academic_year, term_code, exam_type_id],
+             WHERE academic_year = ?1 AND term_code = ?2 AND exam_type_id = ?3
+               AND account_key IS ?4",
+            params![academic_year, term_code, exam_type_id, portal_account_key(conn)?],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
@@ -161,27 +161,6 @@ pub fn clear_all_on_tx(tx: &Transaction<'_>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn current_exam_account_key(conn: &Connection) -> Result<Option<String>, String> {
-    let identifier: Option<String> = conn
-        .query_row(
-            "SELECT account_identifier FROM accounts WHERE provider_id = 'portal'",
-            [],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map_err(|e| format!("读取教务账号失败：{}", e))?
-        .flatten();
-    Ok(identifier
-        .as_deref()
-        .filter(|id| !id.trim().is_empty())
-        .map(|id| {
-            Sha256::digest(format!("superwzbc:exam-link:{}", id))
-                .iter()
-                .map(|byte| format!("{:02x}", byte))
-                .collect()
-        }))
-}
-
 pub fn bind_bank_exam_on_tx(
     tx: &Transaction<'_>,
     bank_id: &str,
@@ -189,7 +168,7 @@ pub fn bind_bank_exam_on_tx(
     now_iso: &str,
 ) -> Result<(), String> {
     let account_key =
-        current_exam_account_key(tx)?.ok_or_else(|| "请先登录并同步教务考试安排".to_string())?;
+        portal_account_key(tx)?.ok_or_else(|| "请先登录并同步教务考试安排".to_string())?;
     let written = tx
         .execute(
             "INSERT INTO qb_bank_exam_links (
@@ -414,7 +393,7 @@ pub async fn save_scope(
 ) -> Result<(), String> {
     db.write_tx(move |tx| {
         save_scope_on_tx(tx, &academic_year, &term_code, &exam_type_id, &data)?;
-        if let Some(account_key) = current_exam_account_key(tx)? {
+        if let Some(account_key) = portal_account_key(tx)? {
             tx.execute(
                 "UPDATE exam_sync_scopes SET account_key = ?1, can_match_rescheduled = ?2
                  WHERE academic_year = ?3 AND term_code = ?4 AND exam_type_id = ?5",

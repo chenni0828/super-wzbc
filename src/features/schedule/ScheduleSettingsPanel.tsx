@@ -1,3 +1,4 @@
+import { invalidateDefaultExams } from "../exams/useExamsEntryStatus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { FloatingNoticeTone } from "../../shared/FloatingNotice";
@@ -116,6 +117,10 @@ export function useScheduleSettings({
     const save = async () => {
       const res = await saveScheduleSettings(normalized);
       if (res.ok && res.data) {
+        const previous = confirmedSettingsRef.current;
+        if (previous.academicYear !== res.data.academicYear || previous.termCode !== res.data.termCode) {
+          invalidateDefaultExams();
+        }
         confirmedSettingsRef.current = res.data;
         invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
         onSettingsChangeRef.current?.(res.data);

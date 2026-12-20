@@ -247,10 +247,15 @@ pub fn parse_recharge_page(
         return Ok(err_outcome);
     }
 
+    let data = root.get("data").ok_or("缺少充值数据")?;
+    if !data.is_object() && !data.as_array().is_some_and(Vec::is_empty) {
+        return Err("充值数据格式异常".into());
+    }
     let mut records = Vec::new();
     if let Some(date_map) = root.get("data").and_then(Value::as_object) {
         for (date_key, inner) in date_map {
-            if let Some(rec_map) = inner.as_object() {
+            {
+                let rec_map = inner.as_object().ok_or("充值明细格式异常")?;
                 for (rec_key, rec) in rec_map {
                     let id = rec
                         .get("RECID")
@@ -258,7 +263,7 @@ pub fn parse_recharge_page(
                         .unwrap_or_else(|| rec_key.clone());
                     let amount_cny = match rec.get("MONDEAL").and_then(val_f64) {
                         Some(v) => round2(v),
-                        None => continue,
+                        None => return Err("充值金额缺失".into()),
                     };
                     let cdate = rec
                         .get("CDATE")

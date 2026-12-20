@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import type { EntryStatus } from "../../shared/entryStatus";
 import {
-  readMemorySnapshot,
-  writeMemorySnapshot,
+  requestSnapshot,
+  useSharedSnapshot,
 } from "../../shared/snapshotCache";
 import { getScheduleSnapshot } from "./api";
 import {
@@ -18,65 +18,14 @@ import type { PeriodTimeSlot, ScheduleSnapshot } from "./types";
 
 export const SCHEDULE_SNAPSHOT_CACHE_KEY = "schedule.snapshot";
 
-let inflightRefreshKey: number | null = null;
-let inflightRequest: Promise<ScheduleSnapshot | null> | null = null;
-
-function fetchSharedScheduleSnapshot(
-  refreshKey: number
-): Promise<ScheduleSnapshot | null> {
-  if (inflightRequest && inflightRefreshKey === refreshKey) {
-    return inflightRequest;
-  }
-
-  inflightRefreshKey = refreshKey;
-  const req = getScheduleSnapshot({
-    view: "week",
-    anchorDate: toIsoDate(new Date()),
-  })
-    .then((res) => {
-      if (!res.ok || !res.data) return null;
-      writeMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY, res.data, refreshKey);
-      return res.data;
-    })
-    .catch(() => null)
-    .finally(() => {
-      if (inflightRequest === req) {
-        inflightRequest = null;
-        inflightRefreshKey = null;
-      }
-    });
-
-  inflightRequest = req;
-  return req;
+function fetchSharedScheduleSnapshot(refreshKey: number) {
+  return requestSnapshot<ScheduleSnapshot>(SCHEDULE_SNAPSHOT_CACHE_KEY, refreshKey, () =>
+    getScheduleSnapshot({ view: "week", anchorDate: toIsoDate(new Date()) })
+  );
 }
 
-function useScheduleSnapshotForEntry(refreshKey = 0): ScheduleSnapshot | null {
-  const [snapshot, setSnapshot] = useState<ScheduleSnapshot | null>(() =>
-    readMemorySnapshot<ScheduleSnapshot>(SCHEDULE_SNAPSHOT_CACHE_KEY, refreshKey)
-  );
-
-  useEffect(() => {
-    const cached = readMemorySnapshot<ScheduleSnapshot>(
-      SCHEDULE_SNAPSHOT_CACHE_KEY,
-      refreshKey
-    );
-    if (cached) {
-      setSnapshot(cached);
-      return;
-    }
-
-    let active = true;
-    void fetchSharedScheduleSnapshot(refreshKey).then((data) => {
-      if (!active || !data) return;
-      setSnapshot(data);
-    });
-
-    return () => {
-      active = false;
-    };
-  }, [refreshKey]);
-
-  return snapshot;
+function useScheduleSnapshotForEntry(refreshKey = 0) {
+  return useSharedSnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY, refreshKey, fetchSharedScheduleSnapshot);
 }
 
 /**

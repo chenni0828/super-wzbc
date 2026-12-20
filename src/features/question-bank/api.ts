@@ -23,6 +23,7 @@ import type {
   QuestionStateView,
   RateMemoryInput,
   RateMemoryResult,
+  FinalExamAnswer,
   SaveExamAnswerInput,
   SavePracticeSlotInput,
   SearchQuestionsInput,
@@ -407,11 +408,12 @@ export function saveMockExamAnswer(
 
 export function submitMockExam(
   examId: string,
-  elapsedSeconds?: number
+  elapsedSeconds: number,
+  answers: FinalExamAnswer[]
 ): Promise<ApiResponse<ExamSessionDetail>> {
   return invokeBackend<ExamSessionDetail>(
     "qb_submit_exam",
-    { input: { examId, elapsedSeconds } },
+    { input: { examId, elapsedSeconds, answers } },
     () => previewUnavailable("提交试卷")
   );
 }

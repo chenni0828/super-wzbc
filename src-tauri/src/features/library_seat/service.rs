@@ -387,6 +387,7 @@ pub async fn refresh_my_seat(state: &AppState) -> ApiResponse<LibrarySeatSnapsho
     let synced_at = fetched.my_seat.last_synced_at.clone();
     let has_seat = fetched.my_seat.has_seat;
     let checked_in = fetched.my_seat.checked_in_today;
+    let uncertain = fetched.my_seat.check_in_time.is_some() && !checked_in;
     let seat_label = fetched.my_seat.seat_label.clone();
     let loaded = match commit_mutation_if_session_matches(
         state,
@@ -410,7 +411,9 @@ pub async fn refresh_my_seat(state: &AppState) -> ApiResponse<LibrarySeatSnapsho
 
     let msg = if has_seat {
         let label = seat_label.unwrap_or_else(|| "已分配座位".to_string());
-        if checked_in {
+        if uncertain {
+            format!("{} · 考勤待同步", label)
+        } else if checked_in {
             format!("{} · 今日已签到", label)
         } else {
             format!("{} · 今日尚未签到", label)

@@ -937,9 +937,20 @@ pub struct SaveExamAnswerInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FinalExamAnswer {
+    pub question_id: String,
+    // 显式 null 表示未作答，缺少该字段则拒绝交卷。
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub user_answer: Option<UserAnswer>,
+    pub is_flagged: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubmitExamInput {
+    pub answers: Vec<FinalExamAnswer>,
     pub exam_id: String,
-    pub elapsed_seconds: Option<i64>,
+    pub elapsed_seconds: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

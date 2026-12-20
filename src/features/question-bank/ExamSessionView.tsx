@@ -24,6 +24,7 @@ import {
   isObjectiveType,
   type ExamItemDetail,
   type ExamSessionDetail,
+  type SaveExamAnswerInput,
   type UserAnswer,
 } from "./types";
 import { useSwipeNavigation } from "./useSwipeNavigation";
@@ -89,6 +90,32 @@ export function ExamSessionView({
   const remainingSeconds = Math.max(0, totalLimitSeconds - elapsedSeconds);
   const isOvertime = elapsedSeconds > totalLimitSeconds;
 
+  const writes = useRef(Promise.resolve());
+  const queued = useRef(new Map<string, SaveExamAnswerInput>());
+  const failed = useRef(new Map<string, SaveExamAnswerInput>());
+  const noticeRef = useRef(onNotice);
+  noticeRef.current = onNotice;
+  const enqueueSave = useCallback((input: SaveExamAnswerInput) => {
+    const key = input.questionId;
+    const previous = queued.current.get(key);
+    // 正在落库的请求保持不变，等待中的同题修改合并，保留标记及用时。
+    queued.current.set(key, { ...previous, ...input });
+    if (previous) return;
+    writes.current = writes.current.then(async () => {
+      const next = queued.current.get(key);
+      queued.current.delete(key);
+      if (!next) return;
+      const payload = { ...failed.current.get(key), ...next };
+      const result = await saveMockExamAnswer(payload).catch(() => ({ ok: false }));
+      if (result.ok) {
+        failed.current.delete(key);
+      } else if (statusRef.current === "in_progress") {
+        failed.current.set(key, payload);
+        noticeRef.current("暂存失败，交卷时会重新提交所有答案", "error");
+      }
+    });
+  }, []);
+
   const elapsedRef = useRef(elapsedSeconds);
   elapsedRef.current = elapsedSeconds;
   const lastSavedElapsedRef = useRef(initialExam.summary.elapsedSeconds);
@@ -104,12 +131,12 @@ export function ExamSessionView({
     const curElapsed = elapsedRef.current;
     if (curElapsed <= lastSavedElapsedRef.current) return;
     lastSavedElapsedRef.current = curElapsed;
-    void saveMockExamAnswer({
+    enqueueSave({
       examId: exam.summary.id,
       questionId: qid,
       elapsedSeconds: curElapsed,
     });
-  }, [exam.summary.id]);
+  }, [exam.summary.id, enqueueSave]);
 
   // 倒计时器（仅作答中生效；到点弹出提醒框，允许用户选择交卷或继续补完）
   useEffect(() => {
@@ -153,13 +180,29 @@ export function ExamSessionView({
   // 接入 Android 物理返回栈（退出前落盘已用时长）
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
-  const handleExitWithSave = useCallback(() => {
-    persistElapsedIfNeeded();
-    onExitRef.current();
-  }, [persistElapsedIfNeeded]);
+  const exiting = useRef(false);
+  const handleExitWithSave = useCallback(async () => {
+    if (exiting.current || submitting) return;
+    exiting.current = true;
+    try {
+      if (statusRef.current === "in_progress") {
+        persistElapsedIfNeeded();
+        await writes.current;
+        for (const input of failed.current.values()) enqueueSave(input);
+        await writes.current;
+        if (failed.current.size > 0) {
+          noticeRef.current("暂存失败，请重试或直接交卷，当前答案仍保留在页面中", "error");
+          return;
+        }
+      }
+      onExitRef.current();
+    } finally {
+      exiting.current = false;
+    }
+  }, [enqueueSave, persistElapsedIfNeeded, submitting]);
 
   useEffect(() => {
-    const layer = registerBackLayer(() => handleExitWithSave());
+    const layer = registerBackLayer(() => { void handleExitWithSave(); });
     return () => layer.unregister();
   }, [handleExitWithSave]);
 
@@ -198,7 +241,7 @@ export function ExamSessionView({
           lastSavedElapsedRef.current,
           curElapsed
         );
-        void saveMockExamAnswer({
+        enqueueSave({
           examId: exam.summary.id,
           questionId,
           userAnswer,
@@ -206,7 +249,7 @@ export function ExamSessionView({
         });
       }
     },
-    [exam.summary.id]
+    [exam.summary.id, enqueueSave]
   );
 
   const handleToggleFlag = useCallback(() => {
@@ -225,13 +268,13 @@ export function ExamSessionView({
       lastSavedElapsedRef.current,
       curElapsed
     );
-    void saveMockExamAnswer({
+    enqueueSave({
       examId: exam.summary.id,
       questionId: currentItem.question.id,
       isFlagged: nextFlag,
       elapsedSeconds: curElapsed,
     });
-  }, [currentItem, exam.summary.id, status]);
+  }, [currentItem, exam.summary.id, status, enqueueSave]);
 
   // 桌面端模拟考试快捷键（1-4 / A-D 选答 · ← → 切题 · F 标记疑难）
   useEffect(() => {
@@ -320,7 +363,14 @@ export function ExamSessionView({
     if (submitting) return;
     setSubmitting(true);
     try {
-      const res = await submitMockExam(exam.summary.id, elapsedSeconds);
+      await writes.current;
+      const res = await submitMockExam(exam.summary.id, elapsedRef.current,
+        exam.items.map(item => ({
+          questionId: item.question.id,
+          userAnswer: item.userAnswer ?? null,
+          isFlagged: item.isFlagged,
+        }))
+      );
       if (res.ok && res.data) {
         setExam(res.data);
         setConfirmSubmitOpen(false);

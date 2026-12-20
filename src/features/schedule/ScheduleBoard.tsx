@@ -20,6 +20,8 @@ import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice } from "../../shared/FloatingNotice";
 import {
   readMemorySnapshot,
+  snapshotGeneration,
+  useSnapshotGeneration,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
@@ -154,6 +156,7 @@ export function ScheduleBoard({
     setViewMode(viewport === "desktop" ? "week" : "day");
   }, [viewport]);
 
+  const cacheVersion = useSnapshotGeneration("schedule.snapshot");
   const anchorIso = toIsoDate(selectedDate);
 
   useEffect(() => {
@@ -168,9 +171,10 @@ export function ScheduleBoard({
     if (!hasSnapshotRef.current) {
       setLoading(true);
     }
+    const generation = cacheVersion;
     void getScheduleSnapshot({ view: viewMode, anchorDate: anchorIso }).then(
       (res) => {
-        if (!active) return;
+        if (!active || generation !== snapshotGeneration("schedule.snapshot")) return;
         if (!res.ok) {
           const message = res.message || "读取本地课表快照失败";
           setLoadError(message);
@@ -189,7 +193,7 @@ export function ScheduleBoard({
       }
     );
     return () => { active = false; };
-  }, [viewMode, anchorIso, refreshKey, snapshotOverride, reloadTick]);
+  }, [viewMode, anchorIso, refreshKey, snapshotOverride, reloadTick, cacheVersion]);
 
   const snapshot =
     snapshotOverride !== undefined ? snapshotOverride : fetchedSnapshot;

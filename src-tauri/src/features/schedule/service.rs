@@ -173,6 +173,20 @@ pub async fn save_settings(
 
 pub async fn build_merged_snapshot(state: &AppState) -> Result<(ScheduleSnapshot, bool), String> {
     let (settings, cache, edits) = repo::load_snapshot_bundle(&state.db).await?;
+    Ok(merge_snapshot(settings, cache, edits, today_shanghai()))
+}
+
+fn merge_snapshot(
+    settings: ScheduleSettings,
+    mut cache: ScheduleJwxtCache,
+    edits: ScheduleLocalEdits,
+    today: chrono::NaiveDate,
+) -> (ScheduleSnapshot, bool) {
+    if (settings.academic_year.is_some() && settings.academic_year != cache.academic_year)
+        || (settings.term_code.is_some() && settings.term_code != cache.term_code)
+    {
+        cache = ScheduleJwxtCache::default();
+    }
 
     let hidden_set: HashSet<&str> = edits
         .hidden_course_ids
@@ -198,7 +212,7 @@ pub async fn build_merged_snapshot(state: &AppState) -> Result<(ScheduleSnapshot
         .saturating_add(settings.afternoon_sections)
         .saturating_add(settings.evening_sections);
     let max_sections = grouped_sections.max(data_max_section).clamp(1, 20);
-    let current_week = compute_current_week(&settings, today_shanghai());
+    let current_week = compute_current_week(&settings, today);
     let has_data = !merged.is_empty()
         || !cache.unscheduled_courses.is_empty()
         || cache.last_synced_at.is_some();
@@ -207,7 +221,12 @@ pub async fn build_merged_snapshot(state: &AppState) -> Result<(ScheduleSnapshot
         academic_year: settings.academic_year.or(cache.academic_year),
         term_code: settings.term_code.or(cache.term_code),
         semester_label: settings.semester_label.or(cache.semester_label),
-        semester_start_date: settings.semester_start_date,
+        // 手动模式只向视图提供周次锚点，设置页仍保留原开学日期。
+        semester_start_date: if settings.current_week_override.is_some() {
+            None
+        } else {
+            settings.semester_start_date
+        },
         current_week,
         total_weeks: Some(settings.total_weeks),
         max_sections,
@@ -223,7 +242,7 @@ pub async fn build_merged_snapshot(state: &AppState) -> Result<(ScheduleSnapshot
         last_synced_at: cache.last_synced_at,
     };
 
-    Ok((snapshot, has_data))
+    (snapshot, has_data)
 }
 
 pub async fn get_snapshot(state: &AppState) -> ApiResponse<ScheduleSnapshot> {

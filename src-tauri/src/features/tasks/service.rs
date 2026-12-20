@@ -1578,7 +1578,8 @@ async fn fetch_course_work_and_exams(
             let mut new_in_page = 0usize;
 
             for row in rows {
-                if !seen_work_ids.insert(row.work_id.clone()) {
+                if !row.work_id.starts_with("local-") && !seen_work_ids.insert(row.work_id.clone())
+                {
                     continue;
                 }
                 new_in_page += 1;
@@ -1605,8 +1606,10 @@ async fn fetch_course_work_and_exams(
             }
         }
         // 看完所有分页才能确定该课的同名作业是否唯一。
+        let start = collected.len();
+        let mut local_counts = HashMap::new();
         for (row, title, work_url) in work_rows {
-            let task_id = format!("work-{}", row.work_id);
+            let mut task_id = format!("work-{}", row.work_id);
             let mut due_at = near_due_index.get(&task_id).cloned();
 
             // 按文档 v1.1 §5.4.1 / §7.3：仅对“未交且缺少精确截止时间”的作业按需请求详情页
@@ -1648,6 +1651,10 @@ async fn fetch_course_work_and_exams(
                 }
             }
 
+            if row.work_id.starts_with("local-") {
+                task_id = local_work_id(&task_id, &course.clazz_id, due_at.as_deref());
+                *local_counts.entry(task_id.clone()).or_insert(0usize) += 1;
+            }
             let status = map_chaoxing_status(&row.raw_status, due_at.as_deref(), now_ms);
             let remain_hint = if due_at.is_none() && !matches!(status, TaskStatus::Completed) {
                 row.remain_hint
@@ -1671,6 +1678,11 @@ async fn fetch_course_work_and_exams(
                 ignored: false,
                 ignored_by_course: false,
             });
+        }
+        for (index, item) in collected[start..].iter_mut().enumerate() {
+            if local_counts.get(&item.id).is_some_and(|n| *n > 1) {
+                item.id = format!("work-ambiguous-{}-{}", item.id, index);
+            }
         }
     }
 
@@ -1713,4 +1725,8 @@ async fn fetch_course_work_and_exams(
 pub async fn clear_cache(state: &AppState) -> Result<(), String> {
     clear_runtime_caches();
     repo::clear_all(&state.db).await
+}
+
+fn local_work_id(base: &str, class: &str, due: Option<&str>) -> String {
+    format!("{base}-{class}-{}", due.unwrap_or("unknown"))
 }

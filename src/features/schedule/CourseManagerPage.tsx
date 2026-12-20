@@ -20,6 +20,8 @@ import {
 import { ModalSheet } from "../../shared/ModalSheet";
 import {
   invalidateMemorySnapshot,
+  snapshotGeneration,
+  useSnapshotGeneration,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import { deleteCourse, getScheduleSnapshot } from "./api";
@@ -93,14 +95,16 @@ export function CourseManagerPage({
     []
   );
 
+  const version = useSnapshotGeneration(SCHEDULE_SNAPSHOT_CACHE_KEY);
   const loadData = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
+    const generation = version;
     const snapRes = await getScheduleSnapshot({
       view: "week",
       anchorDate: toIsoDate(new Date()),
     });
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || generation !== snapshotGeneration(SCHEDULE_SNAPSHOT_CACHE_KEY)) return;
     setLoading(false);
 
     if (!snapRes.ok) {
@@ -127,7 +131,7 @@ export function CourseManagerPage({
       setCourses([]);
       setUnscheduledCourses([]);
     }
-  }, [refreshKey]);
+  }, [refreshKey, version]);
 
   const handleSettingsChange = useCallback((next: ScheduleSettings) => {
     setTotalSections(
@@ -140,12 +144,14 @@ export function CourseManagerPage({
     refreshKey,
     onFeedback: showNotice,
     onSettingsChange: handleSettingsChange,
-    onSynced: () => {
-      void loadData();
-    },
   });
 
   useEffect(() => {
+    setCourses([]);
+    setUnscheduledCourses([]);
+    setConfirmDeleteCourse(null);
+    setEditingCourse(null);
+    setFormOpen(false);
     void loadData();
   }, [loadData]);
 
@@ -154,7 +160,6 @@ export function CourseManagerPage({
     setEditingCourse(null);
     invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
     showNotice(message, "info");
-    void loadData();
   };
 
   const handleConfirmDelete = async () => {
@@ -168,7 +173,6 @@ export function CourseManagerPage({
       showNotice(res.message, res.ok ? "info" : "error");
       if (res.ok) {
         invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
-        await loadData();
       }
     } finally {
       if (mountedRef.current) {

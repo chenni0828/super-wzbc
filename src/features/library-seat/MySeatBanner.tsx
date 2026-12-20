@@ -64,10 +64,10 @@ export function MySeatBanner({
           </div>
 
           <span
-            className={`seat-status-pill${guard.needsCheckInNow ? " seat-status-pill--notice" : mySeat.checkedInToday ? " seat-status-pill--ok" : ""}`}
+            className={`seat-status-pill${guard.needsCheckInNow ? " seat-status-pill--notice" : !guard.stale && mySeat.checkedInToday ? " seat-status-pill--ok" : ""}`}
             data-testid="library-checkin-badge"
           >
-            {mySeat.checkedInToday ? (
+            {!guard.stale && mySeat.checkedInToday ? (
               <CheckCircle2 size={14} strokeWidth={2} aria-hidden="true" />
             ) : (
               <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
@@ -156,7 +156,7 @@ export function MySeatBanner({
           <div className="seat-hero__cell">
             <span className="seat-hero__label">今日签到</span>
             <div className="seat-hero__value tabular">
-              {mySeat.checkedInToday
+              {guard.stale ? "待同步" : mySeat.checkedInToday
                 ? extractClockLabel(mySeat.checkInTime)
                 : "未签到"}
             </div>

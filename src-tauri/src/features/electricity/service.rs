@@ -240,9 +240,7 @@ where
     );
 
     // 采集独立的人民币充值记录（page=0 为当天，page>=1 为历史分页，最多翻 50 页）
-    let mut recharge_records: Vec<ElectricityRechargeRecord> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-
+    let mut pages = RechargePages::default();
     for page in 0..=MAX_RECHARGE_PAGES {
         let page_str = page.to_string();
         let resp = match state
@@ -259,39 +257,26 @@ where
             _ => break,
         };
 
-        match parse_recharge_page(&resp.body) {
-            Ok(ElectricityApiOutcome::Ok(items)) => {
-                if items.is_empty() {
-                    if page >= 1 {
-                        break;
-                    }
-                    continue;
-                }
-                let mut added_any = false;
-                for rec in items {
-                    if seen_ids.insert(rec.id.clone()) {
-                        recharge_records.push(rec);
-                        added_any = true;
-                    }
-                }
-                if added_any {
-                    on_progress(
-                        Some(page + 1),
-                        None,
-                        format!(
-                            "正在拉取充值记录（第 {} 页，已获取 {} 条）…",
-                            page + 1,
-                            recharge_records.len()
-                        ),
-                    );
-                }
-                if page >= 1 && !added_any {
-                    break;
-                }
+        match pages.push(page, &resp.body) {
+            Ok(true) => break,
+            Ok(false) => on_progress(
+                Some(page + 1),
+                None,
+                format!(
+                    "正在拉取充值记录（第 {} 页，已获取 {} 条）…",
+                    page + 1,
+                    pages.records.len()
+                ),
+            ),
+            Err(ElectricityApiOutcome::SessionExpired) => {
+                return ApiResponse::session_expired("充值会话已失效，已保留上次数据");
             }
-            _ => break,
+            Err(_) => break,
         }
     }
+    let Some(mut recharge_records) = pages.finish() else {
+        return ApiResponse::internal_error("充值记录未取全，已保留上次完整电费数据，请重试");
+    };
 
     recharge_records.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
 
@@ -330,4 +315,44 @@ where
 
 pub async fn clear_cache(state: &AppState) -> Result<(), String> {
     repo::clear_cache(&state.db).await
+}
+
+#[derive(Default)]
+struct RechargePages {
+    records: Vec<ElectricityRechargeRecord>,
+    seen_ids: HashSet<String>,
+    complete: bool,
+}
+
+impl RechargePages {
+    fn push(&mut self, page: u32, raw: &str) -> Result<bool, ElectricityApiOutcome<()>> {
+        let items = match parse_recharge_page(raw) {
+            Ok(ElectricityApiOutcome::Ok(items)) => items,
+            Ok(ElectricityApiOutcome::SessionExpired) => {
+                return Err(ElectricityApiOutcome::SessionExpired)
+            }
+            Ok(ElectricityApiOutcome::BusinessError(msg)) | Err(msg) => {
+                return Err(ElectricityApiOutcome::BusinessError(msg));
+            }
+        };
+        if items.is_empty() {
+            // 第零页仅代表今天，即使为空也必须继续查询历史。
+            self.complete = page > 0;
+            return Ok(self.complete);
+        }
+        let before = self.records.len();
+        for item in items {
+            if self.seen_ids.insert(item.id.clone()) {
+                self.records.push(item);
+            }
+        }
+        if self.records.len() == before {
+            return Err(ElectricityApiOutcome::BusinessError("充值分页重复".into()));
+        }
+        Ok(false)
+    }
+
+    fn finish(self) -> Option<Vec<ElectricityRechargeRecord>> {
+        self.complete.then_some(self.records)
+    }
 }

@@ -231,7 +231,7 @@ pub async fn qb_submit_exam(
     state: State<'_, AppState>,
     input: SubmitExamInput,
 ) -> Result<ApiResponse<ExamSessionDetail>, String> {
-    Ok(service::submit_exam(&state, input.exam_id, input.elapsed_seconds).await)
+    Ok(service::submit_exam(&state, input.exam_id, input.elapsed_seconds, input.answers).await)
 }
 
 #[tauri::command]

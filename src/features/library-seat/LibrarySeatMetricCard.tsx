@@ -1,12 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { ChevronRight } from "lucide-react";
-import {
-  readMemorySnapshot,
-  writeMemorySnapshot,
-} from "../../shared/snapshotCache";
+import { refreshSeat, useSeatSnapshot } from "./seatSnapshot";
 import { useLiveClock } from "../../shared/useLiveClock";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
-import { getLibrarySeatSnapshot } from "./api";
 import {
   computeShanghaiServiceWindow,
   evaluateAttendanceGuard,
@@ -14,7 +10,7 @@ import {
 import type { LibrarySeatSnapshot } from "./types";
 import "../../shared/metricCard.css";
 
-export const LIBRARY_SEAT_SNAPSHOT_CACHE_KEY = "librarySeat.snapshot";
+export { LIBRARY_SEAT_SNAPSHOT_CACHE_KEY } from "./seatSnapshot";
 
 export interface LibrarySeatCardStatusReport {
   urgent: { title: string; detail: string } | null;
@@ -42,32 +38,7 @@ export function LibrarySeatMetricCard({
   snapshotOverride,
   onStatusChange,
 }: LibrarySeatMetricCardProps) {
-  const [fetched, setFetched] = useState<LibrarySeatSnapshot | null>(() =>
-    snapshotOverride !== undefined
-      ? null
-      : readMemorySnapshot<LibrarySeatSnapshot>(
-          LIBRARY_SEAT_SNAPSHOT_CACHE_KEY,
-          refreshKey
-        )
-  );
-
-  useEffect(() => {
-    if (snapshotOverride !== undefined) return;
-    let active = true;
-    void getLibrarySeatSnapshot().then((res) => {
-      if (!active || !res.ok || !res.data) return;
-      setFetched(res.data);
-      writeMemorySnapshot(
-        LIBRARY_SEAT_SNAPSHOT_CACHE_KEY,
-        res.data,
-        refreshKey
-      );
-    });
-    return () => {
-      active = false;
-    };
-  }, [refreshKey, snapshotOverride]);
-
+  const fetched = useSeatSnapshot(refreshKey, snapshotOverride === undefined, true);
   const snapshot = snapshotOverride !== undefined ? snapshotOverride : fetched;
   const liveNowMs = useLiveClock({
     intervalMs: 30_000,
@@ -83,10 +54,15 @@ export function LibrarySeatMetricCard({
     : null;
   const guard =
     mySeat && effectiveWindow
-      ? evaluateAttendanceGuard(mySeat, effectiveWindow)
+      ? evaluateAttendanceGuard(mySeat, effectiveWindow, liveNowMs)
       : null;
 
   // 严格按 §2.1.1 三档严重度：缺勤容错极低属紧急（红）；仅今日待签到属注意（反色胶囊）
+  const today = new Date(liveNowMs + 8 * 3600000).toISOString().slice(0, 10);
+  useEffect(() => {
+    if (snapshotOverride === undefined && guard?.stale) void refreshSeat(refreshKey);
+  }, [today, refreshKey, guard?.stale, snapshotOverride]);
+
   const isAbsenceAlert = Boolean(hasSeat && guard && guard.isAbsenceUrgent);
   const isCheckInNotice = Boolean(hasSeat && guard && guard.needsCheckInNow);
   const seatLabel = mySeat?.seatLabel ?? "已分配固定座位";
@@ -117,7 +93,7 @@ export function LibrarySeatMetricCard({
 
   const mainValue =
     mySeat && guard
-      ? mySeat.checkedInToday
+      ? guard.stale ? "待同步" : mySeat.checkedInToday
         ? "已签到"
         : guard.needsCheckInNow
           ? "待签到"

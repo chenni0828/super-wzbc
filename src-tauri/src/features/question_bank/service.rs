@@ -161,7 +161,7 @@ pub async fn preview_import(
         return ApiResponse::validation_error("请先粘贴题库内容或选择导入文件");
     }
     let hint = input.format_hint.unwrap_or(ImportFormat::Auto);
-    let parsed = parse_import_payload(&input.raw_text, hint);
+    let mut parsed = parse_import_payload(&input.raw_text, hint);
 
     let duplicate_in_target_bank = if let Some(bid) = input
         .target_bank_id
@@ -169,14 +169,16 @@ pub async fn preview_import(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let fps: Vec<String> = parsed
-            .questions
-            .iter()
-            .map(|q| q.fingerprint.clone())
-            .collect();
-        repository::count_existing_fingerprints(&state.db, bid.to_string(), fps)
+        match repository::preview_duplicates(&state.db, bid.to_string(), parsed.questions.clone())
             .await
-            .unwrap_or(0)
+        {
+            Ok((count, mut conflicts)) => {
+                conflicts.append(&mut parsed.warnings);
+                parsed.warnings = conflicts;
+                count
+            }
+            Err(err) => return ApiResponse::internal_error(err),
+        }
     } else {
         0
     };
@@ -618,12 +620,13 @@ pub async fn save_exam_answer(
 pub async fn submit_exam(
     state: &AppState,
     exam_id: String,
-    elapsed_seconds: Option<i64>,
+    elapsed_seconds: i64,
+    answers: Vec<super::models::FinalExamAnswer>,
 ) -> ApiResponse<ExamSessionDetail> {
     if exam_id.trim().is_empty() {
         return ApiResponse::validation_error("考试标识不能为空");
     }
-    match repository::submit_exam(&state.db, exam_id, elapsed_seconds).await {
+    match repository::submit_exam(&state.db, exam_id, elapsed_seconds, answers).await {
         Ok(detail) => {
             let msg = if detail.summary.status == "pending_self_grade" {
                 format!(

@@ -140,17 +140,6 @@ pub struct LibrarySeatSyncProgress {
     pub latest_zone: Option<ZoneSummary>,
 }
 
-/// 本地落盘缓存结构（按区域缓存已拉取的座位快照，便于断网与切页瞬开）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StoredLibrarySeatCache {
-    pub my_seat: MySeatSnapshot,
-    #[serde(default)]
-    pub zones: Vec<ZoneSeatsSnapshot>,
-    pub last_selected_zone: Option<String>,
-    pub last_synced_at: Option<String>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefreshZoneInput {

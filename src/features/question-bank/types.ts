@@ -579,6 +579,12 @@ export interface ExamSessionDetail {
   items: ExamItemDetail[];
 }
 
+export interface FinalExamAnswer {
+  questionId: string;
+  userAnswer: UserAnswer | null;
+  isFlagged: boolean;
+}
+
 export interface SaveExamAnswerInput {
   examId: string;
   questionId: string;

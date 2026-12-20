@@ -1,7 +1,6 @@
 use crate::features::account::models::AccountConnectionStatus;
 use crate::features::account::service as account_service;
 use crate::features::exams::models::{ExamsListResponse, ExamsQuery, EXAMS_PAGE_SIZE};
-use crate::features::exams::parser::parse_exams_json;
 use crate::features::exams::repository as repo;
 use crate::features::schedule::parser::infer_term_by_date;
 use crate::features::schedule::repository as schedule_repo;
@@ -66,62 +65,75 @@ pub async fn refresh_exams(
     };
 
     let page_size = EXAMS_PAGE_SIZE.to_string();
-    let form = [
-        ("xnm", xnm.as_str()),
-        ("xqm", xqm.as_str()),
-        ("ksmcdmb_id", exam_type_id.as_str()),
-        ("kch", ""),
-        ("kc", ""),
-        ("ksrq", ""),
-        ("kkbm_id", ""),
-        ("zd_fzdm", "N358105-xs"),
-        ("page", "1"),
-        ("rows", page_size.as_str()),
-        ("sidx", ""),
-        ("sord", "asc"),
-    ];
+    let mut pages = super::parser::ExamPages::default();
+    let mut page = 1;
+    let parsed = loop {
+        let number = page.to_string();
+        let form = [
+            ("xnm", xnm.as_str()),
+            ("xqm", xqm.as_str()),
+            ("ksmcdmb_id", exam_type_id.as_str()),
+            ("kch", ""),
+            ("kc", ""),
+            ("ksrq", ""),
+            ("kkbm_id", ""),
+            ("zd_fzdm", "N358105-xs"),
+            ("page", number.as_str()),
+            ("rows", page_size.as_str()),
+            ("sidx", ""),
+            ("sord", "asc"),
+        ];
 
-    let resp = match state
-        .http
-        .post_form(
-            JWXT_EXAM_QUERY_URL,
-            &cookies,
-            &form,
-            Some(JWXT_EXAM_INDEX_URL),
-        )
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => return ApiResponse::internal_error(err),
+        let resp = match state
+            .http
+            .post_form(
+                JWXT_EXAM_QUERY_URL,
+                &cookies,
+                &form,
+                Some(JWXT_EXAM_INDEX_URL),
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => return ApiResponse::internal_error(err),
+        };
+
+        let session = state.sessions.lock().await;
+        if session.portal != version {
+            return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
+        }
+        if resp.status == 901 {
+            let _ = account_service::update_portal_subsession(
+                state,
+                "jwxt",
+                AccountConnectionStatus::Expired,
+                Some("教务考试接口返回 HTTP 901，会话已失效".to_string()),
+                None,
+            )
+            .await;
+            return ApiResponse::session_expired(
+                "教务会话已失效（HTTP 901），请前往个人中心重新登录",
+            );
+        }
+
+        if resp.status != 200 {
+            return ApiResponse::internal_error(format!(
+                "教务考试安排接口返回异常状态码 HTTP {}",
+                resp.status
+            ));
+        }
+
+        match pages.push(&resp.body, now_iso_shanghai()) {
+            Ok(Some(data)) => break data,
+            Ok(None) if page < 100 => page += 1,
+            Ok(None) => return ApiResponse::internal_error("考试分页超限，已保留原数据"),
+            Err(err) => return ApiResponse::internal_error(err),
+        }
     };
-
     let session = state.sessions.lock().await;
     if session.portal != version {
         return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
     }
-    if resp.status == 901 {
-        let _ = account_service::update_portal_subsession(
-            state,
-            "jwxt",
-            AccountConnectionStatus::Expired,
-            Some("教务考试接口返回 HTTP 901，会话已失效".to_string()),
-            None,
-        )
-        .await;
-        return ApiResponse::session_expired("教务会话已失效（HTTP 901），请前往个人中心重新登录");
-    }
-
-    if resp.status != 200 {
-        return ApiResponse::internal_error(format!(
-            "教务考试安排接口返回异常状态码 HTTP {}",
-            resp.status
-        ));
-    }
-
-    let parsed = match parse_exams_json(&resp.body, now_iso_shanghai()) {
-        Ok(data) => data,
-        Err(err) => return ApiResponse::internal_error(err),
-    };
 
     if let Err(err) = repo::save_scope(
         &state.db,

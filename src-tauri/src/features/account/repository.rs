@@ -6,7 +6,7 @@ use crate::shared::time::now_iso_shanghai;
 use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
-/// 账号元数据聚合视图（同时用于兼容旧版 `account_meta.json` 无损迁移）。
+/// 账号元数据聚合视图。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredAccountMeta {

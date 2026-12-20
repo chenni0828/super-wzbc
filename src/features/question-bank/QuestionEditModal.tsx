@@ -31,12 +31,12 @@ const TYPE_OPTIONS: readonly SelectFieldOption[] = QUESTION_TYPE_ORDER.map(
   })
 );
 
-const LETTERS = ["A", "B", "C", "D", "E", "F"];
+import { LETTERS, remapChoice, remapMultiple } from "./options";
 
 function extractOptionTexts(question: QuestionItem): string[] {
   const base = ["", "", "", ""];
   question.options.forEach((opt, idx) => {
-    if (idx < 6) {
+    if (idx < LETTERS.length) {
       while (base.length <= idx) base.push("");
       base[idx] = opt.text;
     }
@@ -93,10 +93,10 @@ export function QuestionEditModal({
     setStem(question.stem);
     setOptions(extractOptionTexts(question));
     setSingleAns(
-      question.answer.kind === "single" ? question.answer.choice : "A"
+      question.answer.kind === "single" ? LETTERS[question.options.findIndex(o => o.key === (question.answer.kind === "single" ? question.answer.choice : ""))] ?? "" : "A"
     );
     setMultiAns(
-      question.answer.kind === "multiple" ? question.answer.choices : ["A"]
+      question.answer.kind === "multiple" ? question.answer.choices.map(key => LETTERS[question.options.findIndex(o => o.key === key)] ?? "") : ["A"]
     );
     setTfAns(
       question.answer.kind === "true_false" ? question.answer.value : true
@@ -370,15 +370,8 @@ export function QuestionEditModal({
                         onClick={() => {
                           const next = options.filter((_, i) => i !== idx);
                           setOptions(next);
-                          const validSet = new Set(
-                            LETTERS.slice(0, next.length)
-                          );
-                          if (!validSet.has(singleAns)) {
-                            setSingleAns("A");
-                          }
-                          setMultiAns((prev) =>
-                            prev.filter((k) => validSet.has(k))
-                          );
+                          setSingleAns(prev => remapChoice(prev, idx));
+                          setMultiAns(prev => remapMultiple(prev, idx));
                         }}
                       >
                         <X size={13} strokeWidth={2} aria-hidden="true" />

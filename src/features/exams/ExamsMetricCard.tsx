@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { ChevronRight } from "lucide-react";
-import { readMemorySnapshot } from "../../shared/snapshotCache";
+import { useSharedSnapshot } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
 import type { ExamItem, ExamsListResponse } from "./types";
@@ -182,33 +182,9 @@ export function ExamsMetricCard({
   dataOverride,
   nowMsOverride,
 }: ExamsMetricCardProps) {
-  const [fetched, setFetched] = useState<ExamsListResponse | null>(() =>
-    dataOverride !== undefined
-      ? null
-      : readMemorySnapshot<ExamsListResponse>(EXAMS_LIST_CACHE_KEY, refreshKey)
+  const fetched = useSharedSnapshot(
+    EXAMS_LIST_CACHE_KEY, refreshKey, fetchSharedExamsList, dataOverride === undefined
   );
-
-  useEffect(() => {
-    if (dataOverride !== undefined) return;
-    const cached = readMemorySnapshot<ExamsListResponse>(
-      EXAMS_LIST_CACHE_KEY,
-      refreshKey
-    );
-    if (cached) {
-      setFetched(cached);
-      return;
-    }
-
-    let active = true;
-    void fetchSharedExamsList(refreshKey).then((res) => {
-      if (!active || !res) return;
-      setFetched(res);
-    });
-    return () => {
-      active = false;
-    };
-  }, [refreshKey, dataOverride]);
-
   const data = dataOverride !== undefined ? dataOverride : fetched;
 
   const hasTimedUpcoming = useMemo(() => {

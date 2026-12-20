@@ -4,7 +4,7 @@ use crate::features::schedule::models::{
 use crate::features::schedule::service::{
     default_settings, ScheduleJwxtCache, ScheduleLocalEdits,
 };
-use crate::shared::db::Database;
+use crate::shared::db::{portal_account_key, Database};
 use crate::shared::time::now_iso_shanghai;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
@@ -173,20 +173,35 @@ pub fn save_settings_on_tx(
     Ok(())
 }
 
-fn load_courses_by_source(conn: &Connection, source: &str) -> Result<Vec<CourseItem>, String> {
+// 本地修改按账号、学年和学期保存。未指定学期时跟随当前教务快照。
+fn local_scope(conn: &Connection) -> Result<String, String> {
+    let account = portal_account_key(conn)?.unwrap_or_default();
+    let (year, term) = super::parser::infer_term_by_date(crate::shared::time::today_shanghai());
+    conn.query_row(
+        "SELECT json_array(?1, COALESCE(s.academic_year, m.academic_year, ?2),
+                               COALESCE(s.term_code, m.term_code, ?3))
+         FROM (SELECT 1) AS singleton
+         LEFT JOIN schedule_settings s ON s.id=1
+         LEFT JOIN schedule_sync_meta m ON m.id=1 AND m.account_key=?1",
+        params![account, year, term], |row| row.get(0)
+    ).map_err(|e| format!("读取课表所属学期失败：{e}"))
+}
+
+// 教务原始课程整批替换，空作用域专用于当前同步快照。
+fn load_courses_by_source(conn: &Connection, source: &str, scope: &str) -> Result<Vec<CourseItem>, String> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT course_id, name, teacher, location, campus, course_code,
                     course_mark, course_mark_label, credits, course_nature, teaching_class,
                     weekday, start_section, end_section, weeks_json, weeks_text, note
              FROM schedule_courses
-             WHERE source = ?1
+             WHERE source = ?1 AND scope = ?2
              ORDER BY sort_order ASC, weekday ASC, start_section ASC, course_id ASC",
         )
         .map_err(|e| format!("准备查询课程列表语句失败：{}", e))?;
 
     let iter = stmt
-        .query_map([source], |row| {
+        .query_map([source, scope], |row| {
             let weekday: i64 = row.get(11)?;
             let start_section: i64 = row.get(12)?;
             let end_section: i64 = row.get(13)?;
@@ -223,6 +238,7 @@ fn load_courses_by_source(conn: &Connection, source: &str) -> Result<Vec<CourseI
 fn upsert_course_row_on_tx(
     tx: &Transaction<'_>,
     source: &str,
+    scope: &str,
     course: &CourseItem,
     sort_order: i64,
 ) -> Result<(), String> {
@@ -236,10 +252,10 @@ fn upsert_course_row_on_tx(
                  source, course_id, name, teacher, location, campus, course_code,
                  course_mark, course_mark_label, credits, course_nature, teaching_class,
                  weekday, start_section, end_section, weeks_json, weeks_mask, weeks_text,
-                 note, sort_order
+                 note, sort_order, scope
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-             ON CONFLICT(source, course_id) DO UPDATE SET
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+             ON CONFLICT(scope, source, course_id) DO UPDATE SET
                  name = excluded.name,
                  teacher = excluded.teacher,
                  location = excluded.location,
@@ -282,6 +298,7 @@ fn upsert_course_row_on_tx(
         course.weeks_text,
         course.note,
         sort_order,
+        scope,
     ])
     .map_err(|e| format!("保存课程（{}）失败：{}", course.id, e))?;
 
@@ -289,12 +306,13 @@ fn upsert_course_row_on_tx(
 }
 
 pub fn load_jwxt_cache_on_conn(conn: &Connection) -> Result<Option<ScheduleJwxtCache>, String> {
+    let account = portal_account_key(conn)?.unwrap_or_default();
     let meta = conn
         .query_row(
             "SELECT academic_year, term_code, semester_label, last_synced_at
              FROM schedule_sync_meta
-             WHERE id = 1",
-            [],
+             WHERE id = 1 AND account_key = ?1",
+            [account],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
@@ -307,15 +325,11 @@ pub fn load_jwxt_cache_on_conn(conn: &Connection) -> Result<Option<ScheduleJwxtC
         .optional()
         .map_err(|e| format!("读取课表同步元信息失败：{}", e))?;
 
-    let courses = load_courses_by_source(conn, COURSE_SOURCE_JWXT)?;
-    let unscheduled_courses = load_unscheduled_courses(conn)?;
-
-    if meta.is_none() && courses.is_empty() && unscheduled_courses.is_empty() {
+    let Some((academic_year, term_code, semester_label, last_synced_at)) = meta else {
         return Ok(None);
-    }
-
-    let (academic_year, term_code, semester_label, last_synced_at) =
-        meta.unwrap_or((None, None, None, None));
+    };
+    let courses = load_courses_by_source(conn, COURSE_SOURCE_JWXT, "")?;
+    let unscheduled_courses = load_unscheduled_courses(conn)?;
 
     Ok(Some(ScheduleJwxtCache {
         academic_year,
@@ -362,10 +376,12 @@ pub fn save_jwxt_cache_on_tx(
     tx: &Transaction<'_>,
     cache: &ScheduleJwxtCache,
 ) -> Result<(), String> {
+    let account = portal_account_key(tx)?.unwrap_or_default();
     tx.execute(
-        "INSERT INTO schedule_sync_meta (id, academic_year, term_code, semester_label, last_synced_at)
-         VALUES (1, ?1, ?2, ?3, ?4)
+        "INSERT INTO schedule_sync_meta (id, academic_year, term_code, semester_label, last_synced_at, account_key)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
+             account_key = excluded.account_key,
              academic_year = excluded.academic_year,
              term_code = excluded.term_code,
              semester_label = excluded.semester_label,
@@ -375,6 +391,7 @@ pub fn save_jwxt_cache_on_tx(
             cache.term_code,
             cache.semester_label,
             cache.last_synced_at,
+            account,
         ],
     )
     .map_err(|e| format!("保存课表同步元信息失败：{}", e))?;
@@ -386,7 +403,7 @@ pub fn save_jwxt_cache_on_tx(
     .map_err(|e| format!("清理旧教务课程缓存失败：{}", e))?;
 
     for (idx, course) in cache.courses.iter().enumerate() {
-        upsert_course_row_on_tx(tx, COURSE_SOURCE_JWXT, course, idx as i64)?;
+        upsert_course_row_on_tx(tx, COURSE_SOURCE_JWXT, "", course, idx as i64)?;
     }
 
     tx.execute("DELETE FROM schedule_unscheduled_courses", [])
@@ -435,16 +452,17 @@ pub fn clear_jwxt_cache_on_tx(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 pub fn load_local_edits_on_conn(conn: &Connection) -> Result<ScheduleLocalEdits, String> {
-    let custom_courses = load_courses_by_source(conn, COURSE_SOURCE_LOCAL)?;
+    let scope = local_scope(conn)?;
+    let custom_courses = load_courses_by_source(conn, COURSE_SOURCE_LOCAL, &scope)?;
 
     let mut stmt = conn
         .prepare_cached(
-            "SELECT course_id FROM schedule_hidden_courses ORDER BY hidden_at ASC, course_id ASC",
+            "SELECT course_id FROM schedule_hidden_courses WHERE scope=?1 ORDER BY hidden_at ASC, course_id ASC",
         )
         .map_err(|e| format!("准备查询隐藏课程语句失败：{}", e))?;
 
     let iter = stmt
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([scope], |row| row.get::<_, String>(0))
         .map_err(|e| format!("查询隐藏课程失败：{}", e))?;
 
     let mut hidden_course_ids = Vec::new();
@@ -458,51 +476,21 @@ pub fn load_local_edits_on_conn(conn: &Connection) -> Result<ScheduleLocalEdits,
     })
 }
 
-pub fn save_local_edits_on_tx(
-    tx: &Transaction<'_>,
-    edits: &ScheduleLocalEdits,
-) -> Result<(), String> {
-    let now = now_iso_shanghai();
-    tx.execute(
-        "DELETE FROM schedule_courses WHERE source = ?1",
-        [COURSE_SOURCE_LOCAL],
-    )
-    .map_err(|e| format!("清理旧本地课程记录失败：{}", e))?;
-
-    for (idx, course) in edits.custom_courses.iter().enumerate() {
-        upsert_course_row_on_tx(tx, COURSE_SOURCE_LOCAL, course, idx as i64)?;
-    }
-
-    tx.execute("DELETE FROM schedule_hidden_courses", [])
-        .map_err(|e| format!("清理旧隐藏课程记录失败：{}", e))?;
-
-    if !edits.hidden_course_ids.is_empty() {
-        let mut stmt = tx
-            .prepare_cached(
-                "INSERT OR REPLACE INTO schedule_hidden_courses (course_id, hidden_at)
-                 VALUES (?1, ?2)",
-            )
-            .map_err(|e| format!("准备写入隐藏课程语句失败：{}", e))?;
-        for cid in &edits.hidden_course_ids {
-            stmt.execute(params![cid, now])
-                .map_err(|e| format!("写入隐藏课程（{}）失败：{}", cid, e))?;
-        }
-    }
-
-    Ok(())
-}
-
 fn find_course_meta_on_conn(
     conn: &Connection,
     course_id: &str,
+    scope: &str,
 ) -> Result<Option<(Option<String>, Option<String>, Option<String>, Option<String>)>, String> {
     for source in [COURSE_SOURCE_LOCAL, COURSE_SOURCE_JWXT] {
         let found = conn
             .query_row(
                 "SELECT course_code, credits, course_nature, teaching_class
                  FROM schedule_courses
-                 WHERE source = ?1 AND course_id = ?2",
-                params![source, course_id],
+                 WHERE source = ?1 AND course_id = ?2 AND scope = ?3
+                   AND (?1 = 'local' OR EXISTS (
+                       SELECT 1 FROM schedule_sync_meta WHERE
+                       json_array(account_key, academic_year, term_code) = ?4))",
+                params![source, course_id, if source == COURSE_SOURCE_LOCAL { scope } else { "" }, scope],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
@@ -555,8 +543,9 @@ pub async fn upsert_local_course_atomic(
     mut item: CourseItem,
 ) -> Result<(), String> {
     db.write_tx(move |tx| {
+        let scope = local_scope(tx)?;
         if let Some((course_code, credits, course_nature, teaching_class)) =
-            find_course_meta_on_conn(tx, &item.id)?
+            find_course_meta_on_conn(tx, &item.id, &scope)?
         {
             item.course_code = course_code;
             item.credits = credits;
@@ -565,15 +554,15 @@ pub async fn upsert_local_course_atomic(
         }
 
         tx.execute(
-            "DELETE FROM schedule_hidden_courses WHERE course_id = ?1",
-            [item.id.as_str()],
+            "DELETE FROM schedule_hidden_courses WHERE course_id = ?1 AND scope = ?2",
+            params![item.id, scope],
         )
         .map_err(|e| format!("移除课程隐藏标记失败：{}", e))?;
 
         let existing_sort: Option<i64> = tx
             .query_row(
-                "SELECT sort_order FROM schedule_courses WHERE source = ?1 AND course_id = ?2",
-                params![COURSE_SOURCE_LOCAL, item.id],
+                "SELECT sort_order FROM schedule_courses WHERE source = ?1 AND course_id = ?2 AND scope = ?3",
+                params![COURSE_SOURCE_LOCAL, item.id, scope],
                 |row| row.get(0),
             )
             .optional()
@@ -583,14 +572,14 @@ pub async fn upsert_local_course_atomic(
             Some(order) => order,
             None => tx
                 .query_row(
-                    "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM schedule_courses WHERE source = ?1",
-                    [COURSE_SOURCE_LOCAL],
+                    "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM schedule_courses WHERE source = ?1 AND scope = ?2",
+                    params![COURSE_SOURCE_LOCAL, scope],
                     |row| row.get::<_, i64>(0),
                 )
                 .unwrap_or(0),
         };
 
-        upsert_course_row_on_tx(tx, COURSE_SOURCE_LOCAL, &item, sort_order)
+        upsert_course_row_on_tx(tx, COURSE_SOURCE_LOCAL, &scope, &item, sort_order)
     })
     .await
 }
@@ -598,10 +587,11 @@ pub async fn upsert_local_course_atomic(
 /// 在单个写事务内移除本地课程（对非 `local-` 教务课程写入隐藏标记，不修改教务原始记录）。
 pub async fn delete_local_course_atomic(db: &Database, course_id: String) -> Result<(), String> {
     db.write_tx(move |tx| {
+        let scope = local_scope(tx)?;
         let deleted = tx
             .execute(
-                "DELETE FROM schedule_courses WHERE source = ?1 AND course_id = ?2",
-                params![COURSE_SOURCE_LOCAL, course_id],
+                "DELETE FROM schedule_courses WHERE source = ?1 AND course_id = ?2 AND scope = ?3",
+                params![COURSE_SOURCE_LOCAL, course_id, scope],
             )
             .map_err(|e| format!("删除本地课程失败：{}", e))?;
 
@@ -609,9 +599,9 @@ pub async fn delete_local_course_atomic(db: &Database, course_id: String) -> Res
         if !was_local_only {
             let now = now_iso_shanghai();
             tx.execute(
-                "INSERT OR IGNORE INTO schedule_hidden_courses (course_id, hidden_at)
-                 VALUES (?1, ?2)",
-                params![course_id, now],
+                "INSERT OR IGNORE INTO schedule_hidden_courses (course_id, hidden_at, scope)
+                 VALUES (?1, ?2, ?3)",
+                params![course_id, now, scope],
             )
             .map_err(|e| format!("写入课程隐藏标记失败：{}", e))?;
         }

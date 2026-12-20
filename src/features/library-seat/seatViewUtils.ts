@@ -19,6 +19,7 @@ export interface AttendanceGuardSummary {
   /** 距离 22 天续期达标还差天数 */
   remainingTargetDays: number | null;
   /** 紧凑状态提示语 */
+  stale: boolean;
   guardBadgeText: string;
 }
 
@@ -168,12 +169,19 @@ export function filterZoneSubareas(
  */
 export function evaluateAttendanceGuard(
   mySeat: MySeatSnapshot,
-  openWindow: ServiceWindowStatus
+  openWindow: ServiceWindowStatus,
+  nowMs = Date.now()
 ): AttendanceGuardSummary {
+  const today = shanghaiDay(nowMs);
+  const stamp = mySeat.checkInTime?.trim() ?? "";
+  const clockOnly = /^([01]?\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(stamp);
+  const stale = mySeat.hasSeat && (recordDay(mySeat.lastSyncedAt ?? "") !== today ||
+    (!!stamp && !mySeat.checkedInToday) ||
+    (mySeat.checkedInToday && !clockOnly && recordDay(stamp) !== today));
   const remainingQuota = mySeat.remainingAbsenceQuota;
-  const isAbsenceUrgent = remainingQuota != null && remainingQuota <= 2;
+  const isAbsenceUrgent = !stale && remainingQuota != null && remainingQuota <= 2;
   const needsCheckInNow =
-    mySeat.hasSeat && !mySeat.checkedInToday && openWindow.isOpen;
+    !stale && mySeat.hasSeat && !mySeat.checkedInToday && openWindow.isOpen;
 
   const remainingTargetDays =
     mySeat.totalAttendanceDays != null
@@ -182,7 +190,9 @@ export function evaluateAttendanceGuard(
 
   let guardBadgeText = "暂无固定座位";
   if (mySeat.hasSeat) {
-    if (mySeat.checkedInToday) {
+    if (stale) {
+      guardBadgeText = "待同步";
+    } else if (mySeat.checkedInToday) {
       guardBadgeText = mySeat.checkInTime
         ? `今日已签 · ${extractClockLabel(mySeat.checkInTime)}`
         : "今日已签到";
@@ -194,6 +204,7 @@ export function evaluateAttendanceGuard(
   }
 
   return {
+    stale,
     isAbsenceUrgent,
     needsCheckInNow,
     remainingTargetDays,
@@ -270,4 +281,16 @@ export function formatScheduleCountdown(
     return `${hours}:${pad(mins)}:${pad(secs)}`;
   }
   return `${pad(mins)}:${pad(secs)}`;
+}
+
+function shanghaiDay(ms: number) {
+  const date = new Date(ms + 8 * 3600000);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : null;
+}
+
+function recordDay(value: string) {
+  if (/^\d{10}(\d{3})?$/.test(value)) return shanghaiDay(Number(value) * (value.length === 10 ? 1000 : 1));
+  if (!/^\d{4}-\d{2}-\d{2}/.test(value)) return null;
+  if (/Z$|[+-]\d\d:?\d\d$/.test(value)) return shanghaiDay(Date.parse(value));
+  return value.slice(0, 10);
 }

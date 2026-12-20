@@ -16,7 +16,7 @@ import {
 } from "../../shared/FloatingNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField } from "../../shared/SelectField";
-import { writeMemorySnapshot } from "../../shared/snapshotCache";
+import { snapshotGeneration, writeMemorySnapshot } from "../../shared/snapshotCache";
 import {
   formatShanghaiDateTimeRange,
   getShanghaiCurrentYear,
@@ -201,12 +201,13 @@ export function ExamsDetailPage({
   useEffect(() => {
     const isCurrent = beginRead();
     if (!isCurrent) return;
+    const generation = snapshotGeneration(EXAMS_LIST_CACHE_KEY);
     setIsLoading(true);
     void listExams({
       academicYear: academicYear || null,
       termCode: termCode || null,
     }).then((res) => {
-      if (!isCurrent()) return;
+      if (!isCurrent() || snapshotGeneration(EXAMS_LIST_CACHE_KEY) !== generation) return;
       setIsLoading(false);
       if (!res.ok) {
         const message = res.message || "读取本地考试安排失败";
@@ -232,11 +233,12 @@ export function ExamsDetailPage({
 
   const handleRefresh = () =>
     runAction("refresh", async () => {
+      const generation = snapshotGeneration(EXAMS_LIST_CACHE_KEY);
       const res = await refreshExams({
         academicYear: academicYear || null,
         termCode: termCode || null,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || generation !== snapshotGeneration(EXAMS_LIST_CACHE_KEY)) return;
       if (res.ok) {
         setJwxtStatus("authenticated");
       } else if (res.code === "SESSION_EXPIRED") {

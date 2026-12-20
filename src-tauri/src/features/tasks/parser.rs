@@ -532,7 +532,7 @@ pub fn parse_work_list_html(html: &str) -> Vec<ParsedWorkRow> {
 /// - 优先读取 `li[aria-label]` 状态，`.status` 仅作旧版兜底；
 /// - 严格筛选包含 `work/task` 的 `data` 属性并补全相对路径，过滤 `data="0/1/2"` 等干扰值；
 /// - 提取 `.time` 纯展示文本；
-/// - 无 `workId` 时生成跨课隔离的 `c{course_id}-row-{idx}`。
+/// - 无 workId 时使用课程和标题，详情解析后再补教学班和截止时间。
 pub fn parse_work_list_html_for_course(
     html: &str,
     course_id: Option<&str>,
@@ -550,7 +550,7 @@ pub fn parse_work_list_html_for_course(
     let sel_link_child = Selector::parse("a[href*=\"work/task\"]").ok();
 
     let mut rows = Vec::new();
-    for (idx, li) in doc.select(&sel_row).enumerate() {
+    for li in doc.select(&sel_row) {
         let title = sel_title
             .as_ref()
             .and_then(|s| li.select(s).next())
@@ -579,9 +579,19 @@ pub fn parse_work_list_html_for_course(
         let work_id = detail_url
             .as_deref()
             .and_then(extract_work_id_from_url)
-            .unwrap_or_else(|| match course_id.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(cid) => format!("c{}-row-{}", cid, idx),
-                None => format!("row-{}", idx),
+            .unwrap_or_else(|| {
+                use sha2::{Digest, Sha256};
+                let key = format!(
+                    "{}\0{}",
+                    course_id.unwrap_or_default(),
+                    normalize_match_text(&title)
+                );
+                let digest = Sha256::digest(key.as_bytes());
+                let mut id = String::from("local-");
+                for byte in digest {
+                    id.push_str(&format!("{byte:02x}"));
+                }
+                id
             });
 
         rows.push(ParsedWorkRow {
@@ -1516,6 +1526,9 @@ pub(super) fn resolve_ignored_task<'a>(
     by_id: &HashMap<&str, &'a TaskItem>,
     rule: &IgnoredTaskRule,
 ) -> Option<&'a TaskItem> {
+    if rule.task_id.starts_with("work-ambiguous-") {
+        return None;
+    }
     if let Some(exact) = by_id.get(rule.task_id.as_str()) {
         return Some(*exact);
     }

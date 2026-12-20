@@ -1,5 +1,5 @@
 use crate::features::library_seat::models::{
-    MySeatSnapshot, SeatDeskGroup, SeatItem, SeatStatus, SeatSubareaGroup, StoredLibrarySeatCache,
+    MySeatSnapshot, SeatDeskGroup, SeatItem, SeatStatus, SeatSubareaGroup,
     ZoneSeatsSnapshot, ZoneSummary, SEAT_ATTENDANCE_TARGET_DAYS, SEAT_CYCLE_TOTAL_DAYS,
 };
 use crate::features::library_seat::parser::{
@@ -491,32 +491,6 @@ pub fn load_state_on_conn(
     })
 }
 
-/// 整体落盘缓存结构（供 v0.2.0 存量 JSON 无损迁移与测试辅助使用）。
-pub fn save_full_cache_on_tx(
-    tx: &Transaction<'_>,
-    cache: &StoredLibrarySeatCache,
-) -> Result<(), String> {
-    clear_all_on_tx(tx)?;
-
-    for zone_snap in &cache.zones {
-        upsert_zone_on_tx(tx, zone_snap)?;
-    }
-
-    let mut my_seat = cache.my_seat.clone();
-    if my_seat.has_seat && my_seat.seat_id.is_none() {
-        my_seat.seat_id = find_my_seat_id_on_conn(tx, &my_seat)?;
-    }
-
-    save_my_seat_meta_on_tx(
-        tx,
-        &MySeatMetaRow {
-            my_seat,
-            last_selected_zone: cache.last_selected_zone.clone(),
-            cache_last_synced_at: cache.last_synced_at.clone(),
-        },
-    )
-}
-
 pub fn clear_all_on_tx(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute("DELETE FROM library_seats", [])
         .map_err(|e| format!("清理图书馆座位明细失败：{}", e))?;
@@ -591,11 +565,6 @@ pub async fn apply_mutation_and_load(
         load_state_on_conn(tx, preferred_zone.as_deref())
     })
     .await
-}
-
-pub async fn save_full_cache(db: &Database, cache: StoredLibrarySeatCache) -> Result<(), String> {
-    db.write_tx(move |tx| save_full_cache_on_tx(tx, &cache))
-        .await
 }
 
 pub async fn clear_all(db: &Database) -> Result<(), String> {

@@ -121,8 +121,11 @@ pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListRespons
         });
     }
 
-    if !source_items.is_empty() && items.is_empty() {
-        return Err("未能识别考试时间，已保留上次同步的安排".into());
+    if source_items.len() != items.len() {
+        return Err(format!(
+            "{} 条考试记录无法解析，已保留上次安排",
+            source_items.len() - items.len()
+        ));
     }
     let mut id_counts = HashMap::new();
     for item in &items {
@@ -148,13 +151,15 @@ pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListRespons
     }
     items.sort_by(|a, b| a.starts_at.cmp(&b.starts_at));
 
-    let unambiguous_page =
-        source_items.len() < EXAMS_PAGE_SIZE && source_items.len() == items.len();
+    let mut ids = std::collections::HashSet::new();
+    if items.iter().any(|i| !ids.insert(&i.id)) {
+        return Err("考试记录重复，已保留上次安排".into());
+    }
     Ok(ExamsListResponse {
         semester_label,
         items,
         last_synced_at: Some(synced_at),
-        can_match_rescheduled: unambiguous_page,
+        can_match_rescheduled: true,
     })
 }
 
@@ -170,5 +175,51 @@ fn val_str(v: &Value) -> Option<String> {
         }
         Value::Number(n) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ExamPages {
+    rows: Vec<Value>,
+    total: Option<usize>,
+    seen: std::collections::HashSet<String>,
+}
+
+impl ExamPages {
+    pub(super) fn push(
+        &mut self,
+        raw: &str,
+        synced_at: String,
+    ) -> Result<Option<ExamsListResponse>, String> {
+        parse_exams_json(raw, synced_at.clone())?;
+        let root: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let page = root["items"].as_array().ok_or("缺少考试列表")?;
+        if let Some(value) = root.get("totalCount") {
+            let count = val_str(value)
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("考试总数异常")?;
+            if self.total.is_some_and(|old| old != count) {
+                return Err("考试总数已变化，请重试".into());
+            }
+            self.total = Some(count);
+        }
+        for row in page {
+            if !self.seen.insert(row.to_string()) {
+                return Err("考试分页重复，已保留原数据".into());
+            }
+            self.rows.push(row.clone());
+        }
+        if let Some(total) = self.total {
+            if self.rows.len() > total || (page.is_empty() && self.rows.len() != total) {
+                return Err("考试总数不符，已保留原数据".into());
+            }
+            if self.rows.len() < total {
+                return Ok(None);
+            }
+        } else if page.len() >= EXAMS_PAGE_SIZE {
+            return Ok(None);
+        }
+        let all = serde_json::json!({"items": self.rows});
+        parse_exams_json(&all.to_string(), synced_at).map(Some)
     }
 }
