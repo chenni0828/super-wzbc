@@ -137,33 +137,31 @@ pub fn normalize_check_in_time(raw: Option<String>) -> Option<String> {
     None
 }
 
-fn check_in_matches_day(stamp: &str, synced_at: &str) -> bool {
+fn compare_check_in_day(stamp: &str, synced_at: &str) -> Option<Ordering> {
     let zone = FixedOffset::east_opt(8 * 3600).unwrap();
-    let Ok(sync) = DateTime::parse_from_rfc3339(synced_at) else {
-        return false;
-    };
+    let sync = DateTime::parse_from_rfc3339(synced_at).ok()?;
     let day = sync.with_timezone(&zone).date_naive();
     if let Ok(dt) = DateTime::parse_from_rfc3339(stamp) {
-        return dt.with_timezone(&zone).date_naive() == day;
+        return Some(dt.with_timezone(&zone).date_naive().cmp(&day));
     }
     if let Ok(n) = stamp.parse::<i64>() {
         let ms = match stamp.len() {
             10 => n * 1000,
             13 => n,
-            _ => return false,
+            _ => return None,
         };
         return DateTime::from_timestamp_millis(ms)
-            .is_some_and(|dt| dt.with_timezone(&zone).date_naive() == day);
+            .map(|dt| dt.with_timezone(&zone).date_naive().cmp(&day));
     }
     for fmt in ["%H:%M", "%H:%M:%S"] {
         if chrono::NaiveTime::parse_from_str(stamp, fmt).is_ok() {
-            return true;
+            return Some(Ordering::Equal);
         }
         if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(stamp, &format!("%Y-%m-%d {fmt}")) {
-            return dt.date() == day;
+            return Some(dt.date().cmp(&day));
         }
     }
-    false
+    None
 }
 
 pub fn empty_my_seat(last_synced_at: Option<String>) -> MySeatSnapshot {
@@ -292,9 +290,12 @@ pub fn parse_my_seat_response(
     );
     let remaining_absence_quota =
         absence_days.map(|abs| SEAT_MAX_SAFE_ABSENCE_DAYS.saturating_sub(abs));
-    let checked_in_today = check_in_time
+    let check_in_day = check_in_time
         .as_deref()
-        .is_some_and(|stamp| check_in_matches_day(stamp, &synced_at));
+        .and_then(|stamp| compare_check_in_day(stamp, &synced_at));
+    let checked_in_today = check_in_day == Some(Ordering::Equal);
+    // 日期已明确是过去时，本次同步已确认今日未签到。
+    let check_in_time = check_in_time.filter(|_| check_in_day != Some(Ordering::Less));
 
     Ok(LibrarySeatApiOutcome::Ok(MySeatSnapshot {
         has_seat: true,
