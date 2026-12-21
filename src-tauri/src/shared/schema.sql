@@ -265,6 +265,7 @@ CREATE TABLE qb_banks (
     id                        TEXT PRIMARY KEY,
     name                      TEXT NOT NULL,
     description               TEXT,
+    -- 历史兼容保留列（v8 不删列以保障旧库无损升级/降级）；教务课程信息由 qb_bank_exam_links.course_name 维护。
     course_name               TEXT,
     target_exam_date          TEXT,
     shuffle_options_default   INTEGER NOT NULL DEFAULT 0,

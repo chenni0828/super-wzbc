@@ -1702,7 +1702,6 @@ pub fn serialize_bank_export(
                 "bank": {
                     "name": bank.name,
                     "description": bank.description,
-                    "courseName": bank.course_name,
                     "targetExamDate": bank.target_exam_date,
                 },
                 "questions": questions.iter().map(|q| json!({

@@ -122,7 +122,6 @@ export interface QuestionBankSummary {
   id: string;
   name: string;
   description: string | null;
-  courseName: string | null;
   targetExamDate: string | null;
   daysUntilExam: number | null;
   shuffleOptionsDefault: boolean;
@@ -264,7 +263,6 @@ export interface UpdateBankInput {
   bankId: string;
   name?: string;
   description?: string;
-  courseName?: string;
   targetExamDate?: string;
   linkedExam?: ExamReference;
   dailyNewLimit?: number;
@@ -336,7 +334,6 @@ export interface ImportCommitInput {
   bankId?: string;
   newBankName?: string;
   description?: string;
-  courseName?: string;
   targetExamDate?: string;
   rawText: string;
   formatHint?: ImportFormat;

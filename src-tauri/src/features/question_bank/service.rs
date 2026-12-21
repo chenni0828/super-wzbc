@@ -287,7 +287,6 @@ pub async fn commit_import(
         input.bank_id,
         input.new_bank_name,
         input.description,
-        input.course_name,
         input.target_exam_date,
         input.linked_exam,
         input.exam_account_key,

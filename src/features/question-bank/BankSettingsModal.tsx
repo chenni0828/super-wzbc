@@ -54,7 +54,6 @@ export function BankSettingsModal({
 }: BankSettingsModalProps) {
   const viewport = useViewportMode();
   const [name, setName] = useState(bank.name);
-  const [courseName, setCourseName] = useState(bank.courseName ?? "");
   const [targetExamDate, setTargetExamDate] = useState(
     bank.targetExamDate ?? ""
   );
@@ -119,7 +118,6 @@ export function BankSettingsModal({
   useEffect(() => {
     if (!open) return;
     setName(bank.name);
-    setCourseName(bank.courseName ?? "");
     setTargetExamDate(bank.targetExamDate ?? "");
     setShuffleDefault(bank.shuffleOptionsDefault);
     setSource(examLink ? "linked" : "manual");
@@ -180,7 +178,6 @@ export function BankSettingsModal({
       const res = await updateQuestionBank({
         bankId: bank.id,
         name: name.trim(),
-        courseName: courseName.trim(),
         targetExamDate: source === "manual" ? targetExamDate.trim() : undefined,
         linkedExam: source === "linked" ? selectedExam?.reference : undefined,
         dailyNewLimit: Number(dailyLimit),
@@ -296,32 +293,17 @@ export function BankSettingsModal({
 
       <div className="shared-modal__scroll">
         <div className="qb-modal-stack">
-          <div className="qb-field-row">
-            <div className="qb-field">
-              <label className="qb-field__label" htmlFor="qb-set-name">
-                题库名称
-              </label>
-              <input
-                id="qb-set-name"
-                type="text"
-                className="qb-input"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </div>
-            <div className="qb-field">
-              <label className="qb-field__label" htmlFor="qb-set-course">
-                对应课程（选填）
-              </label>
-              <input
-                id="qb-set-course"
-                type="text"
-                className="qb-input"
-                placeholder="如：计算机组成原理"
-                value={courseName}
-                onChange={(e) => setCourseName(e.target.value)}
-              />
-            </div>
+          <div className="qb-field">
+            <label className="qb-field__label" htmlFor="qb-set-name">
+              题库名称
+            </label>
+            <input
+              id="qb-set-name"
+              type="text"
+              className="qb-input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
           </div>
 
           <div className="qb-field">
@@ -331,10 +313,7 @@ export function BankSettingsModal({
               picked={picked} setPicked={setPicked}
               linkedExamCandidates={linkedExamCandidates} examLink={examLink}
               syncing={syncing} saving={saving} handleSync={handleSync}
-              onPick={(exam) => {
-                if (!courseName.trim()) setCourseName(exam.courseName);
-                setError(null);
-              }}
+              onPick={() => setError(null)}
             />
             {source === "manual" && examLink && (
               <span className="qb-daily__hint">保存后解除教务联动。</span>

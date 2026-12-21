@@ -234,7 +234,6 @@ pub struct QuestionBankSummary {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
-    pub course_name: Option<String>,
     pub target_exam_date: Option<String>,
     pub days_until_exam: Option<i64>,
     pub shuffle_options_default: bool,
@@ -379,7 +378,6 @@ pub struct UpdateBankInput {
     pub bank_id: String,
     pub name: Option<String>,
     pub description: Option<String>,
-    pub course_name: Option<String>,
     /// 传入 `Some("")` 表示清空考试日期；传入 `Some("YYYY-MM-DD")` 表示更新；`None` 表示不改。
     pub target_exam_date: Option<String>,
     pub linked_exam: Option<crate::features::exams::models::ExamReference>,
@@ -491,7 +489,6 @@ pub struct ImportCommitInput {
     pub bank_id: Option<String>,
     pub new_bank_name: Option<String>,
     pub description: Option<String>,
-    pub course_name: Option<String>,
     pub target_exam_date: Option<String>,
     pub raw_text: String,
     pub format_hint: Option<ImportFormat>,

@@ -147,7 +147,6 @@ fn load_banks_on_conn(
                 b.id,
                 b.name,
                 b.description,
-                b.course_name,
                 b.target_exam_date,
                 b.shuffle_options_default,
                 b.wrong_auto_resolve_streak,
@@ -169,9 +168,9 @@ fn load_banks_on_conn(
 
     let rows = stmt
         .query_map([review_day_cutoff(now)], |row| {
-            let target_exam_date: Option<String> = row.get(4)?;
+            let target_exam_date: Option<String> = row.get(3)?;
             let days_until_exam = days_until_exam_date(target_exam_date.as_deref(), now);
-            let mode_raw: String = row.get(16)?;
+            let mode_raw: String = row.get(15)?;
             let daily_plan_mode = if mode_raw == "custom" {
                 "custom".to_string()
             } else {
@@ -181,23 +180,22 @@ fn load_banks_on_conn(
                 id: row.get(0)?,
                 name: row.get(1)?,
                 description: row.get(2)?,
-                course_name: row.get(3)?,
                 target_exam_date,
                 days_until_exam,
-                shuffle_options_default: row.get::<_, i64>(5)? != 0,
-                wrong_auto_resolve_streak: row.get::<_, i64>(6)?.max(1) as u32,
-                daily_new_limit: row.get::<_, i64>(15)?.clamp(0, 500) as u32,
+                shuffle_options_default: row.get::<_, i64>(4)? != 0,
+                wrong_auto_resolve_streak: row.get::<_, i64>(5)?.max(1) as u32,
+                daily_new_limit: row.get::<_, i64>(14)?.clamp(0, 500) as u32,
                 daily_plan_mode,
-                exam_finish_buffer_days: row.get::<_, i64>(17)?.clamp(1, 30) as u32,
-                created_at: row.get(7)?,
-                updated_at: row.get(8)?,
-                total_questions: row.get::<_, i64>(9)?.max(0) as u32,
-                answered_count: row.get::<_, i64>(10)?.max(0) as u32,
-                mastered_count: row.get::<_, i64>(11)?.max(0) as u32,
-                due_count: row.get::<_, i64>(12)?.max(0) as u32,
+                exam_finish_buffer_days: row.get::<_, i64>(16)?.clamp(1, 30) as u32,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+                total_questions: row.get::<_, i64>(8)?.max(0) as u32,
+                answered_count: row.get::<_, i64>(9)?.max(0) as u32,
+                mastered_count: row.get::<_, i64>(10)?.max(0) as u32,
+                due_count: row.get::<_, i64>(11)?.max(0) as u32,
                 today_new_remaining: 0,
-                wrong_count: row.get::<_, i64>(13)?.max(0) as u32,
-                favorite_count: row.get::<_, i64>(14)?.max(0) as u32,
+                wrong_count: row.get::<_, i64>(12)?.max(0) as u32,
+                favorite_count: row.get::<_, i64>(13)?.max(0) as u32,
             })
         })
         .map_err(|e| format!("遍历题库列表失败：{}", e))?;
@@ -797,7 +795,6 @@ pub async fn commit_import_questions(
     bank_id: Option<String>,
     new_bank_name: Option<String>,
     description: Option<String>,
-    course_name: Option<String>,
     target_exam_date: Option<String>,
     linked_exam: Option<ExamReference>,
     exam_account_key: Option<String>,
@@ -835,20 +832,16 @@ pub async fn commit_import_questions(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let clean_course = course_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
             let clean_date = target_exam_date
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             tx.execute(
                 "INSERT INTO qb_banks (
-                    id, name, description, course_name, target_exam_date,
+                    id, name, description, target_exam_date,
                     shuffle_options_default, wrong_auto_resolve_streak, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 2, ?6, ?6)",
-                params![bid, clean_name, clean_desc, clean_course, clean_date, now_iso],
+                 ) VALUES (?1, ?2, ?3, ?4, 0, 2, ?5, ?5)",
+                params![bid, clean_name, clean_desc, clean_date, now_iso],
             )
             .map_err(|e| format!("创建题库失败：{}", e))?;
             if let Some(exam) = linked_exam {
@@ -961,7 +954,7 @@ pub async fn commit_import_questions(
     .await
 }
 
-/// 更新题库配置（名称、课程名、目标考试日、默认选项乱序、连续答对消错阈值）。
+/// 更新题库配置（名称、目标考试日、每日计划、默认选项乱序、连续答对消错阈值）。
 pub async fn update_bank(
     db: &Database,
     input: UpdateBankInput,
@@ -998,15 +991,6 @@ pub async fn update_bank(
                 params![opt, &bank_id],
             )
             .map_err(|e| format!("更新题库简介失败：{}", e))?;
-        }
-        if let Some(course) = input.course_name {
-            let val = course.trim();
-            let opt = if val.is_empty() { None } else { Some(val) };
-            tx.execute(
-                "UPDATE qb_banks SET course_name = ?1 WHERE id = ?2",
-                params![opt, &bank_id],
-            )
-            .map_err(|e| format!("更新题库课程失败：{}", e))?;
         }
         if let Some(limit) = input.daily_new_limit {
             tx.execute(
@@ -1248,9 +1232,9 @@ pub async fn upsert_question(
                     .unwrap_or("我的自建题库");
                 tx.execute(
                     "INSERT INTO qb_banks (
-                        id, name, description, course_name, target_exam_date,
+                        id, name, description, target_exam_date,
                         shuffle_options_default, wrong_auto_resolve_streak, created_at, updated_at
-                     ) VALUES (?1, ?2, NULL, NULL, NULL, 0, 2, ?3, ?3)",
+                     ) VALUES (?1, ?2, NULL, NULL, 0, 2, ?3, ?3)",
                     params![bid, bname, now_iso],
                 )
                 .map_err(|e| format!("新建题库失败：{}", e))?;
