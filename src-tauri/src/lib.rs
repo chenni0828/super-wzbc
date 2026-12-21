@@ -150,6 +150,7 @@ pub fn run() {
             features::question_bank::commands::qb_grade_exam_subjective,
             features::question_bank::commands::qb_list_exam_history,
             features::question_bank::commands::qb_get_exam_detail,
+            features::question_bank::commands::qb_abandon_exam,
             features::question_bank::commands::qb_export_bank,
             // 系统数据清理、诊断日志导出与友情链接接口
             features::system::commands::system_clear_local_data,

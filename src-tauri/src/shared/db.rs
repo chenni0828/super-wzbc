@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 /// 本地 SQLite 主数据库文件名（落盘于 `<app_data_dir>/profile/data/superwzbc.db`）。
 pub const DB_FILENAME: &str = "superwzbc.db";
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// 账号同步缓存表清单（随账号退出或全量清理删除）。
@@ -354,6 +354,17 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), String> {
         .map_err(|e| format!("无法启动数据库初始化：{e}"))?;
     let version = query_user_version(&tx)?;
     if version == CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+    if version == 7 {
+        tx.execute_batch(
+            "ALTER TABLE qb_banks ADD COLUMN daily_plan_mode TEXT NOT NULL DEFAULT 'auto' CHECK (daily_plan_mode IN ('auto', 'custom'));
+             ALTER TABLE qb_banks ADD COLUMN exam_finish_buffer_days INTEGER NOT NULL DEFAULT 1;",
+        )
+        .map_err(|e| format!("迁移数据库 v7 -> v8 失败：{e}"))?;
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| format!("提交数据库迁移失败：{e}"))?;
         return Ok(());
     }
     let empty: bool = tx.query_row(

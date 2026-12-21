@@ -72,18 +72,24 @@ export function QuestionBankMetricCard({
     if (!data || data.bankCount === 0) {
       return null;
     }
-    if (data.dueCount > 0) {
+    const todayNew = data.todayNewRemaining ?? 0;
+    const todayTotal = data.todayTotalRemaining ?? data.dueCount + todayNew;
+    if (todayTotal > 0) {
+      const parts = [
+        data.dueCount > 0 ? `复习 ${data.dueCount}` : null,
+        todayNew > 0 ? `新学 ${todayNew}` : null,
+      ].filter(Boolean);
       const footer = data.primaryBankName
         ? data.primaryBankName
-        : `今日已刷 ${data.answeredToday} 题`;
+        : parts.join(" · ") || `今日已刷 ${data.answeredToday} 题`;
       return {
-        label: "待复习",
-        valueText: String(data.dueCount),
+        label: todayNew > 0 ? "今日待学" : "待复习",
+        valueText: String(todayTotal),
         unitText: "题",
         isNotice: true,
         footerText: footer,
         ellipsisFooter: Boolean(data.primaryBankName),
-        accessibleSummary: `题库复习，今日待复习 ${data.dueCount} 题，${footer}`,
+        accessibleSummary: `题库复习，今日待学 ${todayTotal} 题（${parts.join("，")}），${footer}`,
       };
     }
     if (data.wrongCount > 0) {

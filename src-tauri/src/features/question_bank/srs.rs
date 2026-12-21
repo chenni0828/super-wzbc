@@ -1,4 +1,4 @@
-use crate::features::question_bank::models::ForgettingCurvePoint;
+use crate::features::question_bank::models::{ForgettingCurvePoint, GlobalCalibrationStats};
 use crate::shared::time::shanghai_offset;
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate};
 
@@ -8,6 +8,148 @@ const MIN_EASE: f64 = 1.3;
 const MAX_EASE: f64 = 3.0;
 const MAX_INTERVAL_DAYS: i64 = 180;
 const MINUTES_PER_DAY: i64 = 1440;
+const MIN_CALIBRATION_SCALE: f64 = 0.70;
+const MAX_CALIBRATION_SCALE: f64 = 1.35;
+const MIN_CALIBRATION_SAMPLES: usize = 5;
+const CALIBRATION_PRIOR_SIGMA: f64 = 0.18;
+const CALIBRATION_HALF_LIFE_DAYS: f64 = 45.0;
+const CALIBRATION_FULL_CONFIDENCE_WEIGHT: f64 = 35.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CalibrationSample {
+    pub elapsed_minutes: f64,
+    pub expected_stability_minutes: f64,
+    /// 回忆得分：记住/答对 = 1.0，模糊 = 0.5，忘了/答错/不会 = 0.0。
+    pub outcome: f64,
+    pub age_days: f64,
+}
+
+/// 推演给定 SRS 阶段对应的标准基线稳定度（分钟）。
+pub fn baseline_stage_minutes(stage: u32) -> f64 {
+    let days = if stage == 0 {
+        1.0
+    } else if (stage as usize) <= EBBINGHAUS_DAYS.len() {
+        EBBINGHAUS_DAYS[(stage as usize) - 1] as f64
+    } else {
+        let extra = (stage - EBBINGHAUS_DAYS.len() as u32).min(6) as i32;
+        (15.0 * 2.5_f64.powi(extra)).min(MAX_INTERVAL_DAYS as f64)
+    };
+    days * MINUTES_PER_DAY as f64
+}
+
+/// 基于全部题库的延迟回忆样本执行贝叶斯 MAP 个性化校准，估算全局记忆稳定度倍率。
+/// 目标函数最大化近因加权对数似然与以 1.0 为中心的高斯对数先验之和，避免小样本剧烈抖动。
+pub fn calibrate_global_recall_scale(samples: &[CalibrationSample]) -> GlobalCalibrationStats {
+    let mut valid_count = 0u32;
+    let mut total_weight = 0.0_f64;
+    let mut weighted_recall = 0.0_f64;
+    let mut weighted_samples: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(samples.len());
+
+    for s in samples {
+        if !s.elapsed_minutes.is_finite()
+            || !s.expected_stability_minutes.is_finite()
+            || !s.outcome.is_finite()
+            || s.elapsed_minutes <= 0.0
+            || s.expected_stability_minutes <= 0.0
+        {
+            continue;
+        }
+        let age = if s.age_days.is_finite() {
+            s.age_days.max(0.0)
+        } else {
+            0.0
+        };
+        let weight = 0.5_f64.powf(age / CALIBRATION_HALF_LIFE_DAYS);
+        let outcome = s.outcome.clamp(0.0, 1.0);
+        valid_count = valid_count.saturating_add(1);
+        total_weight += weight;
+        weighted_recall += weight * outcome;
+        weighted_samples.push((
+            s.elapsed_minutes,
+            s.expected_stability_minutes,
+            outcome,
+            weight,
+        ));
+    }
+
+    let observed_recall_pct = if total_weight > 0.0 {
+        Some(((weighted_recall / total_weight) * 100.0).round().clamp(0.0, 100.0) as u32)
+    } else {
+        None
+    };
+    let confidence_pct = ((total_weight / CALIBRATION_FULL_CONFIDENCE_WEIGHT).min(1.0) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u32;
+
+    if (valid_count as usize) < MIN_CALIBRATION_SAMPLES {
+        return GlobalCalibrationStats {
+            interval_scale: 1.0,
+            sample_count: valid_count,
+            observed_recall_pct,
+            confidence_pct,
+            active: false,
+        };
+    }
+
+    let prior_coeff = 1.0 / (2.0 * CALIBRATION_PRIOR_SIGMA * CALIBRATION_PRIOR_SIGMA);
+    let objective = |alpha: f64| -> f64 {
+        let mut ll = -alpha.ln().powi(2) * prior_coeff;
+        for &(elapsed, stability, outcome, weight) in &weighted_samples {
+            let pred = 0.8_f64
+                .powf(elapsed / (stability * alpha))
+                .clamp(1e-4, 1.0 - 1e-4);
+            ll += weight * (outcome * pred.ln() + (1.0 - outcome) * (1.0 - pred).ln());
+        }
+        ll
+    };
+
+    // 1. 粗网格扫描定位全局最优点区间，2. 黄金分割精搜收敛至 1e-5 精度。
+    let steps = 65usize;
+    let step_size = (MAX_CALIBRATION_SCALE - MIN_CALIBRATION_SCALE) / steps as f64;
+    let mut best_alpha = 1.0;
+    let mut best_val = objective(1.0);
+    for idx in 0..=steps {
+        let cand = MIN_CALIBRATION_SCALE + idx as f64 * step_size;
+        let val = objective(cand);
+        if val > best_val {
+            best_val = val;
+            best_alpha = cand;
+        }
+    }
+
+    let mut left = (best_alpha - step_size).max(MIN_CALIBRATION_SCALE);
+    let mut right = (best_alpha + step_size).min(MAX_CALIBRATION_SCALE);
+    let phi = 0.618_033_988_749_894_9_f64;
+    let mut c = right - phi * (right - left);
+    let mut d = left + phi * (right - left);
+    let mut fc = objective(c);
+    let mut fd = objective(d);
+    for _ in 0..24 {
+        if fc >= fd {
+            right = d;
+            d = c;
+            fd = fc;
+            c = right - phi * (right - left);
+            fc = objective(c);
+        } else {
+            left = c;
+            c = d;
+            fc = fd;
+            d = left + phi * (right - left);
+            fd = objective(d);
+        }
+    }
+
+    let optimal = ((left + right) * 0.5).clamp(MIN_CALIBRATION_SCALE, MAX_CALIBRATION_SCALE);
+    let rounded = (optimal * 1000.0).round() / 1000.0;
+    GlobalCalibrationStats {
+        interval_scale: rounded,
+        sample_count: valid_count,
+        observed_recall_pct,
+        confidence_pct,
+        active: true,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SrsSnapshot {

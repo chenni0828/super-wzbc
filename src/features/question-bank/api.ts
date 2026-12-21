@@ -39,6 +39,8 @@ const EMPTY_OVERVIEW: QuestionBankOverviewSummary = {
   bankCount: 0,
   totalQuestions: 0,
   dueCount: 0,
+  todayNewRemaining: 0,
+  todayTotalRemaining: 0,
   wrongCount: 0,
   favoriteCount: 0,
   answeredToday: 0,
@@ -170,11 +172,12 @@ export function getQuestionBankDetail(
 }
 
 export function getBankMemoryAnalytics(
-  bankId: string
+  bankId?: string | null
 ): Promise<ApiResponse<BankMemoryAnalytics>> {
+  const normalized = bankId?.trim() || undefined;
   return invokeBackend<BankMemoryAnalytics>(
     "qb_get_bank_memory_analytics",
-    { input: { bankId } },
+    { input: { bankId: normalized } },
     () => previewUnavailable("读取艾宾浩斯记忆曲线")
   );
 }
@@ -452,6 +455,16 @@ export function getMockExamDetail(
     "qb_get_exam_detail",
     { input: { examId } },
     () => previewUnavailable("读取模拟考详情")
+  );
+}
+
+export function abandonMockExam(
+  examId: string
+): Promise<ApiResponse<boolean>> {
+  return invokeBackend<boolean>(
+    "qb_abandon_exam",
+    { input: { examId } },
+    () => previewUnavailable("放弃未完成模拟考")
   );
 }
 

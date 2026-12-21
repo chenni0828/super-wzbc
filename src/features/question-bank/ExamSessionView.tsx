@@ -32,7 +32,7 @@ import { useSwipeNavigation } from "./useSwipeNavigation";
 interface ExamSessionViewProps {
   initialExam: ExamSessionDetail;
   onExit: () => void;
-  onRetryWrong: () => void;
+  onRetryWrong: (questionIds: string[]) => void;
   onNotice: (message: string, tone: "info" | "error") => void;
   onDataMutated: () => void;
 }
@@ -69,7 +69,13 @@ export function ExamSessionView({
 }: ExamSessionViewProps) {
   const viewport = useViewportMode();
   const [exam, setExam] = useState<ExamSessionDetail>(initialExam);
-  const [currentIndex, setCurrentIndex] = useState(0);
+  const [currentIndex, setCurrentIndex] = useState(() => {
+    if (initialExam.summary.status !== "in_progress") return 0;
+    const firstUnanswered = initialExam.items.findIndex(
+      (item) => !isAnswered(item.userAnswer)
+    );
+    return firstUnanswered >= 0 ? firstUnanswered : 0;
+  });
   const [elapsedSeconds, setElapsedSeconds] = useState(
     initialExam.summary.elapsedSeconds
   );
@@ -607,7 +613,7 @@ export function ExamSessionView({
               <button
                 type="button"
                 className="subpage-topbar__action"
-                onClick={onRetryWrong}
+                onClick={() => onRetryWrong(exam.wrongQuestionIds)}
                 data-testid="qb-exam-retry-wrong-btn"
               >
                 <RotateCcw size={14} strokeWidth={1.9} aria-hidden="true" />

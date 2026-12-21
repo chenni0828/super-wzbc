@@ -239,10 +239,14 @@ pub struct QuestionBankSummary {
     pub days_until_exam: Option<i64>,
     pub shuffle_options_default: bool,
     pub wrong_auto_resolve_streak: u32,
+    pub daily_new_limit: u32,
+    pub daily_plan_mode: String,
+    pub exam_finish_buffer_days: u32,
     pub total_questions: u32,
     pub answered_count: u32,
     pub mastered_count: u32,
     pub due_count: u32,
+    pub today_new_remaining: u32,
     pub wrong_count: u32,
     pub favorite_count: u32,
     pub created_at: String,
@@ -256,6 +260,8 @@ pub struct QuestionBankOverviewSummary {
     pub bank_count: u32,
     pub total_questions: u32,
     pub due_count: u32,
+    pub today_new_remaining: u32,
+    pub today_total_remaining: u32,
     pub wrong_count: u32,
     pub favorite_count: u32,
     pub answered_today: u32,
@@ -332,6 +338,10 @@ pub struct BankDailyStudyPlan {
     pub tomorrow_review_due: u32,
     pub tomorrow_new_target: u32,
     pub daily_new_limit: u32,
+    pub daily_plan_mode: String,
+    pub exam_finish_buffer_days: u32,
+    pub recommended_daily_new: Option<u32>,
+    pub extra_batch_size: u32,
 }
 
 /// 活跃练习会话摘要（用于工作台显示「继续上次进度」）。
@@ -374,6 +384,8 @@ pub struct UpdateBankInput {
     pub target_exam_date: Option<String>,
     pub linked_exam: Option<crate::features::exams::models::ExamReference>,
     pub daily_new_limit: Option<u32>,
+    pub daily_plan_mode: Option<String>,
+    pub exam_finish_buffer_days: Option<u32>,
     pub shuffle_options_default: Option<bool>,
     pub wrong_auto_resolve_streak: Option<u32>,
 }
@@ -382,6 +394,12 @@ pub struct UpdateBankInput {
 #[serde(rename_all = "camelCase")]
 pub struct BankIdInput {
     pub bank_id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryAnalyticsInput {
+    pub bank_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -610,6 +628,10 @@ pub struct PracticeFilter {
     pub shuffle_questions: Option<bool>,
     pub limit: Option<usize>,
     pub custom_question_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_new_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advance_review_tomorrow: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -640,6 +662,8 @@ pub struct PracticeSessionDetail {
     pub current_slot_id: Option<String>,
     pub status: String,
     pub resumed: bool,
+    pub bank_unseen_count: u32,
+    pub extra_batch_size: u32,
     pub questions: Vec<QuestionItem>,
     pub slots: Vec<PracticeSessionSlot>,
 }
@@ -831,13 +855,25 @@ pub struct MemoryStageDistribution {
     pub long_term: u32,
 }
 
-/// 单题库艾宾浩斯记忆分析响应（供工作台「曲线」分段渲染）。
+/// 全库个性化记忆校准状态（跨所有题库与正式学习模式统一估算并应用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalCalibrationStats {
+    pub interval_scale: f64,
+    pub sample_count: u32,
+    pub observed_recall_pct: Option<u32>,
+    pub confidence_pct: u32,
+    pub active: bool,
+}
+
+/// 艾宾浩斯记忆分析响应（`bank_id = None` 时为全部题库全局汇总，否则为指定单题库）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BankMemoryAnalytics {
-    pub bank_id: String,
+    pub bank_id: Option<String>,
     pub total_questions: u32,
     pub learned_count: u32,
+    pub mastered_count: u32,
     pub due_now_count: u32,
     pub due_today_count: u32,
     pub overdue_count: u32,
@@ -850,6 +886,7 @@ pub struct BankMemoryAnalytics {
     pub stage_distribution: MemoryStageDistribution,
     pub total_review_pairs: u32,
     pub interval_scale: f64,
+    pub calibration: GlobalCalibrationStats,
 }
 
 #[derive(Debug, Clone, Deserialize)]

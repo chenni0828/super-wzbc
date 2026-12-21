@@ -1,6 +1,7 @@
 use super::{
-    bank_recall_scale, ensure_question_state_row, load_practice_slots, load_question_by_id_on_conn,
-    load_question_state_on_conn, map_practice_slot, PRACTICE_SLOT_FIELDS,
+    ensure_question_state_row, global_recall_calibration, load_practice_slots,
+    load_question_by_id_on_conn, load_question_state_on_conn, map_practice_slot,
+    PRACTICE_SLOT_FIELDS,
 };
 use crate::features::question_bank::models::{
     MarkPracticeUnknownInput, PracticeMode, PracticeMutationResult, PracticeResult,
@@ -490,7 +491,7 @@ fn schedule_attempt(
         consecutive_correct: previous.consecutive_correct,
         is_wrong: previous.is_wrong,
     };
-    let recall_scale = bank_recall_scale(tx, &question.bank_id, review_at.date_naive());
+    let recall_scale = global_recall_calibration(tx, review_at).interval_scale;
     // 错答即使自评为记住，也要在次日复习，不能跳过巩固。
     let rating = match attempt.result {
         PracticeResult::Wrong | PracticeResult::Unknown => 1,

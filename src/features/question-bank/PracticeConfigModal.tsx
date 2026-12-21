@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { Shuffle, X } from "lucide-react";
+import { ListOrdered, RotateCcw, Shuffle, X } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
 import type {
+  ActiveSessionBrief,
   ChapterStats,
   PracticeFilter,
   TypeCountItem,
@@ -14,9 +15,15 @@ interface PracticeConfigModalProps {
   bankId: string;
   chapters: readonly ChapterStats[];
   typeCounts: readonly TypeCountItem[];
+  activeSessions?: readonly ActiveSessionBrief[];
   defaultShuffleOptions: boolean;
   onClose: () => void;
-  onStart: (mode: "topic" | "memorize", filter: PracticeFilter) => void;
+  onStart: (
+    mode: "topic" | "memorize",
+    filter: PracticeFilter,
+    forceNew?: boolean,
+    resumeSessionId?: string
+  ) => void;
 }
 
 interface StoredPracticeConfig {
@@ -60,11 +67,38 @@ function writeStoredConfig(bankId: string, cfg: StoredPracticeConfig) {
   }
 }
 
+function sameList(a?: readonly string[], b?: readonly string[]): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  return left.length === right.length && left.every((item, idx) => item === right[idx]);
+}
+
+function matchesFilter(
+  saved: PracticeFilter | null | undefined,
+  current: PracticeFilter
+): boolean {
+  if (!saved) return false;
+  if (saved.customQuestionIds && saved.customQuestionIds.length > 0) {
+    return false;
+  }
+  return (
+    sameList(saved.chapters, current.chapters) &&
+    sameList(saved.sections, current.sections) &&
+    sameList(saved.typeLabels, current.typeLabels) &&
+    Boolean(saved.onlyUnanswered) === Boolean(current.onlyUnanswered) &&
+    Boolean(saved.onlyWrong) === Boolean(current.onlyWrong) &&
+    Boolean(saved.shuffleOptions) === Boolean(current.shuffleOptions) &&
+    Boolean(saved.shuffleQuestions) === Boolean(current.shuffleQuestions) &&
+    (saved.limit ?? 0) === (current.limit ?? 0)
+  );
+}
+
 export function PracticeConfigModal({
   open,
   bankId,
   chapters,
   typeCounts,
+  activeSessions = [],
   defaultShuffleOptions,
   onClose,
   onStart,
@@ -142,6 +176,17 @@ export function PracticeConfigModal({
     setLimitVal("0");
   };
 
+  const applySequentialAllPreset = () => {
+    setSelectedChapters([]);
+    setSelectedSections([]);
+    setSelectedTypeLabels([]);
+    setOnlyUnanswered(false);
+    setOnlyWrong(false);
+    setShuffleQuestions(false);
+    setStudyStyle("practice");
+    setLimitVal("0");
+  };
+
   const resetAll = () => {
     setSelectedChapters([]);
     setSelectedSections([]);
@@ -154,8 +199,41 @@ export function PracticeConfigModal({
     setLimitVal("0");
   };
 
-  const handleConfirm = () => {
+  const currentFilter = useMemo<PracticeFilter>(() => {
     const limitNum = Number(limitVal);
+    return {
+      chapters: selectedChapters,
+      sections: selectedSections,
+      typeLabels: selectedTypeLabels,
+      onlyUnanswered,
+      onlyWrong,
+      shuffleOptions,
+      shuffleQuestions,
+      limit: limitNum > 0 ? limitNum : undefined,
+    };
+  }, [
+    selectedChapters,
+    selectedSections,
+    selectedTypeLabels,
+    onlyUnanswered,
+    onlyWrong,
+    shuffleOptions,
+    shuffleQuestions,
+    limitVal,
+  ]);
+
+  const targetMode: "topic" | "memorize" =
+    studyStyle === "memorize" ? "memorize" : "topic";
+
+  const matchedSession = useMemo(
+    () =>
+      activeSessions.find(
+        (s) => s.mode === targetMode && matchesFilter(s.filter, currentFilter)
+      ) ?? null,
+    [activeSessions, targetMode, currentFilter]
+  );
+
+  const handleConfirm = (forceNew = false) => {
     writeStoredConfig(bankId, {
       chapters: selectedChapters,
       sections: selectedSections,
@@ -167,17 +245,12 @@ export function PracticeConfigModal({
       studyStyle,
       limitVal,
     });
-    const targetMode = studyStyle === "memorize" ? "memorize" : "topic";
-    onStart(targetMode, {
-      chapters: selectedChapters,
-      sections: selectedSections,
-      typeLabels: selectedTypeLabels,
-      onlyUnanswered,
-      onlyWrong,
-      shuffleOptions,
-      shuffleQuestions,
-      limit: limitNum > 0 ? limitNum : undefined,
-    });
+    onStart(
+      targetMode,
+      currentFilter,
+      forceNew,
+      !forceNew ? matchedSession?.id : undefined
+    );
     onClose();
   };
 
@@ -213,6 +286,15 @@ export function PracticeConfigModal({
           <div className="qb-field">
             <label className="qb-field__label">快捷预设</label>
             <div className="qb-filter-row">
+              <button
+                type="button"
+                className="qb-light-btn"
+                onClick={applySequentialAllPreset}
+                data-testid="qb-preset-sequential-all"
+              >
+                <ListOrdered size={13} strokeWidth={2} aria-hidden="true" />
+                <span>全库顺序刷</span>
+              </button>
               <button
                 type="button"
                 className="qb-light-btn"
@@ -386,21 +468,54 @@ export function PracticeConfigModal({
               ariaLabel="选择练习题量"
             />
           </div>
+          {matchedSession && (
+            <div
+              className="qb-resume-match-hint tabular"
+              data-testid="qb-topic-resume-hint"
+            >
+              该配置有未完成进度（已答 {matchedSession.answeredCount}/
+              {matchedSession.totalCount} 题），可继续上次进度或重新抽题开始。
+            </div>
+          )}
         </div>
       </div>
 
       <div className="qb-modal-footer">
-        <button type="button" className="btn-secondary" onClick={onClose}>
-          取消
-        </button>
-        <button
-          type="button"
-          className="btn-primary"
-          onClick={handleConfirm}
-          data-testid="qb-topic-start-btn"
-        >
-          {studyStyle === "memorize" ? "开始背题" : "开始练习"}
-        </button>
+        {matchedSession ? (
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => handleConfirm(true)}
+              data-testid="qb-topic-restart-btn"
+            >
+              <RotateCcw size={14} strokeWidth={2} aria-hidden="true" />
+              <span>重新抽题</span>
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => handleConfirm(false)}
+              data-testid="qb-topic-resume-btn"
+            >
+              继续上次进度
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="btn-secondary" onClick={onClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => handleConfirm(false)}
+              data-testid="qb-topic-start-btn"
+            >
+              {studyStyle === "memorize" ? "开始背题" : "开始练习"}
+            </button>
+          </>
+        )}
       </div>
     </ModalSheet>
   );

@@ -9,7 +9,6 @@ import {
   ChevronUp,
   ClipboardList,
   Eye,
-  ListOrdered,
   Plus,
   Settings,
   SlidersHorizontal,
@@ -39,7 +38,6 @@ interface BankWorkspaceViewProps {
   onReload: () => void;
   onBack: () => void;
   onOpenImportAppend: () => void;
-  onOpenLearningAnalysis: () => void;
   onStartPractice: (
     mode: PracticeMode,
     filter?: PracticeFilter,
@@ -47,6 +45,7 @@ interface BankWorkspaceViewProps {
     resumeSessionId?: string
   ) => void;
   onAbandonSession: (sessionId: string) => void;
+  onAbandonExam: (examId: string) => void;
   onStartExam: (config: ExamConfigInput) => Promise<void>;
   onOpenExamHistoryItem: (examId: string) => void;
   onBankUpdated: (message: string) => void;
@@ -60,9 +59,9 @@ export function BankWorkspaceView({
   onReload,
   onBack,
   onOpenImportAppend,
-  onOpenLearningAnalysis,
   onStartPractice,
   onAbandonSession,
+  onAbandonExam,
   onStartExam,
   onOpenExamHistoryItem,
   onBankUpdated,
@@ -72,6 +71,9 @@ export function BankWorkspaceView({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [topicModalOpen, setTopicModalOpen] = useState(false);
   const [examModalOpen, setExamModalOpen] = useState(false);
+  const [confirmAbandonExamId, setConfirmAbandonExamId] = useState<
+    string | null
+  >(null);
   const [expandedChapters, setExpandedChapters] = useState<
     Record<string, boolean>
   >({});
@@ -84,12 +86,99 @@ export function BankWorkspaceView({
 
   const bank = detail?.bank;
   const plan = detail?.dailyStudyPlan;
-  const dailySession = detail?.activeSessions.find((s) => s.mode === "ebbinghaus");
-  const remaining = plan ? plan.reviewDue + plan.newRemaining : 0;
-  const dailyActive = remaining > 0 || Boolean(dailySession);
+  const dailySession = detail?.activeSessions.find(
+    (s) => s.mode === "ebbinghaus"
+  );
+  const isExtraSession = Boolean(dailySession?.filter?.extraNewCount);
+  const isAdvanceSession = Boolean(
+    dailySession?.filter?.advanceReviewTomorrow
+  );
+  const dailySessionRemaining = dailySession
+    ? Math.max(0, dailySession.totalCount - dailySession.answeredCount)
+    : 0;
+  const planRemaining = plan ? plan.reviewDue + plan.newRemaining : 0;
+  const extraBatchSize = plan?.extraBatchSize ?? 0;
   const inProgressExam =
     detail?.recentExams.find((ex) => ex.status === "in_progress") ?? null;
-  const latestResume = detail?.activeSessions.find((s) => s.mode !== "ebbinghaus");
+  const latestResume = detail?.activeSessions.find(
+    (s) => s.mode !== "ebbinghaus"
+  );
+
+  useEffect(() => {
+    setConfirmAbandonExamId(null);
+  }, [inProgressExam?.id]);
+
+  // 融合「今日学习计划 + 顺序刷题」主卡片状态计算（全状态可行动，永不死锁）
+  const dailyCard = (() => {
+    if (!bank || !plan) return null;
+    const hasUnfinishedExtraOrRetry =
+      Boolean(dailySession) &&
+      dailySessionRemaining > 0 &&
+      (planRemaining === 0 || isExtraSession || isAdvanceSession);
+
+    if (hasUnfinishedExtraOrRetry && dailySession) {
+      const badge = isExtraSession
+        ? "顺序加练"
+        : isAdvanceSession
+          ? "提前复习"
+          : "巩固复测";
+      const headline = isExtraSession
+        ? `顺序加练进行中 · 剩 ${dailySessionRemaining} 题`
+        : isAdvanceSession
+          ? `提前复习进行中 · 剩 ${dailySessionRemaining} 题`
+          : `继续本轮巩固 · 剩 ${dailySessionRemaining} 题`;
+      return {
+        badge,
+        headline,
+        hint: `今日已新学 ${plan.newCompleted} 题 · 题库进度 ${bank.answeredCount}/${bank.totalQuestions}`,
+        actionLabel: isExtraSession ? "继续加练" : "继续",
+        onClick: () =>
+          onStartPractice("ebbinghaus", undefined, false, dailySession.id),
+      };
+    }
+
+    if (planRemaining > 0) {
+      return {
+        badge: plan.dailyPlanMode === "custom" ? "自定义计划" : "按序推进",
+        headline: `复习 ${plan.reviewDue} · 新学 ${plan.newRemaining}`,
+        hint: `今日已新学 ${plan.newCompleted}${plan.newTarget > 0 ? `/${plan.newTarget}` : ""} 题${
+          plan.overdue > 0 ? ` · 逾期 ${plan.overdue} 题` : ""
+        } · 总进度 ${bank.answeredCount}/${bank.totalQuestions}`,
+        actionLabel: dailySession ? "继续" : "开始",
+        onClick: () => onStartPractice("ebbinghaus"),
+      };
+    }
+
+    if (plan.unseen > 0 && extraBatchSize > 0) {
+      return {
+        badge: "今日计划已完成",
+        headline: `已学 ${bank.answeredCount}/${bank.totalQuestions} 题`,
+        hint: `今日已新学 ${plan.newCompleted} 题 · 还可按顺序继续学 ${plan.unseen} 道新题`,
+        actionLabel: `顺序加练 +${extraBatchSize}`,
+        onClick: () =>
+          onStartPractice("ebbinghaus", { extraNewCount: extraBatchSize }, true),
+      };
+    }
+
+    if (plan.tomorrowReviewDue > 0) {
+      return {
+        badge: "今日计划已完成",
+        headline: `全库已首刷 · 明日待复习 ${plan.tomorrowReviewDue} 题`,
+        hint: `今日复习已清空，可提前进入明日艾宾浩斯巩固`,
+        actionLabel: "提前复习",
+        onClick: () =>
+          onStartPractice("ebbinghaus", { advanceReviewTomorrow: true }, true),
+      };
+    }
+
+    return {
+      badge: "今日计划已完成",
+      headline: `全库均已首刷 (${bank.totalQuestions}/${bank.totalQuestions})`,
+      hint: "今日复习已清空，可随时按题库顺序再刷一轮",
+      actionLabel: "顺序重刷",
+      onClick: () => onStartPractice("sequential", undefined, true),
+    };
+  })();
 
   return (
     <div className="qb-page" data-testid="qb-bank-workspace">
@@ -229,19 +318,58 @@ export function BankWorkspaceView({
                     </span>
                   </div>
                   <div className="qb-resume-bar__actions">
-                    <button
-                      type="button"
-                      className="qb-light-btn"
-                      onClick={() => onOpenExamHistoryItem(inProgressExam.id)}
-                      data-testid="qb-resume-exam-btn"
-                    >
-                      <span>继续考试</span>
-                      <ChevronRight
-                        size={14}
-                        strokeWidth={2}
-                        aria-hidden="true"
-                      />
-                    </button>
+                    {confirmAbandonExamId === inProgressExam.id ? (
+                      <>
+                        <button
+                          type="button"
+                          className="qb-light-btn qb-light-btn--danger"
+                          onClick={() => {
+                            setConfirmAbandonExamId(null);
+                            onAbandonExam(inProgressExam.id);
+                          }}
+                          data-testid="qb-abandon-exam-confirm-btn"
+                        >
+                          <span>确认放弃</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="qb-light-btn"
+                          onClick={() => setConfirmAbandonExamId(null)}
+                        >
+                          <span>取消</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="qb-light-btn"
+                          onClick={() =>
+                            onOpenExamHistoryItem(inProgressExam.id)
+                          }
+                          data-testid="qb-resume-exam-btn"
+                        >
+                          <span>继续考试</span>
+                          <ChevronRight
+                            size={14}
+                            strokeWidth={2}
+                            aria-hidden="true"
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          className="qb-icon-btn"
+                          onClick={() =>
+                            setConfirmAbandonExamId(inProgressExam.id)
+                          }
+                          aria-label="放弃该未完成模拟考"
+                          title="放弃未完成模拟考（不计入错题本）"
+                          data-testid="qb-abandon-exam-btn"
+                        >
+                          <X size={14} strokeWidth={2} aria-hidden="true" />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               ) : latestResume ? (
@@ -295,46 +423,48 @@ export function BankWorkspaceView({
                 </div>
               ) : null}
 
-              {plan && (
+              {plan && dailyCard && (
                 <section className="qb-daily tabular" aria-label="今日学习计划">
                   <button
                     type="button"
                     className="qb-daily__start"
-                    onClick={() => onStartPractice("ebbinghaus")}
-                    disabled={!dailyActive}
+                    onClick={dailyCard.onClick}
                     data-testid="qb-mode-ebbinghaus"
                   >
                     <span className="qb-daily__body">
                       <span className="qb-daily__title">
-                        <Brain size={16} aria-hidden="true" />今日学习
+                        <Brain size={16} aria-hidden="true" />
+                        <span>今日学习</span>
+                        <span className="qb-pill qb-daily__badge">
+                          {dailyCard.badge}
+                        </span>
                       </span>
                       <strong className="qb-daily__count">
-                        {remaining > 0
-                          ? `复习 ${plan.reviewDue} · 新学 ${plan.newRemaining}`
-                          : dailySession && dailySession.answeredCount < dailySession.totalCount
-                            ? "继续本轮巩固"
-                            : "今日计划已完成"}
+                        {dailyCard.headline}
                       </strong>
-                      <span className="qb-daily__hint">
-                        今日已新学 {plan.newCompleted} 题
-                        {plan.newTarget > 0 && ` · 目标 ${plan.newTarget} 题`}
-                        {plan.overdue > 0 && ` · 逾期 ${plan.overdue} 题`}
-                      </span>
+                      <span className="qb-daily__hint">{dailyCard.hint}</span>
                     </span>
-                    {dailyActive && (
-                      <span className="qb-daily__go">
-                        {!dailySession ? "开始" : remaining === 0 && dailySession.answeredCount === dailySession.totalCount ? "查看" : "继续"}
-                        <ChevronRight size={15} aria-hidden="true" />
-                      </span>
-                    )}
+                    <span className="qb-daily__go">
+                      {dailyCard.actionLabel}
+                      <ChevronRight size={15} aria-hidden="true" />
+                    </span>
                   </button>
                   <div className="qb-daily__footer">
-                    <span>明日复习 {plan.tomorrowReviewDue} · 预计新学 {plan.tomorrowNewTarget}</span>
-                    <button type="button" className="qb-field-switch" onClick={() => setSettingsOpen(true)}>
+                    <span>
+                      明日复习 {plan.tomorrowReviewDue} · 预计新学{" "}
+                      {plan.tomorrowNewTarget}
+                    </span>
+                    <button
+                      type="button"
+                      className="qb-field-switch"
+                      onClick={() => setSettingsOpen(true)}
+                    >
                       {detail.examLink?.needsReview
                         ? "核对考期"
-                        : bank.targetExamDate && bank.daysUntilExam != null && bank.daysUntilExam >= 0
-                          ? `${bank.targetExamDate.slice(5)}${detail.examLink ? " " + detail.examLink.startsAt.slice(11,16) : ""} 开考`
+                        : bank.targetExamDate &&
+                            bank.daysUntilExam != null &&
+                            bank.daysUntilExam >= 0
+                          ? `${bank.targetExamDate.slice(5)}${detail.examLink ? " " + detail.examLink.startsAt.slice(11, 16) : ""} 开考`
                           : "设置考期"}
                       <ChevronRight size={14} aria-hidden="true" />
                     </button>
@@ -342,23 +472,8 @@ export function BankWorkspaceView({
                 </section>
               )}
 
-              {/* 4 格精简高频入口（顺序 / 背题 / 自由组合含随机 / 模拟考试） */}
+              {/* 3 格精简辅助入口（背题 / 自由组合含顺序与随机 / 模拟考试） */}
               <section className="qb-quick-grid" aria-label="刷题模式">
-                <button
-                  type="button"
-                  className="qb-quick-tile"
-                  onClick={() => onStartPractice("sequential")}
-                  data-testid="qb-mode-sequential"
-                >
-                  <span className="qb-quick-tile__icon">
-                    <ListOrdered size={16} strokeWidth={1.9} aria-hidden="true" />
-                  </span>
-                  <span className="qb-quick-tile__title">顺序刷题</span>
-                  <span className="qb-quick-tile__meta tabular">
-                    {bank.answeredCount}/{bank.totalQuestions}
-                  </span>
-                </button>
-
                 <button
                   type="button"
                   className="qb-quick-tile"
@@ -386,7 +501,7 @@ export function BankWorkspaceView({
                     />
                   </span>
                   <span className="qb-quick-tile__title">自由组合</span>
-                  <span className="qb-quick-tile__meta">章节 · 随机</span>
+                  <span className="qb-quick-tile__meta">顺序 · 章节 · 随机</span>
                 </button>
 
                 <button
@@ -674,7 +789,6 @@ export function BankWorkspaceView({
             examLink={detail.examLink}
             plan={detail.dailyStudyPlan}
             onSynced={onReload}
-            onOpenLearningAnalysis={onOpenLearningAnalysis}
             onClose={() => setSettingsOpen(false)}
             onUpdated={onBankUpdated}
             onDeleted={onBankDeleted}
@@ -685,9 +799,12 @@ export function BankWorkspaceView({
             bankId={bank.id}
             chapters={detail.chapters}
             typeCounts={detail.typeCounts}
+            activeSessions={detail.activeSessions}
             defaultShuffleOptions={bank.shuffleOptionsDefault}
             onClose={() => setTopicModalOpen(false)}
-            onStart={(mode, filter) => onStartPractice(mode, filter)}
+            onStart={(mode, filter, forceNew, resumeSessionId) =>
+              onStartPractice(mode, filter, forceNew, resumeSessionId)
+            }
           />
 
           <ExamConfigModal

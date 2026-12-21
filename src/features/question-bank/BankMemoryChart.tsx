@@ -33,6 +33,7 @@ import type { BankMemoryAnalytics } from "./types";
 
 interface BankMemoryChartProps {
   analytics: BankMemoryAnalytics | null;
+  isGlobal?: boolean;
   loading: boolean;
   error: string | null;
   onReload: () => void;
@@ -47,6 +48,7 @@ const MIN_OBSERVED_SAMPLES = 3;
 
 export const BankMemoryChart = memo(function BankMemoryChart({
   analytics,
+  isGlobal = false,
   loading,
   error,
   onReload,
@@ -58,7 +60,7 @@ export const BankMemoryChart = memo(function BankMemoryChart({
   const pointerDownXRef = useRef<number | null>(null);
   const pointerMovedRef = useRef(false);
 
-  const [tab, setTab] = useState<MemoryChartTab>("forecast");
+  const [tab, setTab] = useState<MemoryChartTab>("forgetting");
   const [forecastRange, setForecastRange] = useState<ForecastRange>("7d");
   const [trendRange, setTrendRange] = useState<TrendRange>("14d");
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
@@ -649,24 +651,28 @@ export const BankMemoryChart = memo(function BankMemoryChart({
         </div>
 
         <div className="qb-kpi-card">
-          <span className="qb-kpi-card__label">长期掌握</span>
+          <span className="qb-kpi-card__label">已掌握</span>
           <span
             className="qb-kpi-card__val"
             data-testid="qb-curve-kpi-mastered"
           >
-            {dist.longTerm}
+            {analytics.masteredCount ?? dist.mediumTerm + dist.longTerm}
           </span>
           <span className="qb-kpi-card__sub">
-            {analytics.daysUntilExam != null && analytics.daysUntilExam >= 0
-              ? analytics.daysUntilExam === 0
-                ? "今日考试"
-                : `距考 ${analytics.daysUntilExam} 天`
-              : "≥ 7 天复习阶梯"}
+            {`长期掌握 ${dist.longTerm} 题${
+              !isGlobal &&
+              analytics.daysUntilExam != null &&
+              analytics.daysUntilExam >= 0
+                ? analytics.daysUntilExam === 0
+                  ? " · 今日考试"
+                  : ` · 距考 ${analytics.daysUntilExam} 天`
+                : ""
+            }`}
           </span>
         </div>
       </section>
 
-      {/* 主折线图卡片：三视图可切换 */}
+      {/* 主折线图卡片：三视图可切换（默认艾宾浩斯遗忘曲线） */}
       <section
         className="qb-chart-card"
         aria-label="艾宾浩斯记忆折线图"
@@ -682,22 +688,22 @@ export const BankMemoryChart = memo(function BankMemoryChart({
             <button
               type="button"
               role="tab"
-              aria-selected={tab === "forecast"}
-              className={`qb-chart-tabs__btn${tab === "forecast" ? " is-active" : ""}`}
-              onClick={() => handleSwitchTab("forecast")}
-              data-testid="qb-chart-tab-forecast"
-            >
-              复习规划
-            </button>
-            <button
-              type="button"
-              role="tab"
               aria-selected={tab === "forgetting"}
               className={`qb-chart-tabs__btn${tab === "forgetting" ? " is-active" : ""}`}
               onClick={() => handleSwitchTab("forgetting")}
               data-testid="qb-chart-tab-forgetting"
             >
               遗忘曲线
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "forecast"}
+              className={`qb-chart-tabs__btn${tab === "forecast" ? " is-active" : ""}`}
+              onClick={() => handleSwitchTab("forecast")}
+              data-testid="qb-chart-tab-forecast"
+            >
+              复习规划
             </button>
             <button
               type="button"
@@ -1003,7 +1009,9 @@ export const BankMemoryChart = memo(function BankMemoryChart({
               <>
                 <span className="qb-chart__legend-item">
                   <span className="qb-chart__swatch qb-chart__swatch--solid" />
-                  <span>本题库记忆曲线</span>
+                  <span>
+                    {isGlobal ? "全库个性化曲线" : "本题库记忆曲线"}
+                  </span>
                 </span>
                 <span className="qb-chart__legend-item">
                   <span className="qb-chart__swatch qb-chart__swatch--dashed" />

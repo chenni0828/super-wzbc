@@ -81,9 +81,11 @@ export function useQuestionBankEntryStatus(
     if (data.bankCount === 0) {
       return { text: "未导入" };
     }
-    if (data.dueCount > 0) {
+    const todayNew = data.todayNewRemaining ?? 0;
+    const todayTotal = data.todayTotalRemaining ?? data.dueCount + todayNew;
+    if (todayTotal > 0) {
       return {
-        text: `待复习 ${data.dueCount} 题`,
+        text: todayNew > 0 ? `今日待学 ${todayTotal} 题` : `待复习 ${todayTotal} 题`,
         tone: "normal",
       };
     }

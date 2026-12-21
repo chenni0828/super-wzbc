@@ -24,6 +24,7 @@ import {
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import {
+  abandonMockExam,
   abandonPracticeSession,
   getMockExamDetail,
   getQuestionBankDetail,
@@ -72,7 +73,7 @@ type OverviewTab = "banks" | "search";
 type ActiveScreen =
   | { kind: "overview" }
   | { kind: "workspace"; bankId: string }
-  | { kind: "analysis"; bankId: string; fromBankId?: string }
+  | { kind: "analysis"; bankId: string }
   | {
       kind: "practice";
       bankId: string;
@@ -386,6 +387,22 @@ export function QuestionBankPage({
     [showNotice]
   );
 
+  const handleAbandonExam = useCallback(
+    async (bankId: string, examId: string) => {
+      const res = await abandonMockExam(examId);
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        invalidateQuestionBankSnapshots();
+        showNotice(res.message || "已放弃未完成的模拟考试", "info");
+        void loadWorkspace(bankId);
+        void loadBanks();
+      } else {
+        showNotice(res.message || "放弃模拟考试失败", "error");
+      }
+    },
+    [loadBanks, loadWorkspace, showNotice]
+  );
+
   const handleDataMutated = useCallback(() => {
     invalidateQuestionBankSnapshots();
   }, []);
@@ -401,6 +418,11 @@ export function QuestionBankPage({
 
   const totalQuestions = banks.reduce((sum, b) => sum + b.totalQuestions, 0);
   const totalDue = banks.reduce((sum, b) => sum + b.dueCount, 0);
+  const totalTodayNew = banks.reduce(
+    (sum, b) => sum + (b.todayNewRemaining ?? 0),
+    0
+  );
+  const totalTodayRemaining = totalDue + totalTodayNew;
 
   return (
     <BankNoticeContext.Provider value={showNotice}>
@@ -438,26 +460,33 @@ export function QuestionBankPage({
               screen.returnTo
             )
           }
+          onContinueExtraStudy={(extraCount) =>
+            void handleStartPractice(
+              screen.bankId,
+              "ebbinghaus",
+              { extraNewCount: extraCount },
+              true,
+              undefined,
+              screen.returnTo
+            )
+          }
         />
       ) : screen.kind === "analysis" ? (
         <BankLearningAnalysisView
-          bankId={screen.bankId || banks[0]?.id || ""}
+          bankId={screen.bankId}
           banks={banks}
           detail={workspaceDetail}
           loadError={workspaceError}
           onLoad={loadWorkspace}
-          onSelect={(bankId) => setScreen({ ...screen, bankId })}
-          onBack={() => {
-            if (screen.fromBankId) handleOpenWorkspace(screen.fromBankId);
-            else setScreen({ kind: "overview" });
-          }}
+          onSelect={(bankId) => setScreen({ kind: "analysis", bankId })}
+          onBack={() => setScreen({ kind: "overview" })}
           onChanged={(message, deleted) => {
             invalidateQuestionBankSnapshots();
             showNotice(message);
             void loadBanks();
             if (deleted) {
               setWorkspaceDetail(null);
-              setScreen({ kind: "overview" });
+              setScreen({ kind: "analysis", bankId: "" });
             }
           }}
         />
@@ -470,8 +499,15 @@ export function QuestionBankPage({
             void loadWorkspace(bid);
             void loadBanks();
           }}
-          onRetryWrong={() => {
-            void handleStartPractice(screen.bankId, "wrong", undefined, true);
+          onRetryWrong={(questionIds) => {
+            void handleStartPractice(
+              screen.bankId,
+              "wrong",
+              questionIds.length > 0
+                ? { customQuestionIds: questionIds }
+                : undefined,
+              true
+            );
           }}
           onNotice={showNotice}
           onDataMutated={handleDataMutated}
@@ -487,9 +523,6 @@ export function QuestionBankPage({
             void loadBanks();
           }}
           onOpenImportAppend={() => openImportModal("import", screen.bankId)}
-          onOpenLearningAnalysis={() =>
-            setScreen({ kind: "analysis", bankId: screen.bankId, fromBankId: screen.bankId })
-          }
           onStartPractice={(mode, filter, forceNew, resumeSessionId) =>
             void handleStartPractice(
               screen.bankId,
@@ -501,6 +534,9 @@ export function QuestionBankPage({
           }
           onAbandonSession={(sid) =>
             void handleAbandonSession(screen.bankId, sid)
+          }
+          onAbandonExam={(examId) =>
+            void handleAbandonExam(screen.bankId, examId)
           }
           onStartExam={handleStartExam}
           onOpenExamHistoryItem={(examId) =>
@@ -551,7 +587,13 @@ export function QuestionBankPage({
             <p className="subpage-subtitle tabular">
               {banks.length === 0
                 ? "本地离线刷题 · 每日学习计划"
-                : `${banks.length} 个题库 · 共 ${totalQuestions} 题${totalDue > 0 ? ` · 待复习 ${totalDue}` : ""}`}
+                : `${banks.length} 个题库 · 共 ${totalQuestions} 题${
+                    totalTodayRemaining > 0
+                      ? totalTodayNew > 0
+                        ? ` · 今日待学 ${totalTodayRemaining}`
+                        : ` · 待复习 ${totalDue}`
+                      : ""
+                  }`}
             </p>
             <div className="qb-overview-tools">
               <div
@@ -580,11 +622,12 @@ export function QuestionBankPage({
                   全库搜题
                 </button>
               </div>
-              <button type="button" className="qb-field-switch" data-testid="qb-root-analysis"
-                onClick={() => setScreen({
-                  kind: "analysis",
-                  bankId: banks.find((bank) => bank.id === workspaceDetail?.bank.id)?.id ?? banks[0]?.id ?? "",
-                })}>
+              <button
+                type="button"
+                className="qb-field-switch"
+                data-testid="qb-root-analysis"
+                onClick={() => setScreen({ kind: "analysis", bankId: "" })}
+              >
                 <ChartNoAxesCombined size={16} aria-hidden="true" />
                 学习与个性化
                 <ChevronRight size={14} aria-hidden="true" />
@@ -669,9 +712,11 @@ export function QuestionBankPage({
                       </div>
 
                       <div className="qb-bank-row__right">
-                        {bank.dueCount > 0 && (
+                        {bank.dueCount + (bank.todayNewRemaining ?? 0) > 0 && (
                           <span className="qb-pill qb-pill--notice tabular">
-                            待复习 {bank.dueCount}
+                            {(bank.todayNewRemaining ?? 0) > 0
+                              ? `今日待学 ${bank.dueCount + (bank.todayNewRemaining ?? 0)}`
+                              : `待复习 ${bank.dueCount}`}
                           </span>
                         )}
                         <ChevronRight

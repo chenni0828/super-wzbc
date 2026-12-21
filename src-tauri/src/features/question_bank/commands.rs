@@ -2,7 +2,8 @@ use crate::features::question_bank::models::{
     AiPromptTemplate, BankDetailResponse, BankIdInput, BankMemoryAnalytics, ExamConfigInput,
     ExamIdInput, ExamSessionDetail, ExamSessionSummary, ExportBankInput, ExportBankResult,
     ExportFormat, GradeExamSubjectiveInput, ImportCommitInput, ImportCommitResult,
-    ImportPreviewInput, ImportPreviewResult, MarkPracticeUnknownInput, PracticeMutationResult,
+    ImportPreviewInput, ImportPreviewResult, MarkPracticeUnknownInput, MemoryAnalyticsInput,
+    PracticeMutationResult,
     PracticeSessionDetail, PracticeSessionSlot, QuestionBankOverviewSummary,
     QuestionBankSummary, QuestionIdInput, QuestionItem, QuestionStateView, RateMemoryInput,
     RateMemoryResult, ResetBankProgressInput, SaveExamAnswerInput, SavePracticeSlotInput, SearchQuestionsInput,
@@ -58,9 +59,10 @@ pub async fn qb_get_bank_detail(
 #[tauri::command]
 pub async fn qb_get_bank_memory_analytics(
     state: State<'_, AppState>,
-    input: BankIdInput,
+    input: Option<MemoryAnalyticsInput>,
 ) -> Result<ApiResponse<BankMemoryAnalytics>, String> {
-    Ok(service::get_bank_memory_analytics(&state, input.bank_id).await)
+    let bank_id = input.and_then(|v| v.bank_id);
+    Ok(service::get_bank_memory_analytics(&state, bank_id).await)
 }
 
 #[tauri::command]
@@ -266,6 +268,14 @@ pub async fn qb_get_exam_detail(
     input: ExamIdInput,
 ) -> Result<ApiResponse<ExamSessionDetail>, String> {
     Ok(service::get_exam_detail(&state, input.exam_id).await)
+}
+
+#[tauri::command]
+pub async fn qb_abandon_exam(
+    state: State<'_, AppState>,
+    input: ExamIdInput,
+) -> Result<ApiResponse<bool>, String> {
+    Ok(service::abandon_exam(&state, input.exam_id).await)
 }
 
 /// 导出题库为 `.jsonl` 或 `.json`：

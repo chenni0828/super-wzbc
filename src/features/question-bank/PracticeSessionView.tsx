@@ -55,6 +55,7 @@ interface PracticeSessionViewProps {
   session: PracticeSessionDetail;
   onExit: () => void;
   onRetryWrong: (questionIds: string[]) => void;
+  onContinueExtraStudy?: (extraCount: number) => void;
   onNotice: (message: string, tone: "info" | "error") => void;
   onDataMutated: () => void;
 }
@@ -122,10 +123,20 @@ export function PracticeSessionView({
   session,
   onExit,
   onRetryWrong,
+  onContinueExtraStudy,
   onNotice,
   onDataMutated,
 }: PracticeSessionViewProps) {
   const viewport = useViewportMode();
+
+  // 记录本轮开局时处于「未学」状态的题号，用于在结算页准确推算剩余未学新题数
+  const initialUnseenIdsRef = useRef<Set<string>>(
+    new Set(
+      session.questions
+        .filter((q) => q.state.attemptsCount === 0)
+        .map((q) => q.id)
+    )
+  );
 
   // 题目内容按题号共享，作答和复测状态按本轮槽位独立保存。
   const [questionMap, setQuestionMap] = useState<Record<string, QuestionItem>>(
@@ -414,8 +425,12 @@ export function PracticeSessionView({
     setSubmitting(true);
     try {
       if (!summaryOpen) {
+        const allAnswered =
+          slotsRef.current.length > 0 &&
+          slotsRef.current.every((slot) => slot.result !== null);
         const saved = await queueWrite(async () =>
-          (await flushDrafts()) && (!currentSlotKey || persistCursor(currentSlotKey))
+          (await flushDrafts()) &&
+          (!currentSlotKey || persistCursor(currentSlotKey, allAnswered))
         );
         if (!saved) return;
       }
@@ -867,6 +882,20 @@ export function PracticeSessionView({
   // 本轮完成结算页
   // =========================================================================
   if (summaryOpen) {
+    let newlyLearnedThisRound = 0;
+    for (const qid of initialUnseenIdsRef.current) {
+      if ((questionMap[qid]?.state.attemptsCount ?? 0) > 0) {
+        newlyLearnedThisRound += 1;
+      }
+    }
+    const remainingUnseen = Math.max(
+      0,
+      (session.bankUnseenCount ?? 0) - newlyLearnedThisRound
+    );
+    const preferredExtra =
+      session.extraBatchSize > 0 ? session.extraBatchSize : 20;
+    const nextExtraBatch = Math.min(remainingUnseen, preferredExtra);
+
     return (
       <div className="qb-page" data-testid="qb-session-summary">
         <header className="subpage-topbar">
@@ -912,10 +941,29 @@ export function PracticeSessionView({
           </div>
 
           <div className="qb-summary-actions">
+            {session.mode === "ebbinghaus" &&
+              nextExtraBatch > 0 &&
+              onContinueExtraStudy && (
+                <button
+                  type="button"
+                  className="qb-light-btn qb-light-btn--strong"
+                  onClick={() => onContinueExtraStudy(nextExtraBatch)}
+                  data-testid="qb-summary-extra-study-btn"
+                >
+                  <span>继续顺序加练（+{nextExtraBatch} 题）</span>
+                  <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
+                </button>
+              )}
             {sessionStats.wrongQuestionIds.length > 0 && (
               <button
                 type="button"
-                className="qb-light-btn qb-light-btn--strong"
+                className={
+                  session.mode === "ebbinghaus" &&
+                  nextExtraBatch > 0 &&
+                  onContinueExtraStudy
+                    ? "qb-light-btn"
+                    : "qb-light-btn qb-light-btn--strong"
+                }
                 onClick={() => onRetryWrong(sessionStats.wrongQuestionIds)}
                 data-testid="qb-summary-retry-wrong-btn"
               >
@@ -969,7 +1017,10 @@ export function PracticeSessionView({
     return null;
   }
 
-  const progressPct = Math.round(((currentIndex + 1) / slots.length) * 100);
+  const progressPct =
+    slots.length > 0
+      ? Math.round((sessionStats.answered / slots.length) * 100)
+      : 0;
   const displayKey = (key: string) =>
     displayedOptions.find((option) => option.originalKey.toUpperCase() === key.toUpperCase())?.displayKey ?? key;
   const expected = currentQuestion.answer;

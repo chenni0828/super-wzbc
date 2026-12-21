@@ -75,12 +75,14 @@ pub async fn get_bank_detail(
 
 pub async fn get_bank_memory_analytics(
     state: &AppState,
-    bank_id: String,
+    bank_id: Option<String>,
 ) -> ApiResponse<BankMemoryAnalytics> {
-    if bank_id.trim().is_empty() {
-        return ApiResponse::validation_error("题库标识不能为空");
-    }
-    match repository::get_bank_memory_analytics(&state.db, bank_id).await {
+    let normalized = bank_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    match repository::get_bank_memory_analytics(&state.db, normalized).await {
         Ok(Some(analytics)) => ApiResponse::ok(analytics, "已加载艾宾浩斯记忆曲线分析"),
         Ok(None) => ApiResponse::validation_error("未找到该题库，可能已被删除"),
         Err(err) => ApiResponse::internal_error(err),
@@ -698,6 +700,16 @@ pub async fn get_exam_detail(
         Ok(Some(detail)) => ApiResponse::ok(detail, "已加载模拟考详情"),
         Ok(None) => ApiResponse::validation_error("未找到该次模拟考记录"),
         Err(err) => ApiResponse::internal_error(err),
+    }
+}
+
+pub async fn abandon_exam(state: &AppState, exam_id: String) -> ApiResponse<bool> {
+    if exam_id.trim().is_empty() {
+        return ApiResponse::validation_error("考试标识不能为空");
+    }
+    match repository::abandon_exam(&state.db, exam_id).await {
+        Ok(deleted) => ApiResponse::ok(deleted, "已放弃未完成的模拟考试（未影响错题本与记忆曲线）"),
+        Err(err) => ApiResponse::validation_error(err),
     }
 }
 

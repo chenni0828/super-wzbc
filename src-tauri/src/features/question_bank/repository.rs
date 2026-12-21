@@ -1,22 +1,23 @@
 use crate::features::exams::{models::ExamReference, repository as exams};
 use crate::features::question_bank::models::{
-    resolve_type_label, ActiveSessionBrief, BankDetailResponse, BankMemoryAnalytics, ChapterStats,
-    BankDailyStudyPlan, BankExamLink, DailyReviewTrendPoint, DraftQuestion,
-    DuplicateStrategy, ExamConfigInput, ExamItemDetail,
-    ExamSessionDetail, ExamSessionSummary, GradeExamSubjectiveInput, ImportCommitResult,
-    LinkedExamCandidate, MemoryStageDistribution, PracticeFilter, PracticeMode,
-    PracticeSessionDetail, QuestionAnswer, QuestionBankOverviewSummary, QuestionBankSummary,
-    PracticeResult, PracticeSessionSlot, QuestionItem, QuestionOption, QuestionStateView,
-    QuestionType, ReviewForecastPoint, SaveExamAnswerInput, SearchQuestionsInput,
-    SearchQuestionsResult, SectionStats, StartPracticeInput, TypeCountItem, UpdateBankInput,
-    UpdateSessionCursorInput, UpsertQuestionInput, UserAnswer, WrongReason,
+    resolve_type_label, ActiveSessionBrief, BankDailyStudyPlan, BankDetailResponse, BankExamLink,
+    BankMemoryAnalytics, ChapterStats, DailyReviewTrendPoint, DraftQuestion, DuplicateStrategy,
+    ExamConfigInput, ExamItemDetail, ExamSessionDetail, ExamSessionSummary,
+    GlobalCalibrationStats, GradeExamSubjectiveInput, ImportCommitResult, LinkedExamCandidate,
+    MemoryStageDistribution, PracticeFilter, PracticeMode, PracticeResult, PracticeSessionDetail,
+    PracticeSessionSlot, QuestionAnswer, QuestionBankOverviewSummary, QuestionBankSummary,
+    QuestionItem, QuestionOption, QuestionStateView, QuestionType, ReviewForecastPoint,
+    SaveExamAnswerInput, SearchQuestionsInput, SearchQuestionsResult, SectionStats,
+    StartPracticeInput, TypeCountItem, UpdateBankInput, UpdateSessionCursorInput,
+    UpsertQuestionInput, UserAnswer, WrongReason,
 };
 use crate::features::question_bank::parser::{
     compute_question_fingerprint, grade_objective_answer,
 };
 use crate::features::question_bank::srs::{
-    build_forgetting_curve, days_until_exam_date, estimate_item_retention,
-    review_date, review_day_cutoff, schedule_review, SrsSnapshot,
+    baseline_stage_minutes, build_forgetting_curve, calibrate_global_recall_scale,
+    days_until_exam_date, estimate_item_retention, review_date, review_day_cutoff,
+    schedule_review_with_recall, CalibrationSample, SrsSnapshot,
 };
 use crate::shared::db::{portal_account_key, Database};
 use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms};
@@ -52,45 +53,17 @@ fn shuffle_in_place<T>(items: &mut [T], seed_extra: u64) {
     }
 }
 
-/// 读取首页指标卡与功能箱状态行所需的全局题库概览摘要。
+/// 读取首页指标卡与功能箱状态行所需的全局题库概览摘要（与单库工作台今日学习口径完全一致）。
 pub async fn get_overview_summary(db: &Database) -> Result<QuestionBankOverviewSummary, String> {
     let now = now_shanghai();
-    let due_cutoff = review_day_cutoff(now);
     let today_prefix = now.format("%Y-%m-%d").to_string();
 
     db.read(move |conn| {
-        let bank_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM qb_banks", [], |row| row.get(0))
-            .map_err(|e| format!("统计题库数量失败：{}", e))?;
-        if bank_count <= 0 {
+        let banks = load_banks_on_conn(conn, now)?;
+        if banks.is_empty() {
             return Ok(QuestionBankOverviewSummary::default());
         }
 
-        let total_questions: i64 = conn
-            .query_row("SELECT COUNT(*) FROM qb_questions", [], |row| row.get(0))
-            .unwrap_or(0);
-        let due_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM qb_question_states
-                 WHERE srs_due_at IS NOT NULL AND srs_due_at < ?1",
-                [&due_cutoff],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        let wrong_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM qb_question_states WHERE is_wrong = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        let favorite_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM qb_question_states WHERE is_favorite = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
         let answered_today: i64 = conn
             .query_row(
                 "SELECT COUNT(DISTINCT question_id) FROM qb_review_logs
@@ -100,37 +73,22 @@ pub async fn get_overview_summary(db: &Database) -> Result<QuestionBankOverviewS
             )
             .unwrap_or(0);
 
-        let primary_bank: Option<(String, String)> = conn
-            .query_row(
-                "SELECT b.id, b.name
-                 FROM qb_banks b
-                 LEFT JOIN (
-                     SELECT bank_id, COUNT(*) AS due_cnt
-                     FROM qb_question_states
-                     WHERE srs_due_at IS NOT NULL AND srs_due_at < ?1
-                     GROUP BY bank_id
-                 ) d ON d.bank_id = b.id
-                 ORDER BY COALESCE(d.due_cnt, 0) DESC, b.updated_at DESC
-                 LIMIT 1",
-                [&due_cutoff],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .unwrap_or(None);
-        let (primary_bank_id, primary_bank_name) = match primary_bank {
-            Some((id, name)) => (Some(id), Some(name)),
-            None => (None, None),
-        };
-
-        let mut stmt = conn
-            .prepare("SELECT target_exam_date FROM qb_banks WHERE target_exam_date IS NOT NULL AND target_exam_date != ''")
-            .map_err(|e| format!("查询题库目标考试日失败：{}", e))?;
+        let mut total_questions = 0u32;
+        let mut due_count = 0u32;
+        let mut today_new_remaining = 0u32;
+        let mut wrong_count = 0u32;
+        let mut favorite_count = 0u32;
         let mut nearest_exam_days: Option<i64> = None;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| format!("读取题库目标考试日失败：{}", e))?;
-        for r in rows.flatten() {
-            if let Some(days) = days_until_exam_date(Some(&r), now) {
+        let mut primary: Option<(&QuestionBankSummary, u32)> = None;
+
+        for bank in &banks {
+            total_questions = total_questions.saturating_add(bank.total_questions);
+            due_count = due_count.saturating_add(bank.due_count);
+            today_new_remaining = today_new_remaining.saturating_add(bank.today_new_remaining);
+            wrong_count = wrong_count.saturating_add(bank.wrong_count);
+            favorite_count = favorite_count.saturating_add(bank.favorite_count);
+
+            if let Some(days) = bank.days_until_exam {
                 if days >= 0 {
                     nearest_exam_days = Some(match nearest_exam_days {
                         Some(prev) => prev.min(days),
@@ -138,14 +96,31 @@ pub async fn get_overview_summary(db: &Database) -> Result<QuestionBankOverviewS
                     });
                 }
             }
+
+            let bank_today = bank.due_count.saturating_add(bank.today_new_remaining);
+            let should_take = match primary {
+                None => true,
+                Some((_, best_today)) => bank_today > best_today,
+            };
+            if should_take {
+                primary = Some((bank, bank_today));
+            }
         }
 
+        let (primary_bank_id, primary_bank_name) = match primary {
+            Some((b, _)) => (Some(b.id.clone()), Some(b.name.clone())),
+            None => (None, None),
+        };
+        let today_total_remaining = due_count.saturating_add(today_new_remaining);
+
         Ok(QuestionBankOverviewSummary {
-            bank_count: bank_count.max(0) as u32,
-            total_questions: total_questions.max(0) as u32,
-            due_count: due_count.max(0) as u32,
-            wrong_count: wrong_count.max(0) as u32,
-            favorite_count: favorite_count.max(0) as u32,
+            bank_count: banks.len() as u32,
+            total_questions,
+            due_count,
+            today_new_remaining,
+            today_total_remaining,
+            wrong_count,
+            favorite_count,
             answered_today: answered_today.max(0) as u32,
             primary_bank_id,
             primary_bank_name,
@@ -155,7 +130,7 @@ pub async fn get_overview_summary(db: &Database) -> Result<QuestionBankOverviewS
     .await
 }
 
-/// 列出全部题库及其学习/待复习/错题统计。
+/// 列出全部题库及其学习/待复习/今日待学/错题统计。
 pub async fn list_banks(db: &Database) -> Result<Vec<QuestionBankSummary>, String> {
     let now = now_shanghai();
 
@@ -183,7 +158,10 @@ fn load_banks_on_conn(
                 (SELECT COUNT(*) FROM qb_question_states s WHERE s.bank_id = b.id AND s.srs_stage >= 2 AND s.is_wrong = 0) AS mastered_q,
                 (SELECT COUNT(*) FROM qb_question_states s WHERE s.bank_id = b.id AND s.srs_due_at IS NOT NULL AND s.srs_due_at < ?1) AS due_q,
                 (SELECT COUNT(*) FROM qb_question_states s WHERE s.bank_id = b.id AND s.is_wrong = 1) AS wrong_q,
-                (SELECT COUNT(*) FROM qb_question_states s WHERE s.bank_id = b.id AND s.is_favorite = 1) AS fav_q
+                (SELECT COUNT(*) FROM qb_question_states s WHERE s.bank_id = b.id AND s.is_favorite = 1) AS fav_q,
+                b.daily_new_limit,
+                b.daily_plan_mode,
+                b.exam_finish_buffer_days
              FROM qb_banks b
              ORDER BY b.updated_at DESC, b.created_at DESC",
         )
@@ -193,6 +171,12 @@ fn load_banks_on_conn(
         .query_map([review_day_cutoff(now)], |row| {
             let target_exam_date: Option<String> = row.get(4)?;
             let days_until_exam = days_until_exam_date(target_exam_date.as_deref(), now);
+            let mode_raw: String = row.get(16)?;
+            let daily_plan_mode = if mode_raw == "custom" {
+                "custom".to_string()
+            } else {
+                "auto".to_string()
+            };
             Ok(QuestionBankSummary {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -202,12 +186,16 @@ fn load_banks_on_conn(
                 days_until_exam,
                 shuffle_options_default: row.get::<_, i64>(5)? != 0,
                 wrong_auto_resolve_streak: row.get::<_, i64>(6)?.max(1) as u32,
+                daily_new_limit: row.get::<_, i64>(15)?.clamp(0, 500) as u32,
+                daily_plan_mode,
+                exam_finish_buffer_days: row.get::<_, i64>(17)?.clamp(1, 30) as u32,
                 created_at: row.get(7)?,
                 updated_at: row.get(8)?,
                 total_questions: row.get::<_, i64>(9)?.max(0) as u32,
                 answered_count: row.get::<_, i64>(10)?.max(0) as u32,
                 mastered_count: row.get::<_, i64>(11)?.max(0) as u32,
                 due_count: row.get::<_, i64>(12)?.max(0) as u32,
+                today_new_remaining: 0,
                 wrong_count: row.get::<_, i64>(13)?.max(0) as u32,
                 favorite_count: row.get::<_, i64>(14)?.max(0) as u32,
             })
@@ -216,7 +204,10 @@ fn load_banks_on_conn(
 
     let mut out = Vec::new();
     for item in rows {
-        out.push(item.map_err(|e| format!("读取题库记录失败：{}", e))?);
+        let mut bank = item.map_err(|e| format!("读取题库记录失败：{}", e))?;
+        let plan = load_bank_daily_study_plan(conn, &bank.id, bank.days_until_exam, now)?;
+        bank.today_new_remaining = plan.new_remaining;
+        out.push(bank);
     }
     Ok(out)
 }
@@ -520,6 +511,11 @@ fn format_practice_filter_summary(filter_json: Option<&str>) -> Option<String> {
     if filter.shuffle_questions.unwrap_or(false) {
         parts.push("随机序".to_string());
     }
+    if filter.extra_new_count.is_some() {
+        parts.push("顺序加练".to_string());
+    } else if filter.advance_review_tomorrow.unwrap_or(false) {
+        parts.push("提前复习".to_string());
+    }
     if parts.is_empty() {
         None
     } else {
@@ -667,24 +663,74 @@ fn load_bank_daily_study_plan(
             |row| row.get::<_, u32>(0),
         )
         .map_err(|e| format!("统计今日新学题数失败：{}", e))?;
-    let daily_new_limit: u32 = conn.query_row(
-        "SELECT daily_new_limit FROM qb_banks WHERE id = ?1", [bank_id], |row| row.get(0)
-    ).map_err(|e| format!("读取每日新题量失败：{e}"))?;
-    // 今天已经学过的新题也计入分母，避免中途退出、再进入时反复追加。
-    let target = |unlearned: u32, days: Option<i64>| match days {
-        Some(0) => 0,
-        Some(n) if n > 0 => unlearned.div_ceil(n as u32),
-        _ => unlearned.min(daily_new_limit),
+    let (daily_new_limit, raw_plan_mode, raw_buffer_days): (u32, String, u32) = conn
+        .query_row(
+            "SELECT daily_new_limit, daily_plan_mode, exam_finish_buffer_days FROM qb_banks WHERE id = ?1",
+            [bank_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.clamp(0, 500) as u32,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?.clamp(1, 30) as u32,
+                ))
+            },
+        )
+        .map_err(|e| format!("读取每日新题计划设置失败：{e}"))?;
+    let daily_plan_mode = if raw_plan_mode == "custom" {
+        "custom".to_string()
+    } else {
+        "auto".to_string()
     };
-    let new_target = target(unseen.saturating_add(new_completed), days_until_exam);
+    let exam_finish_buffer_days = raw_buffer_days.clamp(1, 30);
+    let unlearned_today = unseen.saturating_add(new_completed);
+    let recommended_daily_new = match days_until_exam {
+        Some(n) if n > 0 => {
+            let study_days = (n - i64::from(exam_finish_buffer_days.saturating_sub(1))).max(1) as u32;
+            Some(unlearned_today.div_ceil(study_days))
+        }
+        _ => None,
+    };
+    // 今天已经学过的新题也计入分母，避免中途退出、再进入时反复追加。
+    let target = |unlearned: u32, days: Option<i64>| -> u32 {
+        if daily_plan_mode == "custom" {
+            match days {
+                Some(0) => 0,
+                _ => unlearned.min(daily_new_limit),
+            }
+        } else {
+            match days {
+                Some(0) => 0,
+                Some(n) if n > 0 => {
+                    let study_days =
+                        (n - i64::from(exam_finish_buffer_days.saturating_sub(1))).max(1) as u32;
+                    unlearned.div_ceil(study_days)
+                }
+                _ => unlearned.min(daily_new_limit),
+            }
+        }
+    };
+    let new_target = target(unlearned_today, days_until_exam);
     let new_remaining = new_target.saturating_sub(new_completed).min(unseen);
-    let tomorrow_new_target = target(unseen - new_remaining, days_until_exam.map(|d| d - 1));
+    let tomorrow_new_target = target(
+        unseen.saturating_sub(new_remaining),
+        days_until_exam.map(|d| d - 1),
+    );
+    let preferred_batch = if daily_new_limit > 0 {
+        daily_new_limit.min(50)
+    } else {
+        20
+    };
+    let extra_batch_size = unseen.min(preferred_batch);
     Ok(BankDailyStudyPlan {
         review_due,
         overdue,
         new_remaining,
         tomorrow_new_target,
         daily_new_limit,
+        daily_plan_mode,
+        exam_finish_buffer_days,
+        recommended_daily_new,
+        extra_batch_size,
         new_target,
         new_completed,
         unseen,
@@ -963,9 +1009,27 @@ pub async fn update_bank(
             .map_err(|e| format!("更新题库课程失败：{}", e))?;
         }
         if let Some(limit) = input.daily_new_limit {
-            tx.execute("UPDATE qb_banks SET daily_new_limit = ?1 WHERE id = ?2",
-                params![limit.min(500), &bank_id])
-                .map_err(|e| format!("更新每日新题量失败：{e}"))?;
+            tx.execute(
+                "UPDATE qb_banks SET daily_new_limit = ?1 WHERE id = ?2",
+                params![limit.min(500), &bank_id],
+            )
+            .map_err(|e| format!("更新每日新题量失败：{e}"))?;
+        }
+        if let Some(mode) = input.daily_plan_mode.as_deref().map(str::trim) {
+            if matches!(mode, "auto" | "custom") {
+                tx.execute(
+                    "UPDATE qb_banks SET daily_plan_mode = ?1 WHERE id = ?2",
+                    params![mode, &bank_id],
+                )
+                .map_err(|e| format!("更新每日计划模式失败：{e}"))?;
+            }
+        }
+        if let Some(buffer_days) = input.exam_finish_buffer_days {
+            tx.execute(
+                "UPDATE qb_banks SET exam_finish_buffer_days = ?1 WHERE id = ?2",
+                params![buffer_days.clamp(1, 30), &bank_id],
+            )
+            .map_err(|e| format!("更新考前预留天数失败：{e}"))?;
         }
         if let Some(exam) = &input.linked_exam {
             exams::bind_bank_exam_on_tx(tx, &bank_id, exam, &now_iso)?;
@@ -1734,6 +1798,27 @@ fn select_question_ids_for_mode(
 
     let mut ids: Vec<String> = match mode {
         PracticeMode::Ebbinghaus => {
+            if filter.advance_review_tomorrow.unwrap_or(false) {
+                let tomorrow_cutoff = review_day_cutoff(now + Duration::days(1));
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT q.id
+                         FROM qb_questions q
+                         JOIN qb_question_states s ON s.question_id = q.id
+                         WHERE q.bank_id = ?1 AND s.srs_due_at IS NOT NULL AND s.srs_due_at < ?2
+                         ORDER BY s.srs_due_at ASC, q.order_in_bank ASC, q.id ASC",
+                    )
+                    .map_err(|e| format!("查询明日待复习队列失败：{e}"))?;
+                let mut ids = stmt
+                    .query_map(params![bank_id, tomorrow_cutoff], |row| row.get(0))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
+                    .map_err(|e| format!("读取明日待复习队列失败：{e}"))?;
+                if let Some(limit) = filter.limit.filter(|limit| *limit > 0) {
+                    ids.truncate(limit);
+                }
+                return Ok(ids);
+            }
+
             let mut reviews = conn
                 .prepare(
                     "SELECT q.id
@@ -1747,7 +1832,11 @@ fn select_question_ids_for_mode(
                 .query_map(params![bank_id, review_day_cutoff(now)], |row| row.get(0))
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
                 .map_err(|e| format!("读取待复习队列失败：{e}"))?;
-            let plan = load_bank_daily_study_plan(conn, bank_id, days_until_exam, now)?;
+            let new_take = if let Some(extra_count) = filter.extra_new_count.filter(|n| *n > 0) {
+                extra_count as u32
+            } else {
+                load_bank_daily_study_plan(conn, bank_id, days_until_exam, now)?.new_remaining
+            };
             let mut new_questions = conn
                 .prepare(
                     "SELECT q.id
@@ -1759,11 +1848,11 @@ fn select_question_ids_for_mode(
                 )
                 .map_err(|e| format!("查询待学新题失败：{e}"))?;
             let new_ids = new_questions
-                .query_map(params![bank_id, plan.new_remaining], |row| row.get(0))
+                .query_map(params![bank_id, new_take], |row| row.get(0))
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
                 .map_err(|e| format!("读取待学新题失败：{e}"))?;
             ids.extend(new_ids);
-            // 今日学习固定先复习后新学，选项乱序仍由练习会话单独处理。
+            // 今日学习与顺序加练固定先复习后按库顺序新学，选项乱序仍由练习会话单独处理。
             if let Some(limit) = filter.limit.filter(|limit| *limit > 0) {
                 ids.truncate(limit);
             }
@@ -1896,70 +1985,152 @@ fn parse_shanghai_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(raw.trim()).ok()
 }
 
-/// 只根据最近的跨日正式复习微调间隔，避免把初学或同日强化当作记忆保持样本。
-fn bank_recall_scale(conn: &Connection, bank_id: &str, today: NaiveDate) -> f64 {
-    let start = (today - Duration::days(60)).format("%Y-%m-%d").to_string();
-    let (samples, recalled): (u32, u32) = conn
-        .query_row(
-            "WITH first_attempts AS (
-                SELECT question_id, source_mode, result, substr(answered_at, 1, 10) AS day,
-                    ROW_NUMBER() OVER (PARTITION BY question_id, substr(answered_at, 1, 10)
-                                       ORDER BY answered_at, id) AS position
-                FROM qb_review_logs
-                WHERE bank_id = ?1 AND answered_at >= ?2 AND answered_at < ?3 AND is_in_session_retry = 0
-             ), review_days AS (
-                SELECT source_mode, result,
-                    LAG(day) OVER (PARTITION BY question_id ORDER BY day) AS previous_day
-                FROM first_attempts WHERE position = 1
-             )
-             SELECT COUNT(*), COALESCE(SUM(CASE WHEN result = 'correct' THEN 1 ELSE 0 END), 0)
-             FROM review_days WHERE previous_day IS NOT NULL AND source_mode = 'ebbinghaus'
-                   AND result IS NOT NULL",
-            params![bank_id, start, today.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap_or_default();
-    if samples < 30 {
-        return 1.0;
+/// 跨全部题库与全部正式作答模式采集近 90 天延迟回忆样本（≥12h），执行贝叶斯 MAP 全局个性化校准。
+pub(super) fn global_recall_calibration(
+    conn: &Connection,
+    now: DateTime<FixedOffset>,
+) -> GlobalCalibrationStats {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT question_id, rating, is_correct, answered_at, result
+         FROM qb_review_logs
+         WHERE is_in_session_retry = 0
+         ORDER BY question_id ASC, answered_at ASC, id ASC",
+    ) else {
+        return calibrate_global_recall_scale(&[]);
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)? != 0,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    }) else {
+        return calibrate_global_recall_scale(&[]);
+    };
+
+    let mut samples: Vec<CalibrationSample> = Vec::new();
+    let mut prev_qid: Option<String> = None;
+    let mut prev_ts: Option<DateTime<FixedOffset>> = None;
+    let mut stage = 0u32;
+
+    for r in rows.flatten() {
+        let (qid, rating, is_correct, answered_at, result) = r;
+        let Some(ts) = parse_shanghai_timestamp(&answered_at) else {
+            continue;
+        };
+        let outcome = match result.as_deref() {
+            Some("correct") => 1.0,
+            Some("partial") => 0.5,
+            Some("wrong" | "unknown") => 0.0,
+            _ => {
+                if rating >= 3 || is_correct {
+                    1.0
+                } else if rating == 2 {
+                    0.5
+                } else {
+                    0.0
+                }
+            }
+        };
+
+        let same_question = prev_qid.as_deref() == Some(qid.as_str());
+        if !same_question {
+            stage = 0;
+        } else if let Some(pts) = prev_ts {
+            let elapsed_minutes = (ts - pts).num_seconds() as f64 / 60.0;
+            let age_days = ((now - ts).num_seconds() as f64 / 86400.0).max(0.0);
+            if elapsed_minutes >= 720.0 && age_days <= 90.0 {
+                samples.push(CalibrationSample {
+                    elapsed_minutes,
+                    expected_stability_minutes: baseline_stage_minutes(stage),
+                    outcome,
+                    age_days,
+                });
+            }
+        }
+
+        if outcome >= 0.99 {
+            stage = stage.saturating_add(1);
+        } else if outcome >= 0.49 {
+            stage = stage.max(1);
+        } else {
+            stage = 0;
+        }
+        prev_qid = Some(qid);
+        prev_ts = Some(ts);
     }
-    // 用 20 个默认保持率样本平滑新样本，单次调整幅度最多为 15%。
-    let recall = (f64::from(recalled) + 16.0) / (f64::from(samples) + 20.0);
-    (1.0 + (recall - 0.8) * 0.75).clamp(0.85, 1.15)
+
+    calibrate_global_recall_scale(&samples)
 }
 
-/// 聚合单题库艾宾浩斯记忆分析（未来 14 天复习规划、近 30 天学习趋势、8 节点遗忘曲线与 4 阶段分布）。
+/// 聚合艾宾浩斯记忆分析（`bank_id = None` 汇总全部题库，`Some(id)` 查看单库；均应用全库个性化校准倍率）。
 pub async fn get_bank_memory_analytics(
     db: &Database,
-    bank_id: String,
+    bank_id: Option<String>,
 ) -> Result<Option<BankMemoryAnalytics>, String> {
     let now = now_shanghai();
     let today = now.date_naive();
+    let scoped_bank_id = bank_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     db.read(move |conn| {
-        let bank_row: Option<Option<String>> = conn
-            .query_row(
-                "SELECT target_exam_date FROM qb_banks WHERE id = ?1",
-                [&bank_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map_err(|e| format!("查询题库信息失败：{}", e))?;
+        let (target_exam_date, days_until_exam, total_questions): (Option<String>, Option<i64>, u32) =
+            if let Some(ref bid) = scoped_bank_id {
+                let bank_row: Option<Option<String>> = conn
+                    .query_row(
+                        "SELECT target_exam_date FROM qb_banks WHERE id = ?1",
+                        [bid],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("查询题库信息失败：{}", e))?;
+                let Some(exam_date) = bank_row else {
+                    return Ok(None);
+                };
+                let total: u32 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM qb_questions WHERE bank_id = ?1",
+                        [bid],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|e| format!("统计题库总题数失败：{}", e))?
+                    .max(0) as u32;
+                let days = days_until_exam_date(exam_date.as_deref(), now);
+                (exam_date, days, total)
+            } else {
+                let total: u32 = conn
+                    .query_row("SELECT COUNT(*) FROM qb_questions", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|e| format!("统计全库总题数失败：{}", e))?
+                    .max(0) as u32;
+                let mut stmt = conn
+                    .prepare("SELECT target_exam_date FROM qb_banks WHERE target_exam_date IS NOT NULL AND target_exam_date != ''")
+                    .map_err(|e| format!("查询全库目标考试日失败：{}", e))?;
+                let mut nearest: Option<i64> = None;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| format!("读取全库目标考试日失败：{}", e))?;
+                for r in rows.flatten() {
+                    if let Some(days) = days_until_exam_date(Some(&r), now) {
+                        if days >= 0 {
+                            nearest = Some(match nearest {
+                                Some(prev) => prev.min(days),
+                                None => days,
+                            });
+                        }
+                    }
+                }
+                (None, nearest, total)
+            };
 
-        let Some(target_exam_date) = bank_row else {
-            return Ok(None);
-        };
-
-        let total_questions: u32 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM qb_questions WHERE bank_id = ?1",
-                [&bank_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|e| format!("统计题库总题数失败：{}", e))?
-            .max(0) as u32;
-
-        let days_until_exam = days_until_exam_date(target_exam_date.as_deref(), now);
-        let recall_scale = bank_recall_scale(conn, &bank_id, today);
+        let calibration = global_recall_calibration(conn, now);
+        let recall_scale = calibration.interval_scale;
 
         // 1. 初始化未来 14 天复习规划桶
         let mut forecast_14d: Vec<ReviewForecastPoint> = (0..14i64)
@@ -1993,30 +2164,46 @@ pub async fn get_bank_memory_analytics(
         let mut current_retention_sum = 0.0_f64;
 
         {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = if scoped_bank_id.is_some() {
+                conn.prepare(
                     "SELECT attempts_count, is_wrong, last_answered_at, srs_stage, srs_ease, srs_interval_minutes, srs_due_at
                      FROM qb_question_states
                      WHERE bank_id = ?1",
                 )
-                .map_err(|e| format!("查询题库记忆状态失败：{}", e))?;
-            let rows = stmt
-                .query_map([&bank_id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?.max(0) as u32,
-                        row.get::<_, i64>(1)? != 0,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, i64>(3)?.max(0) as u32,
-                        row.get::<_, f64>(4)?,
-                        row.get::<_, i64>(5)?.max(0),
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                })
-                .map_err(|e| format!("读取题库记忆状态失败：{}", e))?;
+            } else {
+                conn.prepare(
+                    "SELECT attempts_count, is_wrong, last_answered_at, srs_stage, srs_ease, srs_interval_minutes, srs_due_at
+                     FROM qb_question_states",
+                )
+            }
+            .map_err(|e| format!("查询题库记忆状态失败：{}", e))?;
 
-            for r in rows.flatten() {
-                let (attempts, is_wrong, last_answered_at, stage, ease, interval_minutes, due_at) =
-                    r;
+            let mut collect_state = |row: &Row<'_>| -> rusqlite::Result<_> {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u32,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?.max(0) as u32,
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, i64>(5)?.max(0),
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            };
+            let rows_vec: Vec<_> = if let Some(ref bid) = scoped_bank_id {
+                stmt.query_map([bid], &mut collect_state)
+                    .map_err(|e| format!("读取题库记忆状态失败：{}", e))?
+                    .flatten()
+                    .collect()
+            } else {
+                stmt.query_map([], &mut collect_state)
+                    .map_err(|e| format!("读取全库记忆状态失败：{}", e))?
+                    .flatten()
+                    .collect()
+            };
+
+            for (attempts, is_wrong, last_answered_at, stage, ease, interval_minutes, due_at) in
+                rows_vec
+            {
                 state_rows_count = state_rows_count.saturating_add(1);
 
                 if attempts == 0 {
@@ -2053,7 +2240,8 @@ pub async fn get_bank_memory_analytics(
                     forecast_14d[0].due_now_count = forecast_14d[0].due_now_count.saturating_add(1);
                     if day_diff < 0 {
                         overdue_count = overdue_count.saturating_add(1);
-                        forecast_14d[0].overdue_count = forecast_14d[0].overdue_count.saturating_add(1);
+                        forecast_14d[0].overdue_count =
+                            forecast_14d[0].overdue_count.saturating_add(1);
                     }
                 } else if let Some(point) = forecast_14d.get_mut(day_diff as usize) {
                     point.due_count = point.due_count.saturating_add(1);
@@ -2068,46 +2256,71 @@ pub async fn get_bank_memory_analytics(
                 .saturating_add(total_questions - state_rows_count);
         }
 
+        let mastered_count = stage_dist.medium_term.saturating_add(stage_dist.long_term);
+
         let current_retention_pct = if learned_count > 0 {
-            Some((current_retention_sum / learned_count as f64).round().clamp(0.0, 100.0) as u32)
+            Some(
+                (current_retention_sum / learned_count as f64)
+                    .round()
+                    .clamp(0.0, 100.0) as u32,
+            )
         } else {
             None
         };
 
-        // 3. 扫描复习日志：一次有序遍历同时产出「近 30 天新学/复习趋势」与「同题相邻复习间隔实测对」
+        // 3. 扫描复习日志：一次有序遍历同时产出「近 30 天新学/复习趋势」与「同题相邻复习真实间隔实测对」
         let start_date = today - Duration::days(29);
         let mut trend_map: HashMap<NaiveDate, (u32, u32, u32, u32)> = HashMap::new();
         let mut review_pairs: Vec<(f64, bool)> = Vec::new();
 
         {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = if scoped_bank_id.is_some() {
+                conn.prepare(
                     "SELECT question_id, rating, is_correct, answered_at, result
                      FROM qb_review_logs
                      WHERE bank_id = ?1 AND is_in_session_retry = 0
                      ORDER BY question_id ASC, answered_at ASC, id ASC",
                 )
-                .map_err(|e| format!("查询题库复习日志失败：{}", e))?;
-            let rows = stmt
-                .query_map([&bank_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)? != 0,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                })
-                .map_err(|e| format!("读取题库复习日志失败：{}", e))?;
+            } else {
+                conn.prepare(
+                    "SELECT question_id, rating, is_correct, answered_at, result
+                     FROM qb_review_logs
+                     WHERE is_in_session_retry = 0
+                     ORDER BY question_id ASC, answered_at ASC, id ASC",
+                )
+            }
+            .map_err(|e| format!("查询题库复习日志失败：{}", e))?;
+
+            let mut collect_log = |row: &Row<'_>| -> rusqlite::Result<_> {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            };
+            let log_rows: Vec<_> = if let Some(ref bid) = scoped_bank_id {
+                stmt.query_map([bid], &mut collect_log)
+                    .map_err(|e| format!("读取题库复习日志失败：{}", e))?
+                    .flatten()
+                    .collect()
+            } else {
+                stmt.query_map([], &mut collect_log)
+                    .map_err(|e| format!("读取全库复习日志失败：{}", e))?
+                    .flatten()
+                    .collect()
+            };
 
             let mut prev_qid: Option<String> = None;
-            let mut prev_date = None;
+            let mut prev_date: Option<NaiveDate> = None;
+            let mut prev_ts: Option<DateTime<FixedOffset>> = None;
 
-            for r in rows.flatten() {
-                let (qid, rating, is_correct, answered_at, result) = r;
+            for (qid, rating, is_correct, answered_at, result) in log_rows {
                 let Some(day) = review_date(&answered_at) else {
                     continue;
                 };
+                let parsed_ts = parse_shanghai_timestamp(&answered_at);
                 let passed = match result.as_deref() {
                     Some("correct") => true,
                     Some("wrong" | "unknown" | "partial") => false,
@@ -2115,15 +2328,20 @@ pub async fn get_bank_memory_analytics(
                 };
                 let is_first_for_question = prev_qid.as_deref() != Some(qid.as_str());
                 if !is_first_for_question {
-                    if prev_date == Some(day) {
-                        continue;
-                    }
-                    if let Some(previous_day) = prev_date {
-                        review_pairs.push(((day - previous_day).num_days() as f64 * 1440.0, passed));
+                    if let (Some(curr_ts), Some(last_ts)) = (parsed_ts, prev_ts) {
+                        let elapsed_minutes = (curr_ts - last_ts).num_seconds() as f64 / 60.0;
+                        if elapsed_minutes >= 5.0 {
+                            review_pairs.push((elapsed_minutes, passed));
+                        }
+                    } else if let Some(previous_day) = prev_date {
+                        if previous_day != day {
+                            review_pairs.push(((day - previous_day).num_days() as f64 * 1440.0, passed));
+                        }
                     }
                 }
 
-                if day >= start_date && day <= today {
+                let same_day_repeat = !is_first_for_question && prev_date == Some(day);
+                if !same_day_repeat && day >= start_date && day <= today {
                     let entry = trend_map.entry(day).or_insert((0, 0, 0, 0));
                     entry.0 = entry.0.saturating_add(1);
                     if is_first_for_question {
@@ -2138,6 +2356,7 @@ pub async fn get_bank_memory_analytics(
 
                 prev_qid = Some(qid);
                 prev_date = Some(day);
+                prev_ts = parsed_ts;
             }
         }
 
@@ -2167,9 +2386,10 @@ pub async fn get_bank_memory_analytics(
             build_forgetting_curve(&learned_items, &review_pairs, recall_scale);
 
         Ok(Some(BankMemoryAnalytics {
-            bank_id,
+            bank_id: scoped_bank_id,
             total_questions,
             learned_count,
+            mastered_count,
             due_now_count,
             due_today_count,
             overdue_count,
@@ -2182,6 +2402,7 @@ pub async fn get_bank_memory_analytics(
             stage_distribution: stage_dist,
             total_review_pairs,
             interval_scale: recall_scale,
+            calibration,
         }))
     })
     .await
@@ -2242,8 +2463,8 @@ pub async fn abandon_session(db: &Database, session_id: String) -> Result<(), St
 mod exam;
 use exam::load_exam_history_on_conn;
 pub use exam::{
-    get_exam_detail, grade_exam_subjective, list_exam_history, save_exam_answer, start_exam,
-    submit_exam,
+    abandon_exam, get_exam_detail, grade_exam_subjective, list_exam_history, save_exam_answer,
+    start_exam, submit_exam,
 };
 
 fn ensure_question_state_row(

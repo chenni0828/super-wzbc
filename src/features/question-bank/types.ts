@@ -127,10 +127,14 @@ export interface QuestionBankSummary {
   daysUntilExam: number | null;
   shuffleOptionsDefault: boolean;
   wrongAutoResolveStreak: number;
+  dailyNewLimit: number;
+  dailyPlanMode: "auto" | "custom";
+  examFinishBufferDays: number;
   totalQuestions: number;
   answeredCount: number;
   masteredCount: number;
   dueCount: number;
+  todayNewRemaining: number;
   wrongCount: number;
   favoriteCount: number;
   createdAt: string;
@@ -141,6 +145,8 @@ export interface QuestionBankOverviewSummary {
   bankCount: number;
   totalQuestions: number;
   dueCount: number;
+  todayNewRemaining: number;
+  todayTotalRemaining: number;
   wrongCount: number;
   favoriteCount: number;
   answeredToday: number;
@@ -207,6 +213,10 @@ export interface BankDailyStudyPlan {
   tomorrowReviewDue: number;
   tomorrowNewTarget: number;
   dailyNewLimit: number;
+  dailyPlanMode: "auto" | "custom";
+  examFinishBufferDays: number;
+  recommendedDailyNew: number | null;
+  extraBatchSize: number;
 }
 
 export type PracticeMode =
@@ -258,6 +268,8 @@ export interface UpdateBankInput {
   targetExamDate?: string;
   linkedExam?: ExamReference;
   dailyNewLimit?: number;
+  dailyPlanMode?: "auto" | "custom";
+  examFinishBufferDays?: number;
   shuffleOptionsDefault?: boolean;
   wrongAutoResolveStreak?: number;
 }
@@ -385,6 +397,8 @@ export interface PracticeFilter {
   shuffleQuestions?: boolean;
   limit?: number;
   customQuestionIds?: string[];
+  extraNewCount?: number;
+  advanceReviewTomorrow?: boolean;
 }
 
 export interface StartPracticeInput {
@@ -423,6 +437,8 @@ export interface PracticeSessionDetail {
   unknownCount: number;
   status: string;
   resumed: boolean;
+  bankUnseenCount: number;
+  extraBatchSize: number;
   questions: QuestionItem[];
   slots: PracticeSessionSlot[];
 }
@@ -514,10 +530,19 @@ export interface MemoryStageDistribution {
   longTerm: number;
 }
 
+export interface GlobalCalibrationStats {
+  intervalScale: number;
+  sampleCount: number;
+  observedRecallPct: number | null;
+  confidencePct: number;
+  active: boolean;
+}
+
 export interface BankMemoryAnalytics {
-  bankId: string;
+  bankId: string | null;
   totalQuestions: number;
   learnedCount: number;
+  masteredCount: number;
   dueNowCount: number;
   dueTodayCount: number;
   overdueCount: number;
@@ -530,6 +555,7 @@ export interface BankMemoryAnalytics {
   stageDistribution: MemoryStageDistribution;
   totalReviewPairs: number;
   intervalScale: number;
+  calibration: GlobalCalibrationStats;
 }
 
 export interface ExamTypeRule {

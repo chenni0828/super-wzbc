@@ -271,7 +271,9 @@ CREATE TABLE qb_banks (
     wrong_auto_resolve_streak INTEGER NOT NULL DEFAULT 2,
     created_at                TEXT NOT NULL,
     updated_at                TEXT NOT NULL,
-    daily_new_limit INTEGER NOT NULL DEFAULT 20
+    daily_new_limit           INTEGER NOT NULL DEFAULT 20,
+    daily_plan_mode           TEXT NOT NULL DEFAULT 'auto' CHECK (daily_plan_mode IN ('auto', 'custom')),
+    exam_finish_buffer_days   INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE qb_questions (

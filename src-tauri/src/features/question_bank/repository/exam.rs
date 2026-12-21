@@ -412,7 +412,8 @@ fn apply_exam_outcome_to_state(
     ensure_question_state_row(tx, question_id, bank_id)?;
     let prev = load_question_state_on_conn(tx, question_id, now_iso)?;
     let rating: u8 = if is_correct { 3 } else { 1 };
-    let outcome = schedule_review(
+    let recall_scale = global_recall_calibration(tx, now).interval_scale;
+    let outcome = schedule_review_with_recall(
         SrsSnapshot {
             stage: prev.srs_stage,
             ease: prev.srs_ease,
@@ -424,6 +425,7 @@ fn apply_exam_outcome_to_state(
         streak_threshold,
         target_exam_date,
         now,
+        recall_scale,
     );
     let wrong_reason = if !outcome.is_wrong {
         None
@@ -478,6 +480,34 @@ fn apply_exam_outcome_to_state(
     )
     .map_err(|e| format!("记录模拟考日志失败：{}", e))?;
     Ok(())
+}
+
+/// 放弃并删除未交卷的模拟考试（仅限 `in_progress`，不写入错题本或记忆状态）。
+pub async fn abandon_exam(db: &Database, exam_id: String) -> Result<bool, String> {
+    db.write_tx(move |tx| {
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM qb_exam_sessions WHERE id = ?1",
+                [&exam_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("查询模拟考状态失败：{e}"))?;
+        let Some(status) = status else {
+            return Err("未找到该模拟考试记录".to_string());
+        };
+        if status != "in_progress" {
+            return Err("已交卷的模拟考试记录不可放弃".to_string());
+        }
+        let deleted = tx
+            .execute(
+                "DELETE FROM qb_exam_sessions WHERE id = ?1 AND status = 'in_progress'",
+                [&exam_id],
+            )
+            .map_err(|e| format!("放弃模拟考试失败：{e}"))?;
+        Ok(deleted > 0)
+    })
+    .await
 }
 
 /// 列出指定题库的模拟考历史成绩单。

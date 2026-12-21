@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChartNoAxesCombined, ChevronRight, Copy, RotateCcw, Share2, Trash2, X } from "lucide-react";
+import { Copy, RotateCcw, Share2, Trash2, X } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
 import { useBankModalNotice } from "./useBankNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
@@ -29,7 +29,6 @@ interface BankSettingsModalProps {
   examLink: BankExamLink | null;
   plan: BankDailyStudyPlan;
   onSynced: () => void;
-  onOpenLearningAnalysis?: () => void;
   onClose: () => void;
   onUpdated: (message: string) => void;
   onDeleted: (message: string) => void;
@@ -49,7 +48,6 @@ export function BankSettingsModal({
   examLink,
   plan,
   onSynced,
-  onOpenLearningAnalysis,
   onClose,
   onUpdated,
   onDeleted,
@@ -64,16 +62,44 @@ export function BankSettingsModal({
   const [picked, setPicked] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [dailyLimit, setDailyLimit] = useState(String(plan.dailyNewLimit));
+  const [planMode, setPlanMode] = useState<"auto" | "custom">(
+    plan.dailyPlanMode === "custom" ? "custom" : "auto"
+  );
+  const [bufferDays, setBufferDays] = useState(
+    String(plan.examFinishBufferDays || 1)
+  );
   const selectedExam = linkedExamCandidates.find((item) => examKey(item.reference) === picked);
   const linked = selectedExam ?? (!picked ? examLink : null);
   const effectiveDate = source === "linked" ? linked?.startsAt.slice(0, 10) : targetExamDate;
   const { year, month, day } = getShanghaiParts(Date.now());
   const daysLeft = effectiveDate
-    ? (Date.parse(effectiveDate) - Date.UTC(year, month - 1, day)) / 86400000
+    ? Math.round(
+        (Date.parse(effectiveDate) - Date.UTC(year, month - 1, day)) / 86400000
+      )
     : null;
-  const suggested = daysLeft != null && daysLeft >= 0
-    ? daysLeft === 0 ? 0 : Math.ceil((plan.unseen + plan.newCompleted) / daysLeft)
-    : Math.min(Number(dailyLimit) || 0, plan.unseen + plan.newCompleted);
+  const hasFutureExam = daysLeft != null && daysLeft > 0;
+  const parsedBuffer = Math.max(1, Math.min(30, Number(bufferDays) || 1));
+  const parsedDailyLimit = Math.max(0, Math.min(500, Number(dailyLimit) || 0));
+  const unlearnedBase = plan.unseen + plan.newCompleted;
+  const autoStudyDays = hasFutureExam
+    ? Math.max(1, daysLeft - (parsedBuffer - 1))
+    : null;
+  const autoRecommended =
+    autoStudyDays != null && unlearnedBase > 0
+      ? Math.ceil(unlearnedBase / autoStudyDays)
+      : autoStudyDays != null
+        ? 0
+        : null;
+  const suggested =
+    daysLeft === 0
+      ? 0
+      : hasFutureExam && planMode === "auto"
+        ? autoRecommended ?? 0
+        : Math.min(parsedDailyLimit, unlearnedBase);
+  const customFinishDays =
+    parsedDailyLimit > 0 && plan.unseen > 0
+      ? Math.ceil(plan.unseen / parsedDailyLimit)
+      : null;
   const [shuffleDefault, setShuffleDefault] = useState(
     bank.shuffleOptionsDefault
   );
@@ -99,6 +125,8 @@ export function BankSettingsModal({
     setSource(examLink ? "linked" : "manual");
     setPicked("");
     setDailyLimit(String(plan.dailyNewLimit));
+    setPlanMode(plan.dailyPlanMode === "custom" ? "custom" : "auto");
+    setBufferDays(String(plan.examFinishBufferDays || 1));
     setWrongStreak(String(bank.wrongAutoResolveStreak));
     setConfirmDelete(false);
     setConfirmReset(false);
@@ -134,6 +162,14 @@ export function BankSettingsModal({
       setError("每日新题量请填写 0 到 500 的整数");
       return;
     }
+    if (
+      hasFutureExam &&
+      planMode === "auto" &&
+      (!/^\d+$/.test(bufferDays) || Number(bufferDays) < 1 || Number(bufferDays) > 30)
+    ) {
+      setError("考前预留天数请填写 1 到 30 的整数");
+      return;
+    }
     if (!name.trim()) {
       setError("题库名称不能为空");
       return;
@@ -148,6 +184,8 @@ export function BankSettingsModal({
         targetExamDate: source === "manual" ? targetExamDate.trim() : undefined,
         linkedExam: source === "linked" ? selectedExam?.reference : undefined,
         dailyNewLimit: Number(dailyLimit),
+        dailyPlanMode: planMode,
+        examFinishBufferDays: Math.max(1, Math.min(30, Number(bufferDays) || 1)),
         shuffleOptionsDefault: shuffleDefault,
         wrongAutoResolveStreak: Number(wrongStreak) || 2,
       });
@@ -258,14 +296,6 @@ export function BankSettingsModal({
 
       <div className="shared-modal__scroll">
         <div className="qb-modal-stack">
-          {onOpenLearningAnalysis && (
-            <button type="button" className="qb-analysis-link" disabled={saving || syncing || exporting}
-              onClick={onOpenLearningAnalysis} data-testid="qb-analysis-link">
-              <ChartNoAxesCombined size={18} aria-hidden="true" />
-              <span>学习与个性化</span>
-              <ChevronRight size={16} aria-hidden="true" />
-            </button>
-          )}
           <div className="qb-field-row">
             <div className="qb-field">
               <label className="qb-field__label" htmlFor="qb-set-name">
@@ -306,18 +336,97 @@ export function BankSettingsModal({
                 setError(null);
               }}
             />
-            {source === "manual" && examLink && <span className="qb-daily__hint">保存后解除教务联动。</span>}
-            {(daysLeft === null || daysLeft < 0 || !/^\d+$/.test(dailyLimit) || Number(dailyLimit) > 500) && (
+            {source === "manual" && examLink && (
+              <span className="qb-daily__hint">保存后解除教务联动。</span>
+            )}
+            {hasFutureExam && (
+              <div className="qb-plan-mode-row">
+                <span className="qb-field__label">每日新题排期</span>
+                <div
+                  role="group"
+                  aria-label="每日新题排期方式"
+                  className="qb-segmented"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={planMode === "auto"}
+                    className={`qb-segmented__btn${planMode === "auto" ? " is-active" : ""}`}
+                    onClick={() => setPlanMode("auto")}
+                    data-testid="qb-plan-mode-auto"
+                  >
+                    按考期自动
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={planMode === "custom"}
+                    className={`qb-segmented__btn${planMode === "custom" ? " is-active" : ""}`}
+                    onClick={() => setPlanMode("custom")}
+                    data-testid="qb-plan-mode-custom"
+                  >
+                    自定义每日量
+                  </button>
+                </div>
+              </div>
+            )}
+            {hasFutureExam && planMode === "auto" ? (
               <label className="qb-limit-row">
-                <span>每日新题量</span>
-                <input type="number" inputMode="numeric" min={0} max={500} value={dailyLimit}
-                  className="qb-input tabular" onChange={(event) => setDailyLimit(event.target.value)} />
+                <span>考前预留冲刺天数</span>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={30}
+                  value={bufferDays}
+                  className="qb-input tabular"
+                  data-testid="qb-buffer-days-input"
+                  onChange={(event) => setBufferDays(event.target.value)}
+                />
               </label>
+            ) : (
+              <div className="qb-limit-row">
+                <span>每日新题量</span>
+                <div className="qb-inline-actions">
+                  {hasFutureExam &&
+                    autoRecommended != null &&
+                    autoRecommended > 0 &&
+                    parsedDailyLimit !== autoRecommended && (
+                      <button
+                        type="button"
+                        className="qb-light-btn tabular"
+                        onClick={() => setDailyLimit(String(autoRecommended))}
+                        data-testid="qb-fill-recommended-limit"
+                      >
+                        填入推荐 {autoRecommended}
+                      </button>
+                    )}
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    max={500}
+                    value={dailyLimit}
+                    aria-label="每日新题量"
+                    className="qb-input tabular"
+                    data-testid="qb-daily-limit-input"
+                    onChange={(event) => setDailyLimit(event.target.value)}
+                  />
+                </div>
+              </div>
             )}
             <div className="qb-daily__hint tabular" aria-live="polite">
-              {daysLeft != null && daysLeft > 0
-                ? `考前还有 ${daysLeft} 天，按考前一天学完安排。`
-                : daysLeft === 0 ? "今天考试，只安排复习。" : daysLeft != null ? "考期已过，恢复日常计划。" : ""}
+              {hasFutureExam && planMode === "auto"
+                ? `考前还有 ${daysLeft} 天，按提前 ${parsedBuffer} 天学完自动安排。`
+                : hasFutureExam && planMode === "custom"
+                  ? customFinishDays != null
+                    ? customFinishDays <= daysLeft
+                      ? `按每日 ${parsedDailyLimit} 题约 ${customFinishDays} 天学完未学题，考前可留 ${daysLeft - customFinishDays} 天复盘。`
+                      : `按每日 ${parsedDailyLimit} 题需 ${customFinishDays} 天，距考仅 ${daysLeft} 天（建议至少 ${autoRecommended ?? parsedDailyLimit} 题/天）。`
+                    : `距考 ${daysLeft} 天，按自定义每日 ${parsedDailyLimit} 题执行。`
+                  : daysLeft === 0
+                    ? "今天考试，默认只安排复习。"
+                    : daysLeft != null
+                      ? "考期已过，恢复日常计划。"
+                      : ""}
               {`今日复习 ${plan.reviewDue} 题，还需新学 ${Math.max(0, suggested - plan.newCompleted)} 题。`}
             </div>
           </div>
