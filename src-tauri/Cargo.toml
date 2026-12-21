@@ -1,6 +1,6 @@
 [package]
 name = "superwzbc"
-version = "0.2.7"
+version = "0.2.8"
 description = "SuperWZBC cross-platform campus utility built with Tauri 2"
 authors = ["SuperWZBC"]
 edition = "2021"
