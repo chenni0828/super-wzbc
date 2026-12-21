@@ -108,7 +108,7 @@ function diffCalendarDays(target: Date, base: Date): number {
   return Math.floor((utcTarget - utcBase) / 86_400_000);
 }
 
-function getWeekStartDate(date: Date, weekStartDay: WeekStartDay = 1): Date {
+export function getWeekStartDate(date: Date, weekStartDay: WeekStartDay = 1): Date {
   return addDays(normalizeDate(date), -getOffsetFromWeekStart(date, weekStartDay));
 }
 
@@ -242,6 +242,26 @@ export function getSlidingDateRange(
   return Array.from({ length: total }, (_, index) =>
     buildCell(addDays(base, index - radiusDays), today, base.getMonth())
   );
+}
+
+/**
+ * 生成按自然周对齐的连续周分页（每页严格 7 天，遵守 weekStartDay 起始日），
+ * 供日视图日期条稳定展示当周 7 天并支持整周左右滑动切换。
+ */
+export function getSlidingWeekPages(
+  anchorDate: Date,
+  radiusWeeks = 3,
+  today: Date = new Date(),
+  weekStartDay: WeekStartDay = 1
+): CalendarDayCell[][] {
+  const baseWeekStart = getWeekStartDate(anchorDate, weekStartDay);
+  const totalWeeks = radiusWeeks * 2 + 1;
+  return Array.from({ length: totalWeeks }, (_, pageIndex) => {
+    const pageStart = addDays(baseWeekStart, (pageIndex - radiusWeeks) * 7);
+    return Array.from({ length: 7 }, (_, dayOffset) =>
+      buildCell(addDays(pageStart, dayOffset), today, pageStart.getMonth())
+    );
+  });
 }
 
 /**

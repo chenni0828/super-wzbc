@@ -8,17 +8,22 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Base64
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebStorage
+import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
 import java.io.File
+import java.util.Locale
 
 @InvokeArg
 class OpenAuthSessionArgs {
@@ -70,13 +75,129 @@ class AndroidAuthPlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var activeDialog: AuthWebViewDialog? = null
 
+    private var hostWebView: WebView? = null
+    private var lastInjectedSafeAreaKey: String? = null
+    private val webViewLayoutListener =
+        View.OnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            val target = view as? WebView ?: return@OnLayoutChangeListener
+            pushSafeAreaInsetsToWebView(target)
+        }
+
+    override fun load(webView: WebView) {
+        super.load(webView)
+        hostWebView?.removeOnLayoutChangeListener(webViewLayoutListener)
+        hostWebView = webView
+        lastInjectedSafeAreaKey = null
+        webView.addOnLayoutChangeListener(webViewLayoutListener)
+        webView.post {
+            pushSafeAreaInsetsToWebView(webView)
+        }
+    }
+
     override fun onDestroy(activity: AppCompatActivity) {
         super.onDestroy(activity)
+        val currentWebView = hostWebView
+        hostWebView = null
+        lastInjectedSafeAreaKey = null
+        if (currentWebView != null) {
+            activity.runOnUiThread {
+                currentWebView.removeOnLayoutChangeListener(webViewLayoutListener)
+            }
+        }
         val current = activeDialog
         activeDialog = null
         if (current != null) {
             activity.runOnUiThread {
                 current.close()
+            }
+        }
+    }
+
+    private fun readSafeAreaInsetsDp(anchorView: View? = null): Map<String, Double> {
+        val decor = activity.window.decorView
+        val target = anchorView
+            ?: hostWebView
+            ?: activity.findViewById<View>(android.R.id.content)
+            ?: decor
+        val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
+        val rootInsets = ViewCompat.getRootWindowInsets(target)
+        val bars = rootInsets?.getInsets(
+            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+        )
+
+        val topPx: Int
+        val rightPx: Int
+        val bottomPx: Int
+        val leftPx: Int
+
+        if (bars != null) {
+            if (target.width > 0 && target.height > 0 && decor.width > 0 && decor.height > 0) {
+                val loc = IntArray(2)
+                target.getLocationInWindow(loc)
+                val rightGap = (decor.width - (loc[0] + target.width)).coerceAtLeast(0)
+                val bottomGap = (decor.height - (loc[1] + target.height)).coerceAtLeast(0)
+                topPx = (bars.top - loc[1]).coerceAtLeast(0)
+                leftPx = (bars.left - loc[0]).coerceAtLeast(0)
+                rightPx = (bars.right - rightGap).coerceAtLeast(0)
+                bottomPx = (bars.bottom - bottomGap).coerceAtLeast(0)
+            } else {
+                topPx = bars.top
+                rightPx = bars.right
+                bottomPx = bars.bottom
+                leftPx = bars.left
+            }
+        } else {
+            val resId = activity.resources.getIdentifier("status_bar_height", "dimen", "android")
+            topPx = if (resId > 0) activity.resources.getDimensionPixelSize(resId) else 0
+            rightPx = 0
+            bottomPx = 0
+            leftPx = 0
+        }
+
+        return mapOf(
+            "top" to (topPx / density).toDouble(),
+            "right" to (rightPx / density).toDouble(),
+            "bottom" to (bottomPx / density).toDouble(),
+            "left" to (leftPx / density).toDouble()
+        )
+    }
+
+    private fun pushSafeAreaInsetsToWebView(webView: WebView) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val insets = readSafeAreaInsetsDp(webView)
+        val top = String.format(Locale.US, "%.2f", insets["top"] ?: 0.0)
+        val right = String.format(Locale.US, "%.2f", insets["right"] ?: 0.0)
+        val bottom = String.format(Locale.US, "%.2f", insets["bottom"] ?: 0.0)
+        val left = String.format(Locale.US, "%.2f", insets["left"] ?: 0.0)
+        val key = "$top|$right|$bottom|$left"
+        if (key == lastInjectedSafeAreaKey) return
+        lastInjectedSafeAreaKey = key
+
+        val js =
+            "(function(){var s=document.documentElement&&document.documentElement.style;if(!s)return;" +
+                "s.setProperty('--native-safe-top','${top}px');" +
+                "s.setProperty('--native-safe-right','${right}px');" +
+                "s.setProperty('--native-safe-bottom','${bottom}px');" +
+                "s.setProperty('--native-safe-left','${left}px');})();"
+        webView.evaluateJavascript(js, null)
+    }
+
+    @Command
+    fun getSafeAreaInsets(invoke: Invoke) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            invoke.resolveObject(
+                mapOf("top" to 0.0, "right" to 0.0, "bottom" to 0.0, "left" to 0.0)
+            )
+            return
+        }
+
+        activity.runOnUiThread {
+            try {
+                val insets = readSafeAreaInsetsDp()
+                hostWebView?.let { pushSafeAreaInsetsToWebView(it) }
+                invoke.resolveObject(insets)
+            } catch (ex: Exception) {
+                invoke.reject("读取 Android 安全区边距失败：${ex.message}")
             }
         }
     }

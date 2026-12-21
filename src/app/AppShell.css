@@ -15,6 +15,19 @@
   min-height: 100dvh;
 }
 
+/* 移动端状态栏安全区衬底：滚动时遮住上滑内容，防止卡片穿透状态栏图标 */
+.app-shell--mobile::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--safe-top);
+  background-color: var(--bg-canvas);
+  z-index: var(--z-nav);
+  pointer-events: none;
+}
+
 /* 桌面端左侧导航栏 */
 .desktop-rail {
   position: sticky;
@@ -136,7 +149,7 @@
 
 .app-shell--mobile .app-shell__container {
   width: 100%;
-  padding: calc(var(--space-4) + var(--safe-top))
+  padding: max(var(--space-4), calc(var(--space-3) + var(--safe-top)))
     calc(var(--space-4) + var(--safe-right))
     calc(var(--bottom-nav-height) + var(--space-6) + var(--safe-bottom))
     calc(var(--space-4) + var(--safe-left));

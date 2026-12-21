@@ -157,8 +157,9 @@ pub fn run() {
             features::system::commands::system_export_logs,
             features::system::commands::system_list_friend_links,
             features::system::commands::system_open_friend_link,
-            // 跨端原生主题同步（Windows 标题栏 / Android 状态栏）
+            // 跨端原生主题同步与安全区读取（Windows 标题栏 / Android 状态栏与安全区）
             shared::theme::app_set_native_theme,
+            shared::theme::app_get_safe_area_insets,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SuperWZBC Tauri application");

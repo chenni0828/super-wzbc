@@ -4,7 +4,7 @@
   gap: var(--space-5);
 }
 
-/* 提醒共用一行，多项超宽时只滚动提醒条。 */
+/* 提醒共用一行，统一柔和表面与细描边；多项超宽时支持自然横向滑动 */
 .home-urgent-strip {
   display: flex;
   align-items: stretch;
@@ -14,43 +14,73 @@
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scroll-snap-type: x proximity;
-  scrollbar-width: thin;
+  scrollbar-width: none;
+}
+
+.home-urgent-strip::-webkit-scrollbar {
+  display: none;
 }
 
 .home-urgent-strip__primary,
 .home-urgent-strip__chip {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  min-height: 44px;
+  gap: 7px;
+  min-height: 42px;
   padding: var(--space-2) var(--space-3);
   scroll-snap-align: start;
   border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
   color: var(--ink-primary);
   font-size: var(--text-sm);
   white-space: nowrap;
   text-align: left;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.home-urgent-strip__primary:active,
+.home-urgent-strip__chip:active {
+  background-color: var(--bg-surface-hover);
+  transform: scale(0.985);
 }
 
 .home-urgent-strip__primary {
   position: relative;
-  overflow: hidden;
   flex: 1 0 auto;
   min-width: min-content;
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
+  padding-left: 16px;
 }
 
+/* 内缩独立圆角红条：彻底消除贴边色条随大圆角弯折的尖角感 */
 .home-urgent-strip__primary::before {
   content: "";
   position: absolute;
-  inset: 0 auto 0 0;
+  left: 6px;
+  top: 9px;
+  bottom: 9px;
   width: 3px;
+  border-radius: var(--radius-pill);
   background-color: var(--signal-critical);
+  pointer-events: none;
 }
 
 .home-urgent-strip__icon {
   color: var(--signal-critical);
+}
+
+.home-urgent-strip__chip-icon {
+  color: var(--ink-secondary);
+}
+
+.home-urgent-strip__chevron {
+  color: var(--ink-muted);
+  transition:
+    color var(--transition-fast),
+    transform var(--transition-fast);
 }
 
 .home-urgent-strip svg {
@@ -70,19 +100,28 @@
   color: var(--ink-secondary);
 }
 
-.home-urgent-strip__primary > svg:last-child {
+.home-urgent-strip__primary > .home-urgent-strip__chevron {
   margin-left: auto;
 }
 
 .home-urgent-strip__chip {
   flex: none;
   font-weight: 600;
-  background-color: var(--bg-surface);
+}
+
+.home-urgent-strip__chip-title {
+  font-size: 13px;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .home-urgent-strip button:hover {
     background-color: var(--bg-surface-hover);
+    border-color: var(--border-default);
+  }
+
+  .home-urgent-strip button:hover .home-urgent-strip__chevron {
+    color: var(--ink-primary);
+    transform: translateX(2px);
   }
 }
 
@@ -283,33 +322,56 @@
     --metrics-gap: var(--space-3);
   }
 
+  /* 移动端边缘通栏横滑，超 2 张卡时在右侧自然露出下一张边缘提示可滑动 */
+  .home-metrics__track {
+    margin: -3px calc(var(--space-4) * -1) -5px;
+    padding: 3px var(--space-4) 5px;
+    scroll-padding-inline: var(--space-4);
+  }
+
+  .home-metrics[data-scrollable="true"] .home-metrics__track > .metric-card {
+    flex: 0 0 calc((100% - var(--metrics-gap) - 10px) / 2);
+  }
+
+  .home-metrics__controls {
+    margin-top: var(--space-2);
+  }
+
+  .home-urgent-strip {
+    max-width: none;
+    margin-inline: calc(var(--space-4) * -1);
+    padding-inline: var(--space-4);
+    scroll-padding-inline: var(--space-4);
+  }
+
   .home-urgent-strip__primary,
   .home-urgent-strip__chip {
-    gap: var(--space-1);
-    padding-inline: var(--space-2);
+    gap: 6px;
+    padding-inline: 11px;
+  }
+
+  .home-urgent-strip__primary {
+    padding-left: 15px;
   }
 
   .home-urgent-strip__primary:not(:only-child) .home-urgent-strip__detail {
     display: none;
   }
 
-  .home-urgent-strip {
-    scrollbar-width: none;
-  }
-
-  .home-urgent-strip__title {
+  .home-urgent-strip__title,
+  .home-urgent-strip__chip-title {
     font-size: 13px;
   }
 }
 
+/* 移动端与触屏设备移除偏桌面化的左右箭头，保留手势横滑与极简指示点 */
 @media (max-width: 767px), (pointer: coarse) {
   .home-metrics__arrow {
-    width: 32px;
-    height: 32px;
+    display: none;
   }
 
   .home-metrics__dot-btn {
-    height: 32px;
-    padding: 0 6px;
+    height: 28px;
+    padding: 0 5px;
   }
 }

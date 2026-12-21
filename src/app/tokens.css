@@ -163,10 +163,14 @@
 
   --rail-width: 224px;
   --bottom-nav-height: 64px;
-  --safe-top: env(safe-area-inset-top, 0px);
-  --safe-bottom: env(safe-area-inset-bottom, 0px);
-  --safe-left: env(safe-area-inset-left, 0px);
-  --safe-right: env(safe-area-inset-right, 0px);
+  --native-safe-top: 0px;
+  --native-safe-bottom: 0px;
+  --native-safe-left: 0px;
+  --native-safe-right: 0px;
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--native-safe-top));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--native-safe-bottom));
+  --safe-left: max(env(safe-area-inset-left, 0px), var(--native-safe-left));
+  --safe-right: max(env(safe-area-inset-right, 0px), var(--native-safe-right));
 
   --transition-fast: 150ms cubic-bezier(0.2, 0, 0, 1);
 }

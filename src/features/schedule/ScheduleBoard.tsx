@@ -45,10 +45,12 @@ import {
   formatWeekDateRange,
   formatWeekStatusLabel,
   getMonthGrid,
+  getNextScheduleView,
   getScheduleViewLabel,
   getScheduleViewShortLabel,
-  getSlidingDateRange,
+  getSlidingWeekPages,
   getWeekDays,
+  getWeekStartDate,
   getWeekdayMondayFirst,
   getWeekdayShortLabels,
   isCourseActiveInWeek,
@@ -153,7 +155,7 @@ export function ScheduleBoard({
   const [selectedDate, setSelectedDate] = useState<Date>(() =>
     normalizeDate(initialDateOverride ?? new Date(effectiveNowMs))
   );
-  // 日期条使用独立稳定锚点，避免点击临近日期时数组重排导致滚动位置跳变
+  // 日期条按自然周对齐并缓存前后 3 周分页，同周切换零位移，跨周滑动流畅翻页
   const [stripAnchorDate, setStripAnchorDate] = useState<Date>(() =>
     normalizeDate(initialDateOverride ?? new Date(effectiveNowMs))
   );
@@ -163,17 +165,6 @@ export function ScheduleBoard({
     previousToday.current = today;
     setSelectedDate((selected) => (isSameDay(selected, prev) ? today : selected));
   }, [today]);
-
-  useEffect(() => {
-    const dayDiff = Math.abs(
-      Math.round(
-        (selectedDate.getTime() - stripAnchorDate.getTime()) / 86_400_000
-      )
-    );
-    if (dayDiff > 14) {
-      setStripAnchorDate(selectedDate);
-    }
-  }, [selectedDate, stripAnchorDate]);
 
   const [fetchedSnapshot, setFetchedSnapshot] = useState<ScheduleSnapshot | null>(
     () =>
@@ -195,6 +186,8 @@ export function ScheduleBoard({
   const dateStripRef = useRef<HTMLDivElement | null>(null);
   const dateStripReadyRef = useRef(false);
   const lastStripAnchorKeyRef = useRef<string | null>(null);
+  const dateStripProgrammaticUntilRef = useRef(0);
+  const dateStripScrollTimerRef = useRef<number | null>(null);
   const hasSnapshotRef = useRef(fetchedSnapshot !== null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const weekAutoScrolledRef = useRef(false);
@@ -263,58 +256,6 @@ export function ScheduleBoard({
 
   const snapshot =
     snapshotOverride !== undefined ? snapshotOverride : fetchedSnapshot;
-
-  const centerSelectedDateInStrip = useCallback(
-    (smooth: boolean) => {
-      const strip = dateStripRef.current;
-      if (!strip) return;
-      const activeButton = strip.querySelector<HTMLButtonElement>(
-        `[data-date="${anchorIso}"]`
-      );
-      if (!activeButton) return;
-      const stripRect = strip.getBoundingClientRect();
-      const btnRect = activeButton.getBoundingClientRect();
-      const targetLeft = Math.max(
-        0,
-        strip.scrollLeft +
-          (btnRect.left - stripRect.left) -
-          (stripRect.width - btnRect.width) / 2
-      );
-      if (smooth && typeof strip.scrollTo === "function") {
-        strip.scrollTo({ left: targetLeft, behavior: "smooth" });
-      } else {
-        strip.scrollLeft = targetLeft;
-      }
-    },
-    [anchorIso]
-  );
-
-  // 首帧绘制前同步定位，杜绝每次打开首页或切回日视图时出现多余的滚动动画；仅用户点选临近日期时平滑居中
-  useLayoutEffect(() => {
-    if (viewMode !== "day" || !dateStripRef.current) {
-      dateStripReadyRef.current = false;
-      lastStripAnchorKeyRef.current = null;
-      return;
-    }
-    const anchorReindexed =
-      lastStripAnchorKeyRef.current !== null &&
-      lastStripAnchorKeyRef.current !== stripAnchorIso;
-    const shouldAnimate = dateStripReadyRef.current && !anchorReindexed;
-    centerSelectedDateInStrip(shouldAnimate);
-    dateStripReadyRef.current = true;
-    lastStripAnchorKeyRef.current = stripAnchorIso;
-  }, [viewMode, anchorIso, stripAnchorIso, centerSelectedDateInStrip]);
-
-  useEffect(() => {
-    if (viewMode !== "day" || !dateStripRef.current) return;
-    if (typeof ResizeObserver === "undefined") return;
-    const strip = dateStripRef.current;
-    const observer = new ResizeObserver(() => {
-      centerSelectedDateInStrip(false);
-    });
-    observer.observe(strip);
-    return () => observer.disconnect();
-  }, [viewMode, centerSelectedDateInStrip]);
 
   const courses = snapshot?.courses ?? [];
   const hasScheduleData = courses.length > 0;
@@ -420,33 +361,154 @@ export function ScheduleBoard({
     () => weekDays.some((day) => day.isToday),
     [weekDays]
   );
-  const slidingDays = useMemo(
-    () => getSlidingDateRange(stripAnchorDate, 21, today),
-    [stripAnchorDate, today]
+  const weekPages = useMemo(
+    () => getSlidingWeekPages(stripAnchorDate, 3, today, weekStartDay),
+    [stripAnchorDate, today, weekStartDay]
   );
+  const activeWeekPageIndex = useMemo(
+    () =>
+      weekPages.findIndex((week) =>
+        week.some((cell) => cell.iso === anchorIso)
+      ),
+    [weekPages, anchorIso]
+  );
+
+  useEffect(() => {
+    const selectedWeekStart = getWeekStartDate(selectedDate, weekStartDay);
+    const anchorWeekStart = getWeekStartDate(stripAnchorDate, weekStartDay);
+    const weekDiff = Math.abs(
+      Math.round(
+        (selectedWeekStart.getTime() - anchorWeekStart.getTime()) /
+          (7 * 86_400_000)
+      )
+    );
+    if (weekDiff >= 3) {
+      setStripAnchorDate(selectedWeekStart);
+    }
+  }, [selectedDate, stripAnchorDate, weekStartDay]);
+
+  const syncDateStripToActiveWeek = useCallback(
+    (smooth: boolean) => {
+      const strip = dateStripRef.current;
+      if (!strip || activeWeekPageIndex < 0) return;
+      const pageWidth = strip.clientWidth;
+      if (pageWidth <= 0) return;
+      const targetLeft = activeWeekPageIndex * pageWidth;
+      if (Math.abs(strip.scrollLeft - targetLeft) < 2) return;
+      dateStripProgrammaticUntilRef.current = Date.now() + (smooth ? 380 : 80);
+      if (smooth && typeof strip.scrollTo === "function") {
+        strip.scrollTo({ left: targetLeft, behavior: "smooth" });
+      } else {
+        strip.scrollLeft = targetLeft;
+      }
+    },
+    [activeWeekPageIndex]
+  );
+
+  // 首帧与重锚定同步定位到当前周；同周内点选不同星期零位移；仅跨周跳转时平滑翻页
+  const stripLayoutKey = `${stripAnchorIso}|${weekStartDay}`;
+  useLayoutEffect(() => {
+    if (viewMode !== "day" || !dateStripRef.current) {
+      dateStripReadyRef.current = false;
+      lastStripAnchorKeyRef.current = null;
+      return;
+    }
+    const anchorReindexed =
+      lastStripAnchorKeyRef.current !== null &&
+      lastStripAnchorKeyRef.current !== stripLayoutKey;
+    const shouldAnimate = dateStripReadyRef.current && !anchorReindexed;
+    syncDateStripToActiveWeek(shouldAnimate);
+    dateStripReadyRef.current = true;
+    lastStripAnchorKeyRef.current = stripLayoutKey;
+  }, [viewMode, activeWeekPageIndex, stripLayoutKey, syncDateStripToActiveWeek]);
+
+  useEffect(() => {
+    if (viewMode !== "day" || !dateStripRef.current) return;
+    if (typeof ResizeObserver === "undefined") return;
+    const strip = dateStripRef.current;
+    const observer = new ResizeObserver(() => {
+      syncDateStripToActiveWeek(false);
+    });
+    observer.observe(strip);
+    return () => observer.disconnect();
+  }, [viewMode, syncDateStripToActiveWeek]);
+
+  useEffect(() => {
+    return () => {
+      if (
+        dateStripScrollTimerRef.current !== null &&
+        typeof window !== "undefined"
+      ) {
+        window.clearTimeout(dateStripScrollTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleDateStripScroll = useCallback(() => {
+    if (Date.now() < dateStripProgrammaticUntilRef.current) return;
+    if (typeof window === "undefined") return;
+    if (dateStripScrollTimerRef.current !== null) {
+      window.clearTimeout(dateStripScrollTimerRef.current);
+    }
+    dateStripScrollTimerRef.current = window.setTimeout(() => {
+      dateStripScrollTimerRef.current = null;
+      const strip = dateStripRef.current;
+      if (!strip) return;
+      const pageWidth = strip.clientWidth;
+      if (pageWidth <= 0) return;
+      const landedIndex = Math.max(
+        0,
+        Math.min(weekPages.length - 1, Math.round(strip.scrollLeft / pageWidth))
+      );
+      if (landedIndex === activeWeekPageIndex) return;
+      const targetWeek = weekPages[landedIndex];
+      if (!targetWeek || targetWeek.length === 0) return;
+      const todayCell = targetWeek.find((cell) => cell.isToday);
+      if (todayCell) {
+        setSelectedDate(todayCell.date);
+        return;
+      }
+      const currentOffset =
+        activeWeekPageIndex >= 0
+          ? Math.max(
+              0,
+              weekPages[activeWeekPageIndex].findIndex(
+                (cell) => cell.iso === anchorIso
+              )
+            )
+          : 0;
+      const targetCell = targetWeek[currentOffset] ?? targetWeek[0];
+      if (targetCell) {
+        setSelectedDate(targetCell.date);
+      }
+    }, 120);
+  }, [weekPages, activeWeekPageIndex, anchorIso]);
+
   const slidingDayHasCourseSet = useMemo(() => {
     const set = new Set<string>();
     if (courses.length === 0) return set;
     const totalWeeks = snapshot?.totalWeeks ?? null;
-    for (const cell of slidingDays) {
-      const cellWeek = resolveWeekForDate(
-        cell.date,
-        snapshot?.semesterStartDate ?? null,
-        snapshot?.currentWeek ?? null,
-        today,
-        weekStartDay
-      );
-      if (totalWeeks != null && cellWeek != null && cellWeek > totalWeeks) {
-        continue;
-      }
-      const activeInWeek = filterCoursesByWeek(courses, cellWeek);
-      if (activeInWeek.some((c) => c.weekday === cell.weekday)) {
-        set.add(cell.iso);
+    for (const week of weekPages) {
+      for (const cell of week) {
+        const cellWeek = resolveWeekForDate(
+          cell.date,
+          snapshot?.semesterStartDate ?? null,
+          snapshot?.currentWeek ?? null,
+          today,
+          weekStartDay
+        );
+        if (totalWeeks != null && cellWeek != null && cellWeek > totalWeeks) {
+          continue;
+        }
+        const activeInWeek = filterCoursesByWeek(courses, cellWeek);
+        if (activeInWeek.some((c) => c.weekday === cell.weekday)) {
+          set.add(cell.iso);
+        }
       }
     }
     return set;
   }, [
-    slidingDays,
+    weekPages,
     courses,
     snapshot?.semesterStartDate,
     snapshot?.currentWeek,
@@ -843,8 +905,17 @@ export function ScheduleBoard({
     todayWeek ?? 0
   );
 
+  const nextView = getNextScheduleView(viewMode);
+  const activeViewIndex = Math.max(0, SCHEDULE_VIEWS.indexOf(viewMode));
+  const showPagerArrows = viewMode !== "day" || viewport === "desktop";
+
   const handleSelectViewMode = (mode: ScheduleViewMode) => {
     setViewMode(mode);
+    setWeekPickerOpen(false);
+  };
+
+  const handleCycleViewMode = () => {
+    setViewMode(nextView);
     setWeekPickerOpen(false);
   };
 
@@ -915,6 +986,8 @@ export function ScheduleBoard({
   return (
     <section
       className="schedule-board"
+      data-view-mode={viewMode}
+      data-testid="schedule-board"
       aria-label="课程表"
       style={
         {
@@ -950,9 +1023,9 @@ export function ScheduleBoard({
           </div>
         </div>
 
-        {(viewMode !== "day" || showTodayButton) && (
+        {(showPagerArrows || showTodayButton) && (
           <div className="schedule-board__pager" aria-label="切换日期范围">
-            {viewMode !== "day" && (
+            {showPagerArrows && (
               <button
                 type="button"
                 className="schedule-board__icon-btn"
@@ -973,7 +1046,7 @@ export function ScheduleBoard({
                 今
               </button>
             )}
-            {viewMode !== "day" && (
+            {showPagerArrows && (
               <button
                 type="button"
                 className="schedule-board__icon-btn"
@@ -987,30 +1060,44 @@ export function ScheduleBoard({
         )}
 
         <div className="schedule-board__tools">
-          <div
-            className="schedule-view-segment"
-            role="tablist"
-            aria-label="切换课表视图"
-            data-testid="schedule-view-switch"
-          >
-            {SCHEDULE_VIEWS.map((mode) => {
-              const active = viewMode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  aria-label={getScheduleViewLabel(mode)}
-                  data-testid={`schedule-view-${mode}`}
-                  className={`schedule-view-segment__btn ${active ? "is-active" : ""}`}
-                  onClick={() => handleSelectViewMode(mode)}
-                >
-                  {getScheduleViewShortLabel(mode)}
-                </button>
-              );
-            })}
-          </div>
+          {viewport === "desktop" ? (
+            <div
+              className="schedule-view-segment"
+              role="tablist"
+              aria-label="切换课表视图"
+              data-testid="schedule-view-switch"
+              style={{ "--active-index": activeViewIndex } as CSSProperties}
+            >
+              <span className="schedule-view-segment__thumb" aria-hidden="true" />
+              {SCHEDULE_VIEWS.map((mode) => {
+                const active = viewMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    aria-label={getScheduleViewLabel(mode)}
+                    data-testid={`schedule-view-${mode}`}
+                    className={`schedule-view-segment__btn ${active ? "is-active" : ""}`}
+                    onClick={() => handleSelectViewMode(mode)}
+                  >
+                    {getScheduleViewShortLabel(mode)}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="schedule-board__view-btn"
+              onClick={handleCycleViewMode}
+              data-testid="schedule-view-switch"
+              aria-label={`当前为${getScheduleViewLabel(viewMode)}，点击切换至${getScheduleViewLabel(nextView)}`}
+            >
+              <span>{getScheduleViewLabel(viewMode)}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1076,39 +1163,50 @@ export function ScheduleBoard({
         </div>
       )}
 
-      {/* 日视图顶部滑动日期条 */}
+      {/* 日视图顶部自然周对齐分页日期条（当周 7 天固定不跳动，左右滑动切周） */}
       {viewMode === "day" && (
         <div
           ref={dateStripRef}
           className="schedule-date-strip"
           role="listbox"
-          aria-label="滑动选择日期"
+          aria-label="选择日期，左右滑动切换周次"
           data-testid="schedule-date-strip"
+          data-active-week-index={activeWeekPageIndex}
+          onScroll={handleDateStripScroll}
         >
-          {slidingDays.map((cell) => {
-            const selected = cell.iso === anchorIso;
-            const hasCourses = slidingDayHasCourseSet.has(cell.iso);
-            return (
-              <button
-                key={cell.iso}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                aria-label={`${cell.month}月${cell.day}日 ${cell.weekdayFull}${cell.isToday ? " 今天" : ""}${hasCourses ? " 有课" : ""}`}
-                data-date={cell.iso}
-                className={`schedule-date-pill ${selected ? "is-selected" : ""} ${cell.isToday ? "is-today" : ""} ${hasCourses ? "has-courses" : ""}`}
-                onClick={() => setSelectedDate(cell.date)}
-              >
-                <span className="schedule-date-pill__week">
-                  {cell.weekdayShort}
-                </span>
-                <span className="schedule-date-pill__day tabular">
-                  {cell.day}
-                </span>
-                <span className="schedule-date-pill__dot" aria-hidden="true" />
-              </button>
-            );
-          })}
+          {weekPages.map((week, pageIndex) => (
+            <div
+              key={week[0]?.iso ?? pageIndex}
+              className="schedule-date-week"
+              data-week-index={pageIndex}
+              data-active-week={pageIndex === activeWeekPageIndex ? "true" : undefined}
+            >
+              {week.map((cell) => {
+                const selected = cell.iso === anchorIso;
+                const hasCourses = slidingDayHasCourseSet.has(cell.iso);
+                return (
+                  <button
+                    key={cell.iso}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    aria-label={`${cell.month}月${cell.day}日 ${cell.weekdayFull}${cell.isToday ? " 今天" : ""}${hasCourses ? " 有课" : ""}`}
+                    data-date={cell.iso}
+                    className={`schedule-date-pill ${selected ? "is-selected" : ""} ${cell.isToday ? "is-today" : ""} ${hasCourses ? "has-courses" : ""}`}
+                    onClick={() => setSelectedDate(cell.date)}
+                  >
+                    <span className="schedule-date-pill__week">
+                      {cell.weekdayShort}
+                    </span>
+                    <span className="schedule-date-pill__day tabular">
+                      {cell.day}
+                    </span>
+                    <span className="schedule-date-pill__dot" aria-hidden="true" />
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </div>
       )}
 

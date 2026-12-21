@@ -100,6 +100,7 @@ export function HomeMetricsDeck({ cardCount, children }: HomeMetricsDeckProps) {
       aria-label="快捷指标"
       data-testid="home-metrics-deck"
       data-active-stop={activeStop}
+      data-scrollable={stopCount > 1 ? "true" : "false"}
     >
       <div
         ref={trackRef}

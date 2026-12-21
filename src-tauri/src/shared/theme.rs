@@ -1,7 +1,47 @@
 use crate::shared::ApiResponse;
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::AndroidAuthExt;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSafeAreaInsets {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+/// 读取当前平台系统栏 / 挖孔安全区边距（CSS 像素 / dp）：
+/// - Android 端通过 WindowInsetsCompat 读取真实状态栏、导航栏与挖孔边距，兜底部分 WebView `env(safe-area-inset-*)` 为 0 的问题；
+/// - 桌面端返回全 0。
+#[tauri::command]
+pub async fn app_get_safe_area_insets(app: tauri::AppHandle) -> ApiResponse<AppSafeAreaInsets> {
+    #[cfg(target_os = "android")]
+    {
+        match app.android_auth().get_safe_area_insets().await {
+            Ok(insets) => {
+                return ApiResponse::ok(
+                    AppSafeAreaInsets {
+                        top: insets.top,
+                        right: insets.right,
+                        bottom: insets.bottom,
+                        left: insets.left,
+                    },
+                    "安全区边距已读取",
+                );
+            }
+            Err(err) => return ApiResponse::internal_error(err),
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = &app;
+        ApiResponse::ok(AppSafeAreaInsets::default(), "桌面端无需额外安全区边距")
+    }
+}
 
 /// 跨端同步原生窗口/系统栏深浅色主题：
 /// - 桌面端（Windows 等）：通过 `WebviewWindow::set_theme` 同步原生标题栏；

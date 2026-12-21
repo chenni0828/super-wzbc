@@ -87,6 +87,15 @@ struct ShareFileRequest {
     title: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeAreaInsets {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
 pub struct AndroidAuth<R: Runtime> {
     #[cfg(not(target_os = "android"))]
     _marker: std::marker::PhantomData<fn() -> R>,
@@ -305,6 +314,23 @@ impl<R: Runtime> AndroidAuth<R> {
         {
             let _ = (file_path, mime_type, title);
             Err("Android 系统文件分享仅在 Android 平台可用".to_string())
+        }
+    }
+
+    pub async fn get_safe_area_insets(&self) -> Result<SafeAreaInsets, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<SafeAreaInsets>(
+                    "getSafeAreaInsets",
+                    serde_json::json!({}),
+                )
+                .await
+                .map_err(|e| format!("读取 Android 安全区边距失败：{}", e))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(SafeAreaInsets::default())
         }
     }
 }

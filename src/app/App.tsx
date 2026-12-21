@@ -7,6 +7,7 @@ import {
 import { HomePage } from "../features/home";
 import { ToolboxPage } from "../features/toolbox";
 import { UpdateModal, useUpdater } from "../features/updater";
+import { useNativeSafeAreaInsets } from "../platform/safeArea";
 import { useViewportMode } from "../platform/viewport";
 import { setRouteBackHandler, setRouteHistory } from "../shared/backStack";
 import { AppShell } from "./AppShell";
@@ -55,6 +56,7 @@ function resolveRouteTransition(
 }
 
 export function App() {
+  useNativeSafeAreaInsets();
   const viewport = useViewportMode();
   const { preference, resolvedTheme, setPreference, toggleTheme } =
     useThemePreference();

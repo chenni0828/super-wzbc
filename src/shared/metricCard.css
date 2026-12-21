@@ -38,6 +38,7 @@
   min-height: 126px;
   padding: var(--space-5);
   border-radius: var(--radius-card);
+  border: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
   background-color: var(--bg-surface);
   color: var(--ink-primary);
   text-align: left;
@@ -47,12 +48,14 @@
   gap: var(--space-3);
   transition:
     background-color var(--transition-fast),
+    border-color var(--transition-fast),
     transform var(--transition-fast);
 }
 
 @media (hover: hover) {
   .metric-card:hover {
     background-color: var(--bg-surface-hover);
+    border-color: var(--border-default);
     transform: translateY(-1px);
   }
 
@@ -70,17 +73,18 @@
 
 .metric-card--urgent {
   position: relative;
-  overflow: hidden;
+  padding-left: calc(var(--space-5) + 4px);
   background-color: var(--bg-surface);
 }
 
 .metric-card--urgent::before {
   content: "";
   position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
+  left: 7px;
+  top: 14px;
+  bottom: 14px;
   width: 3px;
+  border-radius: var(--radius-pill);
   background-color: var(--signal-critical);
   pointer-events: none;
   transform-origin: center;
@@ -219,6 +223,16 @@
   .metric-card {
     min-height: 114px;
     padding: var(--space-4);
+  }
+
+  .metric-card--urgent {
+    padding-left: calc(var(--space-4) + 4px);
+  }
+
+  .metric-card--urgent::before {
+    left: 6px;
+    top: 12px;
+    bottom: 12px;
   }
 
   .metric-card__value {

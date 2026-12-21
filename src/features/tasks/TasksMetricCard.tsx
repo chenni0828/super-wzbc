@@ -252,7 +252,12 @@ export function TasksMetricCard({
   }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt]);
 
   let footerText = "等待学习通同步";
-  if (effectivePendingDueAt) {
+  if (isUrgent) {
+    footerText =
+      totalActionable != null && totalActionable > effectiveOverdueCount
+        ? `含 ${effectiveOverdueCount} 项已逾期`
+        : `${effectiveOverdueCount} 项已逾期`;
+  } else if (effectivePendingDueAt) {
     const deadline = formatShortDeadline(effectivePendingDueAt);
     const compact = isNotice
       ? formatCompactCountdown(effectivePendingDueAt, "pending", nowMs)
