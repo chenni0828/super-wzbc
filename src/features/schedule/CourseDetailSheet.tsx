@@ -1,7 +1,10 @@
 import { memo } from "react";
 import { X } from "lucide-react";
 import { ModalSheet } from "../../shared/ModalSheet";
-import { getCourseColorIndex } from "./courseColor";
+import {
+  resolveCourseColorIndex,
+  type CourseColorIndex,
+} from "./courseColor";
 import {
   WEEKDAY_FULL_LABELS,
   formatSectionTimeRange,
@@ -13,6 +16,7 @@ interface CourseDetailSheetProps {
   open: boolean;
   items: DecoratedCourse[];
   periodTimeMap: Map<number, PeriodTimeSlot>;
+  courseColorMap?: ReadonlyMap<string, CourseColorIndex>;
   showWeekBadge: boolean;
   onClose: () => void;
 }
@@ -21,6 +25,7 @@ export const CourseDetailSheet = memo(function CourseDetailSheet({
   open,
   items,
   periodTimeMap,
+  courseColorMap,
   showWeekBadge,
   onClose,
 }: CourseDetailSheetProps) {
@@ -100,7 +105,10 @@ export const CourseDetailSheet = memo(function CourseDetailSheet({
             rows.push({ label: "备注", value: course.note });
           }
 
-          const colorIndex = getCourseColorIndex(course.name);
+          const colorIndex = resolveCourseColorIndex(
+            course.name,
+            courseColorMap
+          );
 
           return (
             <article

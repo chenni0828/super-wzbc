@@ -287,6 +287,75 @@ export function getScheduleViewLabel(view: ScheduleViewMode): string {
   }
 }
 
+export function getScheduleViewShortLabel(view: ScheduleViewMode): string {
+  switch (view) {
+    case "day":
+      return "日";
+    case "week":
+      return "周";
+    case "month":
+      return "月";
+  }
+}
+
+export function formatWeekDateRange(weekDays: CalendarDayCell[]): string {
+  if (weekDays.length === 0) return "";
+  const first = weekDays[0];
+  const last = weekDays[weekDays.length - 1];
+  if (first.month === last.month) {
+    return `${first.month}月${first.day}日 - ${last.day}日`;
+  }
+  return `${first.month}月${first.day}日 - ${last.month}月${last.day}日`;
+}
+
+/**
+ * 计算跳转到指定学期周次的目标日期（保留当前选中星期偏移，未开学/已结束时回落到该周起始日）。
+ */
+export function resolveDateForWeek(params: {
+  targetWeek: number;
+  selectedDate: Date;
+  semesterStartDate: string | null;
+  currentWeek: number | null;
+  today?: Date;
+  weekStartDay?: WeekStartDay;
+}): Date | null {
+  const {
+    targetWeek,
+    selectedDate,
+    semesterStartDate,
+    currentWeek,
+    today = new Date(),
+    weekStartDay = 1,
+  } = params;
+  if (targetWeek < 1) return null;
+
+  const currentDisplayWeek = resolveWeekForDate(
+    selectedDate,
+    semesterStartDate,
+    currentWeek,
+    today,
+    weekStartDay
+  );
+  if (currentDisplayWeek !== null && currentDisplayWeek >= 1) {
+    return addDays(normalizeDate(selectedDate), (targetWeek - currentDisplayWeek) * 7);
+  }
+
+  if (semesterStartDate) {
+    const start = parseIsoDate(semesterStartDate);
+    if (start) {
+      const startWeekBegin = getWeekStartDate(start, weekStartDay);
+      return addDays(startWeekBegin, (targetWeek - 1) * 7);
+    }
+  }
+
+  if (currentWeek != null) {
+    const todayWeekBegin = getWeekStartDate(today, weekStartDay);
+    return addDays(todayWeekBegin, (targetWeek - currentWeek) * 7);
+  }
+
+  return null;
+}
+
 const CHINESE_SECTION_DIGITS = [
   "",
   "一",

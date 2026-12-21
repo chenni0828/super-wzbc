@@ -64,7 +64,7 @@ export interface ScheduleLiveStatusResult {
   state: ScheduleLiveState;
   /** 今日各门生效课程的实时阶段，用于日/周视图高亮与降权 */
   coursePhaseMap: Map<string, CourseLivePhase>;
-  /** 是否需要 1 秒高频刷新（上课中或距下节课不足 1 小时） */
+  /** 是否需要 1 秒高频刷新（仅最后 60 秒内启用秒级跳动） */
   needsSecondTick: boolean;
 }
 
@@ -268,7 +268,7 @@ export function computeScheduleLiveStatus(params: {
         fullSectionLabel: primary.fullSectionLabel,
       },
       coursePhaseMap,
-      needsSecondTick: true,
+      needsSecondTick: remainingMs <= 60_000,
     };
   }
 
@@ -305,7 +305,7 @@ export function computeScheduleLiveStatus(params: {
         fullSectionLabel: nextSegment.fullSectionLabel,
       },
       coursePhaseMap,
-      needsSecondTick: remainingMs < 3_600_000,
+      needsSecondTick: remainingMs <= 60_000,
     };
   }
 
@@ -318,22 +318,165 @@ export function computeScheduleLiveStatus(params: {
 }
 
 /**
- * 格式化上下课实时倒计时（配合 .tabular 等宽数字，秒级跳动无宽度抖动）：
- * - >= 1 小时：「X 小时 Y 分」
- * - 1 分钟 ~ 59 分钟：「X 分 YY 秒」
+ * 格式化上下课实时倒计时（克制无焦虑，配合 .tabular 等宽数字）：
+ * - >= 1 小时：「X 小时 Y 分」/「X 小时」
+ * - 1 分钟 ~ 59 分钟：「X 分钟」（不每秒跳动）
  * - < 1 分钟：「X 秒」
  */
 export function formatLiveDuration(remainingMs: number): string {
   const totalSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
-  if (totalSeconds >= 3600) {
-    const hours = Math.floor(totalSeconds / 3600);
-    const mins = Math.floor((totalSeconds % 3600) / 60);
+  if (totalSeconds < 60) {
+    return `${totalSeconds} 秒`;
+  }
+  const totalMinutes = Math.ceil(totalSeconds / 60);
+  if (totalMinutes >= 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
     return mins > 0 ? `${hours} 小时 ${mins} 分` : `${hours} 小时`;
   }
-  if (totalSeconds >= 60) {
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = totalSeconds % 60;
-    return `${mins} 分 ${String(secs).padStart(2, "0")} 秒`;
+  return `${totalMinutes} 分钟`;
+}
+
+export type WeekTimelineRow =
+  | { kind: "section"; section: number }
+  | { kind: "break"; id: "lunch" | "dinner" };
+
+export interface WeekCurrentTimePosition {
+  /** 直接用于 CSS `top` 的表达式，自动响应桌面动态行高与移动端紧凑行高 */
+  topCss: string;
+  /** 当前所处或紧邻的下一节次，供自动滚动定位参考 */
+  focusSection: number;
+}
+
+function roundRatio(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
+function formatWeekTopCss(sectionUnits: number, breakUnits: number): string {
+  const s = roundRatio(sectionUnits);
+  const b = roundRatio(breakUnits);
+  if (s <= 0 && b <= 0) return "0px";
+  if (b <= 0) return `calc(${s} * var(--section-row-height))`;
+  if (s <= 0) return `calc(${b} * var(--week-break-height))`;
+  return `calc(${s} * var(--section-row-height) + ${b} * var(--week-break-height))`;
+}
+
+/**
+ * 根据周视图行结构（含午休/晚休分隔行）与作息时间表，按分段线性比例计算当前时间线的纵向位置。
+ * - 仅在首节开始至末节结束的在校上课时段返回位置，时段外返回 null；
+ * - 落在节次内按本节进度插值，落在午休/晚休内按分隔行进度插值，落在普通小课间则停靠在相邻两节分界线。
+ */
+export function computeWeekCurrentTimePosition(params: {
+  rows: readonly WeekTimelineRow[];
+  periodTimeMap: Map<number, PeriodTimeSlot>;
+  nowMs: number;
+}): WeekCurrentTimePosition | null {
+  const { rows, periodTimeMap, nowMs } = params;
+  if (rows.length === 0 || periodTimeMap.size === 0) return null;
+
+  const nowDate = new Date(nowMs);
+  const nowMinutes =
+    nowDate.getHours() * 60 + nowDate.getMinutes() + nowDate.getSeconds() / 60;
+
+  interface TimedSectionEntry {
+    rowIndex: number;
+    section: number;
+    startMin: number;
+    endMin: number;
+    precedingSections: number;
+    precedingBreaks: number;
   }
-  return `${totalSeconds} 秒`;
+
+  interface BreakRowOffset {
+    precedingSections: number;
+    precedingBreaks: number;
+  }
+
+  const timedSections: TimedSectionEntry[] = [];
+  const breakOffsets = new Map<number, BreakRowOffset>();
+
+  let sectionCount = 0;
+  let breakCount = 0;
+
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+    const row = rows[rowIndex];
+    if (row.kind === "break") {
+      breakOffsets.set(rowIndex, {
+        precedingSections: sectionCount,
+        precedingBreaks: breakCount,
+      });
+      breakCount += 1;
+      continue;
+    }
+
+    const slot = periodTimeMap.get(row.section);
+    if (slot) {
+      const startMin = parseHhmmToMinutes(slot.startTime);
+      const endMin = parseHhmmToMinutes(slot.endTime);
+      if (startMin !== null && endMin !== null && endMin > startMin) {
+        timedSections.push({
+          rowIndex,
+          section: row.section,
+          startMin,
+          endMin,
+          precedingSections: sectionCount,
+          precedingBreaks: breakCount,
+        });
+      }
+    }
+    sectionCount += 1;
+  }
+
+  if (timedSections.length === 0) return null;
+
+  const first = timedSections[0];
+  const last = timedSections[timedSections.length - 1];
+  if (nowMinutes < first.startMin || nowMinutes > last.endMin) {
+    return null;
+  }
+
+  for (let i = 0; i < timedSections.length; i += 1) {
+    const cur = timedSections[i];
+    if (nowMinutes >= cur.startMin && nowMinutes <= cur.endMin) {
+      const fraction = (nowMinutes - cur.startMin) / (cur.endMin - cur.startMin);
+      return {
+        topCss: formatWeekTopCss(
+          cur.precedingSections + fraction,
+          cur.precedingBreaks
+        ),
+        focusSection: cur.section,
+      };
+    }
+
+    const next = timedSections[i + 1];
+    if (next && nowMinutes > cur.endMin && nowMinutes < next.startMin) {
+      let breakOffset: BreakRowOffset | undefined;
+      for (let idx = cur.rowIndex + 1; idx < next.rowIndex; idx += 1) {
+        const candidate = breakOffsets.get(idx);
+        if (candidate) {
+          breakOffset = candidate;
+          break;
+        }
+      }
+
+      if (breakOffset) {
+        const fraction =
+          (nowMinutes - cur.endMin) / (next.startMin - cur.endMin);
+        return {
+          topCss: formatWeekTopCss(
+            breakOffset.precedingSections,
+            breakOffset.precedingBreaks + fraction
+          ),
+          focusSection: next.section,
+        };
+      }
+
+      return {
+        topCss: formatWeekTopCss(next.precedingSections, next.precedingBreaks),
+        focusSection: next.section,
+      };
+    }
+  }
+
+  return null;
 }

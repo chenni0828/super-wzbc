@@ -298,7 +298,9 @@ export function ScheduleSettingsPanel({
           <div className="setting-row">
             <div className="setting-row__info">
               <span className="setting-row__title">是否显示周末</span>
-              <span className="setting-row__desc">周末有课时可打开</span>
+              <span className="setting-row__desc">
+                关闭后隐藏周六周日；移动端周末无课时自动收起
+              </span>
             </div>
             <button
               type="button"

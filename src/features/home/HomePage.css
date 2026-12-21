@@ -261,13 +261,8 @@
     display: none;
   }
 
-  .home-layout__schedule .schedule-board__viewport {
-    height: clamp(480px, calc(100vh - 210px), 680px);
-  }
-
-  .home-layout__schedule .schedule-board__viewport[data-view-mode="day"] {
-    height: auto;
-    max-height: clamp(480px, calc(100vh - 210px), 680px);
+  .home-layout__schedule .schedule-board {
+    height: clamp(560px, calc(100vh - 116px), 780px);
   }
 }
 
