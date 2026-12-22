@@ -10,9 +10,14 @@ use tauri::State;
 #[tauri::command]
 pub async fn schedule_get_snapshot(
     state: State<'_, AppState>,
-    _query: ScheduleQuery,
+    query: ScheduleQuery,
 ) -> Result<ApiResponse<ScheduleSnapshot>, String> {
-    Ok(service::get_snapshot(&state).await)
+    let target = match (query.academic_year, query.term_code) {
+        (Some(y), Some(t)) => Some((y, t)),
+        (None, None) => None,
+        _ => return Ok(ApiResponse::validation_error("请选择完整学期")),
+    };
+    Ok(service::get_snapshot(&state, target).await)
 }
 
 /// 获取学期时间轴初始化配置
@@ -57,4 +62,41 @@ pub async fn schedule_sync(
     input: Option<ScheduleSyncInput>,
 ) -> Result<ApiResponse<ScheduleSnapshot>, String> {
     Ok(service::sync_from_jwxt(&state, input).await)
+}
+
+#[tauri::command]
+pub async fn schedule_overview(
+    state: State<'_, AppState>,
+) -> Result<ApiResponse<serde_json::Value>, String> {
+    let session = state.sessions.lock().await;
+    let mut data = state.db.read(super::repository::overview).await?;
+    let batch = state.schedule.lock().await;
+    if session.portal == batch.version {
+        data["progress"] = serde_json::json!(&*batch);
+    }
+    Ok(ApiResponse::ok(data, "课表状态"))
+}
+#[tauri::command]
+pub async fn schedule_resolve(
+    state: State<'_, AppState>,
+    id: i64,
+    year: String,
+    term: String,
+    pair: Option<(usize, usize)>,
+) -> Result<ApiResponse<bool>, String> {
+    let _session = state.sessions.lock().await;
+    match state
+        .db
+        .write_tx(move |tx| super::repository::resolve(tx, id, &year, &term, pair))
+        .await
+    {
+        Ok(v) => Ok(ApiResponse::ok(v, "已处理")),
+        Err(e) => Ok(ApiResponse::validation_error(e)),
+    }
+}
+#[tauri::command]
+pub async fn schedule_retry(
+    state: State<'_, AppState>,
+) -> Result<ApiResponse<ScheduleSnapshot>, String> {
+    Ok(service::start_batch(&state, None, true).await)
 }

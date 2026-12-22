@@ -4,6 +4,7 @@ import {
   SyncProgressToast,
   useAccountSync,
 } from "../features/account";
+import { useScheduleRefresh } from "../features/schedule/useScheduleRefresh";
 import { HomePage } from "../features/home";
 import { ToolboxPage } from "../features/toolbox";
 import { UpdateModal, useUpdater } from "../features/updater";
@@ -57,6 +58,7 @@ function resolveRouteTransition(
 
 export function App() {
   useNativeSafeAreaInsets();
+  useScheduleRefresh();
   const viewport = useViewportMode();
   const { preference, resolvedTheme, setPreference, toggleTheme } =
     useThemePreference();

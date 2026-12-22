@@ -64,6 +64,12 @@ pub fn run() {
             #[cfg(not(target_os = "android"))]
             let state = AppState::new(base_dir)?;
 
+            let mut state = state;
+            let handle = app.handle().clone();
+            state.schedule_updated = Some(std::sync::Arc::new(move |is_default| {
+                use tauri::Emitter;
+                let _ = handle.emit("schedule-updated", is_default);
+            }));
             app.manage(state);
             app.manage(AutoSeatManager::default());
             app.manage(PendingUpdateState::default());
@@ -82,6 +88,9 @@ pub fn run() {
             features::schedule::commands::schedule_upsert_course,
             features::schedule::commands::schedule_delete_course,
             features::schedule::commands::schedule_sync,
+            features::schedule::commands::schedule_overview,
+            features::schedule::commands::schedule_resolve,
+            features::schedule::commands::schedule_retry,
             // 教务考试安排模块接口
             features::exams::commands::exams_list,
             features::exams::commands::exams_refresh,

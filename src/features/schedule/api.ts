@@ -3,6 +3,8 @@ import { invokeBackend } from "../../platform/tauriBridge";
 import type {
   CourseMutationInput,
   ScheduleQuery,
+  ScheduleChange,
+  ScheduleOverview,
   ScheduleSettings,
   ScheduleSnapshot,
   ScheduleSyncInput,
@@ -134,4 +136,22 @@ export function syncSchedule(
       data: null,
     })
   );
+}
+
+export function scheduleOverview() {
+  return invokeBackend<ScheduleOverview>("schedule_overview", undefined, () => ({
+    ok: true, code: "EMPTY", message: "", data: { terms: [], changes: [] },
+  }));
+}
+
+const unavailable = (): ApiResponse<never> => ({
+  ok: false, code: "NOT_IMPLEMENTED", message: "请在客户端操作", data: null,
+});
+
+export function resolveChange({ id, year, term }: ScheduleChange, pair: [number, number] | null) {
+  return invokeBackend<boolean>("schedule_resolve", { id, year, term, pair }, unavailable);
+}
+
+export function retrySchedule() {
+  return invokeBackend<ScheduleSnapshot>("schedule_retry", undefined, unavailable);
 }

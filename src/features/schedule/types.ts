@@ -89,6 +89,8 @@ export interface ScheduleSettings {
 }
 
 export interface ScheduleQuery {
+  academicYear?: string;
+  termCode?: AcademicTermCode;
   view: ScheduleViewMode;
   anchorDate: string;
 }
@@ -99,6 +101,7 @@ export interface ScheduleSyncInput {
 }
 
 export interface ScheduleSnapshot {
+  status?: string | null;
   academicYear: string | null;
   termCode: AcademicTermCode | null;
   semesterLabel: string | null;
@@ -140,3 +143,26 @@ export const TERM_CODE_OPTIONS: readonly {
   { code: "12", label: "第 2 学期" },
   { code: "16", label: "第 3 学期" },
 ];
+
+export type ScheduleRow = CourseItem | UnscheduledCourseItem;
+
+export interface ScheduleChange {
+  id: number;
+  year: string;
+  term: AcademicTermCode;
+  before: ScheduleRow[];
+  after: ScheduleRow[];
+}
+
+export interface ScheduleOverview {
+  terms: [string, AcademicTermCode, string | null][];
+  changes: ScheduleChange[];
+  progress?: {
+    running: boolean;
+    done: number;
+    total: number;
+    added: number;
+    discovery: boolean;
+    failures: [string, AcademicTermCode, string][];
+  };
+}

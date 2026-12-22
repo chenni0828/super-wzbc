@@ -100,6 +100,8 @@ pub struct ScheduleSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleQuery {
+    pub academic_year: Option<String>,
+    pub term_code: Option<String>,
     pub view: ScheduleViewMode,
     /// ISO 日期字符串，如 "2026-12-07"
     pub anchor_date: String,
@@ -115,6 +117,7 @@ pub struct ScheduleSyncInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleSnapshot {
+    pub status: Option<String>,
     pub academic_year: Option<String>,
     pub term_code: Option<String>,
     pub semester_label: Option<String>,

@@ -71,7 +71,7 @@ export function useScheduleEntryStatus(
       return null;
     }
     if (snapshot.courses.length === 0) {
-      return { text: "暂无排课" };
+      return { text: snapshot.status === "failed" ? "同步失败" : snapshot.unscheduledCourses.length ? "仅有实践课" : snapshot.lastSyncedAt ? "暂无排课" : "尚未同步" };
     }
 
     const nowMs = nowMsOverride ?? Date.now();

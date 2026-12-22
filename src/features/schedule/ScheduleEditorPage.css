@@ -1256,3 +1256,26 @@ input[type="datetime-local"].schedule-form__input {
     padding: 0 10px;
   }
 }
+
+.schedule-updates, .schedule-review {
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.schedule-review {
+  padding: var(--space-5);
+  overflow-y: auto;
+  max-height: 78dvh;
+}
+.schedule-review, .schedule-diff, .schedule-diff fieldset {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.schedule-diff fieldset {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: var(--space-3);
+}
+.schedule-diff legend { color: var(--ink-secondary); }
+.schedule-update-actions { display: flex; gap: var(--space-3); }

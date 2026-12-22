@@ -258,6 +258,11 @@ export function ScheduleBoard({
     snapshotOverride !== undefined ? snapshotOverride : fetchedSnapshot;
 
   const courses = snapshot?.courses ?? [];
+  const expired = snapshot?.status === "expired";
+  const emptyHint = expired ? null : snapshot?.status === "pending" ? "本学期尚未同步"
+    : snapshot?.status === "failed" ? "同步失败，请在课程管理中重试"
+    : snapshot?.unscheduledCourses.length ? "本学期仅有实践课，可在课程清单查看"
+    : snapshot?.lastSyncedAt || snapshot?.status ? "本学期暂无固定排课" : null;
   const hasScheduleData = courses.length > 0;
   const showLoadFailure = loadFailure !== null && !hasScheduleData;
 
@@ -1234,17 +1239,17 @@ export function ScheduleBoard({
                 暂无课表数据
               </strong>
               <span className="schedule-setup-banner__desc">
-                授权智慧门户同步教务课表
+                {expired ? "教务会话已过期，请重新登录" : emptyHint ?? "授权智慧门户同步教务课表"}
               </span>
             </span>
           </div>
           <button
             type="button"
             className="schedule-live-banner__setup-btn"
-            onClick={onOpenAccountCenter}
+            onClick={emptyHint ? onOpenScheduleEditor : onOpenAccountCenter}
             data-testid="schedule-empty-login-btn"
           >
-            <span>去授权</span>
+            <span>{emptyHint ? "课程管理" : "去授权"}</span>
             <ChevronRight size={14} strokeWidth={1.9} aria-hidden="true" />
           </button>
         </div>
@@ -1314,6 +1319,7 @@ export function ScheduleBoard({
                 desktopRowMetrics={desktopRowMetrics}
                 onSelectDay={handleSelectDayAndOpenDayView}
                 onOpenDetail={handleOpenDetailItems}
+                emptyHint={emptyHint}
                 onOpenAccountCenter={onOpenAccountCenter}
                 onOpenScheduleEditor={onOpenScheduleEditor}
               />
@@ -1529,6 +1535,7 @@ interface WeekGridViewProps {
   periodTimeMap: Map<number, PeriodTimeSlot>;
   courses: DecoratedCourse[];
   courseColorMap: ReadonlyMap<string, CourseColorIndex>;
+  emptyHint: string | null;
   hasAnyCourses: boolean;
   omitCampusPrefix: boolean;
   loading: boolean;
@@ -1565,6 +1572,7 @@ const WeekGridView = memo(function WeekGridView({
   periodTimeMap,
   courses,
   courseColorMap,
+  emptyHint,
   hasAnyCourses,
   omitCampusPrefix,
   loading,
@@ -1871,7 +1879,7 @@ const WeekGridView = memo(function WeekGridView({
                 <p className="schedule-empty-mist__desc">
                   {hasAnyCourses
                     ? "可切换周次查看，或调整非本周课程显示"
-                    : "授权智慧门户自动导入本学期排课"}
+                    : emptyHint ?? "授权智慧门户自动导入本学期排课"}
                 </p>
                 <div className="schedule-empty-mist__actions">
                   {hasAnyCourses ? (
@@ -1892,10 +1900,10 @@ const WeekGridView = memo(function WeekGridView({
                     <button
                       type="button"
                       className="empty-state__btn empty-state__btn--primary has-chevron"
-                      onClick={onOpenAccountCenter}
+                      onClick={emptyHint ? onOpenScheduleEditor : onOpenAccountCenter}
                       data-testid="schedule-empty-login-btn"
                     >
-                      <span>去授权</span>
+                      <span>{emptyHint ? "课程管理" : "去授权"}</span>
                       <ChevronRight
                         size={14}
                         strokeWidth={2}
@@ -1965,7 +1973,7 @@ const DayListView = memo(function DayListView({
           <p className="day-list__empty-desc">
             {hasAnyCourses
               ? "左右滑动上方日期查看其它日程"
-              : "可在上方授权同步，或手动配置本地课表"}
+              : "可在课程管理中同步或手动添加课程"}
           </p>
           {!hasAnyCourses && (
             <button

@@ -24,6 +24,7 @@ import {
   type WeekStartDay,
 } from "./types";
 import { SCHEDULE_SNAPSHOT_CACHE_KEY } from "./useScheduleEntryStatus";
+import { useSnapshotGeneration } from "../../shared/snapshotCache";
 
 type ActiveSettingModal =
   | null
@@ -63,6 +64,7 @@ export function useScheduleSettings({
   const mountedRef = useRef(true);
   const saveQueue = useRef(Promise.resolve());
   const settingsSeqRef = useRef(0);
+  const generation = useSnapshotGeneration(SCHEDULE_SNAPSHOT_CACHE_KEY);
   const confirmedSettingsRef = useRef<ScheduleSettings>(settings);
 
   const onFeedbackRef = useRef(onFeedback);
@@ -81,6 +83,8 @@ export function useScheduleSettings({
 
   useEffect(() => {
     let active = true;
+    if (savingSettings) return;
+    const seq = settingsSeqRef.current;
     void getScheduleSettings().then((settingsRes) => {
       if (!active) return;
       if (!settingsRes.ok) {
@@ -88,7 +92,7 @@ export function useScheduleSettings({
           settingsRes.message || "读取课表设置失败",
           "error"
         );
-      } else if (settingsRes.data && settingsSeqRef.current === 0) {
+      } else if (settingsRes.data && settingsSeqRef.current === seq) {
         setSettings(settingsRes.data);
         confirmedSettingsRef.current = settingsRes.data;
         onSettingsChangeRef.current?.(settingsRes.data);
@@ -97,7 +101,7 @@ export function useScheduleSettings({
     return () => {
       active = false;
     };
-  }, [refreshKey]);
+  }, [refreshKey, generation, savingSettings]);
 
   const persistSettings = useCallback(async (next: ScheduleSettings) => {
     const clampedTotal = Math.max(1, Math.min(30, next.totalWeeks));
@@ -148,8 +152,8 @@ export function useScheduleSettings({
         termCode: current.termCode,
       });
       if (!mountedRef.current) return;
+      invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
       if (res.ok || res.data) {
-        invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
         onSyncedRef.current?.();
       }
       onFeedbackRef.current?.(res.message, res.ok ? "info" : "error");
@@ -419,7 +423,7 @@ export function ScheduleSettingsPanel({
 
         <div className="settings-term-sync">
           <div className="settings-section-label">
-            <span>教务同步学年学期</span>
+            <span>默认显示学期 · 两项均为默认时自动补查未来学年</span>
           </div>
           <div className="schedule-form__row-2">
             <label className="schedule-form__field">

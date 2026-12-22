@@ -10,7 +10,7 @@ use crate::features::schedule::parser::{
 };
 use crate::features::schedule::repository as repo;
 use crate::shared::storage::AppState;
-use crate::shared::time::{now_iso_shanghai, today_shanghai};
+use crate::shared::time::today_shanghai;
 use crate::shared::ApiResponse;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -23,6 +23,7 @@ pub const JWXT_SCHEDULE_DATA_URL: &str =
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleJwxtCache {
+    pub status: Option<String>,
     pub academic_year: Option<String>,
     pub term_code: Option<String>,
     pub semester_label: Option<String>,
@@ -85,6 +86,14 @@ pub async fn save_settings(
     state: &AppState,
     mut settings: ScheduleSettings,
 ) -> ApiResponse<ScheduleSettings> {
+    settings.academic_year = settings.academic_year.and_then(trim_non_empty);
+    settings.term_code = settings.term_code.and_then(trim_non_empty);
+    if !valid_term(
+        settings.academic_year.as_deref().unwrap_or("2000"),
+        settings.term_code.as_deref().unwrap_or("3"),
+    ) {
+        return ApiResponse::validation_error("学年需为四位起始年，学期需为 3、12 或 16");
+    }
     if !(1..=30).contains(&settings.total_weeks) {
         return ApiResponse::validation_error("学期总周数需在 1 到 30 之间");
     }
@@ -168,36 +177,25 @@ pub async fn save_settings(
     if let Err(err) = repo::save_settings(&state.db, settings.clone()).await {
         return ApiResponse::internal_error(err);
     }
-    ApiResponse::ok(settings, "课程表设置已保存")
+    match repo::load_settings(&state.db).await {
+        Ok(s) => ApiResponse::ok(s.unwrap_or(settings), "课程表设置已保存"),
+        Err(e) => ApiResponse::internal_error(e),
+    }
 }
 
 pub async fn build_merged_snapshot(state: &AppState) -> Result<(ScheduleSnapshot, bool), String> {
-    let (settings, cache, edits) = repo::load_snapshot_bundle(&state.db).await?;
+    let (settings, cache, edits) = repo::load_snapshot_bundle(&state.db, None).await?;
     Ok(merge_snapshot(settings, cache, edits, today_shanghai()))
 }
 
 fn merge_snapshot(
     settings: ScheduleSettings,
-    mut cache: ScheduleJwxtCache,
+    cache: ScheduleJwxtCache,
     edits: ScheduleLocalEdits,
     today: chrono::NaiveDate,
 ) -> (ScheduleSnapshot, bool) {
-    if (settings.academic_year.is_some() && settings.academic_year != cache.academic_year)
-        || (settings.term_code.is_some() && settings.term_code != cache.term_code)
-    {
-        cache = ScheduleJwxtCache::default();
-    }
-
-    let hidden_set: HashSet<&str> = edits
-        .hidden_course_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let override_ids: HashSet<&str> = edits
-        .custom_courses
-        .iter()
-        .map(|c| c.id.as_str())
-        .collect();
+    let hidden_set: HashSet<&str> = edits.hidden_course_ids.iter().map(String::as_str).collect();
+    let override_ids: HashSet<&str> = edits.custom_courses.iter().map(|c| c.id.as_str()).collect();
 
     let mut merged: Vec<CourseItem> = cache
         .courses
@@ -218,6 +216,7 @@ fn merge_snapshot(
         || cache.last_synced_at.is_some();
 
     let snapshot = ScheduleSnapshot {
+        status: cache.status,
         academic_year: settings.academic_year.or(cache.academic_year),
         term_code: settings.term_code.or(cache.term_code),
         semester_label: settings.semester_label.or(cache.semester_label),
@@ -245,11 +244,35 @@ fn merge_snapshot(
     (snapshot, has_data)
 }
 
-pub async fn get_snapshot(state: &AppState) -> ApiResponse<ScheduleSnapshot> {
-    match build_merged_snapshot(state).await {
-        Ok((snapshot, true)) => ApiResponse::ok(snapshot, "已加载本地课表快照"),
-        Ok((snapshot, false)) => ApiResponse::empty(snapshot, "课表数据尚未同步，当前显示占位结构"),
-        Err(err) => ApiResponse::internal_error(err),
+pub async fn get_snapshot(
+    state: &AppState,
+    target: Option<(String, String)>,
+) -> ApiResponse<ScheduleSnapshot> {
+    if target.as_ref().is_some_and(|(y, t)| !valid_term(y, t)) {
+        return ApiResponse::validation_error("无效学期");
+    }
+    match repo::load_snapshot_bundle(&state.db, target).await {
+        Ok((s, c, e)) => {
+            let (snap, has) = merge_snapshot(s, c, e, today_shanghai());
+            let msg = format!(
+                "{} · {}",
+                snap.semester_label.as_deref().unwrap_or("课表"),
+                match snap.status.as_deref() {
+                    Some("kept") => "本次未查到部分课程，已保留上次记录",
+                    Some("expired") => "教务会话已过期，请重新登录",
+                    Some("failed") => "同步失败",
+                    Some("empty") => "暂无排课",
+                    _ if has => "已加载课表",
+                    _ => "尚未同步",
+                }
+            );
+            if has {
+                ApiResponse::ok(snap, msg)
+            } else {
+                ApiResponse::empty(snap, msg)
+            }
+        }
+        Err(e) => ApiResponse::internal_error(e),
     }
 }
 
@@ -374,14 +397,23 @@ async fn post_jwxt_schedule_query(
         )
         .await?;
 
-    if resp.status == 901 {
+    if expired(resp.status, &resp.final_url) {
         return Ok(JwxtFetchOutcome::Expired);
     }
     if resp.status != 200 {
         return Err(format!("教务课表接口返回异常状态码 HTTP {}", resp.status));
     }
 
+    if resp.body.trim_start().starts_with('<') {
+        return Err("教务返回意外网页".into());
+    }
     let parsed = parse_jwxt_schedule_json(&resp.body)?;
+    if parsed.profile.student_id.is_none()
+        || parsed.profile.academic_year.as_deref() != Some(xnm)
+        || parsed.profile.term_code.as_deref() != Some(xqm)
+    {
+        return Err("教务身份或学期信息不匹配".into());
+    }
     Ok(JwxtFetchOutcome::Ok {
         xnm: xnm.to_string(),
         xqm: xqm.to_string(),
@@ -400,65 +432,33 @@ pub async fn fetch_jwxt_schedule_with_cookies(
         return Ok(JwxtFetchOutcome::Unauthenticated);
     }
 
-    let explicit_year = academic_year.map(str::trim).filter(|s| !s.is_empty());
-    let explicit_term = term_code.map(str::trim).filter(|s| !s.is_empty());
-    let auto_detect_both = explicit_year.is_none() && explicit_term.is_none();
-
-    let (xnm, xqm, date_fallback) = match (explicit_year, explicit_term) {
-        (Some(y), Some(t)) => (y.to_string(), t.to_string(), None),
-        (y_opt, t_opt) => {
-            let html_term = match state
-                .http
-                .get_text(JWXT_SCHEDULE_INDEX_URL, cookies, None)
-                .await
-            {
-                Ok(resp) if resp.status == 901 => return Ok(JwxtFetchOutcome::Expired),
-                Ok(resp) if resp.status == 200 => parse_default_term_from_html(&resp.body),
-                _ => None,
-            };
-            let inferred = infer_term_by_date(today_shanghai());
-            let (fallback_y, fallback_t) = html_term.clone().unwrap_or_else(|| inferred.clone());
-            let chosen_y = y_opt.map(ToOwned::to_owned).unwrap_or(fallback_y);
-            let chosen_t = t_opt.map(ToOwned::to_owned).unwrap_or(fallback_t);
-            let retry_candidate = if auto_detect_both && html_term.is_some() && (chosen_y.as_str(), chosen_t.as_str()) != (inferred.0.as_str(), inferred.1.as_str()) {
-                Some(inferred)
-            } else {
-                None
-            };
-            (chosen_y, chosen_t, retry_candidate)
-        }
-    };
-
-    let primary = post_jwxt_schedule_query(state, cookies, &xnm, &xqm).await?;
-
-    // 选课期教务入口页默认选中项可能提前切至下学期导致 0 课；未显式指定学期时自动回退试查当前自然日期推算学期
-    if let (
-        Some((alt_y, alt_t)),
-        JwxtFetchOutcome::Ok {
-            parsed: ref primary_parsed,
-            ..
-        },
-    ) = (date_fallback, &primary)
+    let (y, t) = infer_term_by_date(today_shanghai());
+    let y = academic_year.unwrap_or(&y).trim();
+    let t = term_code.unwrap_or(&t).trim();
+    if !valid_term(y, t) {
+        return Err("无效学年学期".into());
+    }
+    let primary = post_jwxt_schedule_query(state, cookies, y, t).await;
+    if academic_year.is_none()
+        && term_code.is_none()
+        && primary.as_ref().is_err_and(|e| !e.contains("429"))
     {
-        if primary_parsed.courses.is_empty() && primary_parsed.unscheduled_courses.is_empty() {
-            if let Ok(JwxtFetchOutcome::Ok {
-                xnm: alt_xnm,
-                xqm: alt_xqm,
-                parsed: alt_parsed,
-            }) = post_jwxt_schedule_query(state, cookies, &alt_y, &alt_t).await
-            {
-                if !alt_parsed.courses.is_empty() || !alt_parsed.unscheduled_courses.is_empty() {
-                    return Ok(JwxtFetchOutcome::Ok {
-                        xnm: alt_xnm,
-                        xqm: alt_xqm,
-                        parsed: alt_parsed,
-                    });
+        if let Ok(resp) = state
+            .http
+            .get_text(JWXT_SCHEDULE_INDEX_URL, cookies, None)
+            .await
+        {
+            if expired(resp.status, &resp.final_url) {
+                return Ok(JwxtFetchOutcome::Expired);
+            }
+            if let Some((a, b)) = parse_default_term_from_html(&resp.body) {
+                if valid_term(&a, &b) && (a.as_str(), b.as_str()) != (y, t) {
+                    return post_jwxt_schedule_query(state, cookies, &a, &b).await;
                 }
             }
         }
     }
-
-    Ok(primary)
+    primary
 }
 
 /// 从本地加密保险库加载教务 Cookie 并抓取课表。
@@ -481,150 +481,11 @@ pub enum JwxtFetchOutcome {
     },
 }
 
-/// 决定课表同步结果落盘策略：
-/// - 当自动探测或重刷同学期意外返回 0 条课程且本地已有正常课表缓存时，保留旧缓存避免课表被误清空；
-/// - 当用户显式切换至另一无课学期或本地尚无课表时，正常落盘并在提示文案中明确回显查询的学年学期。
-pub async fn persist_synced_schedule(
-    state: &AppState,
-    xnm: String,
-    xqm: String,
-    parsed: ParsedJwxtSchedule,
-    explicit_term_selected: bool,
-) -> ApiResponse<ScheduleSnapshot> {
-    let now = now_iso_shanghai();
-    let course_count = parsed.courses.len();
-    let sjk_count = parsed.unscheduled_courses.len();
-    let term_display = format_term_display(&xnm, &xqm, parsed.semester_label.as_deref());
-
-    let existing_cache = repo::load_jwxt_cache(&state.db).await.ok().flatten();
-    let existing_has_courses = existing_cache
-        .as_ref()
-        .is_some_and(|c| !c.courses.is_empty() || !c.unscheduled_courses.is_empty());
-    let same_term_as_existing = existing_cache.as_ref().is_some_and(|c| {
-        c.academic_year.as_deref() == Some(xnm.as_str())
-            && c.term_code.as_deref() == Some(xqm.as_str())
-    });
-
-    let incoming_empty = course_count == 0 && sjk_count == 0;
-    let should_preserve_existing =
-        incoming_empty && existing_has_courses && (!explicit_term_selected || same_term_as_existing);
-
-    let _ = account_service::update_portal_subsession(
-        state,
-        "jwxt",
-        AccountConnectionStatus::Authenticated,
-        None,
-        Some(&parsed.profile),
-    )
-    .await;
-
-    if should_preserve_existing {
-        let kept_label = existing_cache
-            .as_ref()
-            .and_then(|c| c.semester_label.as_deref())
-            .unwrap_or("原本地课表");
-        return match build_merged_snapshot(state).await {
-            Ok((snapshot, _)) => ApiResponse::ok(
-                snapshot,
-                format!(
-                    "{} 暂无排课记录，已保留 {} 缓存（可在课表设置中手动选择学年学期）",
-                    term_display, kept_label
-                ),
-            ),
-            Err(err) => ApiResponse::internal_error(err),
-        };
-    }
-
-    let cache = ScheduleJwxtCache {
-        academic_year: Some(xnm),
-        term_code: Some(xqm),
-        semester_label: parsed.semester_label.clone(),
-        courses: parsed.courses,
-        unscheduled_courses: parsed.unscheduled_courses,
-        last_synced_at: Some(now),
-    };
-    if let Err(err) = repo::save_jwxt_cache(&state.db, cache).await {
-        return ApiResponse::internal_error(err);
-    }
-
-    match build_merged_snapshot(state).await {
-        Ok((snapshot, _)) => {
-            let msg = if incoming_empty {
-                format!(
-                    "{} 同步完成，共 0 条排课记录、0 门实践/其它课程（可检查下方学年学期选择）",
-                    term_display
-                )
-            } else {
-                format!(
-                    "已同步 {} 课表，共 {} 条排课记录、{} 门实践/其它课程",
-                    term_display, course_count, sjk_count
-                )
-            };
-            ApiResponse::ok(snapshot, msg)
-        }
-        Err(err) => ApiResponse::internal_error(err),
-    }
-}
-
-pub async fn sync_from_jwxt(
-    state: &AppState,
-    input: Option<ScheduleSyncInput>,
-) -> ApiResponse<ScheduleSnapshot> {
-    if let Some(ref params) = input {
-        if let Some(ref code) = params.term_code {
-            if !matches!(code.as_str(), "3" | "12" | "16") {
-                return ApiResponse::validation_error("学期代码无效（需为 3、12 或 16）");
-            }
-        }
-    }
-
-    let settings = repo::load_settings(&state.db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(default_settings);
-
-    let req_year = input
-        .as_ref()
-        .and_then(|i| i.academic_year.as_deref())
-        .or(settings.academic_year.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let req_term = input
-        .as_ref()
-        .and_then(|i| i.term_code.as_deref())
-        .or(settings.term_code.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let explicit_term_selected = req_year.is_some() || req_term.is_some();
-
-    let version = state.sessions.lock().await.portal;
-    let outcome = fetch_jwxt_schedule_raw(state, req_year, req_term).await;
-    let session = state.sessions.lock().await;
-    if session.portal != version {
-        return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
-    }
-    match outcome {
-        Ok(JwxtFetchOutcome::Unauthenticated) => {
-            ApiResponse::unauthenticated("尚未授权登录智慧门户，请先在个人中心登录")
-        }
-        Ok(JwxtFetchOutcome::Expired) => {
-            let _ = account_service::update_portal_subsession(
-                state,
-                "jwxt",
-                AccountConnectionStatus::Expired,
-                Some("教务系统返回 HTTP 901，会话已失效，请重新授权登录".to_string()),
-                None,
-            )
-            .await;
-            ApiResponse::session_expired("教务会话已失效（HTTP 901），请前往个人中心重新登录")
-        }
-        Ok(JwxtFetchOutcome::Ok { xnm, xqm, parsed }) => {
-            persist_synced_schedule(state, xnm, xqm, parsed, explicit_term_selected).await
-        }
-        Err(err) => ApiResponse::internal_error(err),
-    }
-}
+#[path = "batch.rs"]
+mod batch;
+pub(crate) use batch::Batch;
+use batch::{expired, valid_term};
+pub use batch::{start_batch, sync_from_jwxt, targets};
 
 pub async fn clear_cache(state: &AppState) -> Result<(), String> {
     repo::clear_jwxt_cache(&state.db).await

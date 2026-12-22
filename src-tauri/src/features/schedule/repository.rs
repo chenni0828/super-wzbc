@@ -1,9 +1,7 @@
 use crate::features::schedule::models::{
     CourseItem, PeriodTimeSlot, ScheduleSettings, UnscheduledCourseItem,
 };
-use crate::features::schedule::service::{
-    default_settings, ScheduleJwxtCache, ScheduleLocalEdits,
-};
+use crate::features::schedule::service::{default_settings, ScheduleJwxtCache, ScheduleLocalEdits};
 use crate::shared::db::{portal_account_key, Database};
 use crate::shared::time::now_iso_shanghai;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -101,6 +99,7 @@ pub fn load_settings_on_conn(conn: &Connection) -> Result<Option<ScheduleSetting
             .push(slot.map_err(|e| format!("解析节次时间行失败：{}", e))?);
     }
 
+    apply_timeline(conn, &mut settings)?;
     Ok(Some(settings))
 }
 
@@ -141,18 +140,36 @@ pub fn save_settings_on_tx(
             settings.total_weeks as i64,
             settings.current_week_override.map(|v| v as i64),
             if settings.show_weekend { 1i64 } else { 0i64 },
-            if settings.show_non_current_week { 1i64 } else { 0i64 },
+            if settings.show_non_current_week {
+                1i64
+            } else {
+                0i64
+            },
             settings.morning_sections as i64,
             settings.afternoon_sections as i64,
             settings.evening_sections as i64,
             settings.week_start_day as i64,
-            if settings.uniform_period_duration { 1i64 } else { 0i64 },
+            if settings.uniform_period_duration {
+                1i64
+            } else {
+                0i64
+            },
             settings.period_duration_minutes as i64,
             now,
         ],
     )
     .map_err(|e| format!("保存课表设置失败：{}", e))?;
 
+    tx.execute(
+        "INSERT OR REPLACE INTO schedule_timeline VALUES (?1,?2,?3,?4)",
+        params![
+            local_scope(tx)?,
+            settings.semester_start_date,
+            settings.total_weeks,
+            settings.current_week_override
+        ],
+    )
+    .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM schedule_period_times", [])
         .map_err(|e| format!("清理旧节次时间失败：{}", e))?;
 
@@ -173,22 +190,43 @@ pub fn save_settings_on_tx(
     Ok(())
 }
 
-// 本地修改按账号、学年和学期保存。未指定学期时跟随当前教务快照。
-fn local_scope(conn: &Connection) -> Result<String, String> {
-    let account = portal_account_key(conn)?.unwrap_or_default();
-    let (year, term) = super::parser::infer_term_by_date(crate::shared::time::today_shanghai());
-    conn.query_row(
-        "SELECT json_array(?1, COALESCE(s.academic_year, m.academic_year, ?2),
-                               COALESCE(s.term_code, m.term_code, ?3))
-         FROM (SELECT 1) AS singleton
-         LEFT JOIN schedule_settings s ON s.id=1
-         LEFT JOIN schedule_sync_meta m ON m.id=1 AND m.account_key=?1",
-        params![account, year, term], |row| row.get(0)
-    ).map_err(|e| format!("读取课表所属学期失败：{e}"))
+pub fn scope_for(account: &str, y: &str, t: &str) -> String {
+    serde_json::json!([account, y, t]).to_string()
 }
 
-// 教务原始课程整批替换，空作用域专用于当前同步快照。
-fn load_courses_by_source(conn: &Connection, source: &str, scope: &str) -> Result<Vec<CourseItem>, String> {
+pub fn local_scope(conn: &Connection) -> Result<String, String> {
+    let account = portal_account_key(conn)?.unwrap_or_default();
+    let (y, t) = super::parser::infer_term_by_date(crate::shared::time::today_shanghai());
+    conn.query_row("SELECT json_array(?1,COALESCE((SELECT academic_year FROM schedule_settings),?2), COALESCE((SELECT term_code FROM schedule_settings),?3))",params![account,y,t],|r|r.get(0)).map_err(|e|e.to_string())
+}
+
+fn apply_timeline(conn: &Connection, s: &mut ScheduleSettings) -> Result<(), String> {
+    let (y, t) = super::parser::infer_term_by_date(crate::shared::time::today_shanghai());
+    let scope = scope_for(
+        &portal_account_key(conn)?.unwrap_or_default(),
+        s.academic_year.as_deref().unwrap_or(&y),
+        s.term_code.as_deref().unwrap_or(&t),
+    );
+    let (start, total, w) = conn
+        .query_row(
+            "SELECT start_date,total,override_week FROM schedule_timeline WHERE scope=?1",
+            [scope],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or((None, 18, None));
+    s.semester_start_date = start;
+    s.total_weeks = total;
+    s.current_week_override = w;
+    Ok(())
+}
+
+fn load_courses_by_source(
+    conn: &Connection,
+    source: &str,
+    scope: &str,
+) -> Result<Vec<CourseItem>, String> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT course_id, name, teacher, location, campus, course_code,
@@ -305,14 +343,17 @@ fn upsert_course_row_on_tx(
     Ok(())
 }
 
-pub fn load_jwxt_cache_on_conn(conn: &Connection) -> Result<Option<ScheduleJwxtCache>, String> {
+pub fn load_jwxt_cache_on_conn(
+    conn: &Connection,
+    scope: &str,
+) -> Result<Option<ScheduleJwxtCache>, String> {
     let account = portal_account_key(conn)?.unwrap_or_default();
     let meta = conn
         .query_row(
             "SELECT academic_year, term_code, semester_label, last_synced_at
              FROM schedule_sync_meta
-             WHERE id = 1 AND account_key = ?1",
-            [account],
+             WHERE account_key = ?1 AND json_array(account_key,academic_year,term_code)=?2",
+            params![account, scope],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
@@ -328,10 +369,11 @@ pub fn load_jwxt_cache_on_conn(conn: &Connection) -> Result<Option<ScheduleJwxtC
     let Some((academic_year, term_code, semester_label, last_synced_at)) = meta else {
         return Ok(None);
     };
-    let courses = load_courses_by_source(conn, COURSE_SOURCE_JWXT, "")?;
-    let unscheduled_courses = load_unscheduled_courses(conn)?;
+    let courses = load_courses_by_source(conn, COURSE_SOURCE_JWXT, scope)?;
+    let unscheduled_courses = load_unscheduled_courses(conn, scope)?;
 
     Ok(Some(ScheduleJwxtCache {
+        status: None,
         academic_year,
         term_code,
         semester_label,
@@ -341,17 +383,20 @@ pub fn load_jwxt_cache_on_conn(conn: &Connection) -> Result<Option<ScheduleJwxtC
     }))
 }
 
-fn load_unscheduled_courses(conn: &Connection) -> Result<Vec<UnscheduledCourseItem>, String> {
+fn load_unscheduled_courses(
+    conn: &Connection,
+    scope: &str,
+) -> Result<Vec<UnscheduledCourseItem>, String> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT course_id, name, teacher, weeks_text, credits, campus, category, description
-             FROM schedule_unscheduled_courses
+             FROM schedule_unscheduled_courses WHERE scope=?1
              ORDER BY sort_order ASC, course_id ASC",
         )
         .map_err(|e| format!("准备查询未排课/实践课语句失败：{}", e))?;
 
     let iter = stmt
-        .query_map([], |row| {
+        .query_map([scope], |row| {
             Ok(UnscheduledCourseItem {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -372,73 +417,14 @@ fn load_unscheduled_courses(conn: &Connection) -> Result<Vec<UnscheduledCourseIt
     Ok(result)
 }
 
-pub fn save_jwxt_cache_on_tx(
-    tx: &Transaction<'_>,
-    cache: &ScheduleJwxtCache,
-) -> Result<(), String> {
-    let account = portal_account_key(tx)?.unwrap_or_default();
-    tx.execute(
-        "INSERT INTO schedule_sync_meta (id, academic_year, term_code, semester_label, last_synced_at, account_key)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET
-             account_key = excluded.account_key,
-             academic_year = excluded.academic_year,
-             term_code = excluded.term_code,
-             semester_label = excluded.semester_label,
-             last_synced_at = excluded.last_synced_at",
-        params![
-            cache.academic_year,
-            cache.term_code,
-            cache.semester_label,
-            cache.last_synced_at,
-            account,
-        ],
-    )
-    .map_err(|e| format!("保存课表同步元信息失败：{}", e))?;
-
-    tx.execute(
-        "DELETE FROM schedule_courses WHERE source = ?1",
-        [COURSE_SOURCE_JWXT],
-    )
-    .map_err(|e| format!("清理旧教务课程缓存失败：{}", e))?;
-
-    for (idx, course) in cache.courses.iter().enumerate() {
-        upsert_course_row_on_tx(tx, COURSE_SOURCE_JWXT, "", course, idx as i64)?;
-    }
-
-    tx.execute("DELETE FROM schedule_unscheduled_courses", [])
-        .map_err(|e| format!("清理旧实践课缓存失败：{}", e))?;
-
-    if !cache.unscheduled_courses.is_empty() {
-        let mut stmt = tx
-            .prepare_cached(
-                "INSERT OR REPLACE INTO schedule_unscheduled_courses (
-                     course_id, name, teacher, weeks_text, credits, campus, category, description, sort_order
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .map_err(|e| format!("准备写入实践课语句失败：{}", e))?;
-
-        for (idx, item) in cache.unscheduled_courses.iter().enumerate() {
-            stmt.execute(params![
-                item.id,
-                item.name,
-                item.teacher,
-                item.weeks_text,
-                item.credits,
-                item.campus,
-                item.category,
-                item.description,
-                idx as i64,
-            ])
-            .map_err(|e| format!("写入实践课（{}）失败：{}", item.id, e))?;
-        }
-    }
-
-    Ok(())
-}
+#[path = "incremental.rs"]
+mod incremental;
+pub use incremental::*;
 
 /// 仅清除教务同步课表缓存，完整保留用户本地课表设置、自定义课程与隐藏标记。
 pub fn clear_jwxt_cache_on_tx(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch("DELETE FROM schedule_changes;DELETE FROM schedule_attempts;")
+        .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM schedule_sync_meta", [])
         .map_err(|e| format!("清理课表同步元信息失败：{}", e))?;
     tx.execute(
@@ -451,8 +437,10 @@ pub fn clear_jwxt_cache_on_tx(tx: &Transaction<'_>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn load_local_edits_on_conn(conn: &Connection) -> Result<ScheduleLocalEdits, String> {
-    let scope = local_scope(conn)?;
+pub fn load_local_edits_on_conn(
+    conn: &Connection,
+    scope: String,
+) -> Result<ScheduleLocalEdits, String> {
     let custom_courses = load_courses_by_source(conn, COURSE_SOURCE_LOCAL, &scope)?;
 
     let mut stmt = conn
@@ -480,7 +468,15 @@ fn find_course_meta_on_conn(
     conn: &Connection,
     course_id: &str,
     scope: &str,
-) -> Result<Option<(Option<String>, Option<String>, Option<String>, Option<String>)>, String> {
+) -> Result<
+    Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )>,
+    String,
+> {
     for source in [COURSE_SOURCE_LOCAL, COURSE_SOURCE_JWXT] {
         let found = conn
             .query_row(
@@ -490,7 +486,7 @@ fn find_course_meta_on_conn(
                    AND (?1 = 'local' OR EXISTS (
                        SELECT 1 FROM schedule_sync_meta WHERE
                        json_array(account_key, academic_year, term_code) = ?4))",
-                params![source, course_id, if source == COURSE_SOURCE_LOCAL { scope } else { "" }, scope],
+                params![source, course_id, scope, scope],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
@@ -507,17 +503,17 @@ pub async fn load_settings(db: &Database) -> Result<Option<ScheduleSettings>, St
 }
 
 pub async fn save_settings(db: &Database, settings: ScheduleSettings) -> Result<(), String> {
-    db.write_tx(move |tx| save_settings_on_tx(tx, &settings))
-        .await
-}
-
-pub async fn load_jwxt_cache(db: &Database) -> Result<Option<ScheduleJwxtCache>, String> {
-    db.read(load_jwxt_cache_on_conn).await
-}
-
-pub async fn save_jwxt_cache(db: &Database, cache: ScheduleJwxtCache) -> Result<(), String> {
-    db.write_tx(move |tx| save_jwxt_cache_on_tx(tx, &cache))
-        .await
+    db.write_tx(move |tx| {
+        let mut settings = settings;
+        let old = load_settings_on_conn(tx)?.unwrap_or_else(default_settings);
+        if (old.academic_year, old.term_code)
+            != (settings.academic_year.clone(), settings.term_code.clone())
+        {
+            apply_timeline(tx, &mut settings)?;
+        }
+        save_settings_on_tx(tx, &settings)
+    })
+    .await
 }
 
 pub async fn clear_jwxt_cache(db: &Database) -> Result<(), String> {
@@ -527,21 +523,46 @@ pub async fn clear_jwxt_cache(db: &Database) -> Result<(), String> {
 /// 单次一致性快照读取：同时读取课表设置、教务缓存与本地编辑，消除跨文件撕裂读。
 pub async fn load_snapshot_bundle(
     db: &Database,
+    target: Option<(String, String)>,
 ) -> Result<(ScheduleSettings, ScheduleJwxtCache, ScheduleLocalEdits), String> {
-    db.read(|conn| {
-        let settings = load_settings_on_conn(conn)?.unwrap_or_else(default_settings);
-        let cache = load_jwxt_cache_on_conn(conn)?.unwrap_or_default();
-        let edits = load_local_edits_on_conn(conn)?;
+    db.read(move |conn| {
+        let mut settings = load_settings_on_conn(conn)?.unwrap_or_else(default_settings);
+        let (y, t) = target.unwrap_or_else(|| {
+            let (y, t) = super::parser::infer_term_by_date(crate::shared::time::today_shanghai());
+            (
+                settings.academic_year.clone().unwrap_or(y),
+                settings.term_code.clone().unwrap_or(t),
+            )
+        });
+        let scope = scope_for(&portal_account_key(conn)?.unwrap_or_default(), &y, &t);
+        let mut cache = load_jwxt_cache_on_conn(conn, &scope)?.unwrap_or_default();
+        cache.status = conn
+            .query_row(
+                "SELECT state FROM schedule_attempts WHERE scope=?1",
+                [&scope],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let auth: Option<String> = conn.query_row("SELECT status FROM account_sub_sessions WHERE provider_id='portal' AND service_id='jwxt'", [], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
+        if auth.as_deref()==Some("expired"){cache.status=Some("expired".into());}
+        else if cache.status.is_none() && cache.last_synced_at.is_none() && auth.as_deref()==Some("authenticated"){cache.status=Some("pending".into());}
+        settings.semester_label = Some(super::service::format_term_display(
+            &y,
+            &t,
+            cache.semester_label.as_deref(),
+        ));
+        settings.academic_year = Some(y);
+        settings.term_code = Some(t);
+        apply_timeline(conn, &mut settings)?;
+        let edits = load_local_edits_on_conn(conn, scope)?;
         Ok((settings, cache, edits))
     })
     .await
 }
 
 /// 在单个写事务内完成局部课程新增/覆写（自动继承教务原课程号/学分/性质/教学班并清除隐藏标记）。
-pub async fn upsert_local_course_atomic(
-    db: &Database,
-    mut item: CourseItem,
-) -> Result<(), String> {
+pub async fn upsert_local_course_atomic(db: &Database, mut item: CourseItem) -> Result<(), String> {
     db.write_tx(move |tx| {
         let scope = local_scope(tx)?;
         if let Some((course_code, credits, course_nature, teaching_class)) =

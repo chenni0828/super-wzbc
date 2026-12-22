@@ -21,6 +21,8 @@ pub struct AppState {
     pub db: Database,
     pub vault: CookieVault,
     pub http: HttpClient,
+    pub(crate) schedule_updated: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    pub(crate) schedule: Arc<Mutex<crate::features::schedule::service::Batch>>,
     pub(crate) sessions: Arc<Mutex<SessionVersions>>,
 }
 
@@ -49,6 +51,8 @@ impl AppState {
             db,
             vault,
             http,
+            schedule_updated: None,
+            schedule: Default::default(),
             sessions: Arc::new(Mutex::default()),
         })
     }

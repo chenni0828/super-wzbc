@@ -1,6 +1,4 @@
-use crate::features::schedule::models::{
-    CourseItem, ScheduleSettings, UnscheduledCourseItem,
-};
+use crate::features::schedule::models::{CourseItem, ScheduleSettings, UnscheduledCourseItem};
 use chrono::NaiveDate;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -39,9 +37,8 @@ pub fn parse_zcd_weeks(raw: &str) -> Vec<u8> {
         Regex::new(r"^(\d+)\s*-\s*(\d+)\s*周?(?:\((单|双)\)|（(单|双)）)?$")
             .expect("valid zcd range regex")
     });
-    let re_single = RE_SINGLE.get_or_init(|| {
-        Regex::new(r"^第?(\d+)周?$").expect("valid zcd single regex")
-    });
+    let re_single =
+        RE_SINGLE.get_or_init(|| Regex::new(r"^第?(\d+)周?$").expect("valid zcd single regex"));
 
     let normalized = raw
         .replace('，', ",")
@@ -64,10 +61,7 @@ pub fn parse_zcd_weeks(raw: &str) -> Vec<u8> {
                 Some(v) if v >= start && v <= 30 => v,
                 _ => continue,
             };
-            let parity = caps
-                .get(3)
-                .or_else(|| caps.get(4))
-                .map(|m| m.as_str());
+            let parity = caps.get(3).or_else(|| caps.get(4)).map(|m| m.as_str());
             for week in start..=end {
                 match parity {
                     Some("单") if week % 2 == 0 => continue,
@@ -209,22 +203,20 @@ pub fn infer_term_by_date(today: NaiveDate) -> (String, String) {
 
 /// 解析正方教务 `POST xskbcx_cxXsgrkb.html` 返回的完整课表 JSON。
 pub fn parse_jwxt_schedule_json(raw: &str) -> Result<ParsedJwxtSchedule, String> {
-    let root: Value = serde_json::from_str(raw)
-        .map_err(|e| format!("解析教务课表 JSON 失败：{}", e))?;
+    let root: Value =
+        serde_json::from_str(raw).map_err(|e| format!("解析教务课表 JSON 失败：{}", e))?;
 
-    if root
-        .get("xnxqsfkz")
-        .and_then(val_to_string)
-        .as_deref()
-        == Some("true")
-    {
+    if !root.is_object() {
+        return Err("教务返回空值或异常结构，请检查学年学期".into());
+    }
+    if root.get("xnxqsfkz").and_then(val_to_string).as_deref() == Some("true") {
         return Err("教务系统提示当前学年学期不可查询课表".to_string());
     }
 
     let xsxx = root
         .get("xsxx")
         .filter(|v| v.is_object())
-        .ok_or_else(|| "教务响应缺少 xsxx 学生信息，会话可能已失效".to_string())?;
+        .ok_or_else(|| "教务响应缺少 xsxx 学生信息".to_string())?;
 
     let profile = StudentProfileInfo {
         student_id: xsxx.get("XH").and_then(val_to_string),
@@ -255,6 +247,9 @@ pub fn parse_jwxt_schedule_json(raw: &str) -> Result<ParsedJwxtSchedule, String>
         }
     }
 
+    if !root["kbList"].is_array() || !root["sjkList"].is_array() {
+        return Err("教务课表列表不完整".into());
+    }
     let mut courses = Vec::new();
     if let Some(kb_list) = root.get("kbList").and_then(Value::as_array) {
         for item in kb_list {
@@ -274,24 +269,18 @@ pub fn parse_jwxt_schedule_json(raw: &str) -> Result<ParsedJwxtSchedule, String>
             let jcs_str = item.get("jcs").and_then(val_to_string);
             let jcor_str = item.get("jcor").and_then(val_to_string);
             let jc_str = item.get("jc").and_then(val_to_string);
-            let (start_section, end_section) = match parse_jcs_range(
-                jcs_str.as_deref(),
-                jcor_str.as_deref(),
-                jc_str.as_deref(),
-            ) {
-                Some(range) => range,
-                None => continue,
-            };
+            let (start_section, end_section) =
+                match parse_jcs_range(jcs_str.as_deref(), jcor_str.as_deref(), jc_str.as_deref()) {
+                    Some(range) => range,
+                    None => continue,
+                };
 
             let zcd_str = item.get("zcd").and_then(val_to_string).unwrap_or_default();
             let weeks = parse_zcd_weeks(&zcd_str);
             let jxb_id = item.get("jxb_id").and_then(val_to_string);
             let kch = item.get("kch").and_then(val_to_string);
             let jxbmc = item.get("jxbmc").and_then(val_to_string);
-            let jcs_for_id = jcs_str
-                .as_deref()
-                .or(jcor_str.as_deref())
-                .unwrap_or("");
+            let jcs_for_id = &format!("{start_section}-{end_section}");
             let id = build_course_id(
                 jxb_id.as_deref(),
                 kch.as_deref(),
@@ -351,7 +340,12 @@ pub fn parse_jwxt_schedule_json(raw: &str) -> Result<ParsedJwxtSchedule, String>
                 .and_then(val_to_string)
                 .or_else(|| item.get("sjkcgs").and_then(val_to_string));
             unscheduled_courses.push(UnscheduledCourseItem {
-                id: format!("sjk:{}:{}:{}", idx, name, weeks_text.as_deref().unwrap_or("")),
+                id: format!(
+                    "sjk:{}:{}:{}",
+                    idx,
+                    name,
+                    weeks_text.as_deref().unwrap_or("")
+                ),
                 name,
                 teacher,
                 weeks_text,
@@ -363,6 +357,11 @@ pub fn parse_jwxt_schedule_json(raw: &str) -> Result<ParsedJwxtSchedule, String>
         }
     }
 
+    if courses.len() != root["kbList"].as_array().unwrap().len()
+        || unscheduled_courses.len() != root["sjkList"].as_array().unwrap().len()
+    {
+        return Err("课表部分记录无法识别，已保留原数据".into());
+    }
     Ok(ParsedJwxtSchedule {
         profile,
         semester_label,

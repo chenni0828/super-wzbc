@@ -339,7 +339,7 @@ where
         match op().await {
             Ok(resp) => {
                 // 仅对 5xx 服务端异常退避重试；901/4xx/2xx 直接返回由业务层判定
-                if resp.status >= 500 && attempt < delays.len() {
+                if (500..600).contains(&resp.status) && attempt < delays.len() {
                     last_err = format!("服务端返回 HTTP {}", resp.status);
                     tokio::time::sleep(delays[attempt]).await;
                     continue;

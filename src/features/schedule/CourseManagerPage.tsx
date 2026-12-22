@@ -37,6 +37,7 @@ import type {
   UnscheduledCourseItem,
 } from "./types";
 import { SCHEDULE_SNAPSHOT_CACHE_KEY } from "./useScheduleEntryStatus";
+import { ScheduleUpdates } from "./ScheduleUpdates";
 import "./ScheduleEditorPage.css";
 
 export type CourseManagerTab = "courses" | "settings";
@@ -64,6 +65,8 @@ export function CourseManagerPage({
   const [totalWeeks, setTotalWeeks] = useState(20);
   const [unscheduledOpen, setUnscheduledOpen] = useState(false);
 
+  const [summary, setSummary] = useState("");
+  const [authorized, setAuthorized] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -119,6 +122,8 @@ export function CourseManagerPage({
         snapRes.data,
         refreshKey
       );
+      setSummary(snapRes.message);
+      setAuthorized(snapRes.data.status !== "expired" && Boolean(snapRes.data.lastSyncedAt || snapRes.data.status));
       setCourses(snapRes.data.courses);
       setUnscheduledCourses(snapRes.data.unscheduledCourses);
       if (snapRes.data.maxSections) {
@@ -275,6 +280,7 @@ export function CourseManagerPage({
 
       {activeTab === "courses" ? (
         <div key="courses" className="course-manager-pane">
+          <ScheduleUpdates key={version} summary={summary} notice={showNotice} />
           {loading && courses.length === 0 ? (
             <EmptyStateCard
               busy
@@ -301,8 +307,8 @@ export function CourseManagerPage({
             <EmptyStateCard
               icon={<BookOpen size={17} strokeWidth={1.8} />}
               ariaLabel="已录入课程列表"
-              title="暂无课程记录"
-              description="同步教务课表，或手动添加本地课程"
+              title={unscheduledCourses.length ? "本学期仅有实践课" : "暂无固定排课"}
+              description={summary || "同步教务课表，或手动添加本地课程"}
               actions={[
                 {
                   label: "手动新增",
@@ -313,9 +319,9 @@ export function CourseManagerPage({
                   },
                 },
                 {
-                  label: "前往授权",
+                  label: authorized ? "课表设置" : "前往授权",
                   variant: "primary",
-                  onClick: onOpenAccountCenter,
+                  onClick: authorized ? () => setActiveTab("settings") : onOpenAccountCenter,
                 },
               ]}
             />
