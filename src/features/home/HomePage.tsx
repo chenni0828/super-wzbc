@@ -13,6 +13,10 @@ import {
   type AccountState,
 } from "../account";
 import {
+  CountdownMetricCard,
+  type CountdownCardStatusReport,
+} from "../countdown";
+import {
   ElectricityMetricCard,
   type ElectricityCardStatusReport,
 } from "../electricity";
@@ -72,6 +76,7 @@ export function HomePage({
   const [tasksReport, setTasksReport] = useState<CardReportState>(EMPTY_REPORT);
   const [seatReport, setSeatReport] = useState<CardReportState>(EMPTY_REPORT);
   const [hasQuestionBanks, setHasQuestionBanks] = useState(false);
+  const [hasCountdowns, setHasCountdowns] = useState(false);
   const [expiredProviders, setExpiredProviders] = useState<string[]>([]);
 
   const handleElectricityStatus = useCallback(
@@ -105,6 +110,15 @@ export function HomePage({
     (next: QuestionBankCardStatusReport) => {
       setHasQuestionBanks((prev) =>
         prev === next.hasBanks ? prev : next.hasBanks
+      );
+    },
+    []
+  );
+
+  const handleCountdownStatus = useCallback(
+    (next: CountdownCardStatusReport) => {
+      setHasCountdowns((prev) =>
+        prev === next.hasCountdowns ? prev : next.hasCountdowns
       );
     },
     []
@@ -204,7 +218,10 @@ export function HomePage({
 
   const hasSeatCard = Boolean(seatReport.hasSeat);
   const metricCardCount =
-    3 + (hasSeatCard ? 1 : 0) + (hasQuestionBanks ? 1 : 0);
+    3 +
+    (hasSeatCard ? 1 : 0) +
+    (hasQuestionBanks ? 1 : 0) +
+    (hasCountdowns ? 1 : 0);
 
   return (
     <div className="home-page">
@@ -249,6 +266,11 @@ export function HomePage({
                 })
               }
               onStatusChange={handleQuestionBankStatus}
+            />
+            <CountdownMetricCard
+              refreshKey={dataRevision}
+              onOpenDetail={() => onOpenToolboxFeature("countdown")}
+              onStatusChange={handleCountdownStatus}
             />
           </HomeMetricsDeck>
         </aside>

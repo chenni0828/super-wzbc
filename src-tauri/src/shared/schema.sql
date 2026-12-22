@@ -49,11 +49,11 @@ CREATE TABLE schedule_period_times (
 
 CREATE TABLE schedule_sync_meta (
     account_key TEXT NOT NULL,
-    id             INTEGER PRIMARY KEY CHECK (id = 1),
-    academic_year  TEXT,
-    term_code      TEXT,
+    academic_year TEXT NOT NULL,
+    term_code TEXT NOT NULL,
     semester_label TEXT,
-    last_synced_at TEXT
+    last_synced_at TEXT,
+    PRIMARY KEY(account_key,academic_year,term_code)
 );
 
 CREATE TABLE schedule_courses (
@@ -82,7 +82,8 @@ CREATE TABLE schedule_courses (
 );
 
 CREATE TABLE schedule_unscheduled_courses (
-    course_id   TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    course_id TEXT NOT NULL,
     name        TEXT NOT NULL,
     teacher     TEXT,
     weeks_text  TEXT,
@@ -90,7 +91,20 @@ CREATE TABLE schedule_unscheduled_courses (
     campus      TEXT,
     category    TEXT,
     description TEXT,
-    sort_order  INTEGER NOT NULL DEFAULT 0
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(scope,course_id)
+);
+
+CREATE TABLE schedule_changes (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+ original TEXT NOT NULL, proposed TEXT NOT NULL, dismissed INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(scope,original,proposed)
+);
+CREATE TABLE schedule_timeline (
+ scope TEXT PRIMARY KEY, start_date TEXT, total INTEGER NOT NULL, override_week INTEGER
+);
+CREATE TABLE schedule_attempts (
+ scope TEXT PRIMARY KEY, state TEXT NOT NULL, attempted_at TEXT NOT NULL
 );
 
 CREATE TABLE schedule_hidden_courses (
@@ -436,6 +450,23 @@ CREATE TABLE qb_exam_items (
     PRIMARY KEY (exam_id, question_id)
 );
 
+CREATE TABLE countdown_items (
+    id                TEXT PRIMARY KEY,
+    title             TEXT NOT NULL,
+    target_date       TEXT NOT NULL,
+    category          TEXT NOT NULL DEFAULT 'life'
+                      CHECK (category IN ('study', 'holiday', 'life', 'anniversary')),
+    repeat_rule       TEXT NOT NULL DEFAULT 'none'
+                      CHECK (repeat_rule IN ('none', 'weekly', 'monthly', 'yearly')),
+    start_date        TEXT,
+    include_start_day INTEGER NOT NULL DEFAULT 0,
+    is_pinned         INTEGER NOT NULL DEFAULT 0,
+    note              TEXT,
+    source_exam_ref   TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
 CREATE INDEX idx_schedule_courses_weekday
     ON schedule_courses(source, weekday, start_section);
 
@@ -497,6 +528,9 @@ CREATE INDEX idx_qb_practice_active ON qb_practice_sessions(bank_id, mode, study
     WHERE status = 'active';
 
 CREATE UNIQUE INDEX idx_qb_exam_items_order ON qb_exam_items(exam_id,item_order);
+
+CREATE INDEX idx_countdown_items_pin_date
+    ON countdown_items(is_pinned DESC, target_date ASC);
 
 CREATE TRIGGER trg_qb_questions_ai AFTER INSERT ON qb_questions BEGIN
     INSERT INTO qb_questions_fts(rowid, stem, options_json, explanation, user_note)

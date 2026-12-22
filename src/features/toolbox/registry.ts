@@ -1,5 +1,6 @@
 import type { ToolboxFeatureId } from "../../app/navigation";
 import type { EntryStatus } from "../../shared/entryStatus";
+import { useCountdownEntryStatus } from "../countdown";
 import { useElectricityEntryStatus } from "../electricity";
 import { useExamsEntryStatus } from "../exams";
 import { useLibrarySeatEntryStatus } from "../library-seat";
@@ -77,5 +78,13 @@ export const TOOLBOX_FEATURES: readonly ToolboxFeatureDescriptor[] = [
     useEntryStatus: useLibrarySeatEntryStatus,
     description: "固定座位每日考勤守座、分楼层余座查询与预约辅助",
     sourceLabel: "智慧门户图书馆",
+  },
+  {
+    id: "countdown",
+    title: "倒计时",
+    group: "life",
+    useEntryStatus: useCountdownEntryStatus,
+    description: "记录考试、放假、生日与纪念日等关键日子，支持正倒数与周期重复",
+    sourceLabel: "本地存储",
   },
 ];

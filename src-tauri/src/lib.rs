@@ -157,6 +157,13 @@ pub fn run() {
             features::system::commands::system_export_logs,
             features::system::commands::system_list_friend_links,
             features::system::commands::system_open_friend_link,
+            // 倒计时模块接口（本地关键日子管理 + 教务考试候选导入）
+            features::countdown::commands::countdown_list,
+            features::countdown::commands::countdown_get_overview,
+            features::countdown::commands::countdown_list_exam_candidates,
+            features::countdown::commands::countdown_upsert,
+            features::countdown::commands::countdown_toggle_pin,
+            features::countdown::commands::countdown_delete,
             // 跨端原生主题同步与安全区读取（Windows 标题栏 / Android 状态栏与安全区）
             shared::theme::app_set_native_theme,
             shared::theme::app_get_safe_area_insets,

@@ -4,11 +4,13 @@ import {
   BookOpen,
   ChevronRight,
   ClipboardCheck,
+  Hourglass,
   LibraryBig,
   ListChecks,
   Zap,
 } from "lucide-react";
 import type { ToolboxFeatureId } from "../../app/navigation";
+import { CountdownDetailPage } from "../countdown";
 import { ElectricityDetailPage } from "../electricity";
 import { ExamsDetailPage } from "../exams";
 import { LibrarySeatDetailPage } from "../library-seat";
@@ -124,6 +126,14 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
         initialBankId={initialQuestionBankId}
         onBack={onBack}
       />
+    ),
+  },
+  countdown: {
+    renderIcon: () => (
+      <Hourglass size={18} strokeWidth={1.8} aria-hidden="true" />
+    ),
+    renderPage: ({ dataRevision, onBack }) => (
+      <CountdownDetailPage refreshKey={dataRevision} onBack={onBack} />
     ),
   },
 };

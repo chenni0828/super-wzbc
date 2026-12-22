@@ -7,7 +7,8 @@ export type ToolboxFeatureId =
   | "electricity"
   | "library-seat"
   | "tasks"
-  | "question-bank";
+  | "question-bank"
+  | "countdown";
 
 export interface AppRoute {
   tab: NavTabId;

@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 /// 本地 SQLite 主数据库文件名（落盘于 `<app_data_dir>/profile/data/superwzbc.db`）。
 pub const DB_FILENAME: &str = "superwzbc.db";
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// 账号同步缓存表清单（随账号退出或全量清理删除）。
 pub const ACCOUNT_CACHE_TABLES: &[&str] = &[
     "accounts",
     "account_sub_sessions",
-    "schedule_sync_meta",
+    "schedule_changes", "schedule_attempts", "schedule_sync_meta",
     "schedule_unscheduled_courses",
     "exam_items",
     "exam_sync_scopes",
@@ -32,11 +32,12 @@ pub const ACCOUNT_CACHE_TABLES: &[&str] = &[
 
 /// 用户本地配置与手动编辑表清单（账号登出时保留，仅在「清除全部本地数据」时清空）。
 pub const USER_CONFIG_TABLES: &[&str] = &[
-    "schedule_settings",
+    "schedule_timeline", "schedule_settings",
     "schedule_period_times",
     "schedule_courses",
     "schedule_hidden_courses",
     "electricity_preferences",
+    "countdown_items",
 ];
 
 /// 用户长期学习资产表清单（题库、作答记录、错题本、收藏夹、模拟考）。
@@ -59,8 +60,8 @@ pub const ALL_BUSINESS_TABLES: &[&str] = &[
     "account_sub_sessions",
     "accounts",
     "schedule_period_times",
-    "schedule_settings",
-    "schedule_sync_meta",
+    "schedule_timeline", "schedule_settings",
+    "schedule_changes", "schedule_attempts", "schedule_sync_meta",
     "schedule_courses",
     "schedule_unscheduled_courses",
     "schedule_hidden_courses",
@@ -77,6 +78,7 @@ pub const ALL_BUSINESS_TABLES: &[&str] = &[
     "library_seats",
     "library_zones",
     "library_my_seat",
+    "countdown_items",
 ];
 
 /// 供脱敏诊断日志使用的数据库元信息摘要（严禁包含任何业务记录内容）。
@@ -356,12 +358,41 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), String> {
     if version == CURRENT_SCHEMA_VERSION {
         return Ok(());
     }
-    if version == 7 {
+    let mut current = version;
+    if current == 7 {
         tx.execute_batch(
             "ALTER TABLE qb_banks ADD COLUMN daily_plan_mode TEXT NOT NULL DEFAULT 'auto' CHECK (daily_plan_mode IN ('auto', 'custom'));
              ALTER TABLE qb_banks ADD COLUMN exam_finish_buffer_days INTEGER NOT NULL DEFAULT 1;",
         )
         .map_err(|e| format!("迁移数据库 v7 -> v8 失败：{e}"))?;
+        current = 8;
+    }
+    if current == 8 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS countdown_items (
+                 id                TEXT PRIMARY KEY,
+                 title             TEXT NOT NULL,
+                 target_date       TEXT NOT NULL,
+                 category          TEXT NOT NULL DEFAULT 'life'
+                                   CHECK (category IN ('study', 'holiday', 'life', 'anniversary')),
+                 repeat_rule       TEXT NOT NULL DEFAULT 'none'
+                                   CHECK (repeat_rule IN ('none', 'weekly', 'monthly', 'yearly')),
+                 start_date        TEXT,
+                 include_start_day INTEGER NOT NULL DEFAULT 0,
+                 is_pinned         INTEGER NOT NULL DEFAULT 0,
+                 note              TEXT,
+                 source_exam_ref   TEXT,
+                 created_at        TEXT NOT NULL,
+                 updated_at        TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_countdown_items_pin_date
+                 ON countdown_items(is_pinned DESC, target_date ASC);",
+        )
+        .map_err(|e| format!("迁移数据库 v8 -> v9 失败：{e}"))?;
+        current = 9;
+    }
+    if current == 9 {
+        tx.execute_batch(include_str!("../features/schedule/migration.sql")).map_err(|e| format!("课表迁移失败：{e}"))?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| format!("提交数据库迁移失败：{e}"))?;

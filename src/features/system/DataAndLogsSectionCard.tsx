@@ -196,7 +196,7 @@ export function DataAndLogsSectionCard({
           <div className="system-row__info">
             <span className="system-row__title">清除本地所有数据</span>
             <span className="system-row__desc">
-              退出全部账号并清空课表、考试、电费、座位、任务、内置网页登录态与日志（默认保留外观主题与本地题库）
+              退出全部账号并清空课表、考试、电费、座位、任务、个人倒计时、内置网页登录态与日志（默认保留外观主题与本地题库）
             </span>
           </div>
           <div className="system-row__actions">
@@ -259,7 +259,7 @@ export function DataAndLogsSectionCard({
         <div className="shared-modal__scroll">
           <ul className="system-clear-list">
             <li>智慧门户与学习通的本地加密会话 Cookie 与内置网页登录态</li>
-            <li>课表设置、教务同步课表、手工编辑的本地课程与考试安排</li>
+            <li>课表设置、教务同步课表、手工编辑的本地课程、考试安排与个人倒计时</li>
             <li>宿舍电费缓存与提醒偏好、图书馆座位缓存与半自动监控</li>
             <li>学习通任务缓存、忽略规则、更新包缓存与本地诊断日志</li>
           </ul>
