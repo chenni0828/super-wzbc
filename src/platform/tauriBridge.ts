@@ -1,11 +1,12 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { recordClientLog } from "../shared/clientLogger";
 import type { ApiResponse } from "./contracts";
+import { handleWebCommand } from "./webBackend";
 
 /**
  * 统一调用 Tauri 2 Rust Command 的跨端桥接函数。
  * - 在 Windows / Android Tauri 运行时中，直接通过 IPC 调用 Rust 后端。
- * - 在纯浏览器开发预览或单元测试环境中，回退到显式声明的空结构/未接入响应，绝不返回模拟数据。
+ * - 在网页版浏览器运行时中，通过 WebBackend（本地存储 + Appwrite SDK + Core API）提供真实功能，未命中命令则安全回退。
  */
 export async function invokeBackend<T>(
   command: string,
@@ -13,6 +14,10 @@ export async function invokeBackend<T>(
   browserFallback: () => ApiResponse<T>
 ): Promise<ApiResponse<T>> {
   if (!isTauri()) {
+    const handled = await handleWebCommand<T>(command, args);
+    if (handled !== null) {
+      return handled;
+    }
     return browserFallback();
   }
 

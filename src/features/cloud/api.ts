@@ -1,0 +1,341 @@
+import type { ApiResponse } from "../../platform/contracts";
+import { invokeBackend } from "../../platform/tauriBridge";
+
+export interface CloudRuntimeConfig {
+  appwriteEndpoint: string;
+  appwriteProjectId: string;
+  coreApiUrl: string;
+  mcpUrl: string;
+  webAppUrl: string;
+}
+
+export interface CloudSessionView {
+  userId: string;
+  email: string;
+  displayName: string | null;
+  schoolId: string;
+  ownerSpaceId: string;
+  role: "user" | "admin" | string;
+  mfaEnabled: boolean;
+  lastVerifiedAt: string | null;
+}
+
+export interface CloudQuotaView {
+  dateKey: string;
+  fullUsed: number;
+  fullLimit: number | null;
+  progressUsed: number;
+  progressLimit: number | null;
+  writePaused: boolean;
+  globalLevel: "normal" | "warn" | "throttle" | "block" | string;
+  maxChunkBytes: number;
+  backupRetentionCount: number;
+}
+
+export interface BackupPointView {
+  backupId: string;
+  version: number;
+  fileId: string;
+  contentSha256: string;
+  byteLength: number;
+  createdAt: string;
+  deviceId: string;
+}
+
+export interface CloudAnnouncementView {
+  itemId: string;
+  title: string;
+  summary: string;
+  updatedAt: string;
+}
+
+export interface OfficialBankView {
+  itemId: string;
+  title: string;
+  summary: string;
+  fileId: string | null;
+  contentSha256: string | null;
+  updatedAt: string;
+}
+
+export interface CloudStatusOverview {
+  configured: boolean;
+  runtimeConfig: CloudRuntimeConfig;
+  activeOwnerSpaceId: string;
+  deviceId: string;
+  session: CloudSessionView | null;
+  hasUnclaimedLocalData: boolean;
+  localCloudVersion: number;
+  remoteCloudVersion: number | null;
+  quota: CloudQuotaView | null;
+  backups: BackupPointView[];
+  announcements: CloudAnnouncementView[];
+  officialBanks: OfficialBankView[];
+  pendingOutboxCount: number;
+  openConflictCount: number;
+}
+
+export interface CloudRegisterInput {
+  inviteCode: string;
+  email: string;
+  password: string;
+  displayName?: string;
+}
+
+export interface CloudRegisterResult {
+  userId: string;
+  email: string;
+  schoolId: string;
+  recoveryCode: string;
+}
+
+export interface CloudLoginInput {
+  email: string;
+  password: string;
+}
+
+export interface CloudRecoveryResetInput {
+  email: string;
+  recoveryCode: string;
+  newPassword: string;
+}
+
+export interface SensitiveScanFinding {
+  entityType: string;
+  entityId: string;
+  field: string;
+  reason: string;
+  preview: string;
+}
+
+export interface CloudSyncNowInput {
+  lane: "full_backup" | "progress_events";
+  ignoreSensitiveWarnings?: boolean;
+}
+
+export interface CloudSyncResult {
+  lane: string;
+  skipped: boolean;
+  headVersion: number;
+  contentSha256: string;
+  byteLength: number;
+  sensitiveWarnings: SensitiveScanFinding[];
+  syncedAt: string;
+}
+
+export interface SyncConflictView {
+  conflictId: string;
+  entityType: string;
+  entityId: string;
+  fieldName: string;
+  baseJson: string | null;
+  localJson: string | null;
+  remoteJson: string | null;
+  status: string;
+  createdAt: string;
+}
+
+export interface RestorePreview {
+  fileId: string;
+  schemaVersion: number;
+  schoolId: string;
+  exportedAt: string;
+  bankCount: number;
+  questionCount: number;
+  learningEventCount: number;
+  examSessionCount: number;
+  countdownCount: number;
+  scheduleCourseCount: number;
+  campusExamCount: number;
+  taskCount: number;
+  hasElectricitySummary: boolean;
+  hasLibrarySeatSummary: boolean;
+  schoolMatches: boolean;
+}
+
+export interface ExecuteRestoreResult {
+  mode: string;
+  safetyBackupPath: string | null;
+  restoredBanks: number;
+  restoredQuestions: number;
+  restoredEvents: number;
+  restoredCourses: number;
+  verifiedOk: boolean;
+}
+
+export interface McpGrantView {
+  userId: string;
+  schoolId: string;
+  revokedBefore: string;
+  allowStudy: boolean;
+  allowSchedule: boolean;
+  allowExams: boolean;
+  allowTasks: boolean;
+  allowCountdowns: boolean;
+  updatedAt: string;
+}
+
+export interface UpdateMcpGrantInput {
+  allowStudy?: boolean;
+  allowSchedule?: boolean;
+  allowExams?: boolean;
+  allowTasks?: boolean;
+  allowCountdowns?: boolean;
+  revokeAllTokensNow?: boolean;
+}
+
+const NOT_AVAILABLE = <T,>(message = "云服务暂不可用"): ApiResponse<T> => ({
+  ok: false,
+  code: "NOT_IMPLEMENTED",
+  message,
+  data: null,
+});
+
+export function getCloudStatus(refreshRemote = false): Promise<ApiResponse<CloudStatusOverview>> {
+  return invokeBackend<CloudStatusOverview>(
+    "cloud_get_status",
+    { refreshRemote },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function saveCloudRuntimeConfig(
+  config: CloudRuntimeConfig
+): Promise<ApiResponse<CloudStatusOverview>> {
+  return invokeBackend<CloudStatusOverview>(
+    "cloud_save_runtime_config",
+    { config },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function registerCloudAccount(
+  input: CloudRegisterInput
+): Promise<ApiResponse<CloudRegisterResult>> {
+  return invokeBackend<CloudRegisterResult>(
+    "cloud_register_with_invite",
+    { input },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function loginCloudAccount(
+  input: CloudLoginInput
+): Promise<ApiResponse<CloudStatusOverview>> {
+  return invokeBackend<CloudStatusOverview>(
+    "cloud_login",
+    { input },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function recoverCloudPassword(
+  input: CloudRecoveryResetInput
+): Promise<ApiResponse<{ nextRecoveryCode?: string }>> {
+  return invokeBackend<{ nextRecoveryCode?: string }>(
+    "cloud_recover_password",
+    { input },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function logoutCloudAccount(): Promise<ApiResponse<CloudStatusOverview>> {
+  return invokeBackend<CloudStatusOverview>("cloud_logout", undefined, () => NOT_AVAILABLE());
+}
+
+export function claimLocalDataToCloud(): Promise<ApiResponse<CloudStatusOverview>> {
+  return invokeBackend<CloudStatusOverview>(
+    "cloud_claim_local_data",
+    undefined,
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function scanSensitiveBeforeSync(): Promise<ApiResponse<SensitiveScanFinding[]>> {
+  return invokeBackend<SensitiveScanFinding[]>(
+    "cloud_scan_sensitive_text",
+    undefined,
+    () => ({ ok: true, code: "OK", message: "无异常", data: [] })
+  );
+}
+
+export function syncCloudNow(
+  input: CloudSyncNowInput
+): Promise<ApiResponse<CloudSyncResult>> {
+  return invokeBackend<CloudSyncResult>(
+    "cloud_sync_now",
+    { input },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function listSyncConflicts(): Promise<ApiResponse<SyncConflictView[]>> {
+  return invokeBackend<SyncConflictView[]>(
+    "cloud_list_conflicts",
+    undefined,
+    () => ({ ok: true, code: "OK", message: "无冲突", data: [] })
+  );
+}
+
+export function resolveSyncConflict(
+  conflictId: string,
+  resolution: "keep_local" | "keep_remote" | "keep_both"
+): Promise<ApiResponse<SyncConflictView[]>> {
+  return invokeBackend<SyncConflictView[]>(
+    "cloud_resolve_conflict",
+    { input: { conflictId, resolution } },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function previewCloudRestore(fileId: string): Promise<ApiResponse<RestorePreview>> {
+  return invokeBackend<RestorePreview>(
+    "cloud_preview_restore",
+    { fileId },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function executeCloudRestore(
+  fileId: string,
+  mode: "copy" | "overwrite",
+  confirmedOverwrite = false
+): Promise<ApiResponse<ExecuteRestoreResult>> {
+  return invokeBackend<ExecuteRestoreResult>(
+    "cloud_execute_restore",
+    { input: { fileId, mode, confirmedOverwrite } },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function clearCampusCloudCategory(
+  category: "schedule" | "exams" | "tasks" | "electricity_summary" | "library_seat_summary"
+): Promise<ApiResponse<CloudSyncResult>> {
+  return invokeBackend<CloudSyncResult>(
+    "cloud_clear_campus_category",
+    { category },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function getMcpGrants(): Promise<ApiResponse<McpGrantView>> {
+  return invokeBackend<McpGrantView>("cloud_get_mcp_grants", undefined, () => NOT_AVAILABLE());
+}
+
+export function updateMcpGrants(
+  input: UpdateMcpGrantInput
+): Promise<ApiResponse<McpGrantView>> {
+  return invokeBackend<McpGrantView>(
+    "cloud_update_mcp_grants",
+    { input },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function deleteCloudAccount(): Promise<ApiResponse<CloudStatusOverview>> {
+  return invokeBackend<CloudStatusOverview>(
+    "cloud_delete_account",
+    undefined,
+    () => NOT_AVAILABLE()
+  );
+}

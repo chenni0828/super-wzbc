@@ -1,0 +1,127 @@
+{
+  "projectId": "6b2b3c4b000b0a7ae457",
+  "projectName": "superWZBC",
+  "endpoint": "https://sgp.cloud.appwrite.io/v1",
+  "settings": {
+    "services": {
+      "account": true,
+      "avatars": false,
+      "databases": true,
+      "locale": false,
+      "health": true,
+      "storage": true,
+      "teams": true,
+      "users": true,
+      "functions": true,
+      "graphql": false,
+      "messaging": false
+    },
+    "auth": {
+      "methods": {
+        "jwt": true,
+        "phone": false,
+        "invites": false,
+        "anonymous": false,
+        "email-otp": false,
+        "magic-url": false,
+        "email-password": true
+      },
+      "security": {
+        "duration": 2592000,
+        "limit": 0,
+        "sessionsLimit": 10,
+        "passwordHistory": 3,
+        "passwordDictionary": true,
+        "personalDataCheck": true,
+        "sessionAlerts": false,
+        "mockNumbers": []
+      }
+    }
+  },
+  "databases": [
+    {
+      "$id": "superwzbc_v3",
+      "name": "SuperWZBC v0.3 Core",
+      "enabled": true
+    }
+  ],
+  "buckets": [
+    {
+      "$id": "sync_blobs",
+      "name": "Sync Blobs & Backups (Private)",
+      "enabled": true,
+      "fileSecurity": true,
+      "maximumFileSize": 5242880,
+      "allowedFileExtensions": ["gz", "json"],
+      "compression": "none",
+      "encryption": false,
+      "antivirus": false,
+      "permissions": []
+    }
+  ],
+  "functions": [
+    {
+      "$id": "core-api",
+      "name": "SuperWZBC Core Sync & Admin API",
+      "runtime": "node-22",
+      "execute": ["any"],
+      "events": [],
+      "schedule": "",
+      "timeout": 60,
+      "enabled": true,
+      "logging": true,
+      "entrypoint": "dist/main.mjs",
+      "commands": "npm install --omit=dev",
+      "scopes": [
+        "users.read",
+        "users.write",
+        "teams.read",
+        "databases.read",
+        "databases.write",
+        "tables.read",
+        "tables.write",
+        "rows.read",
+        "rows.write",
+        "files.read",
+        "files.write"
+      ],
+      "specification": "s-0.5vcpu-512mb",
+      "path": "functions/core-api"
+    },
+    {
+      "$id": "mcp-server",
+      "name": "SuperWZBC Read-Only MCP Server",
+      "runtime": "node-22",
+      "execute": ["any"],
+      "events": [],
+      "schedule": "",
+      "timeout": 25,
+      "enabled": true,
+      "logging": true,
+      "entrypoint": "dist/main.mjs",
+      "commands": "npm install --omit=dev",
+      "scopes": [
+        "rows.read",
+        "rows.write",
+        "files.read"
+      ],
+      "specification": "s-0.5vcpu-512mb",
+      "path": "functions/mcp-server"
+    }
+  ],
+  "sites": [
+    {
+      "$id": "superwzbc-web",
+      "name": "SuperWZBC Web + Admin + Consent",
+      "framework": "vite",
+      "adapter": "static",
+      "buildRuntime": "node-22",
+      "fallbackFile": "index.html",
+      "installCommand": "npm install --no-package-lock",
+      "buildCommand": "npm run build",
+      "outputDirectory": "./dist",
+      "path": "..",
+      "specification": "s-0.5vcpu-512mb"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "name": "@superwzbc/cloud",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "provision": "node scripts/provision.mjs",
+    "build": "BUNDLE_ONLY=1 node scripts/deploy-functions.mjs",
+    "deploy:functions": "node scripts/deploy-functions.mjs"
+  },
+  "dependencies": {
+    "hono": "^4.7.4",
+    "jose": "^6.0.10",
+    "node-appwrite": "^33.1.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

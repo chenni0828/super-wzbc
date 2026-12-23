@@ -1,10 +1,12 @@
 pub mod account;
+pub mod cloud;
 pub mod countdown;
 pub mod electricity;
 pub mod exams;
 pub mod library_seat;
 pub mod question_bank;
 pub mod schedule;
+pub mod sync_center;
 pub mod system;
 pub mod tasks;
 pub mod updater;

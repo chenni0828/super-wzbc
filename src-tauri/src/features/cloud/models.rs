@@ -1,0 +1,267 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRuntimeConfig {
+    pub appwrite_endpoint: String,
+    pub appwrite_project_id: String,
+    pub core_api_url: String,
+    pub mcp_url: String,
+    pub web_app_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSessionView {
+    pub user_id: String,
+    pub email: String,
+    pub display_name: Option<String>,
+    pub school_id: String,
+    pub owner_space_id: String,
+    pub role: String,
+    pub mfa_enabled: bool,
+    pub last_verified_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudQuotaView {
+    pub date_key: String,
+    pub full_used: u32,
+    pub full_limit: Option<u32>,
+    pub progress_used: u32,
+    pub progress_limit: Option<u32>,
+    pub write_paused: bool,
+    pub global_level: String,
+    pub max_chunk_bytes: u64,
+    pub backup_retention_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPointView {
+    pub backup_id: String,
+    pub version: u64,
+    pub file_id: String,
+    pub content_sha256: String,
+    pub byte_length: u64,
+    pub created_at: String,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAnnouncementView {
+    pub item_id: String,
+    pub title: String,
+    pub summary: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialBankView {
+    pub item_id: String,
+    pub title: String,
+    pub summary: String,
+    pub file_id: Option<String>,
+    pub content_sha256: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudStatusOverview {
+    pub configured: bool,
+    pub runtime_config: CloudRuntimeConfig,
+    pub active_owner_space_id: String,
+    pub device_id: String,
+    pub session: Option<CloudSessionView>,
+    pub has_unclaimed_local_data: bool,
+    pub local_cloud_version: u64,
+    pub remote_cloud_version: Option<u64>,
+    pub quota: Option<CloudQuotaView>,
+    pub backups: Vec<BackupPointView>,
+    pub announcements: Vec<CloudAnnouncementView>,
+    pub official_banks: Vec<OfficialBankView>,
+    pub pending_outbox_count: usize,
+    pub open_conflict_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRegisterInput {
+    pub invite_code: String,
+    pub email: String,
+    pub password: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRegisterResult {
+    pub user_id: String,
+    pub email: String,
+    pub school_id: String,
+    pub recovery_code: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudLoginInput {
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRecoveryResetInput {
+    pub email: String,
+    pub recovery_code: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SensitiveScanFinding {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub field: String,
+    pub reason: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSyncNowInput {
+    /// "full_backup" | "progress_events"
+    pub lane: String,
+    #[serde(default)]
+    pub ignore_sensitive_warnings: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSyncResult {
+    pub lane: String,
+    pub skipped: bool,
+    pub head_version: u64,
+    pub content_sha256: String,
+    pub byte_length: usize,
+    pub sensitive_warnings: Vec<SensitiveScanFinding>,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictView {
+    pub conflict_id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub field_name: String,
+    pub base_json: Option<String>,
+    pub local_json: Option<String>,
+    pub remote_json: Option<String>,
+    pub status: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveConflictInput {
+    pub conflict_id: String,
+    /// "keep_local" | "keep_remote" | "keep_both"
+    pub resolution: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestorePreview {
+    pub file_id: String,
+    pub schema_version: u32,
+    pub school_id: String,
+    pub exported_at: String,
+    pub bank_count: usize,
+    pub question_count: usize,
+    pub learning_event_count: usize,
+    pub exam_session_count: usize,
+    pub countdown_count: usize,
+    pub schedule_course_count: usize,
+    pub campus_exam_count: usize,
+    pub task_count: usize,
+    pub has_electricity_summary: bool,
+    pub has_library_seat_summary: bool,
+    pub school_matches: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteRestoreInput {
+    pub file_id: String,
+    /// "copy"（默认保留当前数据为独立副本）| "overwrite"（需用户二次确认覆盖当前空间 Layer B）
+    pub mode: String,
+    #[serde(default)]
+    pub confirmed_overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteRestoreResult {
+    pub mode: String,
+    pub safety_backup_path: Option<String>,
+    pub restored_banks: usize,
+    pub restored_questions: usize,
+    pub restored_events: usize,
+    pub restored_courses: usize,
+    pub verified_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantView {
+    pub user_id: String,
+    pub school_id: String,
+    pub revoked_before: String,
+    pub allow_study: bool,
+    pub allow_schedule: bool,
+    pub allow_exams: bool,
+    pub allow_tasks: bool,
+    pub allow_countdowns: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMcpGrantInput {
+    pub allow_study: Option<bool>,
+    pub allow_schedule: Option<bool>,
+    pub allow_exams: Option<bool>,
+    pub allow_tasks: Option<bool>,
+    pub allow_countdowns: Option<bool>,
+    pub revoke_all_tokens_now: Option<bool>,
+}
+
+/// 严格白名单云端同步包结构（Layer B 唯一序列化出口，零校园认证字段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSyncBundle {
+    pub schema_version: u32,
+    pub school_id: String,
+    pub exported_at: String,
+    pub device_id: String,
+    pub banks: Vec<Value>,
+    pub questions: Vec<Value>,
+    pub bank_exam_links: Vec<Value>,
+    pub learning_events: Vec<Value>,
+    pub question_states: Vec<Value>,
+    pub exam_sessions: Vec<Value>,
+    pub exam_items: Vec<Value>,
+    pub countdowns: Vec<Value>,
+    pub schedule: Option<Value>,
+    pub exams: Option<Value>,
+    pub tasks: Option<Value>,
+    pub electricity_summary: Option<Value>,
+    pub library_seat_summary: Option<Value>,
+    pub preferences: Option<Value>,
+}

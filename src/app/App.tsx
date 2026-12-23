@@ -4,8 +4,15 @@ import {
   SyncProgressToast,
   useAccountSync,
 } from "../features/account";
+import {
+  BackupRestorePage,
+  CloudAccountPage,
+  McpAccessPage,
+  SyncConflictsPage,
+} from "../features/cloud";
 import { useScheduleRefresh } from "../features/schedule/useScheduleRefresh";
 import { HomePage } from "../features/home";
+import { SyncSettingsPage } from "../features/sync-center";
 import { ToolboxPage } from "../features/toolbox";
 import { UpdateModal, useUpdater } from "../features/updater";
 import { useNativeSafeAreaInsets } from "../platform/safeArea";
@@ -13,7 +20,12 @@ import { useViewportMode } from "../platform/viewport";
 import { setRouteBackHandler, setRouteHistory } from "../shared/backStack";
 import { AppShell } from "./AppShell";
 import { ErrorBoundary } from "./ErrorBoundary";
-import type { AppRoute, NavTabId, ToolboxFeatureId } from "./navigation";
+import type {
+  AccountSubPageId,
+  AppRoute,
+  NavTabId,
+  ToolboxFeatureId,
+} from "./navigation";
 import { useThemePreference } from "./theme";
 
 function scrollMainToTop() {
@@ -44,13 +56,19 @@ function resolveRouteTransition(
   prev: AppRoute,
   next: AppRoute
 ): RouteTransitionKind {
-  if (prev.tab === next.tab && prev.toolboxFeature === next.toolboxFeature) {
+  if (
+    prev.tab === next.tab &&
+    prev.toolboxFeature === next.toolboxFeature &&
+    (prev.accountSubPage ?? null) === (next.accountSubPage ?? null)
+  ) {
     return "none";
   }
-  if (!prev.toolboxFeature && next.toolboxFeature) {
+  const prevDetail = Boolean(prev.toolboxFeature || prev.accountSubPage);
+  const nextDetail = Boolean(next.toolboxFeature || next.accountSubPage);
+  if (!prevDetail && nextDetail) {
     return "enter-detail";
   }
-  if (prev.toolboxFeature && !next.toolboxFeature) {
+  if (prevDetail && !nextDetail) {
     return "exit-detail";
   }
   return "tab";
@@ -74,6 +92,7 @@ export function App() {
     route: {
       tab: "home",
       toolboxFeature: null,
+      accountSubPage: null,
     },
     transition: "none",
   });
@@ -95,7 +114,7 @@ export function App() {
 
   const handleSelectTab = useCallback((tab: NavTabId) => {
     setInitialQuestionBankId(null);
-    navigate({ tab, toolboxFeature: null });
+    navigate({ tab, toolboxFeature: null, accountSubPage: null });
   }, [navigate]);
 
   const handleOpenToolboxFeature = useCallback(
@@ -106,7 +125,7 @@ export function App() {
       setInitialQuestionBankId(
         feature === "question-bank" ? (options?.questionBankId ?? null) : null
       );
-      navigate({ tab: "toolbox", toolboxFeature: feature });
+      navigate({ tab: "toolbox", toolboxFeature: feature, accountSubPage: null });
     },
     [navigate]
   );
@@ -114,7 +133,14 @@ export function App() {
   const handleSelectToolboxFeature = useCallback(
     (feature: ToolboxFeatureId | null) => {
       setInitialQuestionBankId(null);
-      navigate({ tab: "toolbox", toolboxFeature: feature }, true);
+      navigate({ tab: "toolbox", toolboxFeature: feature, accountSubPage: null }, true);
+    },
+    [navigate]
+  );
+
+  const handleOpenAccountSubPage = useCallback(
+    (subPage: AccountSubPageId | null) => {
+      navigate({ tab: "account", toolboxFeature: null, accountSubPage: subPage });
     },
     [navigate]
   );
@@ -123,6 +149,8 @@ export function App() {
     handleSelectTab("account");
   }, [handleSelectTab]);
 
+  const routeKey = `${route.tab}:${route.toolboxFeature ?? ""}:${route.accountSubPage ?? ""}`;
+
   return (
     <>
       <AppShell
@@ -130,16 +158,16 @@ export function App() {
         activeTab={route.tab}
         resolvedTheme={resolvedTheme}
         wideContent={route.tab === "home"}
-        hideMobileTabbar={route.toolboxFeature !== null}
+        hideMobileTabbar={route.toolboxFeature !== null || Boolean(route.accountSubPage)}
         onSelectTab={handleSelectTab}
         onToggleTheme={toggleTheme}
       >
         <ErrorBoundary
-          resetKey={`${route.tab}:${route.toolboxFeature ?? ""}`}
+          resetKey={routeKey}
           onResetToHome={() => handleSelectTab("home")}
         >
           <div
-            key={`${route.tab}:${route.toolboxFeature ?? ""}`}
+            key={routeKey}
             className={`route-stage${transition !== "none" ? ` route-stage--${transition}` : ""}`}
           >
             {route.tab === "home" && (
@@ -163,18 +191,52 @@ export function App() {
               />
             )}
 
-            {route.tab === "account" && (
+            {route.tab === "account" && !route.accountSubPage && (
               <AccountPage
                 themePreference={preference}
                 onChangeThemePreference={setPreference}
                 updater={updater}
                 dataRevision={dataRevision}
+                onOpenSubPage={(sub) => handleOpenAccountSubPage(sub)}
                 onStartDataSync={accountSync.startSync}
                 onSessionChange={(providerId) => {
                   accountSync.clearProviderSync?.(providerId);
                   setSessionRevision((value) => value + 1);
                 }}
               />
+            )}
+
+            {route.tab === "account" && route.accountSubPage === "sync-settings" && (
+              <SyncSettingsPage
+                onBack={() => handleOpenAccountSubPage(null)}
+                onOpenSubPage={(sub) => handleOpenAccountSubPage(sub)}
+              />
+            )}
+
+            {route.tab === "account" && route.accountSubPage === "cloud-account" && (
+              <CloudAccountPage
+                onBack={() => handleOpenAccountSubPage(null)}
+                onOpenSubPage={(sub) => handleOpenAccountSubPage(sub)}
+                onDataChanged={() => setSessionRevision((v) => v + 1)}
+              />
+            )}
+
+            {route.tab === "account" && route.accountSubPage === "backup-restore" && (
+              <BackupRestorePage
+                onBack={() => handleOpenAccountSubPage(null)}
+                onRestored={() => setSessionRevision((v) => v + 1)}
+              />
+            )}
+
+            {route.tab === "account" && route.accountSubPage === "sync-conflicts" && (
+              <SyncConflictsPage
+                onBack={() => handleOpenAccountSubPage(null)}
+                onResolved={() => setSessionRevision((v) => v + 1)}
+              />
+            )}
+
+            {route.tab === "account" && route.accountSubPage === "mcp-access" && (
+              <McpAccessPage onBack={() => handleOpenAccountSubPage(null)} />
             )}
           </div>
         </ErrorBoundary>
