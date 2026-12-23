@@ -1,8 +1,10 @@
 use super::*;
+use crate::shared::db::{active_owner_space_id, portal_account_key};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
 type Rows = Vec<Value>;
+
 fn rows(courses: Vec<CourseItem>, practice: Vec<UnscheduledCourseItem>) -> Rows {
     courses
         .into_iter()
@@ -10,6 +12,7 @@ fn rows(courses: Vec<CourseItem>, practice: Vec<UnscheduledCourseItem>) -> Rows 
         .chain(practice.into_iter().map(|c| json!(c)))
         .collect()
 }
+
 fn identity(c: &Value) -> String {
     if c.get("weekday").is_none() {
         return format!("practice:{}", c["name"]);
@@ -26,6 +29,7 @@ fn identity(c: &Value) -> String {
         format!("class:{prefix}")
     }
 }
+
 fn normalized(c: &Value) -> Value {
     let mut v = c.clone();
     v["id"] = Value::Null;
@@ -44,6 +48,7 @@ fn normalized(c: &Value) -> Value {
     }
     v
 }
+
 #[derive(Default)]
 struct Comparison {
     added: Rows,
@@ -62,7 +67,10 @@ fn compare(old: Rows, new: Rows) -> Comparison {
     let mut result = Comparison::default();
     for (_, (mut before, mut after)) in groups {
         after.retain(|row| {
-            if let Some(i) = before.iter().position(|c| normalized(c) == normalized(row)) {
+            if let Some(i) = before
+                .iter()
+                .position(|c| normalized(c) == normalized(row))
+            {
                 before.remove(i);
                 false
             } else {
@@ -80,26 +88,64 @@ fn compare(old: Rows, new: Rows) -> Comparison {
     }
     result
 }
+
 fn sql(e: rusqlite::Error) -> String {
     e.to_string()
 }
-fn save(tx: &Transaction, scope: &str, row: Value, pos: i64) -> Result<(), String> {
+
+fn save(
+    tx: &Transaction,
+    space: &str,
+    y: &str,
+    t: &str,
+    row: Value,
+    pos: i64,
+) -> Result<(), String> {
     if row.get("weekday").is_some() {
         let c: CourseItem = serde_json::from_value(row).map_err(|e| e.to_string())?;
-        upsert_course_row_on_tx(tx, COURSE_SOURCE_JWXT, scope, &c, pos)
+        upsert_course_row_on_tx(tx, space, y, t, COURSE_SOURCE_JWXT, "live", &c, pos)
     } else {
         let c: UnscheduledCourseItem = serde_json::from_value(row).map_err(|e| e.to_string())?;
-        tx.execute("INSERT OR REPLACE INTO schedule_unscheduled_courses(scope,course_id,name,teacher,weeks_text,credits,campus,category,description,sort_order) VALUES(?,?,?,?,?,?,?,?,?,?)",params![scope,c.id,c.name,c.teacher,c.weeks_text,c.credits,c.campus,c.category,c.description,pos]).map_err(sql)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schedule_unscheduled_courses(
+                 owner_space_id, academic_year, term_code, origin, course_id,
+                 name, teacher, weeks_text, credits, campus, category, description, sort_order
+             ) VALUES(?1,?2,?3,'live',?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                space,
+                y,
+                t,
+                c.id,
+                c.name,
+                c.teacher,
+                c.weeks_text,
+                c.credits,
+                c.campus,
+                c.category,
+                c.description,
+                pos
+            ],
+        )
+        .map_err(sql)?;
         Ok(())
     }
 }
-fn existing(tx: &Transaction, scope: &str) -> Result<Rows, String> {
+
+fn existing(tx: &Transaction, space: &str, y: &str, t: &str) -> Result<Rows, String> {
     Ok(rows(
-        load_courses_by_source(tx, COURSE_SOURCE_JWXT, scope)?,
-        load_unscheduled_courses(tx, scope)?,
+        load_courses_by_source(tx, space, COURSE_SOURCE_JWXT, y, t)?,
+        load_unscheduled_courses(tx, space, y, t)?,
     ))
 }
-fn append(tx: &Transaction, scope: &str, old: &Rows, items: Rows) -> Result<(), String> {
+
+fn append(
+    tx: &Transaction,
+    space: &str,
+    y: &str,
+    t: &str,
+    old: &Rows,
+    items: Rows,
+) -> Result<(), String> {
     let mut ids: HashSet<String> = old
         .iter()
         .filter_map(|v| v["id"].as_str().map(String::from))
@@ -110,18 +156,22 @@ fn append(tx: &Transaction, scope: &str, old: &Rows, items: Rows) -> Result<(), 
             id.push('~')
         }
         row["id"] = json!(id);
-        save(tx, scope, row, ids.len() as i64)?;
+        save(tx, space, y, t, row, ids.len() as i64)?;
     }
     Ok(())
 }
-pub fn attempt(tx: &Transaction, scope: &str, state: &str) -> Result<(), String> {
+
+pub fn attempt(tx: &Transaction, y: &str, t: &str, state: &str) -> Result<(), String> {
+    let space = active_owner_space_id(tx)?;
     tx.execute(
-        "INSERT OR REPLACE INTO schedule_attempts VALUES(?,?,?)",
-        params![scope, state, now_iso_shanghai()],
+        "INSERT OR REPLACE INTO schedule_attempts(owner_space_id, academic_year, term_code, state, attempted_at)
+         VALUES(?1, ?2, ?3, ?4, ?5)",
+        params![space, y, t, state, now_iso_shanghai()],
     )
     .map_err(sql)?;
     Ok(())
 }
+
 pub fn merge_term(
     tx: &Transaction,
     account: &str,
@@ -145,21 +195,25 @@ pub fn merge_term(
     {
         return Err("课表账号或学期不匹配".into());
     }
-    let scope = scope_for(account, y, t);
-    let old = existing(tx, &scope)?;
+    let space = active_owner_space_id(tx)?;
+    let old = existing(tx, &space, y, t)?;
     let new = rows(p.courses, p.unscheduled_courses);
     let empty = new.is_empty();
     let diff = compare(old.clone(), new);
     let count = diff.added.len();
-    append(tx, &scope, &old, diff.added)?;
+    append(tx, &space, y, t, &old, diff.added)?;
+
     let mut active = HashSet::new();
     for (before, after) in diff.changes {
         let a = json!(before).to_string();
         let b = json!(after).to_string();
         let prior = tx
-            .prepare("SELECT id,proposed FROM schedule_changes WHERE scope=? AND original=?")
+            .prepare(
+                "SELECT id, proposed FROM schedule_pending_diffs
+                 WHERE owner_space_id=?1 AND academic_year=?2 AND term_code=?3 AND original=?4",
+            )
             .map_err(sql)?
-            .query_map(params![scope, a], |r| {
+            .query_map(params![&space, y, t, &a], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(sql)?
@@ -173,27 +227,33 @@ pub fn merge_term(
             id
         } else {
             tx.execute(
-                "INSERT INTO schedule_changes(scope,original,proposed) VALUES(?,?,?)",
-                params![scope, a, b],
+                "INSERT INTO schedule_pending_diffs(owner_space_id, academic_year, term_code, original, proposed)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![&space, y, t, a, b],
             )
             .map_err(sql)?;
             tx.last_insert_rowid()
         };
         active.insert(id);
     }
+
     let ids = tx
-        .prepare("SELECT id FROM schedule_changes WHERE scope=?")
+        .prepare(
+            "SELECT id FROM schedule_pending_diffs
+             WHERE owner_space_id=?1 AND academic_year=?2 AND term_code=?3",
+        )
         .map_err(sql)?
-        .query_map([&scope], |r| r.get::<_, i64>(0))
+        .query_map(params![&space, y, t], |r| r.get::<_, i64>(0))
         .map_err(sql)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql)?;
     for id in ids {
         if !active.contains(&id) {
-            tx.execute("DELETE FROM schedule_changes WHERE id=?", [id])
+            tx.execute("DELETE FROM schedule_pending_diffs WHERE id=?1", [id])
                 .map_err(sql)?;
         }
     }
+
     let state = if diff.missing {
         "kept"
     } else if empty {
@@ -201,8 +261,23 @@ pub fn merge_term(
     } else {
         "ok"
     };
-    attempt(tx, &scope, state)?;
-    tx.execute("INSERT INTO schedule_sync_meta(account_key,academic_year,term_code,semester_label,last_synced_at) VALUES(?,?,?,?,?) ON CONFLICT(account_key,academic_year,term_code) DO UPDATE SET semester_label=excluded.semester_label,last_synced_at=CASE WHEN ? THEN schedule_sync_meta.last_synced_at ELSE excluded.last_synced_at END",params![account,y,t,p.semester_label,now_iso_shanghai(),empty&&!old.is_empty()]).map_err(sql)?;
+    attempt(tx, y, t, state)?;
+
+    let now = now_iso_shanghai();
+    tx.execute(
+        "INSERT INTO schedule_terms(
+             owner_space_id, academic_year, term_code, origin, semester_label,
+             last_synced_at, revision, updated_at
+         ) VALUES(?1, ?2, ?3, 'live', ?4, ?5, 1, ?5)
+         ON CONFLICT(owner_space_id, academic_year, term_code) DO UPDATE SET
+             origin = 'live',
+             semester_label = excluded.semester_label,
+             last_synced_at = CASE WHEN ?6 THEN schedule_terms.last_synced_at ELSE excluded.last_synced_at END,
+             revision = schedule_terms.revision + 1,
+             updated_at = excluded.updated_at",
+        params![&space, y, t, p.semester_label, &now, empty && !old.is_empty()],
+    )
+    .map_err(sql)?;
     Ok(count)
 }
 
@@ -213,22 +288,23 @@ pub fn resolve(
     t: &str,
     pair: Option<(usize, usize)>,
 ) -> Result<bool, String> {
-    let scope = scope_for(&portal_account_key(tx)?.ok_or("未登录")?, y, t);
+    let space = active_owner_space_id(tx)?;
     let (a, b): (String, String) = tx
         .query_row(
-            "SELECT original,proposed FROM schedule_changes WHERE scope=? AND id=? AND dismissed=0",
-            params![scope, id],
+            "SELECT original, proposed FROM schedule_pending_diffs
+             WHERE owner_space_id=?1 AND academic_year=?2 AND term_code=?3 AND id=?4 AND dismissed=0",
+            params![&space, y, t, id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|_| "差异已失效，请刷新")?;
     let Some((i, j)) = pair else {
-        tx.execute("UPDATE schedule_changes SET dismissed=1 WHERE id=?", [id])
+        tx.execute("UPDATE schedule_pending_diffs SET dismissed=1 WHERE id=?1", [id])
             .map_err(sql)?;
         return Ok(false);
     };
     let mut before: Rows = serde_json::from_str(&a).map_err(|e| e.to_string())?;
     let mut after: Rows = serde_json::from_str(&b).map_err(|e| e.to_string())?;
-    let old = existing(tx, &scope)?;
+    let old = existing(tx, &space, y, t)?;
     if i >= before.len() || j >= after.len() || before.iter().any(|v| !old.contains(v)) {
         return Err("原课表已变更，请刷新".into());
     }
@@ -237,31 +313,46 @@ pub fn resolve(
     row["id"] = original["id"].clone();
     save(
         tx,
-        &scope,
+        &space,
+        y,
+        t,
         row,
         old.iter().position(|x| *x == original).unwrap() as i64,
     )?;
-    tx.execute("DELETE FROM schedule_changes WHERE id=?", [id])
+    tx.execute("DELETE FROM schedule_pending_diffs WHERE id=?1", [id])
         .map_err(sql)?;
     if before.is_empty() {
-        append(tx, &scope, &old, after)?
+        append(tx, &space, y, t, &old, after)?
     } else if !after.is_empty() {
         tx.execute(
-            "INSERT INTO schedule_changes(scope,original,proposed) VALUES(?,?,?)",
-            params![scope, json!(before).to_string(), json!(after).to_string()],
+            "INSERT INTO schedule_pending_diffs(owner_space_id, academic_year, term_code, original, proposed)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![&space, y, t, json!(before).to_string(), json!(after).to_string()],
         )
         .map_err(sql)?;
     }
-    Ok(scope == local_scope(tx)?)
+    let active = active_term_on_conn(tx)?;
+    Ok(active.0 == y && active.1 == t)
 }
 
 pub fn overview(conn: &Connection) -> Result<Value, String> {
-    let account = portal_account_key(conn)?.unwrap_or_default();
+    let space = active_owner_space_id(conn)?;
     let mut terms = Vec::new();
     let mut changes = Vec::new();
-    let mut stmt=conn.prepare("SELECT academic_year,term_code,state FROM schedule_sync_meta LEFT JOIN schedule_attempts ON scope=json_array(account_key,academic_year,term_code) WHERE account_key=? ORDER BY academic_year,CAST(term_code AS INTEGER)").map_err(sql)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.academic_year, t.term_code, a.state
+             FROM schedule_terms t
+             LEFT JOIN schedule_attempts a
+               ON a.owner_space_id = t.owner_space_id
+              AND a.academic_year = t.academic_year
+              AND a.term_code = t.term_code
+             WHERE t.owner_space_id = ?1
+             ORDER BY t.academic_year, CAST(t.term_code AS INTEGER)",
+        )
+        .map_err(sql)?;
     for row in stmt
-        .query_map([&account], |r| {
+        .query_map([&space], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -272,14 +363,26 @@ pub fn overview(conn: &Connection) -> Result<Value, String> {
     {
         terms.push(row.map_err(sql)?)
     }
-    let mut stmt=conn.prepare("SELECT id,scope,original,proposed FROM schedule_changes WHERE dismissed=0 AND json_extract(scope,'$[0]')=? ORDER BY id").map_err(sql)?;
-    let mut cursor = stmt.query([account]).map_err(sql)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, academic_year, term_code, original, proposed
+             FROM schedule_pending_diffs
+             WHERE owner_space_id = ?1 AND dismissed = 0
+             ORDER BY id",
+        )
+        .map_err(sql)?;
+    let mut cursor = stmt.query([&space]).map_err(sql)?;
     while let Some(row) = cursor.next().map_err(sql)? {
         let parse = |i: usize| -> Result<Value, String> {
             serde_json::from_str(&row.get::<_, String>(i).map_err(sql)?).map_err(|e| e.to_string())
         };
-        let s = parse(1)?;
-        changes.push(json!({"id":row.get::<_,i64>(0).map_err(sql)?,"year":s[1],"term":s[2],"before":parse(2)?,"after":parse(3)?}));
+        changes.push(json!({
+            "id": row.get::<_, i64>(0).map_err(sql)?,
+            "year": row.get::<_, String>(1).map_err(sql)?,
+            "term": row.get::<_, String>(2).map_err(sql)?,
+            "before": parse(3)?,
+            "after": parse(4)?,
+        }));
     }
-    Ok(json!({"terms":terms,"changes":changes}))
+    Ok(json!({ "terms": terms, "changes": changes }))
 }

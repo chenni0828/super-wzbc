@@ -1,8 +1,8 @@
 use super::{
-    days_until_exam_date, generate_id, load_bank_daily_study_plan, load_practice_slots,
-    load_questions_by_ids_ordered, now_shanghai, review_day_cutoff, select_question_ids_for_mode,
-    Database, PracticeFilter, PracticeMode, PracticeResult, PracticeSessionDetail,
-    StartPracticeInput,
+    active_owner_space_id, days_until_exam_date, generate_id, load_bank_daily_study_plan,
+    load_practice_slots, load_questions_by_ids_ordered, now_shanghai, review_day_cutoff,
+    select_question_ids_for_mode, Database, PracticeFilter, PracticeMode, PracticeResult,
+    PracticeSessionDetail, StartPracticeInput,
 };
 use chrono::{DateTime, FixedOffset};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -92,13 +92,15 @@ pub async fn start_or_resume_practice_session(
                 params![bank_id, mode.as_db_str(), daily || dynamic, filter_json],
             )
             .map_err(|e| format!("归档上轮练习失败：{e}"))?;
+            let space = active_owner_space_id(tx)?;
             tx.execute(
                 "INSERT INTO qb_practice_sessions
-                 (id, bank_id, mode, filter_json, question_ids_json, effective_shuffle_options,
+                 (id, owner_space_id, bank_id, mode, filter_json, question_ids_json, effective_shuffle_options,
                   current_index, answered_count, correct_count, status, started_at, updated_at, study_day)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 0, 'active', ?7, ?7, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, 'active', ?8, ?8, ?9)",
                 params![
                     id,
+                    space,
                     bank_id,
                     mode.as_db_str(),
                     filter_json,

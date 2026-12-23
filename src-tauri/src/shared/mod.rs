@@ -1,6 +1,7 @@
 pub mod db;
 pub mod http;
 pub mod logger;
+pub mod school;
 pub mod storage;
 pub mod theme;
 pub mod time;
@@ -8,7 +9,7 @@ pub mod vault;
 
 use serde::{Deserialize, Serialize};
 
-/// 统一的后端接口状态码，供前端区分正常、空数据占位、未接入与认证失效等场景。
+/// 统一的后端接口状态码（覆盖本地业务、云同步额度、版本冲突、多校隔离与邀请码准入）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ApiCode {
@@ -19,6 +20,16 @@ pub enum ApiCode {
     SessionExpired,
     ValidationError,
     InternalError,
+    QuotaExceeded,
+    UploadPaused,
+    VersionConflict,
+    SchoolMismatch,
+    BackupInvalid,
+    SyncBatchPending,
+    InviteRequired,
+    InviteInvalid,
+    MfaRequired,
+    Forbidden,
 }
 
 /// 统一的 Tauri Command 返回包结构。
@@ -50,48 +61,57 @@ impl<T> ApiResponse<T> {
         }
     }
 
-    pub fn unauthenticated(message: impl Into<String>) -> Self {
+    pub fn err(code: ApiCode, message: impl Into<String>) -> Self {
         Self {
             ok: false,
-            code: ApiCode::Unauthenticated,
+            code,
             message: message.into(),
             data: None,
         }
+    }
+
+    pub fn unauthenticated(message: impl Into<String>) -> Self {
+        Self::err(ApiCode::Unauthenticated, message)
     }
 
     pub fn session_expired(message: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            code: ApiCode::SessionExpired,
-            message: message.into(),
-            data: None,
-        }
+        Self::err(ApiCode::SessionExpired, message)
     }
 
     pub fn not_implemented(message: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            code: ApiCode::NotImplemented,
-            message: message.into(),
-            data: None,
-        }
+        Self::err(ApiCode::NotImplemented, message)
     }
 
     pub fn validation_error(message: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            code: ApiCode::ValidationError,
-            message: message.into(),
-            data: None,
-        }
+        Self::err(ApiCode::ValidationError, message)
     }
 
     pub fn internal_error(message: impl Into<String>) -> Self {
+        Self::err(ApiCode::InternalError, message)
+    }
+
+    pub fn quota_exceeded(message: impl Into<String>) -> Self {
+        Self::err(ApiCode::QuotaExceeded, message)
+    }
+
+    pub fn upload_paused(message: impl Into<String>) -> Self {
+        Self::err(ApiCode::UploadPaused, message)
+    }
+
+    pub fn version_conflict(data: T, message: impl Into<String>) -> Self {
         Self {
             ok: false,
-            code: ApiCode::InternalError,
+            code: ApiCode::VersionConflict,
             message: message.into(),
-            data: None,
+            data: Some(data),
         }
+    }
+
+    pub fn school_mismatch(message: impl Into<String>) -> Self {
+        Self::err(ApiCode::SchoolMismatch, message)
+    }
+
+    pub fn backup_invalid(message: impl Into<String>) -> Self {
+        Self::err(ApiCode::BackupInvalid, message)
     }
 }

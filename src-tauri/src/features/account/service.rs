@@ -26,6 +26,7 @@ use tauri::AppHandle;
 pub const ACCOUNT_SYNC_PROGRESS_EVENT: &str = "account://sync-progress";
 
 pub fn default_portal_state() -> AccountState {
+    let manifest = crate::shared::school::active_school_manifest();
     AccountState {
         provider_id: "portal".to_string(),
         status: AccountConnectionStatus::Unauthenticated,
@@ -35,22 +36,19 @@ pub fn default_portal_state() -> AccountState {
         major_name: None,
         last_verified_at: None,
         status_detail: None,
-        sub_sessions: vec![
-            SubServiceSession {
-                service_id: "jwxt".to_string(),
-                label: "教务会话".to_string(),
-                host: "eas.wzbc.edu.cn".to_string(),
+        sub_sessions: manifest
+            .providers
+            .portal
+            .sub_services
+            .iter()
+            .map(|s| SubServiceSession {
+                service_id: s.service_id.clone(),
+                label: s.label.clone(),
+                host: s.host.clone(),
                 status: AccountConnectionStatus::Unauthenticated,
                 detail: None,
-            },
-            SubServiceSession {
-                service_id: "electricity".to_string(),
-                label: "电费 / 座位会话".to_string(),
-                host: "qd.wzbc.edu.cn".to_string(),
-                status: AccountConnectionStatus::Unauthenticated,
-                detail: None,
-            },
-        ],
+            })
+            .collect(),
     }
 }
 

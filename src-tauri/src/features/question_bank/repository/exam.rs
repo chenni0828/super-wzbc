@@ -8,10 +8,12 @@ pub async fn start_exam(
 ) -> Result<ExamSessionDetail, String> {
     let now_iso = now_iso_shanghai();
     db.write_tx(move |tx| {
+        let space = active_owner_space_id(tx)?;
+        let device_id = local_device_id(tx)?;
         let bank_name: String = tx
             .query_row(
-                "SELECT name FROM qb_banks WHERE id = ?1",
-                [&input.bank_id],
+                "SELECT name FROM qb_banks WHERE id = ?1 AND owner_space_id = ?2 AND deleted_at IS NULL",
+                params![&input.bank_id, &space],
                 |row| row.get(0),
             )
             .optional()
@@ -32,7 +34,7 @@ pub async fn start_exam(
             };
 
             let mut sql = String::from(
-                "SELECT id FROM qb_questions WHERE bank_id = ?1 AND type_label = ?2",
+                "SELECT id FROM qb_questions WHERE bank_id = ?1 AND type_label = ?2 AND deleted_at IS NULL",
             );
             let mut bind_values: Vec<rusqlite::types::Value> = vec![
                 input.bank_id.clone().into(),
@@ -88,17 +90,20 @@ pub async fn start_exam(
 
         tx.execute(
             "INSERT INTO qb_exam_sessions (
-                id, bank_id, title, duration_minutes, total_score, earned_score,
-                config_json, status, started_at, submitted_at, elapsed_seconds
-             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 'in_progress', ?7, NULL, 0)",
+                id, owner_space_id, bank_id, title, duration_minutes, total_score, earned_score,
+                config_json, status, started_at, submitted_at, elapsed_seconds,
+                writer_device_id, revision, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 'in_progress', ?8, NULL, 0, ?9, 1, ?8)",
             params![
                 &exam_id,
+                &space,
                 &input.bank_id,
                 &title,
                 duration as i64,
                 total_score,
                 config_json,
-                &now_iso
+                &now_iso,
+                &device_id,
             ],
         )
         .map_err(|e| format!("创建模拟考试会话失败：{}", e))?;
@@ -466,16 +471,34 @@ fn apply_exam_outcome_to_state(
     )
     .map_err(|e| format!("同步模拟考错题与记忆状态失败：{}", e))?;
 
+    let space = active_owner_space_id(tx)?;
+    let result_str = if is_correct { "correct" } else { "wrong" };
+    let event_id = append_learning_event_on_tx(
+        tx,
+        bank_id,
+        question_id,
+        "answer",
+        None,
+        Some("exam"),
+        Some(rating),
+        Some(result_str),
+        None,
+        now_iso,
+    )?;
     tx.execute(
-        "INSERT INTO qb_review_logs (bank_id, question_id, source_mode, rating, is_correct, answered_at, result)
-         VALUES (?1, ?2, 'exam', ?3, ?4, ?5, ?6)",
+        "INSERT INTO qb_review_logs (
+             owner_space_id, bank_id, question_id, source_mode, rating, is_correct,
+             answered_at, result, learning_event_id
+         ) VALUES (?1, ?2, ?3, 'exam', ?4, ?5, ?6, ?7, ?8)",
         params![
+            space,
             bank_id,
             question_id,
             rating as i64,
             if is_correct { 1 } else { 0 },
             now_iso,
-            if is_correct { "correct" } else { "wrong" }
+            result_str,
+            event_id,
         ],
     )
     .map_err(|e| format!("记录模拟考日志失败：{}", e))?;

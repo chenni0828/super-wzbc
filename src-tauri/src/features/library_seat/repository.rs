@@ -6,9 +6,28 @@ use crate::features::library_seat::parser::{
     compare_numeric_str, empty_my_seat, is_excluded_test_area, is_valid_library_zone,
     VALID_LIBRARY_ZONES,
 };
-use crate::shared::db::Database;
+use crate::shared::db::{active_owner_space_id, Database};
+use crate::shared::time::now_iso_shanghai;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Layer B 云端可同步的脱敏图书馆座位摘要（严禁包含 `seat_id` 预约接口参数或会话凭证）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedLibrarySeatSnapshot {
+    pub has_seat: bool,
+    pub zone: Option<String>,
+    pub subarea: Option<String>,
+    pub days_since_start: Option<u32>,
+    pub total_attendance_days: Option<u32>,
+    pub absence_days: Option<u32>,
+    pub remaining_absence_quota: Option<u32>,
+    pub attendance_target_days: u32,
+    pub cycle_total_days: u32,
+    pub checked_in_today: bool,
+    pub last_synced_at: Option<String>,
+}
 
 fn status_to_str(status: SeatStatus) -> &'static str {
     match status {
@@ -58,57 +77,103 @@ struct MySeatMetaRow {
 }
 
 fn load_my_seat_meta_on_conn(conn: &Connection) -> Result<Option<MySeatMetaRow>, String> {
-    conn.query_row(
-        "SELECT has_seat, zone, subarea, seat_number, seat_label, seat_id,
-                start_time, days_since_start, total_attendance_days, absence_days,
-                remaining_absence_quota, attendance_target_days, cycle_total_days,
-                check_in_time, checked_in_today, my_seat_synced_at,
-                last_selected_zone, cache_last_synced_at
-         FROM library_my_seat
-         WHERE id = 1",
-        [],
-        |row| {
-            let has_seat: i64 = row.get(0)?;
-            let days_since: Option<i64> = row.get(7)?;
-            let total_att: Option<i64> = row.get(8)?;
-            let absence: Option<i64> = row.get(9)?;
-            let rem_quota: Option<i64> = row.get(10)?;
-            let target_days: i64 = row.get(11)?;
-            let cycle_days: i64 = row.get(12)?;
-            let checked_in: i64 = row.get(14)?;
+    let local = conn
+        .query_row(
+            "SELECT has_seat, zone, subarea, seat_number, seat_label, seat_id,
+                    start_time, days_since_start, total_attendance_days, absence_days,
+                    remaining_absence_quota, attendance_target_days, cycle_total_days,
+                    check_in_time, checked_in_today, my_seat_synced_at,
+                    last_selected_zone, cache_last_synced_at
+             FROM library_my_seat
+             WHERE id = 1",
+            [],
+            |row| {
+                let has_seat: i64 = row.get(0)?;
+                let days_since: Option<i64> = row.get(7)?;
+                let total_att: Option<i64> = row.get(8)?;
+                let absence: Option<i64> = row.get(9)?;
+                let rem_quota: Option<i64> = row.get(10)?;
+                let target_days: i64 = row.get(11)?;
+                let cycle_days: i64 = row.get(12)?;
+                let checked_in: i64 = row.get(14)?;
 
-            Ok(MySeatMetaRow {
-                my_seat: MySeatSnapshot {
-                    has_seat: has_seat != 0,
-                    zone: row.get(1)?,
-                    subarea: row.get(2)?,
-                    seat_number: row.get(3)?,
-                    seat_label: row.get(4)?,
-                    seat_id: row.get(5)?,
-                    start_time: row.get(6)?,
-                    days_since_start: days_since.map(|v| v.clamp(0, u32::MAX as i64) as u32),
-                    total_attendance_days: total_att.map(|v| v.clamp(0, u32::MAX as i64) as u32),
-                    absence_days: absence.map(|v| v.clamp(0, u32::MAX as i64) as u32),
-                    remaining_absence_quota: rem_quota.map(|v| v.clamp(0, u32::MAX as i64) as u32),
-                    attendance_target_days: target_days
-                        .clamp(1, u32::MAX as i64)
-                        .try_into()
-                        .unwrap_or(SEAT_ATTENDANCE_TARGET_DAYS),
-                    cycle_total_days: cycle_days
-                        .clamp(1, u32::MAX as i64)
-                        .try_into()
-                        .unwrap_or(SEAT_CYCLE_TOTAL_DAYS),
-                    check_in_time: row.get(13)?,
-                    checked_in_today: checked_in != 0,
-                    last_synced_at: row.get(15)?,
-                },
-                last_selected_zone: row.get(16)?,
-                cache_last_synced_at: row.get(17)?,
-            })
+                Ok(MySeatMetaRow {
+                    my_seat: MySeatSnapshot {
+                        has_seat: has_seat != 0,
+                        zone: row.get(1)?,
+                        subarea: row.get(2)?,
+                        seat_number: row.get(3)?,
+                        seat_label: row.get(4)?,
+                        seat_id: row.get(5)?,
+                        start_time: row.get(6)?,
+                        days_since_start: days_since.map(|v| v.clamp(0, u32::MAX as i64) as u32),
+                        total_attendance_days: total_att
+                            .map(|v| v.clamp(0, u32::MAX as i64) as u32),
+                        absence_days: absence.map(|v| v.clamp(0, u32::MAX as i64) as u32),
+                        remaining_absence_quota: rem_quota
+                            .map(|v| v.clamp(0, u32::MAX as i64) as u32),
+                        attendance_target_days: target_days
+                            .clamp(1, u32::MAX as i64)
+                            .try_into()
+                            .unwrap_or(SEAT_ATTENDANCE_TARGET_DAYS),
+                        cycle_total_days: cycle_days
+                            .clamp(1, u32::MAX as i64)
+                            .try_into()
+                            .unwrap_or(SEAT_CYCLE_TOTAL_DAYS),
+                        check_in_time: row.get(13)?,
+                        checked_in_today: checked_in != 0,
+                        last_synced_at: row.get(15)?,
+                    },
+                    last_selected_zone: row.get(16)?,
+                    cache_last_synced_at: row.get(17)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("读取我的座位缓存失败：{}", e))?;
+    if local.is_some() {
+        return Ok(local);
+    }
+
+    // 回退读取云端脱敏座位摘要副本（不包含 seat_id 操作参数）
+    let space = active_owner_space_id(conn)?;
+    let cloud_raw: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM campus_snapshots
+             WHERE owner_space_id = ?1 AND snapshot_type = 'library_seat_summary'",
+            [&space],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("读取云端座位摘要副本失败：{}", e))?;
+    let Some(raw) = cloud_raw else {
+        return Ok(None);
+    };
+    let Ok(snap) = serde_json::from_str::<SanitizedLibrarySeatSnapshot>(&raw) else {
+        return Ok(None);
+    };
+    Ok(Some(MySeatMetaRow {
+        my_seat: MySeatSnapshot {
+            has_seat: snap.has_seat,
+            zone: snap.zone.clone(),
+            subarea: snap.subarea,
+            seat_number: None,
+            seat_label: None,
+            seat_id: None,
+            start_time: None,
+            days_since_start: snap.days_since_start,
+            total_attendance_days: snap.total_attendance_days,
+            absence_days: snap.absence_days,
+            remaining_absence_quota: snap.remaining_absence_quota,
+            attendance_target_days: snap.attendance_target_days,
+            cycle_total_days: snap.cycle_total_days,
+            check_in_time: None,
+            checked_in_today: snap.checked_in_today,
+            last_synced_at: snap.last_synced_at.clone(),
         },
-    )
-    .optional()
-    .map_err(|e| format!("读取我的座位缓存失败：{}", e))
+        last_selected_zone: snap.zone,
+        cache_last_synced_at: snap.last_synced_at,
+    }))
 }
 
 fn save_my_seat_meta_on_tx(tx: &Transaction<'_>, row: &MySeatMetaRow) -> Result<(), String> {
@@ -163,6 +228,42 @@ fn save_my_seat_meta_on_tx(tx: &Transaction<'_>, row: &MySeatMetaRow) -> Result<
         ],
     )
     .map_err(|e| format!("保存我的座位缓存失败：{}", e))?;
+
+    // 同步脱敏座位状态摘要到 Layer B `campus_snapshots`（绝不含 seat_id 操作参数）
+    let space = active_owner_space_id(tx)?;
+    let sanitized = SanitizedLibrarySeatSnapshot {
+        has_seat: m.has_seat,
+        zone: m.zone.clone(),
+        subarea: m.subarea.clone(),
+        days_since_start: m.days_since_start,
+        total_attendance_days: m.total_attendance_days,
+        absence_days: m.absence_days,
+        remaining_absence_quota: m.remaining_absence_quota,
+        attendance_target_days: m.attendance_target_days,
+        cycle_total_days: m.cycle_total_days,
+        checked_in_today: m.checked_in_today,
+        last_synced_at: m
+            .last_synced_at
+            .clone()
+            .or_else(|| row.cache_last_synced_at.clone()),
+    };
+    let payload_json =
+        serde_json::to_string(&sanitized).map_err(|e| format!("序列化脱敏座位摘要失败：{}", e))?;
+    let now = now_iso_shanghai();
+    tx.execute(
+        "INSERT INTO campus_snapshots (
+             owner_space_id, snapshot_type, origin, payload_json, synced_at, revision, updated_at
+         )
+         VALUES (?1, 'library_seat_summary', 'live', ?2, ?3, 1, ?4)
+         ON CONFLICT(owner_space_id, snapshot_type) DO UPDATE SET
+             origin = 'live',
+             payload_json = excluded.payload_json,
+             synced_at = excluded.synced_at,
+             revision = campus_snapshots.revision + 1,
+             updated_at = excluded.updated_at",
+        params![&space, payload_json, sanitized.last_synced_at, now],
+    )
+    .map_err(|e| format!("保存脱敏座位快照失败：{}", e))?;
     Ok(())
 }
 
@@ -492,12 +593,19 @@ pub fn load_state_on_conn(
 }
 
 pub fn clear_all_on_tx(tx: &Transaction<'_>) -> Result<(), String> {
+    let space = active_owner_space_id(tx)?;
     tx.execute("DELETE FROM library_seats", [])
         .map_err(|e| format!("清理图书馆座位明细失败：{}", e))?;
     tx.execute("DELETE FROM library_zones", [])
         .map_err(|e| format!("清理图书馆区域汇总失败：{}", e))?;
     tx.execute("DELETE FROM library_my_seat", [])
         .map_err(|e| format!("清理我的座位缓存失败：{}", e))?;
+    tx.execute(
+        "DELETE FROM campus_snapshots
+         WHERE owner_space_id = ?1 AND snapshot_type = 'library_seat_summary' AND origin = 'live'",
+        [&space],
+    )
+    .map_err(|e| format!("清理实时座位快照失败：{}", e))?;
     Ok(())
 }
 

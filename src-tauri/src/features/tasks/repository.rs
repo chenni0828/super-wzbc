@@ -2,7 +2,7 @@ use crate::features::tasks::models::{
     IgnoredCourseRule, IgnoredTaskRule, TaskEventType, TaskIgnoreRules, TaskItem, TaskStatus,
     TaskSyncScope, TasksListResponse,
 };
-use crate::shared::db::Database;
+use crate::shared::db::{active_owner_space_id, Database};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 pub fn scope_to_str(scope: &TaskSyncScope) -> &'static str {
@@ -48,13 +48,14 @@ pub fn load_scope_cache_on_conn(
     conn: &Connection,
     scope: TaskSyncScope,
 ) -> Result<Option<TasksListResponse>, String> {
+    let space = active_owner_space_id(conn)?;
     let scope_str = scope_to_str(&scope);
     let meta = conn
         .query_row(
             "SELECT cache_generate_time, last_synced_at, failed_courses, sync_warning
              FROM task_sync_meta
-             WHERE sync_scope = ?1",
-            [scope_str],
+             WHERE owner_space_id = ?1 AND sync_scope = ?2",
+            params![&space, scope_str],
             |row| {
                 let failed: Option<i64> = row.get(2)?;
                 Ok((
@@ -72,18 +73,22 @@ pub fn load_scope_cache_on_conn(
         return Ok(None);
     };
 
+    // 本机渲染时按需左连接 Layer A `task_local_actions` 以恢复当前设备可用跳转链接；
+    // 云端副本行在 Layer A 无记录，action_url 自然为 None，杜绝跨设备认证链接泄漏。
     let mut stmt = conn
         .prepare_cached(
-            "SELECT task_id, event_type, title, course_name, course_id, source_provider,
-                    due_at, time_range, remain_hint, question_num, action_url, status
-             FROM task_items
-             WHERE sync_scope = ?1
-             ORDER BY sort_order ASC, task_id ASC",
+            "SELECT t.task_id, t.event_type, t.title, t.course_name, t.course_id, t.source_provider,
+                    t.due_at, t.time_range, t.remain_hint, t.question_num, a.action_url, t.status
+             FROM task_items t
+             LEFT JOIN task_local_actions a
+               ON a.sync_scope = t.sync_scope AND a.task_id = t.task_id
+             WHERE t.owner_space_id = ?1 AND t.sync_scope = ?2
+             ORDER BY t.sort_order ASC, t.task_id ASC",
         )
         .map_err(|e| format!("准备查询任务列表语句（{}）失败：{}", scope_str, e))?;
 
     let iter = stmt
-        .query_map([scope_str], |row| {
+        .query_map(params![&space, scope_str], |row| {
             let ev_raw: String = row.get(1)?;
             let status_raw: String = row.get(11)?;
             let qnum: Option<i64> = row.get(9)?;
@@ -137,24 +142,29 @@ pub fn load_scope_cache_on_conn(
     }))
 }
 
-pub fn save_scope_cache_on_tx(
+pub fn save_scope_cache_with_origin_on_tx(
     tx: &Transaction<'_>,
+    space: &str,
+    origin: &str,
     scope: TaskSyncScope,
     list: &TasksListResponse,
 ) -> Result<(), String> {
     let scope_str = scope_to_str(&scope);
     tx.execute(
         "INSERT INTO task_sync_meta (
-             sync_scope, cache_generate_time, last_synced_at, failed_courses, sync_warning
+             owner_space_id, sync_scope, origin, cache_generate_time, last_synced_at, failed_courses, sync_warning
          )
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(sync_scope) DO UPDATE SET
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(owner_space_id, sync_scope) DO UPDATE SET
+             origin = excluded.origin,
              cache_generate_time = excluded.cache_generate_time,
              last_synced_at = excluded.last_synced_at,
              failed_courses = excluded.failed_courses,
              sync_warning = excluded.sync_warning",
         params![
+            space,
             scope_str,
+            origin,
             list.cache_generate_time,
             list.last_synced_at,
             list.failed_courses.map(|v| v as i64),
@@ -163,24 +173,44 @@ pub fn save_scope_cache_on_tx(
     )
     .map_err(|e| format!("保存任务同步元信息（{}）失败：{}", scope_str, e))?;
 
-    tx.execute("DELETE FROM task_items WHERE sync_scope = ?1", [scope_str])
-        .map_err(|e| format!("清理旧任务明细（{}）失败：{}", scope_str, e))?;
+    tx.execute(
+        "DELETE FROM task_items WHERE owner_space_id = ?1 AND sync_scope = ?2",
+        params![space, scope_str],
+    )
+    .map_err(|e| format!("清理旧任务明细（{}）失败：{}", scope_str, e))?;
+
+    if origin == "live" {
+        tx.execute(
+            "DELETE FROM task_local_actions WHERE sync_scope = ?1",
+            [scope_str],
+        )
+        .map_err(|e| format!("清理旧任务本机链接（{}）失败：{}", scope_str, e))?;
+    }
 
     if !list.items.is_empty() {
         let mut stmt = tx
             .prepare_cached(
                 "INSERT OR REPLACE INTO task_items (
-                     sync_scope, task_id, event_type, title, course_name, course_id,
+                     owner_space_id, sync_scope, origin, task_id, event_type, title, course_name, course_id,
                      source_provider, due_at, time_range, remain_hint, question_num,
-                     action_url, status, sort_order
+                     status, sort_order
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )
             .map_err(|e| format!("准备写入任务明细语句（{}）失败：{}", scope_str, e))?;
 
+        let mut action_stmt = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO task_local_actions (sync_scope, task_id, action_url)
+                 VALUES (?1, ?2, ?3)",
+            )
+            .map_err(|e| format!("准备写入任务本机链接语句失败：{}", e))?;
+
         for (idx, item) in list.items.iter().enumerate() {
             stmt.execute(params![
+                space,
                 scope_str,
+                origin,
                 item.id,
                 event_type_to_str(&item.event_type),
                 item.title,
@@ -191,28 +221,46 @@ pub fn save_scope_cache_on_tx(
                 item.time_range,
                 item.remain_hint,
                 item.question_num.map(|v| v as i64),
-                item.action_url,
                 status_to_str(&item.status),
                 idx as i64,
             ])
             .map_err(|e| format!("写入任务（{}）失败：{}", item.id, e))?;
+
+            if origin == "live" {
+                if let Some(url) = item.action_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                    action_stmt
+                        .execute(params![scope_str, item.id, url])
+                        .map_err(|e| format!("写入本机任务链接（{}）失败：{}", item.id, e))?;
+                }
+            }
         }
     }
 
     Ok(())
 }
 
+pub fn save_scope_cache_on_tx(
+    tx: &Transaction<'_>,
+    scope: TaskSyncScope,
+    list: &TasksListResponse,
+) -> Result<(), String> {
+    let space = active_owner_space_id(tx)?;
+    save_scope_cache_with_origin_on_tx(tx, &space, "live", scope, list)
+}
+
 pub fn load_ignore_rules_on_conn(conn: &Connection) -> Result<TaskIgnoreRules, String> {
+    let space = active_owner_space_id(conn)?;
     let mut task_stmt = conn
         .prepare_cached(
             "SELECT task_id, aggregate_id, title, course_name, course_id, event_type, due_at, ignored_at
              FROM task_ignored_tasks
+             WHERE owner_space_id = ?1
              ORDER BY sort_order ASC, ignored_at DESC, task_id ASC",
         )
         .map_err(|e| format!("准备查询任务忽略规则语句失败：{}", e))?;
 
     let task_iter = task_stmt
-        .query_map([], |row| {
+        .query_map([&space], |row| {
             let agg: Option<i64> = row.get(1)?;
             let ev_raw: Option<String> = row.get(5)?;
             Ok(IgnoredTaskRule {
@@ -237,12 +285,13 @@ pub fn load_ignore_rules_on_conn(conn: &Connection) -> Result<TaskIgnoreRules, S
         .prepare_cached(
             "SELECT course_key, course_id, course_name, ignored_at
              FROM task_ignored_courses
+             WHERE owner_space_id = ?1
              ORDER BY sort_order ASC, ignored_at DESC, course_key ASC",
         )
         .map_err(|e| format!("准备查询课程忽略规则语句失败：{}", e))?;
 
     let course_iter = course_stmt
-        .query_map([], |row| {
+        .query_map([&space], |row| {
             Ok(IgnoredCourseRule {
                 key: row.get(0)?,
                 course_id: row.get(1)?,
@@ -267,22 +316,27 @@ pub fn save_ignore_rules_on_tx(
     tx: &Transaction<'_>,
     rules: &TaskIgnoreRules,
 ) -> Result<(), String> {
-    tx.execute("DELETE FROM task_ignored_tasks", [])
-        .map_err(|e| format!("清理旧任务忽略规则失败：{}", e))?;
+    let space = active_owner_space_id(tx)?;
+    tx.execute(
+        "DELETE FROM task_ignored_tasks WHERE owner_space_id = ?1",
+        [&space],
+    )
+    .map_err(|e| format!("清理旧任务忽略规则失败：{}", e))?;
 
     if !rules.ignored_tasks.is_empty() {
         let mut stmt = tx
             .prepare_cached(
                 "INSERT OR REPLACE INTO task_ignored_tasks (
-                     task_id, aggregate_id, title, course_name, course_id, event_type,
+                     owner_space_id, task_id, aggregate_id, title, course_name, course_id, event_type,
                      due_at, ignored_at, sort_order
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )
             .map_err(|e| format!("准备写入任务忽略规则语句失败：{}", e))?;
 
         for (idx, rule) in rules.ignored_tasks.iter().enumerate() {
             stmt.execute(params![
+                &space,
                 rule.task_id,
                 rule.aggregate_id.map(|b| if b { 1i64 } else { 0i64 }),
                 rule.title,
@@ -297,21 +351,25 @@ pub fn save_ignore_rules_on_tx(
         }
     }
 
-    tx.execute("DELETE FROM task_ignored_courses", [])
-        .map_err(|e| format!("清理旧课程忽略规则失败：{}", e))?;
+    tx.execute(
+        "DELETE FROM task_ignored_courses WHERE owner_space_id = ?1",
+        [&space],
+    )
+    .map_err(|e| format!("清理旧课程忽略规则失败：{}", e))?;
 
     if !rules.ignored_courses.is_empty() {
         let mut stmt = tx
             .prepare_cached(
                 "INSERT OR REPLACE INTO task_ignored_courses (
-                     course_key, course_id, course_name, ignored_at, sort_order
+                     owner_space_id, course_key, course_id, course_name, ignored_at, sort_order
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .map_err(|e| format!("准备写入课程忽略规则语句失败：{}", e))?;
 
         for (idx, rule) in rules.ignored_courses.iter().enumerate() {
             stmt.execute(params![
+                &space,
                 rule.key,
                 rule.course_id,
                 rule.course_name,
@@ -325,15 +383,21 @@ pub fn save_ignore_rules_on_tx(
     Ok(())
 }
 
+/// 仅清除本机实时抓取的任务缓存与 `task_local_actions` 跳转链接，保留云端恢复副本与忽略规则。
 pub fn clear_all_on_tx(tx: &Transaction<'_>) -> Result<(), String> {
-    tx.execute("DELETE FROM task_items", [])
-        .map_err(|e| format!("清理任务明细表失败：{}", e))?;
-    tx.execute("DELETE FROM task_sync_meta", [])
-        .map_err(|e| format!("清理任务同步元表失败：{}", e))?;
-    tx.execute("DELETE FROM task_ignored_tasks", [])
-        .map_err(|e| format!("清理任务忽略规则表失败：{}", e))?;
-    tx.execute("DELETE FROM task_ignored_courses", [])
-        .map_err(|e| format!("清理课程忽略规则表失败：{}", e))?;
+    let space = active_owner_space_id(tx)?;
+    tx.execute("DELETE FROM task_local_actions", [])
+        .map_err(|e| format!("清理任务本机链接表失败：{}", e))?;
+    tx.execute(
+        "DELETE FROM task_items WHERE owner_space_id = ?1 AND origin = 'live'",
+        [&space],
+    )
+    .map_err(|e| format!("清理实时任务明细表失败：{}", e))?;
+    tx.execute(
+        "DELETE FROM task_sync_meta WHERE owner_space_id = ?1 AND origin = 'live'",
+        [&space],
+    )
+    .map_err(|e| format!("清理实时任务同步元表失败：{}", e))?;
     Ok(())
 }
 

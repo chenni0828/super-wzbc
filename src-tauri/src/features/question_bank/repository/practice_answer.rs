@@ -1,7 +1,7 @@
 use super::{
-    ensure_question_state_row, global_recall_calibration, load_practice_slots,
-    load_question_by_id_on_conn, load_question_state_on_conn, map_practice_slot,
-    PRACTICE_SLOT_FIELDS,
+    append_learning_event_on_tx, ensure_question_state_row, global_recall_calibration,
+    load_practice_slots, load_question_by_id_on_conn, load_question_state_on_conn,
+    map_practice_slot, PRACTICE_SLOT_FIELDS,
 };
 use crate::features::question_bank::models::{
     MarkPracticeUnknownInput, PracticeMode, PracticeMutationResult, PracticeResult,
@@ -11,7 +11,7 @@ use crate::features::question_bank::models::{
 };
 use crate::features::question_bank::parser::grade_objective_answer;
 use crate::features::question_bank::srs::{schedule_review_with_recall, SrsSnapshot};
-use crate::shared::db::Database;
+use crate::shared::db::{active_owner_space_id, Database};
 use crate::shared::time::now_shanghai;
 use chrono::{DateTime, FixedOffset};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -251,6 +251,36 @@ pub async fn undo_practice_answer(
             let prior = slot.prior_state.as_ref().ok_or_else(|| "缺少撤销所需的作答记录".to_string())?;
             write_question_review(tx, &slot.view.question_id, prior)?;
         }
+        let target_event_id: Option<String> = tx
+            .query_row(
+                "SELECT learning_event_id FROM qb_review_logs WHERE id = ?1",
+                [log_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("读取原学习事件编号失败：{err}"))?
+            .flatten();
+        if let Some(ev_id) = target_event_id.as_deref() {
+            let bank_id: String = tx
+                .query_row(
+                    "SELECT bank_id FROM qb_practice_sessions WHERE id = ?1",
+                    [&input.session_id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| format!("读取练习所属题库失败：{err}"))?;
+            append_learning_event_on_tx(
+                tx,
+                &bank_id,
+                &slot.view.question_id,
+                "revoke",
+                Some(ev_id),
+                Some(slot.mode.as_db_str()),
+                None,
+                None,
+                None,
+                &now_iso,
+            )?;
+        }
         tx.execute("DELETE FROM qb_review_logs WHERE id = ?1", [log_id])
             .map_err(|err| format!("撤销复习记录失败：{err}"))?;
         tx.execute(
@@ -451,21 +481,98 @@ fn write_review_log(
     previous_log: Option<i64>,
     now_iso: &str,
 ) -> Result<i64, String> {
+    let space = active_owner_space_id(tx)?;
     let correct = attempt.result == PracticeResult::Correct;
     if let Some(log_id) = previous_log {
+        let mut next_event_id: Option<String> = None;
+        if !is_retry {
+            let prev_event_id: Option<String> = tx
+                .query_row(
+                    "SELECT learning_event_id FROM qb_review_logs WHERE id = ?1",
+                    [log_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| format!("读取原学习事件编号失败：{err}"))?
+                .flatten();
+            if let Some(ev_id) = prev_event_id.as_deref() {
+                append_learning_event_on_tx(
+                    tx,
+                    &question.bank_id,
+                    &question.id,
+                    "revoke",
+                    Some(ev_id),
+                    Some(mode.as_db_str()),
+                    None,
+                    None,
+                    None,
+                    now_iso,
+                )?;
+            }
+            next_event_id = Some(append_learning_event_on_tx(
+                tx,
+                &question.bank_id,
+                &question.id,
+                "answer",
+                None,
+                Some(mode.as_db_str()),
+                Some(attempt.rating),
+                Some(attempt.result.as_db_str()),
+                None,
+                now_iso,
+            )?);
+        }
         tx.execute(
-            "UPDATE qb_review_logs SET rating = ?1, is_correct = ?2, result = ?3 WHERE id = ?4",
-            params![attempt.rating, correct, attempt.result.as_db_str(), log_id],
+            "UPDATE qb_review_logs
+             SET rating = ?1, is_correct = ?2, result = ?3,
+                 learning_event_id = COALESCE(?4, learning_event_id)
+             WHERE id = ?5",
+            params![
+                attempt.rating,
+                correct,
+                attempt.result.as_db_str(),
+                next_event_id,
+                log_id
+            ],
         )
         .map_err(|err| format!("修改复习反馈失败：{err}"))?;
         return Ok(log_id);
     }
+    let event_id = if !is_retry {
+        Some(append_learning_event_on_tx(
+            tx,
+            &question.bank_id,
+            &question.id,
+            "answer",
+            None,
+            Some(mode.as_db_str()),
+            Some(attempt.rating),
+            Some(attempt.result.as_db_str()),
+            None,
+            now_iso,
+        )?)
+    } else {
+        None
+    };
     tx.execute(
-        "INSERT INTO qb_review_logs (bank_id, question_id, source_mode, rating, is_correct, answered_at, result, is_in_session_retry)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![question.bank_id, question.id, mode.as_db_str(), attempt.rating, correct, now_iso,
-            attempt.result.as_db_str(), is_retry],
-    ).map_err(|err| format!("保存复习反馈失败：{err}"))?;
+        "INSERT INTO qb_review_logs (
+             owner_space_id, bank_id, question_id, source_mode, rating, is_correct,
+             answered_at, result, is_in_session_retry, learning_event_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            space,
+            question.bank_id,
+            question.id,
+            mode.as_db_str(),
+            attempt.rating,
+            correct,
+            now_iso,
+            attempt.result.as_db_str(),
+            is_retry,
+            event_id,
+        ],
+    )
+    .map_err(|err| format!("保存复习反馈失败：{err}"))?;
     Ok(tx.last_insert_rowid())
 }
 

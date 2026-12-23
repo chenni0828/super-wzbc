@@ -1,5 +1,6 @@
 use crate::features::exams::models::{ExamItem, ExamReference, ExamsListResponse};
-use crate::shared::db::{portal_account_key, Database};
+use crate::shared::db::{active_owner_space_id, Database};
+use crate::shared::time::now_iso_shanghai;
 use chrono::DateTime;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
@@ -9,13 +10,13 @@ pub fn load_scope_on_conn(
     term_code: &str,
     exam_type_id: &str,
 ) -> Result<Option<ExamsListResponse>, String> {
+    let space = active_owner_space_id(conn)?;
     let scope = conn
         .query_row(
             "SELECT semester_label, last_synced_at, can_match_rescheduled
-             FROM exam_sync_scopes
-             WHERE academic_year = ?1 AND term_code = ?2 AND exam_type_id = ?3
-               AND account_key IS ?4",
-            params![academic_year, term_code, exam_type_id, portal_account_key(conn)?],
+             FROM exam_terms
+             WHERE owner_space_id = ?1 AND academic_year = ?2 AND term_code = ?3 AND exam_type_id = ?4",
+            params![&space, academic_year, term_code, exam_type_id],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
@@ -37,13 +38,13 @@ pub fn load_scope_on_conn(
                     location, campus, exam_method, retake_flag, course_code,
                     teaching_class, college, note, exam_number
              FROM exam_items
-             WHERE academic_year = ?1 AND term_code = ?2 AND exam_type_id = ?3
+             WHERE owner_space_id = ?1 AND academic_year = ?2 AND term_code = ?3 AND exam_type_id = ?4
              ORDER BY sort_order ASC, starts_at ASC, exam_id ASC",
         )
         .map_err(|e| format!("准备查询考试列表语句失败：{}", e))?;
 
     let iter = stmt
-        .query_map(params![academic_year, term_code, exam_type_id], |row| {
+        .query_map(params![&space, academic_year, term_code, exam_type_id], |row| {
             Ok(ExamItem {
                 id: row.get(0)?,
                 course_name: row.get(1)?,
@@ -76,37 +77,47 @@ pub fn load_scope_on_conn(
     }))
 }
 
-pub fn save_scope_on_tx(
+pub fn save_scope_with_origin_on_tx(
     tx: &Transaction<'_>,
+    space: &str,
+    origin: &str,
     academic_year: &str,
     term_code: &str,
     exam_type_id: &str,
     data: &ExamsListResponse,
 ) -> Result<(), String> {
+    let now = now_iso_shanghai();
     tx.execute(
-        "INSERT INTO exam_sync_scopes (
-             academic_year, term_code, exam_type_id, semester_label, last_synced_at
+        "INSERT INTO exam_terms (
+             owner_space_id, academic_year, term_code, exam_type_id, origin,
+             semester_label, last_synced_at, can_match_rescheduled, revision, updated_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(academic_year, term_code, exam_type_id) DO UPDATE SET
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)
+         ON CONFLICT(owner_space_id, academic_year, term_code, exam_type_id) DO UPDATE SET
+             origin = excluded.origin,
              semester_label = excluded.semester_label,
              last_synced_at = excluded.last_synced_at,
-             account_key = NULL,
-             can_match_rescheduled = 0",
+             can_match_rescheduled = excluded.can_match_rescheduled,
+             revision = exam_terms.revision + 1,
+             updated_at = excluded.updated_at",
         params![
+            space,
             academic_year,
             term_code,
             exam_type_id,
+            origin,
             data.semester_label,
             data.last_synced_at,
+            data.can_match_rescheduled,
+            now,
         ],
     )
     .map_err(|e| format!("保存考试同步作用域失败：{}", e))?;
 
     tx.execute(
         "DELETE FROM exam_items
-         WHERE academic_year = ?1 AND term_code = ?2 AND exam_type_id = ?3",
-        params![academic_year, term_code, exam_type_id],
+         WHERE owner_space_id = ?1 AND academic_year = ?2 AND term_code = ?3 AND exam_type_id = ?4",
+        params![space, academic_year, term_code, exam_type_id],
     )
     .map_err(|e| format!("清理旧考试明细失败：{}", e))?;
 
@@ -114,17 +125,18 @@ pub fn save_scope_on_tx(
         let mut stmt = tx
             .prepare_cached(
                 "INSERT OR REPLACE INTO exam_items (
-                     academic_year, term_code, exam_type_id, exam_id,
+                     owner_space_id, academic_year, term_code, exam_type_id, exam_id,
                      course_name, exam_name, starts_at, ends_at,
                      location, campus, exam_method, retake_flag, course_code,
                      teaching_class, college, note, sort_order, exam_number
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             )
             .map_err(|e| format!("准备写入考试明细语句失败：{}", e))?;
 
         for (idx, item) in data.items.iter().enumerate() {
             stmt.execute(params![
+                space,
                 academic_year,
                 term_code,
                 exam_type_id,
@@ -151,13 +163,19 @@ pub fn save_scope_on_tx(
     Ok(())
 }
 
+/// 仅清除本机实时抓取（`origin = 'live'`）的考试缓存，保留云端恢复副本。
 pub fn clear_all_on_tx(tx: &Transaction<'_>) -> Result<(), String> {
-    tx.execute("UPDATE qb_bank_exam_links SET needs_review = 1", [])
-        .map_err(|e| format!("更新题库考试关联状态失败：{}", e))?;
-    tx.execute("DELETE FROM exam_items", [])
-        .map_err(|e| format!("清理考试明细表失败：{}", e))?;
-    tx.execute("DELETE FROM exam_sync_scopes", [])
-        .map_err(|e| format!("清理考试同步作用域表失败：{}", e))?;
+    let space = active_owner_space_id(tx)?;
+    tx.execute(
+        "UPDATE qb_bank_exam_links SET needs_review = 1 WHERE owner_space_id = ?1",
+        [&space],
+    )
+    .map_err(|e| format!("更新题库考试关联状态失败：{}", e))?;
+    tx.execute(
+        "DELETE FROM exam_terms WHERE owner_space_id = ?1 AND origin = 'live'",
+        [&space],
+    )
+    .map_err(|e| format!("清理实时考试作用域表失败：{}", e))?;
     Ok(())
 }
 
@@ -167,32 +185,32 @@ pub fn bind_bank_exam_on_tx(
     exam: &ExamReference,
     now_iso: &str,
 ) -> Result<(), String> {
-    let account_key =
-        portal_account_key(tx)?.ok_or_else(|| "请先登录并同步教务考试安排".to_string())?;
+    let space = active_owner_space_id(tx)?;
     let written = tx
         .execute(
             "INSERT INTO qb_bank_exam_links (
-                bank_id, account_key, academic_year, term_code, exam_type_id, exam_id,
+                bank_id, owner_space_id, academic_year, term_code, exam_type_id, exam_id,
                 exam_number, course_name, course_code, exam_name, teaching_class,
                 retake_flag, starts_at, ends_at, confirmed_at, needs_review
              )
-             SELECT ?1, s.account_key, e.academic_year, e.term_code, e.exam_type_id, e.exam_id,
+             SELECT ?1, ?2, e.academic_year, e.term_code, e.exam_type_id, e.exam_id,
                     CASE WHEN s.can_match_rescheduled = 1 AND (
                         SELECT COUNT(*) FROM exam_items same_number
-                        WHERE same_number.academic_year = e.academic_year
+                        WHERE same_number.owner_space_id = e.owner_space_id
+                          AND same_number.academic_year = e.academic_year
                           AND same_number.term_code = e.term_code
                           AND same_number.exam_type_id = e.exam_type_id
                           AND same_number.exam_number = e.exam_number
                     ) = 1 THEN e.exam_number END,
                     e.course_name, e.course_code, e.exam_name, e.teaching_class,
-                    e.retake_flag, e.starts_at, e.ends_at, s.last_synced_at, 0
+                    e.retake_flag, e.starts_at, e.ends_at, COALESCE(s.last_synced_at, ?7), 0
              FROM exam_items e
-             JOIN exam_sync_scopes s USING (academic_year, term_code, exam_type_id)
-             WHERE e.academic_year = ?2 AND e.term_code = ?3 AND e.exam_type_id = ?4
-               AND e.exam_id = ?5 AND s.account_key = ?6 AND e.starts_at > ?7
-               AND s.last_synced_at IS NOT NULL
+             JOIN exam_terms s USING (owner_space_id, academic_year, term_code, exam_type_id)
+             WHERE e.owner_space_id = ?2
+               AND e.academic_year = ?3 AND e.term_code = ?4 AND e.exam_type_id = ?5
+               AND e.exam_id = ?6 AND e.starts_at > ?7
              ON CONFLICT(bank_id) DO UPDATE SET
-                 account_key = excluded.account_key,
+                 owner_space_id = excluded.owner_space_id,
                  academic_year = excluded.academic_year,
                  term_code = excluded.term_code,
                  exam_type_id = excluded.exam_type_id,
@@ -209,15 +227,15 @@ pub fn bind_bank_exam_on_tx(
                  needs_review = 0",
             params![
                 bank_id,
+                &space,
                 exam.academic_year,
                 exam.term_code,
                 exam.exam_type_id,
                 exam.exam_id,
-                account_key,
                 now_iso
             ],
         )
-        .map_err(|e| format!("关联教务考试失败：{}", e))?;
+        .map_err(|e| format!("关联考试安排失败：{}", e))?;
     if written == 0 {
         return Err("考试安排已变化，请刷新题库后重新选择".to_string());
     }
@@ -273,9 +291,10 @@ impl BankLinkIdentity {
         if !can_match_rescheduled {
             return None;
         }
-        // 教务未提供考试编号时，只跟随同学期、同课程、同教学班、同场次类型的唯一安排。
         let Some(number) = self.exam_number.as_deref() else {
-            let mut candidates = exams.iter().filter(|exam| self.matches_course_and_kind(exam));
+            let mut candidates = exams
+                .iter()
+                .filter(|exam| self.matches_course_and_kind(exam));
             let candidate = candidates.next()?;
             return candidates.next().is_none().then_some(candidate);
         };
@@ -289,7 +308,7 @@ impl BankLinkIdentity {
 
 fn refresh_bank_exam_links(
     tx: &Transaction<'_>,
-    account_key: &str,
+    space: &str,
     academic_year: &str,
     term_code: &str,
     exam_type_id: &str,
@@ -303,12 +322,12 @@ fn refresh_bank_exam_links(
             "SELECT bank_id, exam_id, exam_number, course_name, course_code,
                     exam_name, teaching_class, retake_flag
              FROM qb_bank_exam_links
-             WHERE account_key = ?1 AND academic_year = ?2 AND term_code = ?3 AND exam_type_id = ?4",
+             WHERE owner_space_id = ?1 AND academic_year = ?2 AND term_code = ?3 AND exam_type_id = ?4",
         )
         .map_err(|e| format!("读取题库考试关联失败：{}", e))?;
     let rows = stmt
         .query_map(
-            params![account_key, academic_year, term_code, exam_type_id],
+            params![space, academic_year, term_code, exam_type_id],
             |row| {
                 Ok(BankLinkIdentity {
                     bank_id: row.get(0)?,
@@ -392,29 +411,24 @@ pub async fn save_scope(
     data: ExamsListResponse,
 ) -> Result<(), String> {
     db.write_tx(move |tx| {
-        save_scope_on_tx(tx, &academic_year, &term_code, &exam_type_id, &data)?;
-        if let Some(account_key) = portal_account_key(tx)? {
-            tx.execute(
-                "UPDATE exam_sync_scopes SET account_key = ?1, can_match_rescheduled = ?2
-                 WHERE academic_year = ?3 AND term_code = ?4 AND exam_type_id = ?5",
-                params![
-                    account_key,
-                    data.can_match_rescheduled,
-                    academic_year,
-                    term_code,
-                    exam_type_id
-                ],
-            )
-            .map_err(|e| format!("记录考试同步账号失败：{}", e))?;
-            refresh_bank_exam_links(
-                tx,
-                &account_key,
-                &academic_year,
-                &term_code,
-                &exam_type_id,
-                &data,
-            )?;
-        }
+        let space = active_owner_space_id(tx)?;
+        save_scope_with_origin_on_tx(
+            tx,
+            &space,
+            "live",
+            &academic_year,
+            &term_code,
+            &exam_type_id,
+            &data,
+        )?;
+        refresh_bank_exam_links(
+            tx,
+            &space,
+            &academic_year,
+            &term_code,
+            &exam_type_id,
+            &data,
+        )?;
         Ok(())
     })
     .await
