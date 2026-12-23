@@ -10,9 +10,17 @@ export type ToolboxFeatureId =
   | "question-bank"
   | "countdown";
 
+export type AccountSubPageId =
+  | "sync-settings"
+  | "cloud-account"
+  | "backup-restore"
+  | "sync-conflicts"
+  | "mcp-access";
+
 export interface AppRoute {
   tab: NavTabId;
   toolboxFeature: ToolboxFeatureId | null;
+  accountSubPage?: AccountSubPageId | null;
 }
 
 export interface NavItemDescriptor {

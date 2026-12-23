@@ -47,10 +47,13 @@ function resolveRouteDepth(targetRoute: AppRoute, candidateDepth?: number): numb
   if (targetRoute.tab === "toolbox" && targetRoute.toolboxFeature) {
     return candidateDepth === 2 ? 2 : 1;
   }
+  if (targetRoute.tab === "account" && targetRoute.accountSubPage) {
+    return 2;
+  }
   return 1;
 }
 
-// 主导航只占一层。从功能箱进入详情时保留总览，从首页直达时直接返回首页。
+// 主导航只占一层。从功能箱或个人中心进入二级详情时保留父级总览。
 function syncHistory(): void {
   if (typeof window === "undefined" || traversing) return;
   const history = window.history;
@@ -89,9 +92,13 @@ function syncHistory(): void {
       history.replaceState(target, "");
       return;
     }
+    const parentRoute: AppRoute =
+      route.tab === "account"
+        ? { tab: "account", toolboxFeature: null, accountSubPage: null }
+        : { tab: "toolbox", toolboxFeature: null };
     for (let level = previous + 1; level <= depth; level++) {
       history.pushState({
-        __superwzbcRoute: level < routeDepth ? { tab: "toolbox", toolboxFeature: null } : route,
+        __superwzbcRoute: level < routeDepth ? parentRoute : route,
         depth: level,
         isModal: level > routeDepth,
       }, "");
@@ -177,6 +184,11 @@ export function setRouteBackHandler(handler: (next: AppRoute) => void): () => vo
 
 export function setRouteHistory(next: AppRoute, fromToolbox = false): void {
   route = next;
-  routeDepth = next.tab === "home" ? 0 : fromToolbox && next.toolboxFeature ? 2 : 1;
+  routeDepth =
+    next.tab === "home"
+      ? 0
+      : (fromToolbox && next.toolboxFeature) || (next.tab === "account" && next.accountSubPage)
+        ? 2
+        : 1;
   syncHistory();
 }

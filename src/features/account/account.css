@@ -735,6 +735,95 @@
   color: var(--ink-primary);
 }
 
+.account-entry-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 14px 18px;
+  border-radius: var(--radius-card);
+  background-color: var(--bg-surface);
+  text-align: left;
+  transition: background-color var(--transition-fast);
+}
+
+.account-entry-card:hover {
+  background-color: var(--bg-surface-hover);
+}
+
+.account-entry-card__lead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.account-entry-card__icon {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-control);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-primary);
+  flex-shrink: 0;
+}
+
+.account-entry-card__body {
+  min-width: 0;
+  flex: 1;
+}
+
+.account-entry-card__title {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.account-entry-card__desc {
+  margin-top: 2px;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.account-entry-card__trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.account-cloud-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.account-cloud-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color var(--transition-fast);
+}
+
+.account-cloud-chip:hover {
+  background-color: var(--bg-surface-hover);
+}
+
 @media (max-width: 767px) {
   .account-page {
     gap: var(--space-4);

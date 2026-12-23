@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, Loader2 } from "lucide-react";
+import { AlertCircle, ChevronRight, Cloud, Loader2, RefreshCw } from "lucide-react";
+import type { AccountSubPageId } from "../../app/navigation";
 import type { ApiResponse } from "../../platform/contracts";
+import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import type { ThemePreference } from "../../app/theme";
 import {
   FloatingNotice,
@@ -12,6 +14,7 @@ import {
   readMemorySnapshot,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
+import { getCloudStatus, type CloudStatusOverview } from "../cloud";
 import {
   DataAndLogsSectionCard,
   FriendLinksSectionCard,
@@ -43,6 +46,7 @@ interface AccountPageProps {
   onChangeThemePreference: (pref: ThemePreference) => void;
   updater: UpdaterController;
   dataRevision?: number;
+  onOpenSubPage?: (page: AccountSubPageId) => void;
   onSessionChange?: (providerId?: AccountProviderId) => void;
   onStartDataSync?: (input: AccountSyncInput) => Promise<void> | void;
 }
@@ -62,9 +66,11 @@ export function AccountPage({
   onChangeThemePreference,
   updater,
   dataRevision = 0,
+  onOpenSubPage,
   onStartDataSync,
   onSessionChange,
 }: AccountPageProps) {
+  const [cloudOverview, setCloudOverview] = useState<CloudStatusOverview | null>(null);
   const [statesMap, setStatesMap] = useState<
     Record<AccountProviderId, AccountState>
   >(() => {
@@ -227,6 +233,11 @@ export function AccountPage({
             : LOAD_FALLBACK_ERROR
         );
       });
+    void getCloudStatus(false).then((res) => {
+      if (active && res.ok && res.data) {
+        setCloudOverview(res.data);
+      }
+    });
     return () => {
       active = false;
     };
@@ -319,7 +330,7 @@ export function AccountPage({
       <header className="page-header account-page__header">
         <div>
           <h1 className="page-header__title">个人中心</h1>
-          <p className="page-header__subtitle">管理校园账号、外观与版本</p>
+          <p className="page-header__subtitle">管理云账号、校园连接、同步与版本</p>
         </div>
       </header>
 
@@ -342,6 +353,67 @@ export function AccountPage({
         }
         onClose={handleCloseNotice}
       />
+
+      {SCHOOL_MANIFEST.capabilities.cloudSync && onOpenSubPage && (
+        <section className="account-section" aria-label="云账号与跨设备服务">
+          <h2 className="account-group-label">云服务</h2>
+          <button
+            type="button"
+            className="account-entry-card"
+            onClick={() => onOpenSubPage("cloud-account")}
+          >
+            <div className="account-entry-card__lead">
+              <span className="account-entry-card__icon" aria-hidden="true">
+                <Cloud size={18} strokeWidth={1.9} />
+              </span>
+              <div className="account-entry-card__body">
+                <div className="account-entry-card__title">
+                  {cloudOverview?.session
+                    ? cloudOverview.session.displayName || cloudOverview.session.email
+                    : "SuperWZBC 云账号"}
+                </div>
+                <div className="account-entry-card__desc tabular">
+                  {cloudOverview?.session
+                    ? `已登录 · ${cloudOverview.session.email} · 本地 v${cloudOverview.localCloudVersion}`
+                    : "使用邀请码注册或登录，实现跨设备同步、云端备份与 AI MCP 接入"}
+                </div>
+              </div>
+            </div>
+            <span className="account-entry-card__trailing" aria-hidden="true">
+              <ChevronRight size={16} strokeWidth={2} />
+            </span>
+          </button>
+
+          <div className="account-cloud-strip">
+            <button
+              type="button"
+              className="account-cloud-chip"
+              onClick={() => onOpenSubPage("backup-restore")}
+            >
+              云端备份与恢复
+            </button>
+            <button
+              type="button"
+              className="account-cloud-chip"
+              onClick={() => onOpenSubPage("sync-conflicts")}
+            >
+              同步冲突
+              {cloudOverview && cloudOverview.openConflictCount > 0
+                ? `（${cloudOverview.openConflictCount}）`
+                : ""}
+            </button>
+            {SCHOOL_MANIFEST.capabilities.mcp && (
+              <button
+                type="button"
+                className="account-cloud-chip"
+                onClick={() => onOpenSubPage("mcp-access")}
+              >
+                AI MCP 授权
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {loadPhase === "loading" ? (
         <section
@@ -383,7 +455,7 @@ export function AccountPage({
         </section>
       ) : (
         <section className="account-section" aria-label="账号">
-          <h2 className="account-group-label">账号</h2>
+          <h2 className="account-group-label">校园账号（仅本机保存）</h2>
 
           <AccountProfileCard
             portalState={portalState}
@@ -418,6 +490,29 @@ export function AccountPage({
 
       <section className="account-section" aria-label="偏好">
         <h2 className="account-group-label">偏好</h2>
+
+        {onOpenSubPage && (
+          <button
+            type="button"
+            className="account-entry-card"
+            onClick={() => onOpenSubPage("sync-settings")}
+          >
+            <div className="account-entry-card__lead">
+              <span className="account-entry-card__icon" aria-hidden="true">
+                <RefreshCw size={17} strokeWidth={1.9} />
+              </span>
+              <div className="account-entry-card__body">
+                <div className="account-entry-card__title">自动获取与同步</div>
+                <div className="account-entry-card__desc">
+                  本机自动抓取频率、云端同步范围、隐私边界与最近记录
+                </div>
+              </div>
+            </div>
+            <span className="account-entry-card__trailing" aria-hidden="true">
+              <ChevronRight size={16} strokeWidth={2} />
+            </span>
+          </button>
+        )}
 
         <div className="account-pref-card">
           <div>
