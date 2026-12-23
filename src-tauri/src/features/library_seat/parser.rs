@@ -199,7 +199,7 @@ fn parse_json_envelope(raw: &str) -> Result<Result<Value, LibrarySeatApiOutcome<
                 "座位服务返回 1008（模块子操作缺失），请勿重试并检查请求参数".to_string(),
             )));
         }
-        if compact.contains("cas.wzbc.edu.cn")
+        if crate::shared::school::active_school_manifest().is_cas_redirect_url(&compact)
             || compact.contains("未登录")
             || compact.contains("auth2")
         {

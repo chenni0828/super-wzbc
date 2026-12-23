@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ToolboxFeatureId } from "../../app/navigation";
+import { isCapabilityEnabled } from "../../platform/schoolConfig";
 import type { ViewportMode } from "../../platform/viewport";
 import {
   readMemorySnapshot,
@@ -216,12 +217,21 @@ export function HomePage({
     onOpenAccountCenter,
   ]);
 
-  const hasSeatCard = Boolean(seatReport.hasSeat);
+  const showElectricity = isCapabilityEnabled("electricity");
+  const showTasks = isCapabilityEnabled("tasks");
+  const showLibrarySeat = isCapabilityEnabled("librarySeat");
+  const showExams = isCapabilityEnabled("exams");
+  const showQuestionBank = isCapabilityEnabled("questionBank");
+  const showCountdown = isCapabilityEnabled("countdown");
+
+  const hasSeatCard = showLibrarySeat && Boolean(seatReport.hasSeat);
   const metricCardCount =
-    3 +
+    (showElectricity ? 1 : 0) +
+    (showTasks ? 1 : 0) +
+    (showExams ? 1 : 0) +
     (hasSeatCard ? 1 : 0) +
-    (hasQuestionBanks ? 1 : 0) +
-    (hasCountdowns ? 1 : 0);
+    (showQuestionBank && hasQuestionBanks ? 1 : 0) +
+    (showCountdown && hasCountdowns ? 1 : 0);
 
   return (
     <div className="home-page">
@@ -238,40 +248,52 @@ export function HomePage({
         </div>
 
         <aside className="home-layout__aside" aria-label="校园状态概览">
-          <HomeMetricsDeck cardCount={metricCardCount}>
-            <ElectricityMetricCard
-              refreshKey={dataRevision}
-              onOpenDetail={() => onOpenToolboxFeature("electricity")}
-              onStatusChange={handleElectricityStatus}
-            />
-            <TasksMetricCard
-              refreshKey={dataRevision}
-              onOpenDetail={() => onOpenToolboxFeature("tasks")}
-              onStatusChange={handleTasksStatus}
-            />
-            <LibrarySeatMetricCard
-              refreshKey={dataRevision}
-              onOpenDetail={() => onOpenToolboxFeature("library-seat")}
-              onStatusChange={handleSeatStatus}
-            />
-            <ExamsMetricCard
-              refreshKey={dataRevision}
-              onOpenDetail={() => onOpenToolboxFeature("exams")}
-            />
-            <QuestionBankMetricCard
-              refreshKey={dataRevision}
-              onOpenDetail={(primaryBankId) =>
-                onOpenToolboxFeature("question-bank", {
-                  questionBankId: primaryBankId ?? null,
-                })
-              }
-              onStatusChange={handleQuestionBankStatus}
-            />
-            <CountdownMetricCard
-              refreshKey={dataRevision}
-              onOpenDetail={() => onOpenToolboxFeature("countdown")}
-              onStatusChange={handleCountdownStatus}
-            />
+          <HomeMetricsDeck cardCount={Math.max(1, metricCardCount)}>
+            {showElectricity && (
+              <ElectricityMetricCard
+                refreshKey={dataRevision}
+                onOpenDetail={() => onOpenToolboxFeature("electricity")}
+                onStatusChange={handleElectricityStatus}
+              />
+            )}
+            {showTasks && (
+              <TasksMetricCard
+                refreshKey={dataRevision}
+                onOpenDetail={() => onOpenToolboxFeature("tasks")}
+                onStatusChange={handleTasksStatus}
+              />
+            )}
+            {showLibrarySeat && (
+              <LibrarySeatMetricCard
+                refreshKey={dataRevision}
+                onOpenDetail={() => onOpenToolboxFeature("library-seat")}
+                onStatusChange={handleSeatStatus}
+              />
+            )}
+            {showExams && (
+              <ExamsMetricCard
+                refreshKey={dataRevision}
+                onOpenDetail={() => onOpenToolboxFeature("exams")}
+              />
+            )}
+            {showQuestionBank && (
+              <QuestionBankMetricCard
+                refreshKey={dataRevision}
+                onOpenDetail={(primaryBankId) =>
+                  onOpenToolboxFeature("question-bank", {
+                    questionBankId: primaryBankId ?? null,
+                  })
+                }
+                onStatusChange={handleQuestionBankStatus}
+              />
+            )}
+            {showCountdown && (
+              <CountdownMetricCard
+                refreshKey={dataRevision}
+                onOpenDetail={() => onOpenToolboxFeature("countdown")}
+                onStatusChange={handleCountdownStatus}
+              />
+            )}
           </HomeMetricsDeck>
         </aside>
       </div>

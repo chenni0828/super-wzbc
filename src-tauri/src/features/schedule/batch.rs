@@ -28,9 +28,7 @@ pub(super) fn valid_term(y: &str, t: &str) -> bool {
         && matches!(t, "3" | "12" | "16")
 }
 pub(super) fn expired(status: u16, url: &str) -> bool {
-    status == 901
-        || url.starts_with("https://cas.wzbc.edu.cn/cas/login")
-        || url.starts_with("https://eas.wzbc.edu.cn/jwglxt/xtgl/login")
+    status == 901 || crate::shared::school::active_school_manifest().is_cas_redirect_url(url)
 }
 
 pub fn targets(current: &Term, html: &str) -> (Vec<Term>, bool) {
@@ -194,7 +192,7 @@ pub async fn start_batch(
                 drop(session);
                 let index = state
                     .http
-                    .get_text(JWXT_SCHEDULE_INDEX_URL, &cookies, None)
+                    .get_text(&jwxt_schedule_index_url(), &cookies, None)
                     .await;
                 let session = state.sessions.lock().await;
                 if session.portal != version {
@@ -244,7 +242,6 @@ pub async fn start_batch(
             if session.portal != version {
                 break;
             }
-            let scope = repo::scope_for(&account, &y, &t);
             let mut logout = false;
             let saved = match result {
                 Ok(JwxtFetchOutcome::Ok { parsed, .. }) => {
@@ -300,10 +297,17 @@ pub async fn start_batch(
                     }
                 }
                 Err(e) => {
+                    let y_err = y.clone();
+                    let t_err = t.clone();
                     let _ = state
                         .db
                         .write_tx(move |tx| {
-                            repo::attempt(tx, &scope, if logout { "expired" } else { "failed" })
+                            repo::attempt(
+                                tx,
+                                &y_err,
+                                &t_err,
+                                if logout { "expired" } else { "failed" },
+                            )
                         })
                         .await;
                     failed.push(key);
@@ -319,13 +323,13 @@ pub async fn start_batch(
                 }
             }
             if let Some(update) = &state.schedule_updated {
-                let target = repo::scope_for(&account, &y, &t);
+                let target = (y.clone(), t.clone());
                 update(
                     state
                         .db
-                        .read(repo::local_scope)
+                        .read(repo::active_term_on_conn)
                         .await
-                        .is_ok_and(|s| s == target),
+                        .is_ok_and(|cur| cur == target),
                 );
             }
             initial = false;

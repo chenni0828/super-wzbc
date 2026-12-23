@@ -738,7 +738,8 @@ pub async fn prepare_bank_export(
             "当前题库没有可导出的题目".to_string()
         });
     }
-    let content = serialize_bank_export(&bank, &questions, format)?;
+    let exported_at = now_iso_shanghai();
+    let content = serialize_bank_export(&bank, &questions, format, &exported_at)?;
     let (suffix, ext) = match format {
         ExportFormat::Json => ("", "json"),
         ExportFormat::Jsonl => ("", "jsonl"),
@@ -748,7 +749,8 @@ pub async fn prepare_bank_export(
         .with_timezone(&shanghai_offset())
         .format("%Y%m%d-%H%M%S");
     let safe_name = sanitize_filename_part(&bank.name);
-    let file_name = format!("SuperWZBC-{}{}-{}.{}", safe_name, suffix, stamp, ext);
+    let app_name = &crate::shared::school::active_school_manifest().app_name;
+    let file_name = format!("{}-{}{}-{}.{}", app_name, safe_name, suffix, stamp, ext);
     Ok((bank.name, file_name, content, questions.len()))
 }
 

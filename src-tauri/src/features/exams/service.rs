@@ -9,10 +9,13 @@ use crate::shared::storage::AppState;
 use crate::shared::time::{now_iso_shanghai, today_shanghai};
 use crate::shared::ApiResponse;
 
-pub const JWXT_EXAM_INDEX_URL: &str =
-    "https://eas.wzbc.edu.cn/jwglxt/kwgl/kscx_cxXsksxxIndex.html?gnmkdm=N358105&layout=default";
-pub const JWXT_EXAM_QUERY_URL: &str =
-    "https://eas.wzbc.edu.cn/jwglxt/kwgl/kscx_cxXsksxxIndex.html?doType=query";
+pub fn jwxt_exam_index_url() -> String {
+    crate::shared::school::active_school_manifest().jwxt_exam_index_url()
+}
+
+pub fn jwxt_exam_query_url() -> String {
+    crate::shared::school::active_school_manifest().jwxt_exam_query_url()
+}
 
 async fn resolve_query(state: &AppState, query: Option<ExamsQuery>) -> (String, String, String) {
     let settings = schedule_repo::load_settings(&state.db)
@@ -84,13 +87,15 @@ pub async fn refresh_exams(
             ("sord", "asc"),
         ];
 
+        let query_url = jwxt_exam_query_url();
+        let index_url = jwxt_exam_index_url();
         let resp = match state
             .http
             .post_form(
-                JWXT_EXAM_QUERY_URL,
+                &query_url,
                 &cookies,
                 &form,
-                Some(JWXT_EXAM_INDEX_URL),
+                Some(&index_url),
             )
             .await
         {

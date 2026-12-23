@@ -140,9 +140,9 @@ pub async fn library_seat_open_official_page(
 ) -> Result<ApiResponse<()>, String> {
     let use_sso = input.map(|i| i.use_sso_entry).unwrap_or(false);
     let target_url = if use_sso {
-        service::LIBRARY_SEAT_SSO_URL
+        service::library_seat_sso_url()
     } else {
-        service::LIBRARY_SEAT_MAIN_URL
+        service::library_seat_main_url()
     };
     let clean_title = "图书馆固定座位预约 · 官方页面".to_string();
 
@@ -209,7 +209,11 @@ pub async fn library_seat_open_official_page(
                 title: clean_title,
                 url: target_url.to_string(),
                 clear_browsing_data: false,
-                intercept_hosts: vec!["wzbc.edu.cn".to_string()],
+                intercept_hosts: crate::shared::school::active_school_manifest()
+                    .providers
+                    .portal
+                    .intercept_hosts
+                    .clone(),
             })
             .await
         {

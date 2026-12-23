@@ -1,0 +1,74 @@
+{
+  "$schema": "../schema/school.manifest.schema.json",
+  "schemaVersion": 1,
+  "schoolId": "demo_univ",
+  "appName": "SuperCampus",
+  "schoolName": "示例高校（正方教务模板）",
+  "brandSlug": "supercampus",
+  "capabilities": {
+    "schedule": true,
+    "exams": true,
+    "tasks": true,
+    "questionBank": true,
+    "countdown": true,
+    "electricity": false,
+    "librarySeat": false,
+    "cloudSync": true,
+    "mcp": true
+  },
+  "providers": {
+    "portal": {
+      "enabled": true,
+      "name": "统一身份认证",
+      "scopeSummary": "登录教务系统，同步课表与考试安排",
+      "loginUrl": "https://jwxt.example.edu.cn/",
+      "authHost": "jwxt.example.edu.cn",
+      "casHosts": ["cas.example.edu.cn"],
+      "interceptHosts": ["example.edu.cn"],
+      "authSteps": [
+        "在独立 WebView 中完成本校统一身份认证登录",
+        "登录完成后自动读取教务会话 Cookie，应用不保存明文密码"
+      ],
+      "subServices": [
+        {
+          "serviceId": "jwxt",
+          "label": "教务会话",
+          "host": "jwxt.example.edu.cn",
+          "ssoUrl": "https://jwxt.example.edu.cn/jwglxt/xtgl/index_initMenu.html",
+          "cookieUrls": [
+            "https://jwxt.example.edu.cn/jwglxt/",
+            "https://jwxt.example.edu.cn/"
+          ]
+        }
+      ]
+    },
+    "chaoxing": {
+      "enabled": true,
+      "name": "学习通",
+      "scopeSummary": "通过学习通扫码登录，同步临近待办与课程作业",
+      "loginUrl": "https://passport2.chaoxing.com/login?fid=&newversion=true&refer=https%3A%2F%2Fwww.chaoxing.com%2F",
+      "authSteps": [
+        "在独立 WebView 中打开学习通官方登录页，推荐扫码登录",
+        "凭证仅保存在本机加密保险库，绝不上传云端"
+      ]
+    }
+  },
+  "jwxt": {
+    "adapter": "zfsoft",
+    "baseUrl": "https://jwxt.example.edu.cn/jwglxt",
+    "scheduleIndexPath": "/kbcx/xskbcx_cxXskbcxIndex.html?gnmkdm=N2151&layout=default",
+    "scheduleQueryPath": "/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151",
+    "examIndexPath": "/kwgl/kscx_cxXsksxxIndex.html?gnmkdm=N358105&layout=default",
+    "examQueryPath": "/kwgl/kscx_cxXsksxxIndex.html?doType=query"
+  },
+  "electricity": { "adapter": "none" },
+  "librarySeat": { "adapter": "none" },
+  "cloud": {
+    "appwriteEndpoint": "https://sgp.cloud.appwrite.io/v1",
+    "appwriteProjectId": "",
+    "coreApiUrl": "",
+    "mcpUrl": "",
+    "webAppUrl": ""
+  },
+  "friendLinks": []
+}

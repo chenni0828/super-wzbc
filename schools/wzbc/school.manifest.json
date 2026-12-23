@@ -1,0 +1,113 @@
+{
+  "$schema": "../schema/school.manifest.schema.json",
+  "schemaVersion": 1,
+  "schoolId": "wzbc",
+  "appName": "SuperWZBC",
+  "schoolName": "温州商学院",
+  "brandSlug": "superwzbc",
+  "supportEmail": "lib@wzbc.edu.cn",
+  "capabilities": {
+    "schedule": true,
+    "exams": true,
+    "tasks": true,
+    "questionBank": true,
+    "countdown": true,
+    "electricity": true,
+    "librarySeat": true,
+    "cloudSync": true,
+    "mcp": true
+  },
+  "providers": {
+    "portal": {
+      "enabled": true,
+      "name": "智慧门户",
+      "scopeSummary": "统一身份认证，同步教务课表、期末考试、宿舍电费与图书馆固定座位",
+      "loginUrl": "https://portal.wzbc.edu.cn/",
+      "fallbackUrl": "https://portal.wzbc.edu.cn/main.html#/ManageCenter",
+      "authHost": "portal.wzbc.edu.cn",
+      "casHosts": ["cas.wzbc.edu.cn"],
+      "interceptHosts": ["wzbc.edu.cn"],
+      "authSteps": [
+        "在独立 WebView 中打开智慧门户统一身份认证（支持学工号、微信/企业微信/钉钉）",
+        "登录后自动引导建立教务系统（eas.wzbc.edu.cn）与校园服务（qd.wzbc.edu.cn，复用电费与图书馆座位）会话",
+        "由后端通过系统安全存储加密接管会话，绝不上传云端、绝不保存明文密码"
+      ],
+      "subServices": [
+        {
+          "serviceId": "jwxt",
+          "label": "教务会话",
+          "host": "eas.wzbc.edu.cn",
+          "ssoUrl": "https://eas.wzbc.edu.cn/sso/ddlogin",
+          "cookieUrls": [
+            "https://eas.wzbc.edu.cn/jwglxt/",
+            "https://eas.wzbc.edu.cn/"
+          ]
+        },
+        {
+          "serviceId": "electricity",
+          "label": "电费 / 座位会话",
+          "host": "qd.wzbc.edu.cn",
+          "ssoUrl": "http://qd.wzbc.edu.cn/index.php/auth2/service/electric/index",
+          "cookieUrls": [
+            "http://qd.wzbc.edu.cn/",
+            "http://qd.wzbc.edu.cn/index.php/data/service/electric/index"
+          ]
+        }
+      ]
+    },
+    "chaoxing": {
+      "enabled": true,
+      "name": "学习通",
+      "scopeSummary": "通过学习通网页扫码或认证登录，同步临近待办与完整作业考试",
+      "loginUrl": "https://passport2.chaoxing.com/login?fid=&newversion=true&refer=https%3A%2F%2Fwww.chaoxing.com%2F",
+      "authSteps": [
+        "在独立 WebView 中打开学习通官方登录页，推荐使用学习通 App 扫码登录",
+        "登录完成进入个人空间后，自动读取 .chaoxing.com 会话 Cookie",
+        "凭证仅保存在本机加密保险库，绝不上传云端"
+      ]
+    }
+  },
+  "jwxt": {
+    "adapter": "zfsoft",
+    "baseUrl": "https://eas.wzbc.edu.cn/jwglxt",
+    "scheduleIndexPath": "/kbcx/xskbcx_cxXskbcxIndex.html?gnmkdm=N2151&layout=default",
+    "scheduleQueryPath": "/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151",
+    "examIndexPath": "/kwgl/kscx_cxXsksxxIndex.html?gnmkdm=N358105&layout=default",
+    "examQueryPath": "/kwgl/kscx_cxXsksxxIndex.html?doType=query"
+  },
+  "electricity": {
+    "adapter": "wzbc_qd",
+    "mainUrl": "http://qd.wzbc.edu.cn/index.php/view/service/electric/main",
+    "apiUrl": "http://qd.wzbc.edu.cn/index.php/data/service/electric/index?opt=operation_elec",
+    "sourceLabel": "智慧门户电控"
+  },
+  "librarySeat": {
+    "adapter": "wzbc_qd",
+    "ssoUrl": "http://qd.wzbc.edu.cn/index.php/auth2/library/seat/index",
+    "mainUrl": "http://qd.wzbc.edu.cn/index.php/view/library/seat/main",
+    "apiBaseUrl": "http://qd.wzbc.edu.cn/index.php/data/library/seat/index",
+    "sourceLabel": "温州商学院图书馆固定座位系统",
+    "guideTitle": "温州商学院图书馆固定专有座位 · 使用指南 v2.0",
+    "supportEmail": "lib@wzbc.edu.cn"
+  },
+  "cloud": {
+    "appwriteEndpoint": "https://sgp.cloud.appwrite.io/v1",
+    "appwriteProjectId": "6b2b3c4b000b0a7ae457",
+    "coreApiUrl": "https://superwzbc-api.sgp.appwrite.run",
+    "mcpUrl": "https://superwzbc-mcp.sgp.appwrite.run/mcp",
+    "webAppUrl": "https://superwzbc.appwrite.network"
+  },
+  "updater": {
+    "crabnebulaSlug": "superwzbc",
+    "endpoint": "https://cdn.crabnebula.app/update/chenni0828/superwzbc/{{target}}-{{arch}}/{{current_version}}"
+  },
+  "friendLinks": [
+    {
+      "id": "chaoxing-edge-toolbox",
+      "name": "学习工具箱",
+      "description": "面向学习通与浙学的浏览器扩展工具箱（Edge / Chrome）",
+      "url": "https://github.com/chenni0828/chaoxing-edge-toolbox",
+      "tag": "Edge 扩展"
+    }
+  ]
+}

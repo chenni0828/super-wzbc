@@ -12,10 +12,29 @@ use crate::shared::time::{now_iso_shanghai, now_shanghai_ms};
 use crate::shared::ApiResponse;
 use std::collections::HashSet;
 
-pub const ELECTRICITY_MAIN_URL: &str = "http://qd.wzbc.edu.cn/index.php/view/service/electric/main";
-pub const ELECTRICITY_API_URL: &str =
+pub const ELECTRICITY_MAIN_URL_DEFAULT: &str =
+    "http://qd.wzbc.edu.cn/index.php/view/service/electric/main";
+pub const ELECTRICITY_API_URL_DEFAULT: &str =
     "http://qd.wzbc.edu.cn/index.php/data/service/electric/index?opt=operation_elec";
 const MAX_RECHARGE_PAGES: u32 = 50;
+
+pub fn electricity_main_url() -> &'static str {
+    crate::shared::school::active_school_manifest()
+        .electricity
+        .main_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(ELECTRICITY_MAIN_URL_DEFAULT)
+}
+
+pub fn electricity_api_url() -> &'static str {
+    crate::shared::school::active_school_manifest()
+        .electricity
+        .api_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(ELECTRICITY_API_URL_DEFAULT)
+}
 
 pub fn empty_summary() -> ElectricitySummary {
     ElectricitySummary {
@@ -128,10 +147,10 @@ pub async fn probe_electricity_cookies(
     let resp = state
         .http
         .post_form(
-            ELECTRICITY_API_URL,
+            electricity_api_url(),
             cookies,
             &[("act", "查看用电"), ("page", "1"), ("bh", "")],
-            Some(ELECTRICITY_MAIN_URL),
+            Some(electricity_main_url()),
         )
         .await?;
     if resp.status != 200 {
@@ -184,10 +203,10 @@ where
     let usage_resp = match state
         .http
         .post_form(
-            ELECTRICITY_API_URL,
+            electricity_api_url(),
             &cookies,
             &[("act", "查看用电"), ("page", "1"), ("bh", "")],
-            Some(ELECTRICITY_MAIN_URL),
+            Some(electricity_main_url()),
         )
         .await
     {
@@ -246,10 +265,10 @@ where
         let resp = match state
             .http
             .post_form(
-                ELECTRICITY_API_URL,
+                electricity_api_url(),
                 &cookies,
                 &[("act", "查看更多记录"), ("page", page_str.as_str())],
-                Some(ELECTRICITY_MAIN_URL),
+                Some(electricity_main_url()),
             )
             .await
         {

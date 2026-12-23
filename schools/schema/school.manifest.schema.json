@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://superwzbc.dev/schemas/school.manifest.v1.json",
+  "title": "SuperWZBC School Profile Manifest (v0.3.0)",
+  "description": "Single source of truth for school identity, feature capabilities, campus authentication endpoints, cloud endpoints, and branding. Forking schools only need to copy schools/wzbc/ and edit this manifest plus optional campus adapters.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "schoolId",
+    "appName",
+    "schoolName",
+    "brandSlug",
+    "capabilities",
+    "providers",
+    "jwxt",
+    "cloud"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "schoolId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,31}$",
+      "description": "Globally unique school tenant identifier enforced by cloud isolation."
+    },
+    "appName": { "type": "string", "minLength": 1, "maxLength": 40 },
+    "schoolName": { "type": "string", "minLength": 1, "maxLength": 60 },
+    "brandSlug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,31}$",
+      "description": "Used for export filenames, log prefixes, and storage namespaces."
+    },
+    "supportEmail": { "type": "string" },
+    "capabilities": {
+      "type": "object",
+      "required": [
+        "schedule",
+        "exams",
+        "tasks",
+        "questionBank",
+        "countdown",
+        "electricity",
+        "librarySeat",
+        "cloudSync",
+        "mcp"
+      ],
+      "properties": {
+        "schedule": { "type": "boolean" },
+        "exams": { "type": "boolean" },
+        "tasks": { "type": "boolean" },
+        "questionBank": { "type": "boolean" },
+        "countdown": { "type": "boolean" },
+        "electricity": { "type": "boolean" },
+        "librarySeat": { "type": "boolean" },
+        "cloudSync": { "type": "boolean" },
+        "mcp": { "type": "boolean" }
+      }
+    },
+    "providers": {
+      "type": "object",
+      "required": ["portal", "chaoxing"],
+      "properties": {
+        "portal": {
+          "type": "object",
+          "required": ["enabled", "name", "scopeSummary", "loginUrl", "authHost", "subServices"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "name": { "type": "string" },
+            "scopeSummary": { "type": "string" },
+            "loginUrl": { "type": "string", "format": "uri" },
+            "fallbackUrl": { "type": "string", "format": "uri" },
+            "authHost": { "type": "string" },
+            "casHosts": { "type": "array", "items": { "type": "string" } },
+            "interceptHosts": { "type": "array", "items": { "type": "string" } },
+            "authSteps": { "type": "array", "items": { "type": "string" } },
+            "subServices": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["serviceId", "label", "host", "ssoUrl", "cookieUrls"],
+                "properties": {
+                  "serviceId": { "type": "string" },
+                  "label": { "type": "string" },
+                  "host": { "type": "string" },
+                  "ssoUrl": { "type": "string", "format": "uri" },
+                  "cookieUrls": { "type": "array", "items": { "type": "string", "format": "uri" } }
+                }
+              }
+            }
+          }
+        },
+        "chaoxing": {
+          "type": "object",
+          "required": ["enabled", "name", "scopeSummary", "loginUrl"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "name": { "type": "string" },
+            "scopeSummary": { "type": "string" },
+            "loginUrl": { "type": "string", "format": "uri" },
+            "authSteps": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "jwxt": {
+      "type": "object",
+      "required": ["adapter", "baseUrl"],
+      "properties": {
+        "adapter": {
+          "type": "string",
+          "enum": ["zfsoft", "custom", "none"],
+          "description": "Use built-in 'zfsoft' template for standard 正方新教务 (jwglxt), or 'custom' to plug in a school-specific Rust adapter."
+        },
+        "baseUrl": { "type": "string" },
+        "scheduleIndexPath": { "type": "string" },
+        "scheduleQueryPath": { "type": "string" },
+        "examIndexPath": { "type": "string" },
+        "examQueryPath": { "type": "string" }
+      }
+    },
+    "electricity": {
+      "type": "object",
+      "properties": {
+        "adapter": { "type": "string", "enum": ["wzbc_qd", "custom", "none"] },
+        "mainUrl": { "type": "string" },
+        "apiUrl": { "type": "string" },
+        "sourceLabel": { "type": "string" }
+      }
+    },
+    "librarySeat": {
+      "type": "object",
+      "properties": {
+        "adapter": { "type": "string", "enum": ["wzbc_qd", "custom", "none"] },
+        "ssoUrl": { "type": "string" },
+        "mainUrl": { "type": "string" },
+        "apiBaseUrl": { "type": "string" },
+        "sourceLabel": { "type": "string" },
+        "guideTitle": { "type": "string" },
+        "supportEmail": { "type": "string" }
+      }
+    },
+    "cloud": {
+      "type": "object",
+      "required": ["appwriteEndpoint", "appwriteProjectId", "coreApiUrl", "mcpUrl", "webAppUrl"],
+      "properties": {
+        "appwriteEndpoint": { "type": "string" },
+        "appwriteProjectId": { "type": "string" },
+        "coreApiUrl": { "type": "string" },
+        "mcpUrl": { "type": "string" },
+        "webAppUrl": { "type": "string" }
+      }
+    },
+    "updater": {
+      "type": "object",
+      "properties": {
+        "crabnebulaSlug": { "type": "string" },
+        "endpoint": { "type": "string" }
+      }
+    },
+    "friendLinks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "description", "url"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "tag": { "type": "string" }
+        }
+      }
+    }
+  }
+}

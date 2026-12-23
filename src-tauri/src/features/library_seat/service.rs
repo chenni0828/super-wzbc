@@ -22,10 +22,40 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub const LIBRARY_SEAT_SYNC_PROGRESS_EVENT: &str = "library-seat://sync-progress";
 
-pub const LIBRARY_SEAT_SSO_URL: &str = "http://qd.wzbc.edu.cn/index.php/auth2/library/seat/index";
-pub const LIBRARY_SEAT_MAIN_URL: &str = "http://qd.wzbc.edu.cn/index.php/view/library/seat/main";
-pub const LIBRARY_SEAT_API_URL: &str =
+pub const LIBRARY_SEAT_SSO_URL_DEFAULT: &str =
+    "http://qd.wzbc.edu.cn/index.php/auth2/library/seat/index";
+pub const LIBRARY_SEAT_MAIN_URL_DEFAULT: &str =
+    "http://qd.wzbc.edu.cn/index.php/view/library/seat/main";
+pub const LIBRARY_SEAT_API_URL_DEFAULT: &str =
     "http://qd.wzbc.edu.cn/index.php/data/library/seat/index?opt=operation_seat_reserve";
+
+pub fn library_seat_sso_url() -> &'static str {
+    crate::shared::school::active_school_manifest()
+        .library_seat
+        .sso_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(LIBRARY_SEAT_SSO_URL_DEFAULT)
+}
+
+pub fn library_seat_main_url() -> &'static str {
+    crate::shared::school::active_school_manifest()
+        .library_seat
+        .main_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(LIBRARY_SEAT_MAIN_URL_DEFAULT)
+}
+
+pub fn library_seat_api_url() -> &'static str {
+    crate::shared::school::active_school_manifest()
+        .library_seat
+        .api_base_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(LIBRARY_SEAT_API_URL_DEFAULT)
+}
+
 pub const WRITE_DEDUP_WINDOW_MS: i64 = 5_000;
 const ZONE_REFRESH_PACE_MS: u64 = 120;
 
@@ -144,10 +174,10 @@ pub async fn probe_library_seat_cookies(
     let resp = state
         .http
         .post_form(
-            LIBRARY_SEAT_API_URL,
+            library_seat_api_url(),
             cookies,
             &[("act", "读取我的座位")],
-            Some(LIBRARY_SEAT_MAIN_URL),
+            Some(library_seat_main_url()),
         )
         .await?;
     if resp.status != 200 {
@@ -174,10 +204,10 @@ pub async fn fetch_my_seat_raw(
     let resp = state
         .http
         .post_form(
-            LIBRARY_SEAT_API_URL,
+            library_seat_api_url(),
             cookies,
             &[("act", "读取我的座位")],
-            Some(LIBRARY_SEAT_MAIN_URL),
+            Some(library_seat_main_url()),
         )
         .await?;
     let local_received_ms = now_shanghai_ms();
@@ -215,10 +245,10 @@ pub async fn fetch_zone_seats_raw(
     let resp = state
         .http
         .post_form(
-            LIBRARY_SEAT_API_URL,
+            library_seat_api_url(),
             cookies,
             &[("act", "读取座位信息"), ("zone", trimmed)],
-            Some(LIBRARY_SEAT_MAIN_URL),
+            Some(library_seat_main_url()),
         )
         .await?;
     let local_received_ms = now_shanghai_ms();
@@ -784,10 +814,10 @@ pub async fn reserve_seat(
     let resp = match state
         .http
         .post_form_once(
-            LIBRARY_SEAT_API_URL,
+            library_seat_api_url(),
             &cookies,
             &[("act", "预约座位"), ("seat_id", seat_id.as_str())],
-            Some(LIBRARY_SEAT_MAIN_URL),
+            Some(library_seat_main_url()),
         )
         .await
     {
@@ -985,10 +1015,10 @@ pub async fn cancel_seat(
     let resp = match state
         .http
         .post_form_once(
-            LIBRARY_SEAT_API_URL,
+            library_seat_api_url(),
             &cookies,
             &[("act", "取消预约"), ("seat_id", seat_id.as_str())],
-            Some(LIBRARY_SEAT_MAIN_URL),
+            Some(library_seat_main_url()),
         )
         .await
     {

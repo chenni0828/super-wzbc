@@ -106,7 +106,11 @@ pub fn is_portal_authenticated_url(url_str: &str) -> bool {
         Some(h) => h.to_ascii_lowercase(),
         None => return false,
     };
-    if host != "portal.wzbc.edu.cn" {
+    let expected_host = &crate::shared::school::active_school_manifest()
+        .providers
+        .portal
+        .auth_host;
+    if !host.eq_ignore_ascii_case(expected_host) {
         return false;
     }
 
@@ -144,13 +148,18 @@ pub fn is_portal_authenticated_url(url_str: &str) -> bool {
 /// 判断是否仍处于 CAS 统一身份认证登录页或分流页（用户尚未完成门户认证，绝不打断输入）。
 pub fn is_cas_or_login_bounce_url(url_str: &str) -> bool {
     let lower = url_str.to_ascii_lowercase();
-    lower.contains("cas.wzbc.edu.cn") || lower.contains("diversionpage")
+    crate::shared::school::active_school_manifest().is_cas_redirect_url(&lower)
+        || lower.contains("diversionpage")
 }
 
-/// 判断是否被正方 V9.0 踢回教务本地登录页 `login_slogin.html`（表示 SSO 异常，应回门户 `#/ManageCenter` 兜底）。
+/// 判断是否被正方教务踢回教务本地登录页 `login_slogin.html`（表示 SSO 异常，应回门户兜底）。
 pub fn is_jwxt_local_login_url(url_str: &str) -> bool {
     let lower = url_str.to_ascii_lowercase();
-    lower.contains("eas.wzbc.edu.cn") && lower.contains("login_slogin")
+    let jwxt_host = crate::shared::school::active_school_manifest()
+        .sub_service("jwxt")
+        .map(|s| s.host.to_ascii_lowercase())
+        .unwrap_or_else(|| "eas.wzbc.edu.cn".to_string());
+    lower.contains(&jwxt_host) && lower.contains("login_slogin")
 }
 
 /// 拦截认证窗口内 `target="_blank"` / `window.open` 打开的校方/学习通链接，使其在当前认证窗内打开以便捕获 Cookie。
@@ -159,10 +168,14 @@ pub fn should_intercept_new_window_url(url: &Url) -> bool {
         Some(h) => h.to_ascii_lowercase(),
         None => return false,
     };
-    host == "wzbc.edu.cn"
-        || host.ends_with(".wzbc.edu.cn")
-        || host == "chaoxing.com"
-        || host.ends_with(".chaoxing.com")
+    let manifest = crate::shared::school::active_school_manifest();
+    if manifest.providers.portal.intercept_hosts.iter().any(|allowed| {
+        let a = allowed.to_ascii_lowercase();
+        host == a || host.ends_with(&format!(".{a}"))
+    }) {
+        return true;
+    }
+    host == "chaoxing.com" || host.ends_with(".chaoxing.com")
 }
 
 /// 生成 Cookie 列表的稳定指纹，用于在轮询中节流真实接口探测请求，避免高频重复请求同一批匿名 Cookie。
@@ -467,12 +480,20 @@ impl AuthSession {
         {
             let _ = (state, label, profile_subdir, width, height);
             let plugin = app.android_auth().clone();
+            let mut intercept_hosts = crate::shared::school::active_school_manifest()
+                .providers
+                .portal
+                .intercept_hosts
+                .clone();
+            if !intercept_hosts.iter().any(|h| h.eq_ignore_ascii_case("chaoxing.com")) {
+                intercept_hosts.push("chaoxing.com".to_string());
+            }
             plugin
                 .open_auth_session(OpenAuthSessionRequest {
                     title: title.to_string(),
                     url: initial_url.to_string(),
                     clear_browsing_data,
-                    intercept_hosts: vec!["wzbc.edu.cn".to_string(), "chaoxing.com".to_string()],
+                    intercept_hosts,
                 })
                 .await?;
             Ok(Self::Android { plugin })
@@ -568,10 +589,7 @@ impl AuthSession {
 }
 
 /// 跨端智慧门户授权登录（Windows WebView2 / Android 原生模态 WebView 统一状态机）：
-/// 1. 桌面端使用独立 WebView2 profile，Android 端使用全屏原生 AuthWebViewDialog，均拦截校内域新开窗口；
-/// 2. 门户稳定进入已登录路由后，依次访问真实 SSO 入口 `JWXT_SSO_URL` 与 `ELECTRICITY_SSO_URL`；
-/// 3. 解除 Cookie 探测对 `current_url` 的强绑定，按目标域名轮询 + 指纹去重 + 真实后端接口验真；
-/// 4. 教务验真后若电费因校外网络不可达，自动关窗保留教务；若仅补充授权电费则回 `#/ManageCenter` 引导手动点磁贴。
+/// 所有入口 URL、子服务域名与能力开关均由当前生效的 `SchoolManifest` 提供，外校二次开发无需修改状态机。
 #[cfg(any(desktop, target_os = "android"))]
 pub async fn run_portal_webview_login(
     app: &AppHandle,
@@ -579,8 +597,42 @@ pub async fn run_portal_webview_login(
     only_electricity: bool,
     clear_browsing_data: bool,
 ) -> Result<PortalWebViewOutcome, String> {
+    let manifest = crate::shared::school::active_school_manifest();
+    let portal_login_url = manifest.providers.portal.login_url.as_str();
+    let portal_fallback_url = manifest
+        .providers
+        .portal
+        .fallback_url
+        .as_deref()
+        .unwrap_or(portal_login_url);
+    let jwxt_sub = manifest.sub_service("jwxt");
+    let jwxt_sso_url = jwxt_sub
+        .map(|s| s.sso_url.as_str())
+        .unwrap_or(JWXT_SSO_URL);
+    let jwxt_host = jwxt_sub
+        .map(|s| s.host.to_ascii_lowercase())
+        .unwrap_or_else(|| "eas.wzbc.edu.cn".to_string());
+    let jwxt_cookie_urls: Vec<&str> = jwxt_sub
+        .filter(|s| !s.cookie_urls.is_empty())
+        .map(|s| s.cookie_urls.iter().map(String::as_str).collect())
+        .unwrap_or_else(|| JWXT_COOKIE_URLS.to_vec());
+
+    let elec_sub = manifest.sub_service("electricity");
+    let elec_enabled = (manifest.capabilities.electricity || manifest.capabilities.library_seat)
+        && elec_sub.is_some();
+    let elec_sso_url = elec_sub
+        .map(|s| s.sso_url.as_str())
+        .unwrap_or(ELECTRICITY_SSO_URL);
+    let elec_host = elec_sub
+        .map(|s| s.host.to_ascii_lowercase())
+        .unwrap_or_else(|| "qd.wzbc.edu.cn".to_string());
+    let elec_cookie_urls: Vec<&str> = elec_sub
+        .filter(|s| !s.cookie_urls.is_empty())
+        .map(|s| s.cookie_urls.iter().map(String::as_str).collect())
+        .unwrap_or_else(|| ELECTRICITY_COOKIE_URLS.to_vec());
+
     let initial_title = if only_electricity {
-        format_auth_title("电费授权（登录后自动跳转）")
+        format_auth_title("校园服务授权（登录后自动跳转）")
     } else {
         format_auth_title("智慧门户登录（完成后自动继续）")
     };
@@ -591,7 +643,7 @@ pub async fn run_portal_webview_login(
         "auth-portal",
         "portal",
         &initial_title,
-        PORTAL_LOGIN_URL,
+        portal_login_url,
         clear_browsing_data && !only_electricity,
         1040.0,
         740.0,
@@ -618,10 +670,10 @@ pub async fn run_portal_webview_login(
     while started_at.elapsed() < LOGIN_TIMEOUT {
         let mut needed_urls: Vec<&str> = Vec::with_capacity(4);
         if !only_electricity && captured.jwxt_cookies.is_none() {
-            needed_urls.extend_from_slice(JWXT_COOKIE_URLS);
+            needed_urls.extend_from_slice(&jwxt_cookie_urls);
         }
-        if captured.electricity_cookies.is_none() {
-            needed_urls.extend_from_slice(ELECTRICITY_COOKIE_URLS);
+        if elec_enabled && captured.electricity_cookies.is_none() {
+            needed_urls.extend_from_slice(&elec_cookie_urls);
         }
 
         let snapshot = match session.poll(&needed_urls).await {
@@ -642,16 +694,16 @@ pub async fn run_portal_webview_login(
 
         // 1. 按目标域名持续轮询教务 Cookie（不绑定 current_url），配合短冷却节流与真实课表接口验真
         if !only_electricity && captured.jwxt_cookies.is_none() {
-            let jwxt_now = merge_cookies_for_urls(&snapshot.cookies_by_url, JWXT_COOKIE_URLS);
+            let jwxt_now = merge_cookies_for_urls(&snapshot.cookies_by_url, &jwxt_cookie_urls);
             let has_eas_cookie = jwxt_now
                 .iter()
-                .any(|c| c.domain.to_ascii_lowercase().contains("eas.wzbc.edu.cn"));
+                .any(|c| c.domain.to_ascii_lowercase().contains(&jwxt_host));
             if has_eas_cookie {
                 let fp = cookie_fingerprint(&jwxt_now);
                 if jwxt_probe.should_probe(
                     &fp,
                     &current_url,
-                    "eas.wzbc.edu.cn",
+                    &jwxt_host,
                     poll_now,
                     COOKIE_REPROBE_COOLDOWN,
                 ) {
@@ -672,15 +724,15 @@ pub async fn run_portal_webview_login(
             }
         }
 
-        // 2. 按目标域名持续轮询电费 Cookie（不绑定 current_url），兼容 PHP 登录前后复用同值 PHPSESSID
-        if captured.electricity_cookies.is_none() {
-            let elec_now = merge_cookies_for_urls(&snapshot.cookies_by_url, ELECTRICITY_COOKIE_URLS);
+        // 2. 按目标域名持续轮询校园电费/座位子服务 Cookie（若本校开启该能力）
+        if elec_enabled && captured.electricity_cookies.is_none() {
+            let elec_now = merge_cookies_for_urls(&snapshot.cookies_by_url, &elec_cookie_urls);
             if find_cookie_value(&elec_now, "PHPSESSID").is_some() {
                 let fp = cookie_fingerprint(&elec_now);
                 if elec_probe.should_probe(
                     &fp,
                     &current_url,
-                    "qd.wzbc.edu.cn",
+                    &elec_host,
                     poll_now,
                     COOKIE_REPROBE_COOLDOWN,
                 ) {
@@ -690,7 +742,7 @@ pub async fn run_portal_webview_login(
                             captured.electricity_cookies = Some(elec_now);
                         }
                         Ok(ElectricityProbeStatus::Error(_)) => {
-                            // 兼容未绑定校内寝室（电费返回 10001/10002）的走读生：回退用同域图书馆座位接口验真 PHPSESSID
+                            // 兼容未绑定校内寝室的走读生：回退用同域图书馆座位接口验真 PHPSESSID
                             if let Ok(LibrarySeatProbeStatus::Authenticated) =
                                 library_seat_service::probe_library_seat_cookies(state, &elec_now)
                                     .await
@@ -712,23 +764,24 @@ pub async fn run_portal_webview_login(
         // 所有目标会话均已真实验证通过，立刻关闭窗口并返回
         let all_verified = if only_electricity {
             captured.electricity_cookies.is_some()
-        } else {
+        } else if elec_enabled {
             captured.jwxt_cookies.is_some() && captured.electricity_cookies.is_some()
+        } else {
+            captured.jwxt_cookies.is_some()
         };
         if all_verified {
             session.close().await;
             return Ok(PortalWebViewOutcome::Verified(captured));
         }
 
-        // 状态机推进（允许 CAS 静默换票短暂经过 cas.wzbc.edu.cn，杜绝退回死锁）
+        // 状态机推进（允许 CAS 静默换票短暂经过 CAS 域名，杜绝退回死锁）
         match phase {
             Phase::WaitingPortalLogin { mut stable_hits } => {
-                if !only_electricity && captured.jwxt_cookies.is_some() {
-                    // 教务已验真（例如用户手动点进教务或 CAS 静默换票刚完成），直接推进电费授权，不再死等门户 URL
+                if !only_electricity && captured.jwxt_cookies.is_some() && elec_enabled {
                     session
-                        .set_title(&format_auth_title("教务已就绪，正在授权电费会话…"))
+                        .set_title(&format_auth_title("教务已就绪，正在授权校园服务会话…"))
                         .await;
-                    session.navigate(ELECTRICITY_SSO_URL).await;
+                    session.navigate(elec_sso_url).await;
                     phase = Phase::ProbingElectricity {
                         since: Instant::now(),
                         cas_hits: 0,
@@ -738,9 +791,9 @@ pub async fn run_portal_webview_login(
                     if stable_hits >= PORTAL_STABLE_TICKS_REQUIRED {
                         if only_electricity {
                             session
-                                .set_title(&format_auth_title("门户已登录，正在授权电费会话…"))
+                                .set_title(&format_auth_title("门户已登录，正在授权校园服务会话…"))
                                 .await;
-                            session.navigate(ELECTRICITY_SSO_URL).await;
+                            session.navigate(elec_sso_url).await;
                             phase = Phase::ProbingElectricity {
                                 since: Instant::now(),
                                 cas_hits: 0,
@@ -749,7 +802,7 @@ pub async fn run_portal_webview_login(
                             session
                                 .set_title(&format_auth_title("门户已登录，正在建立教务会话…"))
                                 .await;
-                            session.navigate(JWXT_SSO_URL).await;
+                            session.navigate(jwxt_sso_url).await;
                             phase = Phase::ProbingJwxt {
                                 since: Instant::now(),
                                 cas_hits: 0,
@@ -767,18 +820,22 @@ pub async fn run_portal_webview_login(
                 mut cas_hits,
             } => {
                 if captured.jwxt_cookies.is_some() {
-                    session
-                        .set_title(&format_auth_title("教务已就绪，正在授权电费会话…"))
-                        .await;
-                    session.navigate(ELECTRICITY_SSO_URL).await;
-                    phase = Phase::ProbingElectricity {
-                        since: Instant::now(),
-                        cas_hits: 0,
-                    };
+                    if elec_enabled {
+                        session
+                            .set_title(&format_auth_title("教务已就绪，正在授权校园服务会话…"))
+                            .await;
+                        session.navigate(elec_sso_url).await;
+                        phase = Phase::ProbingElectricity {
+                            since: Instant::now(),
+                            cas_hits: 0,
+                        };
+                    } else {
+                        session.close().await;
+                        return Ok(PortalWebViewOutcome::Verified(captured));
+                    }
                 } else if is_cas_or_login_bounce_url(&current_url) {
                     cas_hits = cas_hits.saturating_add(1);
                     if cas_hits >= CAS_BOUNCE_TICKS_REQUIRED {
-                        // 持续停留在 CAS 登录表单才退回等待态，避免把正常的静默换票 302 误判为未登录
                         session.set_title(&initial_title).await;
                         phase = Phase::WaitingPortalLogin { stable_hits: 0 };
                     } else {
@@ -787,11 +844,10 @@ pub async fn run_portal_webview_login(
                 } else if is_jwxt_local_login_url(&current_url)
                     || since.elapsed() > JWXT_SSO_TIMEOUT
                 {
-                    // SSO 异常或被正方踢到本地登录页：回到门户磁贴中心引导用户手动点击，绝不循环跳旧 URL
                     session
                         .set_title(&format_auth_title("请在门户点击「教务系统」继续"))
                         .await;
-                    session.navigate(PORTAL_FALLBACK_URL).await;
+                    session.navigate(portal_fallback_url).await;
                     phase = Phase::WaitingManualServices;
                 } else {
                     phase = Phase::ProbingJwxt { since, cas_hits: 0 };
@@ -811,22 +867,19 @@ pub async fn run_portal_webview_login(
                     }
                 } else if elec_network_unreachable || since.elapsed() > ELECTRICITY_SSO_TIMEOUT {
                     if !only_electricity && captured.jwxt_cookies.is_some() {
-                        // 全量登录下教务已验真、电费受校外/网络限制失败：自动关窗保留教务，不让用户干等
                         session.close().await;
                         return Ok(PortalWebViewOutcome::Verified(captured));
                     }
                     session
                         .set_title(&format_auth_title("请在门户点击「电费查询」或关闭"))
                         .await;
-                    session.navigate(PORTAL_FALLBACK_URL).await;
+                    session.navigate(portal_fallback_url).await;
                     phase = Phase::WaitingManualServices;
                 } else {
                     phase = Phase::ProbingElectricity { since, cas_hits: 0 };
                 }
             }
-            Phase::WaitingManualServices => {
-                // 此阶段不再自动导航，完全由用户在门户点击磁贴（新窗口已在当前窗内拦截）或手动关窗
-            }
+            Phase::WaitingManualServices => {}
         }
 
         tokio::time::sleep(POLL_INTERVAL).await;

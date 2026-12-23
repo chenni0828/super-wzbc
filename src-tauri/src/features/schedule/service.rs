@@ -15,10 +15,13 @@ use crate::shared::ApiResponse;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const JWXT_SCHEDULE_INDEX_URL: &str =
-    "https://eas.wzbc.edu.cn/jwglxt/kbcx/xskbcx_cxXskbcxIndex.html?gnmkdm=N2151&layout=default";
-pub const JWXT_SCHEDULE_DATA_URL: &str =
-    "https://eas.wzbc.edu.cn/jwglxt/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151";
+pub fn jwxt_schedule_index_url() -> String {
+    crate::shared::school::active_school_manifest().jwxt_schedule_index_url()
+}
+
+pub fn jwxt_schedule_data_url() -> String {
+    crate::shared::school::active_school_manifest().jwxt_schedule_query_url()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -387,13 +390,15 @@ async fn post_jwxt_schedule_query(
         ("kclxdm", ""),
     ];
 
+    let data_url = jwxt_schedule_data_url();
+    let index_url = jwxt_schedule_index_url();
     let resp = state
         .http
         .post_form(
-            JWXT_SCHEDULE_DATA_URL,
+            &data_url,
             cookies,
             &form,
-            Some(JWXT_SCHEDULE_INDEX_URL),
+            Some(&index_url),
         )
         .await?;
 
@@ -443,9 +448,10 @@ pub async fn fetch_jwxt_schedule_with_cookies(
         && term_code.is_none()
         && primary.as_ref().is_err_and(|e| !e.contains("429"))
     {
+        let index_url = jwxt_schedule_index_url();
         if let Ok(resp) = state
             .http
-            .get_text(JWXT_SCHEDULE_INDEX_URL, cookies, None)
+            .get_text(&index_url, cookies, None)
             .await
         {
             if expired(resp.status, &resp.final_url) {

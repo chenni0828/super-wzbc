@@ -30,7 +30,18 @@ pub const FRIEND_LINKS: &[StaticFriendLink] = &[StaticFriendLink {
 }];
 
 pub fn list_friend_links() -> Vec<FriendLinkItem> {
-    list_friend_links_from(FRIEND_LINKS)
+    crate::shared::school::active_school_manifest()
+        .friend_links
+        .iter()
+        .filter(|item| validate_https_url(&item.url).is_ok())
+        .map(|item| FriendLinkItem {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            description: item.description.clone(),
+            url: item.url.clone(),
+            tag: item.tag.clone(),
+        })
+        .collect()
 }
 
 pub fn list_friend_links_from(entries: &[StaticFriendLink]) -> Vec<FriendLinkItem> {
@@ -47,8 +58,17 @@ pub fn list_friend_links_from(entries: &[StaticFriendLink]) -> Vec<FriendLinkIte
         .collect()
 }
 
-pub fn resolve_friend_link_url(id: &str) -> Result<&'static str, String> {
-    resolve_friend_link_url_from(id, FRIEND_LINKS)
+pub fn resolve_friend_link_url(id: &str) -> Result<String, String> {
+    let clean_id = id.trim();
+    if clean_id.is_empty() {
+        return Err("友情链接标识不能为空".to_string());
+    }
+    let manifest = crate::shared::school::active_school_manifest();
+    let Some(entry) = manifest.friend_links.iter().find(|item| item.id == clean_id) else {
+        return Err("未找到对应的友情链接配置".to_string());
+    };
+    validate_https_url(&entry.url)?;
+    Ok(entry.url.clone())
 }
 
 pub fn resolve_friend_link_url_from<'a>(
@@ -77,12 +97,13 @@ pub fn validate_https_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
-/// 生成带时间戳的脱敏诊断日志文件名，如 `SuperWZBC-logs-20261214-182000.txt`。
+/// 生成带时间戳的脱敏诊断日志文件名，如 `<AppName>-logs-20261214-182000.txt`。
 pub fn build_export_log_filename() -> String {
     let stamp = Utc::now()
         .with_timezone(&shanghai_offset())
         .format("%Y%m%d-%H%M%S");
-    format!("SuperWZBC-logs-{}.txt", stamp)
+    let app_name = &crate::shared::school::active_school_manifest().app_name;
+    format!("{}-logs-{}.txt", app_name, stamp)
 }
 
 /// 汇总应用诊断头、后端脱敏日志与前端传入缓冲，统一再次脱敏并生成导出文本。

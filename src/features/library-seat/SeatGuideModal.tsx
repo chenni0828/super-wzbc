@@ -1,4 +1,5 @@
 import { Bell, MapPin, X } from "lucide-react";
+import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import { useViewportMode } from "../../platform/viewport";
 import { ModalSheet } from "../../shared/ModalSheet";
 
@@ -38,7 +39,7 @@ export function SeatGuideModal({ open, onClose }: SeatGuideModalProps) {
             公告与使用指南
           </h3>
           <p className="shared-modal__subtitle">
-            温州商学院图书馆固定专有座位 · 使用指南 v2.0
+            {SCHOOL_MANIFEST.librarySeat?.guideTitle ?? `${SCHOOL_MANIFEST.schoolName}图书馆固定专有座位 · 使用指南`}
           </p>
         </div>
         <button
@@ -129,7 +130,10 @@ export function SeatGuideModal({ open, onClose }: SeatGuideModalProps) {
             </li>
             <li>
               如在使用中遇到系统问题，请反馈图书馆：
-              <span className="tabular">lib@wzbc.edu.cn</span>。本应用不提供任何远程代签到功能。
+              <span className="tabular">
+                {SCHOOL_MANIFEST.librarySeat?.supportEmail ?? SCHOOL_MANIFEST.supportEmail ?? "学校图书馆技术支持"}
+              </span>
+              。本应用不提供任何远程代签到功能。
             </li>
           </ul>
         </section>

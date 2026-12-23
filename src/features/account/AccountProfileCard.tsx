@@ -1,4 +1,5 @@
 import { User } from "lucide-react";
+import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import { formatStudentSubline } from "./formatUtils";
 import type { AccountState } from "./types";
 import "./account.css";
@@ -53,9 +54,9 @@ export function AccountProfileCard({
     : null;
 
   const sublineText = hasPortalProfile
-    ? academicSubline ?? "已连接温州商学院智慧门户"
+    ? academicSubline ?? `已连接${SCHOOL_MANIFEST.schoolName}智慧门户`
     : hasChaoxingProfile
-      ? "尚未绑定智慧门户，绑定后同步课表与电费"
+      ? "尚未绑定智慧门户，绑定后同步课表与校园数据"
       : "授权智慧门户或学习通后自动同步个人资料";
 
   const avatarGlyph =

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ExternalLink, RefreshCw } from "lucide-react";
+import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import {
   FloatingNotice,
   type FloatingNoticeTone,
@@ -671,7 +672,9 @@ export function LibrarySeatDetailPage({
       />
 
       <div className="seat-footer-bar">
-        <span className="seat-footnote">来源：温州商学院图书馆固定座位系统</span>
+        <span className="seat-footnote">
+          来源：{SCHOOL_MANIFEST.librarySeat?.sourceLabel ?? `${SCHOOL_MANIFEST.schoolName}图书馆固定座位系统`}
+        </span>
         <button
           type="button"
           className="btn-ghost seat-official-link"
