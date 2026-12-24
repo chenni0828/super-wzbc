@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ChevronDown, LogOut, RefreshCw } from "lucide-react";
-import { formatVerifiedTime } from "./formatUtils";
+import { formatSubServiceShortName, formatVerifiedTime } from "./formatUtils";
 import type {
   AccountConnectionStatus,
   AccountProviderDescriptor,
@@ -56,12 +56,6 @@ function getStatusMeta(status: AccountConnectionStatus): {
         helper: "尚未授权登录，相关页面暂以占位符展示",
       };
   }
-}
-
-function formatSubServiceShortName(serviceId: string, label: string): string {
-  if (serviceId === "jwxt") return "教务";
-  if (serviceId === "electricity") return "电费/座位";
-  return label.replace(/会话$/, "");
 }
 
 function buildCompactSummaryLine(

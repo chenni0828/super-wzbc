@@ -1,8 +1,9 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { ChevronRight } from "lucide-react";
 import { useSharedSnapshot } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
+import type { MetricCardUrgency } from "../../shared/metricCardPriority";
 import type { ExamItem, ExamsListResponse } from "./types";
 import {
   EXAMS_LIST_CACHE_KEY,
@@ -17,6 +18,13 @@ interface ExamsMetricCardProps {
   dataOverride?: ExamsListResponse | null;
   /** 可选覆盖当前时间戳（毫秒），便于确定性冒烟测试 */
   nowMsOverride?: number;
+  /** 可选向首页上报排序紧急度与最近考试天数，避免首页重复请求 */
+  onStatusChange?: (report: ExamsCardStatusReport) => void;
+}
+
+export interface ExamsCardStatusReport {
+  urgency: MetricCardUrgency;
+  daysUntilNextExam: number | null;
 }
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -181,26 +189,28 @@ export function ExamsMetricCard({
   onOpenDetail,
   dataOverride,
   nowMsOverride,
+  onStatusChange,
 }: ExamsMetricCardProps) {
   const fetched = useSharedSnapshot(
     EXAMS_LIST_CACHE_KEY, refreshKey, fetchSharedExamsList, dataOverride === undefined
   );
   const data = dataOverride !== undefined ? dataOverride : fetched;
 
-  const hasTimedUpcoming = useMemo(() => {
+  const hasUpcomingExam = useMemo(() => {
     if (!data || data.items.length === 0) return false;
     const now = nowMsOverride ?? Date.now();
     return data.items.some((item) => {
       const startMs = item.startsAt ? Date.parse(item.startsAt) : Number.NaN;
       const endMs = item.endsAt ? Date.parse(item.endsAt) : Number.NaN;
-      if (Number.isNaN(endMs) || endMs <= now) return false;
-      return Number.isNaN(startMs) || startMs - now <= ONE_DAY_MS;
+      const isUpcoming = !Number.isNaN(startMs) && startMs > now;
+      const isNotEnded = !Number.isNaN(endMs) && endMs > now;
+      return isUpcoming || isNotEnded;
     });
   }, [data, nowMsOverride]);
 
   const effectiveNowMs = useLiveClock({
     intervalMs: 60_000,
-    enabled: hasTimedUpcoming,
+    enabled: hasUpcomingExam,
     overrideMs: nowMsOverride,
   });
 
@@ -208,6 +218,56 @@ export function ExamsMetricCard({
     () => buildExamCardView(data, effectiveNowMs),
     [data, effectiveNowMs]
   );
+
+  const examUrgency = useMemo<{
+    urgency: MetricCardUrgency;
+    daysUntilNextExam: number | null;
+  }>(() => {
+    if (!data || data.items.length === 0) {
+      return { urgency: "empty", daysUntilNextExam: null };
+    }
+    const active = data.items.filter((item) => {
+      const endMs = item.endsAt ? Date.parse(item.endsAt) : Number.NaN;
+      return Number.isNaN(endMs) || endMs > effectiveNowMs;
+    });
+    if (active.length === 0) {
+      return { urgency: "empty", daysUntilNextExam: null };
+    }
+    const inProgress = active.some((item) => {
+      const startMs = item.startsAt ? Date.parse(item.startsAt) : Number.NaN;
+      const endMs = item.endsAt ? Date.parse(item.endsAt) : Number.NaN;
+      return (
+        !Number.isNaN(startMs) &&
+        !Number.isNaN(endMs) &&
+        effectiveNowMs >= startMs &&
+        effectiveNowMs < endMs
+      );
+    });
+    if (inProgress) {
+      return { urgency: "critical", daysUntilNextExam: 0 };
+    }
+    const dated = active
+      .map((item) => ({
+        startMs: item.startsAt ? Date.parse(item.startsAt) : Number.NaN,
+      }))
+      .filter((entry) => !Number.isNaN(entry.startMs))
+      .sort((a, b) => a.startMs - b.startMs);
+    if (dated.length === 0) {
+      return { urgency: "normal", daysUntilNextExam: null };
+    }
+    const diffMs = dated[0].startMs - effectiveNowMs;
+    return {
+      urgency: diffMs <= ONE_DAY_MS ? "attention" : "normal",
+      daysUntilNextExam: Math.max(0, Math.ceil(diffMs / ONE_DAY_MS)),
+    };
+  }, [data, effectiveNowMs]);
+
+  useEffect(() => {
+    onStatusChange?.({
+      urgency: examUrgency.urgency,
+      daysUntilNextExam: examUrgency.daysUntilNextExam,
+    });
+  }, [onStatusChange, examUrgency.urgency, examUrgency.daysUntilNextExam]);
 
   const valueMotion = useMetricValueMotion(
     `${view.valueText}|${view.unitText ?? ""}`

@@ -65,3 +65,12 @@ export function formatStudentSubline(
   if (cls) return cls;
   return major;
 }
+
+export function formatSubServiceShortName(
+  serviceId: string,
+  label: string
+): string {
+  if (serviceId === "jwxt") return "教务";
+  if (serviceId === "electricity") return "电费/座位";
+  return label.replace(/会话$/, "");
+}

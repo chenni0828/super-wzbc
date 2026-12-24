@@ -3,6 +3,7 @@ import { ChevronRight } from "lucide-react";
 import { useSharedSnapshot } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
+import type { MetricCardUrgency } from "../../shared/metricCardPriority";
 import { resolveCountdownMetrics } from "./dateUtils";
 import type { CountdownOverviewSummary } from "./types";
 import {
@@ -13,6 +14,7 @@ import "../../shared/metricCard.css";
 
 export interface CountdownCardStatusReport {
   hasCountdowns: boolean;
+  urgency: MetricCardUrgency;
 }
 
 interface CountdownMetricCardProps {
@@ -43,10 +45,6 @@ export function CountdownMetricCard({
   );
   const data = dataOverride !== undefined ? dataOverride : fetched;
   const hasCountdowns = Boolean(data && data.totalCount > 0 && data.featuredItem);
-
-  useEffect(() => {
-    onStatusChange?.({ hasCountdowns });
-  }, [hasCountdowns, onStatusChange]);
 
   const nowMs = useLiveClock({
     intervalMs: "midnight",
@@ -96,6 +94,16 @@ export function CountdownMetricCard({
       accessibleSummary: `倒计时，${item.title} ${prefix} ${metrics.displayDays} 天`,
     };
   }, [data, nowMs]);
+
+  const urgency: MetricCardUrgency = !hasCountdowns
+    ? "empty"
+    : view?.isNotice
+      ? "attention"
+      : "normal";
+
+  useEffect(() => {
+    onStatusChange?.({ hasCountdowns, urgency });
+  }, [hasCountdowns, urgency, onStatusChange]);
 
   const valueMotion = useMetricValueMotion(
     view ? `${view.prefixText ?? ""}|${view.valueText}|${view.unitText ?? ""}` : "empty"

@@ -6,6 +6,7 @@ import {
 } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
+import type { MetricCardUrgency } from "../../shared/metricCardPriority";
 import { getElectricitySummary } from "./api";
 import {
   computeElectricityPrediction,
@@ -20,6 +21,7 @@ export const ELECTRICITY_SUMMARY_CACHE_KEY = "electricity.summary";
 export interface ElectricityCardStatusReport {
   urgent: { title: string; detail: string } | null;
   lastSyncedAt: string | null;
+  urgency: MetricCardUrgency;
 }
 
 interface ElectricityMetricCardProps {
@@ -90,6 +92,14 @@ export function ElectricityMetricCard({
   const isUrgent = prediction.status === "depleted";
   const isNotice =
     prediction.status === "counting" && (prediction.days ?? 0) === 0;
+  const urgency: MetricCardUrgency =
+    prediction.status === "empty"
+      ? "empty"
+      : isUrgent
+        ? "critical"
+        : isNotice
+          ? "attention"
+          : "normal";
 
   const urgentTitle = (() => {
     if (!isUrgent) return null;
@@ -113,8 +123,9 @@ export function ElectricityMetricCard({
           ? { title: urgentTitle, detail: urgentDetail }
           : null,
       lastSyncedAt: reportedSyncedAt,
+      urgency,
     });
-  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt]);
+  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt, urgency]);
 
   const valueMotionKey = (() => {
     if (prediction.status === "empty") return "empty|--";

@@ -6,6 +6,7 @@ import {
 } from "../../shared/snapshotCache";
 import { useLiveClock } from "../../shared/useLiveClock";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
+import type { MetricCardUrgency } from "../../shared/metricCardPriority";
 import { getTasksSummary, listTasks } from "./api";
 import {
   TASKS_SNAPSHOT_CACHE_KEY,
@@ -22,6 +23,7 @@ import "../../shared/metricCard.css";
 export interface TasksCardStatusReport {
   urgent: { title: string; detail: string } | null;
   lastSyncedAt: string | null;
+  urgency: MetricCardUrgency;
 }
 
 interface TasksMetricCardProps {
@@ -224,6 +226,14 @@ export function TasksMetricCard({
   // 严格按 §2.1.1 三档严重度：已逾期属紧急（红）；24h 内临近截止属注意（反色胶囊，不用红）
   const isUrgent = effectiveOverdueCount > 0;
   const isNotice = !isUrgent && hasCriticalPending;
+  const urgency: MetricCardUrgency =
+    !hasCount && listSnapshot === null
+      ? "empty"
+      : isUrgent
+        ? "critical"
+        : isNotice
+          ? "attention"
+          : "normal";
 
   const urgentTitle = isUrgent ? `${effectiveOverdueCount} 项任务已逾期` : null;
 
@@ -244,8 +254,9 @@ export function TasksMetricCard({
           ? { title: urgentTitle, detail: urgentDetail }
           : null,
       lastSyncedAt: reportedSyncedAt,
+      urgency,
     });
-  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt]);
+  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt, urgency]);
 
   let footerText = "等待学习通同步";
   if (isUrgent) {

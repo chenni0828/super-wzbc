@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { readMemorySnapshot } from "../../shared/snapshotCache";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
+import type { MetricCardUrgency } from "../../shared/metricCardPriority";
 import type { QuestionBankOverviewSummary } from "./types";
 import {
   fetchSharedQuestionBankOverview,
@@ -11,6 +12,7 @@ import "../../shared/metricCard.css";
 
 export interface QuestionBankCardStatusReport {
   hasBanks: boolean;
+  urgency: MetricCardUrgency;
 }
 
 interface QuestionBankMetricCardProps {
@@ -63,10 +65,18 @@ export function QuestionBankMetricCard({
 
   const data = dataOverride !== undefined ? dataOverride : fetched;
   const hasBanks = Boolean(data && data.bankCount > 0);
+  const todayTotal = data
+    ? (data.todayTotalRemaining ?? data.dueCount + (data.todayNewRemaining ?? 0))
+    : 0;
+  const urgency: MetricCardUrgency = hasBanks
+    ? todayTotal > 0
+      ? "attention"
+      : "normal"
+    : "empty";
 
   useEffect(() => {
-    onStatusChange?.({ hasBanks });
-  }, [hasBanks, onStatusChange]);
+    onStatusChange?.({ hasBanks, urgency });
+  }, [hasBanks, urgency, onStatusChange]);
 
   const view = useMemo(() => {
     if (!data || data.bankCount === 0) {

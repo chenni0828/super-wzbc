@@ -3,6 +3,7 @@ import { ChevronRight } from "lucide-react";
 import { refreshSeat, useSeatSnapshot } from "./seatSnapshot";
 import { useLiveClock } from "../../shared/useLiveClock";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
+import type { MetricCardUrgency } from "../../shared/metricCardPriority";
 import {
   computeShanghaiServiceWindow,
   evaluateAttendanceGuard,
@@ -16,6 +17,7 @@ export interface LibrarySeatCardStatusReport {
   urgent: { title: string; detail: string } | null;
   lastSyncedAt: string | null;
   hasSeat: boolean;
+  urgency: MetricCardUrgency;
 }
 
 interface LibrarySeatMetricCardProps {
@@ -65,6 +67,13 @@ export function LibrarySeatMetricCard({
 
   const isAbsenceAlert = Boolean(hasSeat && guard && guard.isAbsenceUrgent);
   const isCheckInNotice = Boolean(hasSeat && guard && guard.needsCheckInNow);
+  const urgency: MetricCardUrgency = !hasSeat
+    ? "empty"
+    : isAbsenceAlert
+      ? "critical"
+      : isCheckInNotice
+        ? "attention"
+        : "normal";
   const seatLabel = mySeat?.seatLabel ?? "已分配固定座位";
   const shortPlace = mySeat?.zone ?? mySeat?.seatLabel ?? "固定座位";
   const urgentTitle =
@@ -88,8 +97,9 @@ export function LibrarySeatMetricCard({
           : null,
       lastSyncedAt: reportedSyncedAt,
       hasSeat,
+      urgency,
     });
-  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt, hasSeat]);
+  }, [onStatusChange, urgentTitle, urgentDetail, reportedSyncedAt, hasSeat, urgency]);
 
   const mainValue =
     mySeat && guard
