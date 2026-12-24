@@ -22,6 +22,7 @@ import { AdminBankPanel } from "./AdminBankPanel";
 import { AdminInvitesPanel } from "./AdminInvitesPanel";
 import { AdminLoginCard } from "./AdminLoginCard";
 import { AdminPolicyPanel } from "./AdminPolicyPanel";
+import { encodeOfficialBankPayload } from "./officialBankPayload";
 import type {
   AdminActionOutcome,
   AdminConnection,
@@ -48,30 +49,6 @@ const TABS: ReadonlyArray<{ id: AdminTab; label: string }> = [
 ];
 
 const TAB_ORDER: readonly AdminTab[] = TABS.map((item) => item.id);
-
-async function encodeOfficialBankPayload(content: string): Promise<string> {
-  const bytes = new TextEncoder().encode(content);
-  let payloadBytes: Uint8Array = bytes;
-  if (typeof CompressionStream !== "undefined") {
-    try {
-      const stream = new CompressionStream("gzip");
-      const writer = stream.writable.getWriter();
-      await writer.write(bytes);
-      await writer.close();
-      const compressed = await new Response(stream.readable).arrayBuffer();
-      payloadBytes = new Uint8Array(compressed);
-    } catch {
-      payloadBytes = bytes;
-    }
-  }
-  let binary = "";
-  for (let offset = 0; offset < payloadBytes.length; offset += 0x8000) {
-    binary += String.fromCharCode(
-      ...payloadBytes.subarray(offset, offset + 0x8000)
-    );
-  }
-  return btoa(binary);
-}
 
 export function AdminPortalPage() {
   const [connection, setConnection] = useState<AdminConnection>({
@@ -396,7 +373,17 @@ export function AdminPortalPage() {
       };
       if (itemId) body.itemId = itemId;
       if (input.content) {
-        body.payloadGzipBase64 = await encodeOfficialBankPayload(input.content);
+        try {
+          body.payloadGzipBase64 = await encodeOfficialBankPayload(input.content);
+        } catch (error) {
+          return {
+            ok: false,
+            message:
+              error instanceof Error
+                ? error.message
+                : "题库压缩失败，请检查浏览器兼容性后重试",
+          };
+        }
       }
       const res = await adminFetch("POST", "/admin/catalog", body);
       if (res.ok) {
