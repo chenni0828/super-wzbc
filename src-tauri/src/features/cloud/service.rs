@@ -379,7 +379,7 @@ pub async fn login(state: &AppState, input: CloudLoginInput) -> ApiResponse<Clou
     };
 
     let session = match client
-        .appwrite_email_login(&cfg, &input.email, &input.password)
+        .appwrite_email_login(&cfg, &input.email, &input.password, input.otp.as_deref(), input.recovery)
         .await
     {
         Ok(s) => s,
@@ -441,7 +441,7 @@ pub async fn login(state: &AppState, input: CloudLoginInput) -> ApiResponse<Clou
                 "INSERT INTO cloud_sessions (
                      id, user_id, email, display_name, school_id, owner_space_id, role,
                      mfa_enabled, last_verified_at, updated_at
-                 ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)
+                 ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?8, ?7, ?7)
                  ON CONFLICT(id) DO UPDATE SET
                      user_id = excluded.user_id,
                      email = excluded.email,
@@ -449,6 +449,7 @@ pub async fn login(state: &AppState, input: CloudLoginInput) -> ApiResponse<Clou
                      school_id = excluded.school_id,
                      owner_space_id = excluded.owner_space_id,
                      role = excluded.role,
+                     mfa_enabled = excluded.mfa_enabled,
                      last_verified_at = excluded.last_verified_at,
                      updated_at = excluded.updated_at",
                 params![
@@ -458,7 +459,8 @@ pub async fn login(state: &AppState, input: CloudLoginInput) -> ApiResponse<Clou
                     resolved_school,
                     owner_space_id,
                     role,
-                    now
+                    now,
+                    session.mfa_enabled
                 ],
             )
             .map_err(|e| format!("保存云账号会话失败：{}", e))?;

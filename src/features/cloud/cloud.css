@@ -4,6 +4,108 @@
   gap: var(--space-4);
 }
 
+.web-auth {
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: max(28px, env(safe-area-inset-top)) 16px max(20px, env(safe-area-inset-bottom));
+  background: var(--bg-surface);
+  align-items: center;
+}
+
+.web-auth > .cloud-card {
+  width: min(100%, 440px);
+  margin-top: auto;
+  padding: clamp(22px, 5vw, 38px);
+  gap: 22px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 24px;
+  box-shadow: 0 12px 38px rgb(0 0 0 / 5%);
+}
+
+.web-auth__heading,
+.web-auth__switch {
+  text-align: center;
+  color: var(--ink-secondary);
+  font-size: 14px;
+}
+
+.web-auth__heading img {
+  display: block;
+  margin: 0 auto;
+  border-radius: 14px;
+}
+
+.web-auth__heading h1 {
+  margin: 16px 0 6px;
+  font-size: clamp(22px, 6vw, 26px);
+  color: var(--ink-primary);
+  line-height: 1.35;
+}
+
+.web-auth__heading p {
+  margin: 0;
+  font-size: 13px;
+  text-wrap: balance;
+}
+
+.web-auth .cloud-form {
+  gap: 16px;
+}
+
+.web-auth .cloud-login-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.web-auth .cloud-field__label,
+.web-auth .cloud-link-button {
+  font-size: 14px;
+}
+
+.web-auth .cloud-field__label,
+.web-auth__switch .cloud-link-button {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.web-auth .cloud-input,
+.web-auth .btn-primary {
+  min-height: 46px;
+  font-size: 16px;
+}
+
+.web-auth .btn-primary {
+  margin-top: 6px;
+}
+
+.web-auth .cloud-input:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+}
+
+.web-auth .web-auth__settings {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: auto;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+@media (max-width: 480px) {
+  .web-auth {
+    background: var(--bg-canvas);
+  }
+
+  .web-auth > .cloud-card {
+    border: 0;
+    box-shadow: none;
+    padding: 12px 6px;
+  }
+}
+
 .cloud-card {
   border-radius: var(--radius-card);
   background-color: var(--bg-surface);

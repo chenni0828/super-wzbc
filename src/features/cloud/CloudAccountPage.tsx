@@ -1,3 +1,4 @@
+import { ContinueLogin, SecondFactor, useBrowserLogin } from "./SecondFactor";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
@@ -41,13 +42,15 @@ import {
 import { commitBankImport, listQuestionBanks } from "../question-bank/api";
 import { checkOfficialBank } from "../../../cloud/shared/officialBank";
 import "./cloud.css";
+import appIcon from "../../../src-tauri/icons/128x128.png";
 
-interface CloudAccountPageProps {
+type CloudAccountPageProps = {
   onOpenBank?: (bankId: string) => void;
-  onBack: () => void;
-  onOpenSubPage: (page: AccountSubPageId) => void;
   onDataChanged?: () => void;
-}
+} & (
+  | { webEntry: true; onBack?: never; onOpenSubPage?: never }
+  | { webEntry?: false; onBack: () => void; onOpenSubPage: (page: AccountSubPageId) => void }
+);
 
 type AuthTabId = "login" | "register";
 
@@ -98,6 +101,7 @@ function CloudPasswordInput({
 }
 
 export function CloudAccountPage({
+  webEntry,
   onOpenBank,
   onBack,
   onOpenSubPage,
@@ -136,6 +140,8 @@ export function CloudAccountPage({
     mcpUrl: SCHOOL_MANIFEST.cloud.mcpUrl || "",
     webAppUrl: SCHOOL_MANIFEST.cloud.webAppUrl || "",
   });
+  const login = useBrowserLogin(Boolean(webEntry && !statusLoading),
+    status?.runtimeConfig.appwriteEndpoint ?? "", status?.runtimeConfig.appwriteProjectId ?? "");
   const [sensitiveFindings, setSensitiveFindings] = useState<SensitiveScanFinding[] | null>(
     null
   );
@@ -217,13 +223,35 @@ export function CloudAccountPage({
     }
   };
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const cancelLogin = async () => {
     setBusy(true);
     try {
-      const res = await loginCloudAccount({ email: email.trim(), password: loginPassword });
+      await login.reset();
+      setLoginPassword("");
+      setNotice(null);
+    } catch {
+      setNotice({ message: "退出失败，请检查网络后重试。", tone: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogin = async (otp?: string, recovery?: boolean) => {
+    setBusy(true);
+    try {
+      const res = await loginCloudAccount({
+        email: login.existing || email.trim(), password: loginPassword,
+        resume: Boolean(login.existing), otp, recovery,
+      });
+      if (res.code === "MFA_REQUIRED") {
+        login.setChallenge(true);
+        if (webEntry) setLoginPassword("");
+        setNotice(otp ? { message: res.message, tone: "error" } : null);
+        return;
+      }
       if (res.ok && res.data) {
         applyStatus(res.data);
+        login.setChallenge(false);
         setLoginPassword("");
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
@@ -383,7 +411,7 @@ export function CloudAccountPage({
     }
   };
 
-  const session = status?.session ?? null;
+  const session = webEntry ? null : status?.session ?? null;
   const quota = status?.quota ?? null;
   const paused = quota?.writePaused || quota?.globalLevel === "block";
   const fullDisabled = paused || quota?.globalLevel === "throttle" || (quota?.fullLimit != null && quota.fullUsed >= quota.fullLimit);
@@ -402,8 +430,8 @@ export function CloudAccountPage({
       : 0;
 
   return (
-    <div className="cloud-page">
-      <header className="subpage-topbar">
+    <div className={webEntry ? "cloud-page web-auth" : "cloud-page"}>
+      {!webEntry && <header className="subpage-topbar">
         <button type="button" className="subpage-topbar__back" onClick={onBack}>
           <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
           <span>个人中心</span>
@@ -419,7 +447,7 @@ export function CloudAccountPage({
             <span>节点</span>
           </button>
         </div>
-      </header>
+      </header>}
 
       <FloatingNotice
         message={notice?.message ?? null}
@@ -428,7 +456,7 @@ export function CloudAccountPage({
         onClose={() => setNotice(null)}
       />
 
-      {!statusLoading && !status?.configured && (
+      {!webEntry && !statusLoading && !status?.configured && (
         <div className="cloud-warning-strip">
           <strong>尚未配置云端 Core API 地址：</strong>
           当前已绑定 Appwrite 项目{" "}
@@ -437,7 +465,7 @@ export function CloudAccountPage({
         </div>
       )}
 
-      {statusLoading ? (
+      {statusLoading || login.checking ? (
         <section className="cloud-card" aria-label="云服务加载状态">
           <EmptyStateCard
             busy
@@ -448,7 +476,15 @@ export function CloudAccountPage({
         </section>
       ) : !session ? (
         <section className="cloud-card" aria-label="云账号认证">
-          <div className="cloud-segmented" role="tablist" aria-label="账号操作方式">
+          {webEntry ? (
+            <header className="web-auth__heading">
+              <img src={appIcon} width="54" height="54" alt="" />
+              <h1>{login.challenge ? "双重验证" : authTab === "login" ? "登录" : "注册"} {SCHOOL_MANIFEST.appName}</h1>
+              <p>{login.challenge ? "完成验证后即可登录。" : login.existing ? "已在此浏览器登录云账号。" : authTab === "login"
+                ? "请使用云账号登录，教务和学习通账号无法直接使用。"
+                : `请使用${SCHOOL_MANIFEST.schoolName}的邀请码创建云账号。`}</p>
+            </header>
+          ) : !login.challenge && <div className="cloud-segmented" role="tablist" aria-label="账号操作方式">
             <button
               type="button"
               role="tab"
@@ -467,16 +503,21 @@ export function CloudAccountPage({
             >
               注册
             </button>
-          </div>
+          </div>}
 
-          {authTab === "login" && (
-            <form className="cloud-form" onSubmit={(e) => void handleLogin(e)}>
+          {login.challenge ? (
+            <SecondFactor busy={busy} onVerify={handleLogin} onCancel={cancelLogin} />
+          ) : login.existing ? (
+            <ContinueLogin email={login.existing} busy={busy} onContinue={() => void handleLogin()} onSwitch={cancelLogin} />
+          ) : authTab === "login" && (
+            <form className="cloud-form" onSubmit={(e) => { e.preventDefault(); void handleLogin(); }}>
               <div className="cloud-field">
                 <label className="cloud-field__label" htmlFor="cloud-login-email">
                   云账号邮箱
                 </label>
                 <input
                   id="cloud-login-email"
+                  autoComplete="username"
                   type="email"
                   required
                   className="cloud-input"
@@ -486,25 +527,27 @@ export function CloudAccountPage({
                 />
               </div>
               <div className="cloud-field">
-                <label className="cloud-field__label" htmlFor="cloud-login-password">
-                  密码
-                </label>
+                <div className="cloud-login-label">
+                  <label className="cloud-field__label" htmlFor="cloud-login-password">密码</label>
+                  {webEntry && <button type="button" className="cloud-link-button"
+                    onClick={() => setForgotPasswordOpen(true)}>忘记密码？</button>}
+                </div>
                 <CloudPasswordInput
                   id="cloud-login-password"
-                  placeholder="至少 8 位密码"
+                  placeholder={webEntry ? "请输入云账号密码" : "至少 8 位密码"}
                   autoComplete="current-password"
                   value={loginPassword}
                   onChange={setLoginPassword}
                 />
               </div>
-              <p className="cloud-card__subtitle">
+              {!webEntry && <p className="cloud-card__subtitle">
                 云账号与校园教务/学习通账号完全独立。退出或切换云账号不会影响本机校园会话。
-              </p>
+              </p>}
               <button type="submit" className="btn-primary" disabled={busy}>
-                <Cloud size={15} strokeWidth={2} aria-hidden="true" />
-                <span>{busy ? "登录中…" : "登录云账号"}</span>
+                {!webEntry && <Cloud size={15} strokeWidth={2} aria-hidden="true" />}
+                <span>{busy ? "登录中…" : webEntry ? "登录" : "登录云账号"}</span>
               </button>
-              <div className="cloud-login-aux">
+              {!webEntry && <div className="cloud-login-aux">
                 <button
                   type="button"
                   className="cloud-link-button"
@@ -512,11 +555,11 @@ export function CloudAccountPage({
                 >
                   忘记密码
                 </button>
-              </div>
+              </div>}
             </form>
           )}
 
-          {authTab === "register" && (
+          {!login.challenge && !login.existing && authTab === "register" && (
             <form className="cloud-form" onSubmit={(e) => void handleRegister(e)}>
               <div className="cloud-field">
                 <label className="cloud-field__label" htmlFor="cloud-reg-email">
@@ -527,7 +570,8 @@ export function CloudAccountPage({
                   type="email"
                   required
                   className="cloud-input"
-                  placeholder="用于登录与找回识别（无需发信验证）"
+                  autoComplete="email"
+                  placeholder="请输入常用邮箱"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                 />
@@ -572,7 +616,7 @@ export function CloudAccountPage({
               </div>
               <div className="cloud-field">
                 <label className="cloud-field__label" htmlFor="cloud-reg-invite">
-                  邀请码（与学校 {SCHOOL_MANIFEST.schoolId} 绑定）
+                  邀请码{!webEntry && `（与学校 ${SCHOOL_MANIFEST.schoolId} 绑定）`}
                 </label>
                 <input
                   id="cloud-reg-invite"
@@ -589,6 +633,18 @@ export function CloudAccountPage({
                 <span>{busy ? "注册中…" : "注册"}</span>
               </button>
             </form>
+          )}
+          {webEntry && !login.challenge && !login.existing && (
+            <div className="web-auth__switch">
+              {authTab === "login" ? "还没有云账号？" : "已有云账号？"}
+              <button type="button" className="cloud-link-button" disabled={busy}
+                onClick={() => {
+                  setNotice(null);
+                  setAuthTab(authTab === "login" ? "register" : "login");
+                }}>
+                {authTab === "login" ? "使用邀请码注册" : "返回登录"}
+              </button>
+            </div>
           )}
         </section>
       ) : (
@@ -761,7 +817,7 @@ export function CloudAccountPage({
             <button
               type="button"
               className="cloud-list-row cloud-management-row"
-              onClick={() => onOpenSubPage("backup-restore")}
+              onClick={() => onOpenSubPage?.("backup-restore")}
             >
               <span className="cloud-management-row__title">云端备份与恢复</span>
               <span className="cloud-management-row__status tabular">
@@ -772,7 +828,7 @@ export function CloudAccountPage({
             <button
               type="button"
               className="cloud-list-row cloud-management-row"
-              onClick={() => onOpenSubPage("sync-conflicts")}
+              onClick={() => onOpenSubPage?.("sync-conflicts")}
             >
               <span className="cloud-management-row__title">同步冲突</span>
               <span className="cloud-management-row__status tabular">
@@ -815,6 +871,13 @@ export function CloudAccountPage({
         </>
       )}
 
+      {webEntry && (
+        <button type="button" className="cloud-link-button web-auth__settings"
+          onClick={() => setConfigModalOpen(true)}>
+          <Server size={14} aria-hidden="true" />
+          {status?.configured === false ? "请先配置云服务节点" : "云服务节点设置"}
+        </button>
+      )}
       <ModalSheet
         open={forgotPasswordOpen}
         onClose={() => setForgotPasswordOpen(false)}

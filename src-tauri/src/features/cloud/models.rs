@@ -119,6 +119,9 @@ pub struct CloudRegisterResult {
 pub struct CloudLoginInput {
     pub email: String,
     pub password: String,
+    pub otp: Option<String>,
+    #[serde(default)]
+    pub recovery: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

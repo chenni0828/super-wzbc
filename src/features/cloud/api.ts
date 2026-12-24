@@ -95,6 +95,9 @@ export interface CloudRegisterResult {
 }
 
 export interface CloudLoginInput {
+  resume?: boolean;
+  otp?: string;
+  recovery?: boolean;
   email: string;
   password: string;
 }

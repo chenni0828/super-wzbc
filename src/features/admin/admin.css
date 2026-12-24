@@ -727,3 +727,21 @@
     animation: none;
   }
 }
+
+.admin-mfa {
+  max-width: 460px;
+  margin: 24px auto;
+  overflow-wrap: anywhere;
+}
+.admin-mfa p { margin: 0; }
+.admin-mfa code { user-select: all; }
+.admin-mfa__codes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+  padding: 14px;
+  background: var(--bg-canvas);
+  border-radius: var(--radius-control);
+}
+.admin-mfa [role="alert"] { color: var(--signal-critical); }
+.admin-mfa summary { cursor: pointer; }

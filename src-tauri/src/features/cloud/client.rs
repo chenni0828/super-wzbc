@@ -23,6 +23,7 @@ impl CoreApiError {
 
 #[derive(Debug, Clone)]
 pub struct AppwriteLoginSession {
+    pub mfa_enabled: bool,
     pub user_id: String,
     pub session_id: String,
     pub session_secret: String,
@@ -50,6 +51,8 @@ impl CloudHttpClient {
         cfg: &CloudRuntimeConfig,
         email: &str,
         password: &str,
+        otp: Option<&str>,
+        recovery: bool,
     ) -> Result<AppwriteLoginSession, CoreApiError> {
         let base = cfg.appwrite_endpoint.trim_end_matches('/');
         if base.is_empty() || cfg.appwrite_project_id.trim().is_empty() {
@@ -107,11 +110,82 @@ impl CloudHttpClient {
             ));
         }
 
-        Ok(AppwriteLoginSession {
+        let mut session = AppwriteLoginSession {
+            mfa_enabled: false,
             user_id,
             session_id,
             session_secret,
-        })
+        };
+        if let Err(error) = self.verify_login(cfg, &mut session, otp, recovery).await {
+            self.delete_appwrite_current_session(cfg, &session.session_secret).await;
+            return Err(error);
+        }
+        Ok(session)
+    }
+
+    async fn verify_login(
+        &self,
+        cfg: &CloudRuntimeConfig,
+        session: &mut AppwriteLoginSession,
+        otp: Option<&str>,
+        recovery: bool,
+    ) -> Result<(), CoreApiError> {
+        let project = cfg.appwrite_project_id.trim();
+        let url = format!("{}/account", cfg.appwrite_endpoint.trim_end_matches('/'));
+        let request = |method, path: &str, secret: &str| {
+            self.http.request(method, format!("{url}{path}"))
+                .header("X-Appwrite-Project", project)
+                .header(COOKIE, format!("a_session_{}={secret}", project.to_ascii_lowercase()))
+                .header(CONTENT_TYPE, "application/json")
+        };
+        let network = |_| CoreApiError::internal("无法连接云端认证服务，请稍后重试");
+        let required = |message: &str| CoreApiError {
+            code: ApiCode::MfaRequired,
+            message: message.to_string(),
+            data: None,
+        };
+        let mut challenged = false;
+        loop {
+            let response = request(reqwest::Method::GET, "", &session.session_secret)
+                .send().await.map_err(network)?;
+            let status = response.status();
+            let profile: Value = serde_json::from_str(&response.text().await.map_err(network)?)
+                .unwrap_or(Value::Null);
+            if status.is_success() && profile["$id"].as_str() == Some(session.user_id.as_str()) {
+                session.mfa_enabled = profile["mfa"].as_bool().unwrap_or(false);
+                return Ok(());
+            }
+            if challenged || profile["type"] != "user_more_factors_required" {
+                return Err(CoreApiError::internal("无法核实登录账号，请重新登录"));
+            }
+            let code = otp.map(str::trim).filter(|s| !s.is_empty())
+                .ok_or_else(|| required("请输入动态码或一次性恢复码"))?;
+            let path = "/mfa/challenges";
+            let factor = if recovery { "recoverycode" } else { "totp" };
+            let response = request(reqwest::Method::POST, path, &session.session_secret)
+                .body(json!({ "factor": factor }).to_string())
+                .send().await.map_err(network)?;
+            if !response.status().is_success() {
+                return Err(required("无法发起验证，请检查验证方式或稍后再试"));
+            }
+            let challenge: Value = serde_json::from_str(&response.text().await.map_err(network)?)
+                .unwrap_or(Value::Null);
+            let id = challenge["$id"].as_str().ok_or_else(|| required("未获取到验证请求"))?;
+            let response = request(reqwest::Method::PUT, path, &session.session_secret)
+                .body(json!({ "challengeId": id, "otp": code }).to_string())
+                .send().await.map_err(network)?;
+            if !response.status().is_success() {
+                return Err(required("验证码不正确或已过期，请重试"));
+            }
+            let headers = response.headers().clone();
+            let result: Value = serde_json::from_str(&response.text().await.map_err(network)?)
+                .unwrap_or(Value::Null);
+            let secret = extract_appwrite_session_secret(&headers, &result, cfg);
+            if !secret.is_empty() {
+                session.session_secret = secret;
+            }
+            challenged = true;
+        }
     }
 
     /// 使用会话凭据换取短期 JWT（用于调用 Core API），若不可用则直接回退传 `X-Appwrite-Session`。

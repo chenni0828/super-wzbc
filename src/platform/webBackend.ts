@@ -1,3 +1,4 @@
+import { browserAccount, signIn } from "../features/cloud/webAuth";
 import { Account } from "appwrite";
 import { createAppwriteClient } from "../lib/appwrite";
 import type { ApiCode, ApiResponse } from "./contracts";
@@ -3247,19 +3248,8 @@ async function handleWebCommandInner<T>(
       if (!cfg.appwriteEndpoint || !cfg.appwriteProjectId || !cfg.coreApiUrl) {
         return err("VALIDATION_ERROR", "请先点击右上角「节点」配置 Appwrite 与 Core API 地址");
       }
-      try {
-        const client = createAppwriteClient(cfg.appwriteEndpoint, cfg.appwriteProjectId);
-        const account = new Account(client);
-        await account.createEmailPasswordSession({
-          email: req.email.trim(),
-          password: req.password,
-        });
-      } catch (e) {
-        return err(
-          "UNAUTHENTICATED",
-          `邮箱或密码验证失败：${e instanceof Error ? e.message : String(e)}`
-        );
-      }
+      const auth = await signIn(browserAccount(cfg.appwriteEndpoint, cfg.appwriteProjectId), req);
+      if (auth.code !== "OK") return err(auth.code, auth.message);
       const headRes = await callCoreApiFromWeb<{
         head?: {
           headVersion?: number;
@@ -3274,7 +3264,7 @@ async function handleWebCommandInner<T>(
           isAdmin?: boolean;
         };
       }>(cfg, "GET", `/sync/head?schoolId=${SCHOOL_MANIFEST.schoolId}`, true);
-      if (!headRes.ok || !headRes.data?.profile || headRes.data.profile.schoolId !== SCHOOL_MANIFEST.schoolId) {
+      if (!headRes.ok || !headRes.data?.profile || headRes.data.profile.userId !== auth.user.$id || headRes.data.profile.schoolId !== SCHOOL_MANIFEST.schoolId) {
         const client = createAppwriteClient(cfg.appwriteEndpoint, cfg.appwriteProjectId);
         await new Account(client).deleteSession({ sessionId: "current" }).catch(() => undefined);
         return err(headRes.ok ? "SCHOOL_MISMATCH" : headRes.code, headRes.ok ? "账号学校不符" : headRes.message);
@@ -3288,7 +3278,7 @@ async function handleWebCommandInner<T>(
         schoolId: p.schoolId,
         ownerSpaceId: nextSpaceId,
         role: p.isAdmin ? "admin" : "user",
-        mfaEnabled: false,
+        mfaEnabled: auth.user.mfa,
         lastVerifiedAt: nowIso(),
       };
       meta.activeOwnerSpaceId = nextSpaceId;

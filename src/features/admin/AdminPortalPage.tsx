@@ -1,3 +1,4 @@
+import { AdminMfaSetup } from "./AdminMfaSetup";
 import {
   useCallback,
   useEffect,
@@ -81,6 +82,7 @@ export function AdminPortalPage() {
     coreApiUrl: SCHOOL_MANIFEST.cloud.coreApiUrl || "",
   });
 
+  const [setupEmail, setSetupEmail] = useState("");
   const [authenticated, setAuthenticated] = useState(false);
   const [adminEmail, setAdminEmail] = useState("");
   const [tab, setTab] = useState<AdminTab>("invites");
@@ -154,6 +156,9 @@ export function AdminPortalPage() {
           }
         );
       } catch (err) {
+        if ((err as { code?: number }).code === 401) {
+          return { ok: false, code: "SESSION_EXPIRED", message: "请重新登录并完成验证", data: null };
+        }
         return {
           ok: false,
           code: "INTERNAL_ERROR",
@@ -196,6 +201,7 @@ export function AdminPortalPage() {
               res.code === "SESSION_EXPIRED")
         );
         if (accessBlocked) {
+          if (accessBlocked.code === "MFA_REQUIRED") setSetupEmail(adminEmail);
           setAuthenticated(false);
           setAdminEmail("");
           setInvites([]);
@@ -212,13 +218,15 @@ export function AdminPortalPage() {
             catalog: null,
           });
           setLoadedOnce(false);
+          if (accessBlocked.code === "MFA_REQUIRED") {
+            setNotice(null);
+            return;
+          }
           setNotice({
             message:
               accessBlocked.code === "FORBIDDEN"
-                ? "当前账号没有管理员权限，已退出"
-                : accessBlocked.code === "MFA_REQUIRED"
-                  ? "当前账号需要完成双重验证（TOTP）后才能进入后台"
-                  : "登录已过期，请重新登录",
+                ? "当前账号没有管理员权限，请切换账号"
+                : "登录已过期，请重新登录",
             tone: "error",
           });
           return;
@@ -260,7 +268,7 @@ export function AdminPortalPage() {
         setLoadedOnce(true);
       }
     },
-    [adminFetch]
+    [adminFetch, adminEmail]
   );
 
   useEffect(() => {
@@ -270,6 +278,7 @@ export function AdminPortalPage() {
   }, [authenticated, loadAdminData]);
 
   const handleAuthenticated = (email: string) => {
+    setSetupEmail("");
     setAdminEmail(email);
     setAuthenticated(true);
     setLoadedOnce(false);
@@ -287,6 +296,7 @@ export function AdminPortalPage() {
     } catch {
       void 0;
     }
+    setSetupEmail("");
     setAuthenticated(false);
     setAdminEmail("");
     setInvites([]);
@@ -582,7 +592,10 @@ export function AdminPortalPage() {
           onClose={() => setNotice(null)}
         />
 
-        {!authenticated ? (
+        {setupEmail ? (
+          <AdminMfaSetup connection={connection} email={setupEmail}
+            onEnabled={() => handleAuthenticated(setupEmail)} onExit={handleSignOut} />
+        ) : !authenticated ? (
           <AdminLoginCard
             connection={connection}
             onConnectionChange={setConnection}

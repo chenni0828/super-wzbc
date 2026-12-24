@@ -51,7 +51,7 @@ function WebEntry() {
   }, []);
   if (phase === "checking") return <p>正在验证登录状态…</p>;
   if (phase === "retry") return <button onClick={() => location.reload()}>无法验证登录，点击重试</button>;
-  if (phase === "login") return <CloudAccountPage onBack={() => history.back()} onOpenSubPage={() => {}} />;
+  if (phase === "login") return <CloudAccountPage webEntry />;
   return <App />;
 }
 
