@@ -185,6 +185,11 @@ export function TasksDetailPage({
   const { mountedRef, busyMode, beginRead, runAction, reloadTick, reload } =
     useSnapshotRequests<"sync" | "ignore">();
   const [undoAction, setUndoAction] = useState<UndoActionState | null>(null);
+  const [ignoreAllConfirmOpen, setIgnoreAllConfirmOpen] = useState(false);
+  const [pendingIgnoreAllIds, setPendingIgnoreAllIds] = useState<string[]>([]);
+  const [lastBatchIgnoredIds, setLastBatchIgnoredIds] = useState<
+    string[] | null
+  >(null);
   const [openingTaskId, setOpeningTaskId] = useState<string | null>(null);
   const [menuTask, setMenuTask] = useState<TaskItem | null>(null);
   const [popoverDirection, setPopoverDirection] = useState<"down" | "up">(
@@ -429,7 +434,7 @@ export function TasksDetailPage({
   const handleIgnoreMutation = async (
     input: UpdateTaskIgnoreInput,
     undo: UndoActionState | null
-  ) => {
+  ): Promise<boolean> => {
     setMenuTask(null);
     if (onUpdateIgnore) {
       await onUpdateIgnore(input);
@@ -441,9 +446,10 @@ export function TasksDetailPage({
       setFeedbackTone("info");
       setFeedback(message);
       setUndoAction(undo);
-      return;
+      return true;
     }
 
+    let succeeded = false;
     await runAction("ignore", async () => {
       const res = await updateTaskIgnore(input);
       if (!mountedRef.current) return;
@@ -460,7 +466,9 @@ export function TasksDetailPage({
       setFeedbackTone(res.ok ? "info" : "error");
       setFeedback(res.message);
       setUndoAction(res.ok ? undo : null);
+      succeeded = res.ok || res.data != null;
     });
+    return succeeded;
   };
 
   const handleIgnoreSingleTask = (item: TaskItem) => {
@@ -507,22 +515,39 @@ export function TasksDetailPage({
     );
   };
 
-  const handleIgnoreAllOverdue = (overdueItems: TaskItem[]) => {
+  const handleRequestIgnoreAllOverdue = (overdueItems: TaskItem[]) => {
     const ids = overdueItems.map((item) => item.id);
     if (ids.length === 0) return;
-    void handleIgnoreMutation(
+    setPendingIgnoreAllIds(ids);
+    setIgnoreAllConfirmOpen(true);
+  };
+
+  const handleConfirmIgnoreAllOverdue = async () => {
+    const ids = pendingIgnoreAllIds;
+    if (ids.length === 0) return;
+    setIgnoreAllConfirmOpen(false);
+    setPendingIgnoreAllIds([]);
+    const ok = await handleIgnoreMutation(
       {
         action: "ignoreTasksBatch",
         taskIds: ids,
       },
-      {
-        label: "撤销",
-        input: {
-          action: "restoreTasksBatch",
-          taskIds: ids,
-        },
-      }
+      null
     );
+    if (ok) {
+      setLastBatchIgnoredIds(ids);
+    }
+  };
+
+  const handleUndoBatchIgnore = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const ok = await handleIgnoreMutation(
+      { action: "restoreTasksBatch", taskIds: ids },
+      null
+    );
+    if (ok) {
+      setLastBatchIgnoredIds(null);
+    }
   };
 
   const handleRestoreCourse = (rule: IgnoredCourseRule) => {
@@ -552,6 +577,19 @@ export function TasksDetailPage({
   const failedCourses = snapshot.failedCourses ?? 0;
   const ignoredCourses = snapshot.ignoredCourses ?? [];
   const ignoredTasks = snapshot.ignoredTasks ?? [];
+  const remainingBatchIgnoredIds = useMemo(
+    () =>
+      (lastBatchIgnoredIds ?? []).filter((id) =>
+        ignoredTasks.some((rule) => rule.taskId === id)
+      ),
+    [lastBatchIgnoredIds, ignoredTasks]
+  );
+
+  useEffect(() => {
+    if (lastBatchIgnoredIds && remainingBatchIgnoredIds.length === 0) {
+      setLastBatchIgnoredIds(null);
+    }
+  }, [lastBatchIgnoredIds, remainingBatchIgnoredIds.length]);
 
   // 实时时钟跨过绝对截止时间 dueAt 时，即时将待完成任务动态归类至已逾期，确保列表与 Tab 计数一致；
   // 刚翻转为逾期且在 60 秒宽限期内的条目保持 pending，继续留在「待完成」原位
@@ -1165,6 +1203,28 @@ export function TasksDetailPage({
           })()
         ) : filter === "ignored" ? (
           <div className="tasks-groups" data-testid="tasks-ignored-view">
+            {remainingBatchIgnoredIds.length > 0 && (
+              <div
+                className="tasks-overdue-bar"
+                data-testid="tasks-batch-undo-bar"
+              >
+                <span className="tasks-overdue-bar__text tabular">
+                  上次批量忽略了 {remainingBatchIgnoredIds.length} 项已逾期任务
+                </span>
+                <button
+                  type="button"
+                  className="tasks-overdue-bar__btn"
+                  disabled={updating}
+                  data-testid="tasks-batch-undo-btn"
+                  onClick={() =>
+                    void handleUndoBatchIgnore(remainingBatchIgnoredIds)
+                  }
+                >
+                  <RotateCcw size={13} strokeWidth={1.9} aria-hidden="true" />
+                  <span>撤销</span>
+                </button>
+              </div>
+            )}
             {ignoredCourses.length > 0 && (
               <div
                 className="tasks-group"
@@ -1329,7 +1389,9 @@ export function TasksDetailPage({
                   className="tasks-overdue-bar__btn"
                   disabled={updating}
                   data-testid="tasks-ignore-all-overdue"
-                  onClick={() => handleIgnoreAllOverdue(activeOverdueItems)}
+                  onClick={() =>
+                    handleRequestIgnoreAllOverdue(activeOverdueItems)
+                  }
                 >
                   <EyeOff size={13} strokeWidth={1.9} aria-hidden="true" />
                   <span>一键忽略全部已逾期</span>
@@ -1446,6 +1508,51 @@ export function TasksDetailPage({
       </section>
 
       <p className="tasks-footnote">来源：学习通作业与考试</p>
+
+      <ModalSheet
+        open={ignoreAllConfirmOpen}
+        onClose={() => {
+          if (!updating) {
+            setIgnoreAllConfirmOpen(false);
+            setPendingIgnoreAllIds([]);
+          }
+        }}
+        disableDismiss={updating}
+        ariaLabel="确认忽略全部已逾期任务"
+        backdropClassName="tasks-sheet-backdrop"
+        panelClassName="tasks-sheet"
+        panelTestId="tasks-ignore-all-confirm"
+      >
+        <div className="tasks-sheet__head">
+          <p className="tasks-sheet__title">忽略全部已逾期任务？</p>
+          <p className="tasks-sheet__subtitle">
+            将隐藏 {pendingIgnoreAllIds.length} 项已逾期任务；之后可在「已忽略」中逐项恢复或整体撤销。
+          </p>
+        </div>
+        <div className="tasks-sheet__actions">
+          <button
+            type="button"
+            className="tasks-sheet__btn"
+            disabled={updating}
+            data-testid="tasks-ignore-all-confirm-btn"
+            onClick={() => void handleConfirmIgnoreAllOverdue()}
+          >
+            <EyeOff size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span>确认忽略（{pendingIgnoreAllIds.length} 项）</span>
+          </button>
+          <button
+            type="button"
+            className="tasks-sheet__cancel"
+            disabled={updating}
+            onClick={() => {
+              setIgnoreAllConfirmOpen(false);
+              setPendingIgnoreAllIds([]);
+            }}
+          >
+            取消
+          </button>
+        </div>
+      </ModalSheet>
 
       <ModalSheet
         open={Boolean(menuTask && viewport === "mobile")}
