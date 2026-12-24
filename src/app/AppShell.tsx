@@ -1,18 +1,15 @@
 import type { ReactNode } from "react";
-import { CalendarDays, LayoutGrid, Moon, Sun, User } from "lucide-react";
+import { CalendarDays, LayoutGrid, User } from "lucide-react";
 import type { ViewportMode } from "../platform/viewport";
 import { PRIMARY_NAV_ITEMS, type NavTabId } from "./navigation";
-import type { ResolvedTheme } from "./theme";
 import "./AppShell.css";
 
 interface AppShellProps {
   viewport: ViewportMode;
   activeTab: NavTabId;
-  resolvedTheme: ResolvedTheme;
   wideContent?: boolean;
   hideMobileTabbar?: boolean;
   onSelectTab: (tab: NavTabId) => void;
-  onToggleTheme: () => void;
   children: ReactNode;
 }
 
@@ -31,15 +28,14 @@ function renderNavIcon(id: NavTabId, active: boolean) {
 export function AppShell({
   viewport,
   activeTab,
-  resolvedTheme,
   wideContent = false,
   hideMobileTabbar = false,
   onSelectTab,
-  onToggleTheme,
   children,
 }: AppShellProps) {
   const isDesktop = viewport === "desktop";
   const showMobileTabbar = !isDesktop && !hideMobileTabbar;
+  const accountNavItem = PRIMARY_NAV_ITEMS.find((item) => item.id === "account");
 
   return (
     <div
@@ -77,7 +73,7 @@ export function AppShell({
           </div>
 
           <nav className="desktop-rail__nav">
-            {PRIMARY_NAV_ITEMS.map((item) => {
+            {PRIMARY_NAV_ITEMS.filter((item) => item.id !== "account").map((item) => {
               const active = item.id === activeTab;
               return (
                 <button
@@ -95,24 +91,19 @@ export function AppShell({
           </nav>
 
           <div className="desktop-rail__footer">
-            <button
-              type="button"
-              className="desktop-rail__theme"
-              onClick={onToggleTheme}
-              aria-label={resolvedTheme === "light" ? "切换到深色模式" : "切换到浅色模式"}
-            >
-              {resolvedTheme === "light" ? (
-                <>
-                  <Moon size={16} strokeWidth={1.8} aria-hidden="true" />
-                  <span>深色模式</span>
-                </>
-              ) : (
-                <>
-                  <Sun size={16} strokeWidth={1.8} aria-hidden="true" />
-                  <span>浅色模式</span>
-                </>
-              )}
-            </button>
+            {accountNavItem && (
+              <button
+                type="button"
+                className={`desktop-rail__item ${
+                  activeTab === accountNavItem.id ? "is-active" : ""
+                }`}
+                aria-current={activeTab === accountNavItem.id ? "page" : undefined}
+                onClick={() => onSelectTab(accountNavItem.id)}
+              >
+                {renderNavIcon(accountNavItem.id, activeTab === accountNavItem.id)}
+                <span>{accountNavItem.label}</span>
+              </button>
+            )}
           </div>
         </aside>
       )}

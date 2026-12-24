@@ -452,6 +452,7 @@ fn seed_default_runtime_and_policies(tx: &Transaction<'_>) -> Result<(), String>
 
     // 默认本机自动获取策略（严格按方案 2.1 表配置）
     let defaults: &[(&str, &str, Option<i64>)] = &[
+        ("account_session_check", "daily_first_open", None),
         ("schedule", "daily_first_login", None),
         ("exams", "daily_first_login", None),
         ("electricity", "daily_first_login", None),

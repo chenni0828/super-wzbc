@@ -18,6 +18,11 @@ struct ModuleDescriptor {
 
 const MODULE_DESCRIPTORS: &[ModuleDescriptor] = &[
     ModuleDescriptor {
+        id: "account_session_check",
+        label: "账号子会话失效检查",
+        provider_id: "account",
+    },
+    ModuleDescriptor {
         id: "schedule",
         label: "课表",
         provider_id: "portal",
@@ -45,13 +50,17 @@ const MODULE_DESCRIPTORS: &[ModuleDescriptor] = &[
 ];
 
 pub fn is_module_supported(module_id: &str) -> bool {
-    let caps = &active_school_manifest().capabilities;
+    let manifest = active_school_manifest();
+    let caps = &manifest.capabilities;
     match module_id {
         "schedule" => caps.schedule,
         "exams" => caps.exams,
         "electricity" => caps.electricity,
         "library_seat" => caps.library_seat,
         "tasks_full" => caps.tasks,
+        "account_session_check" => {
+            manifest.providers.portal.enabled || manifest.providers.chaoxing.enabled
+        }
         _ => false,
     }
 }
@@ -83,7 +92,9 @@ pub fn load_policies_on_conn(conn: &Connection) -> Result<Vec<LocalFetchPolicyVi
         let (frequency, interval_minutes, enabled, last_run_at, last_status, last_message, next_due_at) =
             row.unwrap_or_else(|| {
                 let default_freq = match desc.id {
-                    "tasks_full" => ("daily_first_open".to_string(), None),
+                    "tasks_full" | "account_session_check" => {
+                        ("daily_first_open".to_string(), None)
+                    }
                     _ => ("daily_first_login".to_string(), None),
                 };
                 (default_freq.0, default_freq.1, supported, None, None, None, None)
@@ -359,26 +370,29 @@ pub fn is_policy_due(
         }
     }
     let today_prefix = now.format("%Y-%m-%d").to_string();
-    let ran_today = policy
-        .last_run_at
-        .as_deref()
-        .is_some_and(|ts| policy.last_status.as_deref() == Some("ok") && ts.starts_with(&today_prefix));
+    let ran_today = policy.last_run_at.as_deref().is_some_and(|ts| {
+        ts.starts_with(&today_prefix)
+            && policy
+                .last_status
+                .as_deref()
+                .is_some_and(|status| status != "error")
+    });
+    let matches_login = match policy.provider_id.as_str() {
+        "portal" => trigger == "portal_login",
+        "chaoxing" => trigger == "chaoxing_login",
+        "account" => trigger == "portal_login" || trigger == "chaoxing_login",
+        _ => false,
+    };
 
     match policy.frequency.as_str() {
         "off" => false,
         "manual" => trigger == "manual",
-        "every_login" => {
-            (trigger == "portal_login" && policy.provider_id == "portal")
-                || (trigger == "chaoxing_login" && policy.provider_id == "chaoxing")
-                || trigger == "manual"
-        }
+        "every_login" => matches_login || trigger == "manual",
         "daily_first_login" => {
             if trigger == "manual" {
                 return true;
             }
-            let matching_login = (trigger == "portal_login" && policy.provider_id == "portal")
-                || (trigger == "chaoxing_login" && policy.provider_id == "chaoxing");
-            matching_login && !ran_today
+            matches_login && !ran_today
         }
         "daily_first_open" | "daily_midnight" => {
             if trigger == "manual" || (policy.frequency == "daily_first_open"

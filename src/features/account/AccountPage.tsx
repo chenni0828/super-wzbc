@@ -469,7 +469,7 @@ export function AccountPage({
               <div className="account-entry-card__body">
                 <div className="account-entry-card__title">自动获取与同步</div>
                 <div className="account-entry-card__desc">
-                  本机自动抓取频率、云端同步范围、隐私边界与最近记录
+                  本机自动抓取与会话检查频率、云端同步范围、隐私边界与最近记录
                 </div>
               </div>
             </div>

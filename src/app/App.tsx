@@ -78,8 +78,7 @@ export function App() {
   useNativeSafeAreaInsets();
   useScheduleRefresh();
   const viewport = useViewportMode();
-  const { preference, resolvedTheme, setPreference, toggleTheme } =
-    useThemePreference();
+  const { preference, setPreference } = useThemePreference();
   const updater = useUpdater();
   const accountSync = useAccountSync();
 
@@ -157,11 +156,9 @@ export function App() {
       <AppShell
         viewport={viewport}
         activeTab={route.tab}
-        resolvedTheme={resolvedTheme}
         wideContent={route.tab === "home"}
         hideMobileTabbar={route.toolboxFeature !== null || Boolean(route.accountSubPage)}
         onSelectTab={handleSelectTab}
-        onToggleTheme={toggleTheme}
       >
         <ErrorBoundary
           resetKey={routeKey}
@@ -215,6 +212,8 @@ export function App() {
               <SyncSettingsPage
                 onBack={() => handleOpenAccountSubPage(null)}
                 onOpenSubPage={(sub) => handleOpenAccountSubPage(sub)}
+                dataRevision={sessionRevision}
+                onDataChanged={() => setSessionRevision((value) => value + 1)}
               />
             )}
 

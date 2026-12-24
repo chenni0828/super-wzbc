@@ -33,6 +33,8 @@ type SyncSegmentId = "local" | "cloud" | "logs";
 interface SyncSettingsPageProps {
   onBack: () => void;
   onOpenSubPage: (page: AccountSubPageId) => void;
+  dataRevision?: number;
+  onDataChanged?: () => void;
 }
 
 const PORTAL_FREQ_OPTIONS: readonly SelectFieldOption[] = [
@@ -53,8 +55,24 @@ const CHAOXING_FREQ_OPTIONS: readonly SelectFieldOption[] = [
   { value: "manual", label: "不自动刷新" },
 ];
 
+const SESSION_CHECK_FREQ_OPTIONS: readonly SelectFieldOption[] = [
+  { value: "daily_first_open", label: "每日首次打开" },
+  { value: "daily_first_login", label: "每日首次登录" },
+  { value: "every_login", label: "每次登录" },
+  { value: "daily_midnight", label: "每天零点补检" },
+  { value: "interval:30", label: "每 30 分钟" },
+  { value: "interval:60", label: "每 60 分钟" },
+  { value: "interval:120", label: "每 120 分钟" },
+  { value: "interval:360", label: "每 6 小时" },
+  { value: "manual", label: "仅手动检查" },
+];
+
 function policySelectValue(policy: LocalFetchPolicyView): string {
-  if (policy.providerId === "chaoxing" && policy.frequency === "interval") {
+  if (
+    (policy.providerId === "chaoxing" ||
+      policy.moduleId === "account_session_check") &&
+    policy.frequency === "interval"
+  ) {
     return `interval:${policy.intervalMinutes ?? 60}`;
   }
   if (policy.frequency === "off") return "manual";
@@ -74,12 +92,19 @@ function statusBadgeLabel(status: string | null): { text: string; critical: bool
       return { text: "已跳过", critical: false };
     case "error":
       return { text: "失败", critical: true };
+    case "attention":
+      return { text: "需处理", critical: true };
     default:
       return { text: "待运行", critical: false };
   }
 }
 
-export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProps) {
+export function SyncSettingsPage({
+  onBack,
+  onOpenSubPage,
+  dataRevision = 0,
+  onDataChanged,
+}: SyncSettingsPageProps) {
   const [segment, setSegment] = useState<SyncSegmentId>("local");
   const [snapshot, setSnapshot] = useState<SyncCenterSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
@@ -101,7 +126,7 @@ export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProp
 
   useEffect(() => {
     void loadSnapshot();
-  }, [loadSnapshot]);
+  }, [loadSnapshot, dataRevision]);
 
   const handleChangePolicy = async (policy: LocalFetchPolicyView, rawVal: string) => {
     let frequency: FetchFrequency = "manual";
@@ -138,7 +163,11 @@ export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProp
       const res = await runDueLocalFetches("manual");
       if (res.ok && res.data) {
         setNotice({ message: res.data.summary, tone: "info" });
-        await loadSnapshot();
+        if (res.data.executedModules.length > 0 && onDataChanged) {
+          onDataChanged?.();
+        } else {
+          await loadSnapshot();
+        }
       } else {
         setNotice({ message: res.message, tone: "error" });
       }
@@ -259,8 +288,8 @@ export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProp
       {segment === "local" && (
         <section className="sync-panel" aria-label="本机自动获取策略">
           <div className="sync-note">
-            本机自动获取仅与本校教务或学习通直连，<strong>零 Appwrite 云端请求、不消耗云同步额度</strong>。
-            系统休眠或离线期间错过的任务会在恢复运行后自动补取；选择「不自动刷新」后，只会在你手动刷新时获取。
+            本机自动获取与会话检查仅与本校教务或学习通直连，<strong>零 Appwrite 云端请求、不消耗云同步额度</strong>。
+            系统休眠或离线期间错过的任务会在恢复运行后自动补取；选择「不自动刷新」或「仅手动检查」后，只会在你手动刷新或补取时执行。
           </div>
 
           {isWeb ? (
@@ -279,7 +308,7 @@ export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProp
             <div className="sync-card">
               <div className="sync-card__header">
                 <div>
-                  <h2 className="sync-card__title">校园数据获取频率</h2>
+                  <h2 className="sync-card__title">校园数据获取与检查频率</h2>
                   <p className="sync-card__desc">
                     已按当前学校能力清单（{SCHOOL_MANIFEST.schoolName}）自动匹配模块
                   </p>
@@ -289,9 +318,11 @@ export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProp
                 {supportedPolicies.map((policy) => {
                   const badge = statusBadgeLabel(policy.lastStatus);
                   const options =
-                    policy.providerId === "chaoxing"
-                      ? CHAOXING_FREQ_OPTIONS
-                      : PORTAL_FREQ_OPTIONS;
+                    policy.moduleId === "account_session_check"
+                      ? SESSION_CHECK_FREQ_OPTIONS
+                      : policy.providerId === "chaoxing"
+                        ? CHAOXING_FREQ_OPTIONS
+                        : PORTAL_FREQ_OPTIONS;
                   return (
                     <div key={policy.moduleId} className="sync-row">
                       <div className="sync-row__main">
@@ -303,6 +334,11 @@ export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProp
                             {badge.text}
                           </span>
                         </div>
+                        {policy.moduleId === "account_session_check" && (
+                          <span className="sync-row__meta">
+                            检查教务、电费/座位与学习通会话是否失效，异常会同步到首页提醒
+                          </span>
+                        )}
                         <span className="sync-row__meta tabular">
                           上次运行：{formatShortTime(policy.lastRunAt)}
                           {policy.lastMessage ? ` · ${policy.lastMessage}` : ""}
