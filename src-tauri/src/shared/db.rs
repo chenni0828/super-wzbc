@@ -527,10 +527,10 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), String> {
         .map_err(|e| e.to_string())?
     {
         tx.execute_batch(SCHEMA)
-            .map_err(|e| format!("初始化 v0.3.0 数据库失败：{e}"))?;
+            .map_err(|e| format!("初始化 v0.3.1 数据库失败：{e}"))?;
     } else if version != CURRENT_SCHEMA_VERSION {
         return Err(format!(
-            "当前 v0.3.0 数据目录包含不兼容的数据库版本 v{version}，原文件已保留"
+            "当前 v0.3.1 数据目录包含不兼容的数据库版本 v{version}，原文件已保留"
         ));
     }
     seed_default_runtime_and_policies(&tx)?;
