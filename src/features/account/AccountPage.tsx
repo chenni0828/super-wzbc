@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, ChevronRight, Cloud, Loader2, RefreshCw } from "lucide-react";
 import type { AccountSubPageId } from "../../app/navigation";
@@ -36,7 +37,6 @@ import type {
   AccountProviderDescriptor,
   AccountProviderId,
   AccountState,
-  AccountSyncInput,
   WebViewLoginInput,
 } from "./types";
 import "./account.css";
@@ -47,8 +47,7 @@ interface AccountPageProps {
   updater: UpdaterController;
   dataRevision?: number;
   onOpenSubPage?: (page: AccountSubPageId) => void;
-  onSessionChange?: (providerId?: AccountProviderId) => void;
-  onStartDataSync?: (input: AccountSyncInput) => Promise<void> | void;
+  onSessionChange?: (providerId: AccountProviderId | undefined, loggedIn: boolean) => void;
 }
 
 const THEME_OPTIONS: readonly { id: ThemePreference; label: string }[] = [
@@ -67,7 +66,6 @@ export function AccountPage({
   updater,
   dataRevision = 0,
   onOpenSubPage,
-  onStartDataSync,
   onSessionChange,
 }: AccountPageProps) {
   const [cloudOverview, setCloudOverview] = useState<CloudStatusOverview | null>(null);
@@ -283,23 +281,16 @@ export function AccountPage({
   };
 
   // 授权窗口返回或退出成功时，用户可能已经切到其他页面。
-  const invalidateSession = (providerId?: AccountProviderId) => {
+  const invalidateSession = (providerId?: AccountProviderId, loggedIn = false) => {
     clearMemorySnapshots();
-    onSessionChange?.(providerId);
+    onSessionChange?.(providerId, loggedIn);
   };
 
   const handleStartWebView = (input: WebViewLoginInput) =>
     runProviderAction(input.providerId, async () => {
       const res = await startWebViewLogin(input);
       if (res.ok && res.data?.status === "authenticated") {
-        invalidateSession(input.providerId);
-        void onStartDataSync?.({
-          providerId: input.providerId,
-          stepIds:
-            input.targetSubService === "electricity"
-              ? ["electricity", "library_seat"]
-              : undefined,
-        });
+        invalidateSession(input.providerId, true);
       }
       if (mountedRef.current) {
         setLoginTarget((prev) => (prev?.id === input.providerId ? null : prev));
@@ -384,34 +375,6 @@ export function AccountPage({
             </span>
           </button>
 
-          <div className="account-cloud-strip">
-            <button
-              type="button"
-              className="account-cloud-chip"
-              onClick={() => onOpenSubPage("backup-restore")}
-            >
-              云端备份与恢复
-            </button>
-            <button
-              type="button"
-              className="account-cloud-chip"
-              onClick={() => onOpenSubPage("sync-conflicts")}
-            >
-              同步冲突
-              {cloudOverview && cloudOverview.openConflictCount > 0
-                ? `（${cloudOverview.openConflictCount}）`
-                : ""}
-            </button>
-            {SCHOOL_MANIFEST.capabilities.mcp && (
-              <button
-                type="button"
-                className="account-cloud-chip"
-                onClick={() => onOpenSubPage("mcp-access")}
-              >
-                AI MCP 授权
-              </button>
-            )}
-          </div>
         </section>
       )}
 
@@ -453,6 +416,8 @@ export function AccountPage({
             </button>
           </div>
         </section>
+      ) : !isTauri() ? (
+        <p className="account-section">网页仅展示已同步的校园数据。请在客户端连接校园账号。</p>
       ) : (
         <section className="account-section" aria-label="账号">
           <h2 className="account-group-label">校园账号（仅本机保存）</h2>

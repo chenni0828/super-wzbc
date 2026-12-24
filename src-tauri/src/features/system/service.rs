@@ -225,6 +225,7 @@ pub async fn clear_local_data_core(
     include_question_banks: bool,
     android_webview_cleared: Option<bool>,
 ) -> Result<ClearLocalDataResult, String> {
+    let _cloud = state.cloud_operation.lock().await;
     // 1. 递增会话版本，使在途同步请求返回时不会把旧数据写回磁盘
     {
         let mut sessions = state.sessions.lock().await;

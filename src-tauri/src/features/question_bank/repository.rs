@@ -108,8 +108,10 @@ pub async fn get_overview_summary(db: &Database) -> Result<QuestionBankOverviewS
 
         let answered_today: i64 = conn
             .query_row(
-                "SELECT COUNT(DISTINCT question_id) FROM qb_review_logs
-                 WHERE owner_space_id = ?1 AND answered_at LIKE ?2 AND is_in_session_retry = 0",
+                "SELECT COUNT(DISTINCT l.question_id) FROM qb_review_logs l
+                 JOIN qb_questions q ON q.id = l.question_id AND q.owner_space_id = l.owner_space_id
+                 WHERE l.owner_space_id = ?1 AND q.deleted_at IS NULL
+                   AND l.answered_at LIKE ?2 AND l.is_in_session_retry = 0",
                 params![&space, format!("{}%", today_prefix)],
                 |row| row.get(0),
             )
@@ -275,6 +277,7 @@ pub async fn get_bank_detail(
         let Some(bank) = load_single_bank_on_conn(conn, &bank_id, now)? else {
             return Ok(None);
         };
+        let space = active_owner_space_id(conn)?;
 
         // 1. 业务题型分布（按题库实际展示题型名 type_label 聚合，按交互内核顺序 + 首次出现排序）
         let mut type_entries: Vec<(u8, i64, TypeCountItem)> = Vec::new();
@@ -388,7 +391,7 @@ pub async fn get_bank_detail(
                 .prepare(
                     "SELECT chapter, type_label, question_type, COUNT(*), MIN(order_in_bank) AS first_ord
                      FROM qb_questions
-                     WHERE bank_id = ?1
+                     WHERE bank_id = ?1 AND deleted_at IS NULL
                      GROUP BY chapter, type_label
                      ORDER BY first_ord ASC",
                 )
@@ -455,13 +458,15 @@ pub async fn get_bank_detail(
                     "SELECT p.id, p.mode, p.filter_json, p.current_index, p.updated_at,
                             COUNT(*), COUNT(s.result)
                      FROM qb_practice_sessions p JOIN qb_practice_slots s ON s.session_id = p.id
+                     JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = p.owner_space_id
                      WHERE p.bank_id = ?1 AND p.status = 'active' AND p.study_day IS NOT NULL
+                       AND p.owner_space_id = ?3 AND q.deleted_at IS NULL
                        AND (p.mode != 'ebbinghaus' OR p.study_day = ?2)
                        AND p.mode NOT IN ('wrong', 'favorite')
                      GROUP BY p.id ORDER BY p.updated_at DESC, p.rowid DESC",
                 )
                 .map_err(|e| format!("查询活跃练习会话失败：{}", e))?;
-            let rows = stmt.query_map(params![bank_id, now.date_naive().to_string()], |row| {
+            let rows = stmt.query_map(params![bank_id, now.date_naive().to_string(), &space], |row| {
                 let mode: String = row.get(1)?;
                 let raw: Option<String> = row.get(2)?;
                 let total = row.get::<_, u32>(5)? as usize;
@@ -484,7 +489,6 @@ pub async fn get_bank_detail(
         // 4. 最近模拟考试记录
         let recent_exams = load_exam_history_on_conn(conn, &bank_id, 10)?;
 
-        let space = active_owner_space_id(conn)?;
         let linked_exam_candidates = load_linked_exam_candidates(conn, &space, &now_iso)?;
         let exam_link = load_bank_exam_link(conn, &bank_id, &space)?;
         let daily_study_plan = load_bank_daily_study_plan(conn, &bank_id, bank.days_until_exam, now)?;
@@ -687,11 +691,13 @@ fn load_bank_daily_study_plan(
         .query_row(
             "SELECT COUNT(DISTINCT today_log.question_id)
              FROM qb_review_logs today_log
+             JOIN qb_questions q ON q.id = today_log.question_id AND q.owner_space_id = today_log.owner_space_id
              WHERE today_log.bank_id = ?1 AND today_log.answered_at >= ?2 AND today_log.answered_at < ?3
-               AND today_log.is_in_session_retry = 0
+               AND q.deleted_at IS NULL AND today_log.is_in_session_retry = 0
                AND NOT EXISTS (
                    SELECT 1 FROM qb_review_logs earlier_log
                    WHERE earlier_log.bank_id = today_log.bank_id
+                     AND earlier_log.owner_space_id = today_log.owner_space_id
                      AND earlier_log.question_id = today_log.question_id
                      AND earlier_log.answered_at < ?2
                      AND earlier_log.is_in_session_retry = 0
@@ -782,17 +788,18 @@ pub async fn preview_duplicates(
     questions: Vec<DraftQuestion>,
 ) -> Result<(usize, Vec<String>), String> {
     db.read(move |conn| {
+        let space = active_owner_space_id(conn)?;
         let mut stmt = conn
             .prepare(
                 "SELECT options_json, answer_json FROM qb_questions
-            WHERE bank_id=?1 AND fingerprint=?2",
+                 WHERE bank_id = ?1 AND fingerprint = ?2 AND owner_space_id = ?3 AND deleted_at IS NULL",
             )
             .map_err(|e| e.to_string())?;
         let mut count = 0;
         let mut warnings = Vec::new();
         for q in questions {
             let existing: Option<(Option<String>, String)> = stmt
-                .query_row(params![bank_id, q.fingerprint], |r| {
+                .query_row(params![bank_id, q.fingerprint, &space], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })
                 .optional()
@@ -832,6 +839,7 @@ pub async fn preview_duplicates(
 pub async fn commit_import_questions(
     db: &Database,
     bank_id: Option<String>,
+    official_bank_id: Option<String>,
     new_bank_name: Option<String>,
     description: Option<String>,
     target_exam_date: Option<String>,
@@ -867,7 +875,11 @@ pub async fn commit_import_questions(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("未命名题库")
                 .to_string();
-            let bid = generate_id("bank");
+            let bid = match official_bank_id {
+                Some(id) if id.starts_with("official_") && id.len() <= 96 => id,
+                Some(_) => return Err("官方题库标识无效".into()),
+                None => generate_id("bank"),
+            };
             let clean_desc = description
                 .as_deref()
                 .map(str::trim)
@@ -934,6 +946,16 @@ pub async fn commit_import_questions(
                     DuplicateStrategy::Skip => {
                         skipped_count += 1;
                     }
+                    DuplicateStrategy::OfficialUpdate => {
+                        tx.execute(
+                            "UPDATE qb_questions SET options_json=?1, answer_json=?2, explanation=?3,
+                             chapter=?4, section=?5, updated_at=?6, revision=revision+1, stem=?10
+                             WHERE id=?7 AND owner_space_id=?8 AND bank_id=?9",
+                            params![options_json, answer_json, q.explanation, q.chapter, q.section,
+                                    now_iso, qid, &space, &target_bank_id, q.stem],
+                        ).map_err(|e| format!("更新官方题目失败：{e}"))?;
+                        updated_count += 1;
+                    }
                     DuplicateStrategy::OverwriteMeta => {
                         tx.execute(
                             "UPDATE qb_questions SET
@@ -999,6 +1021,15 @@ pub async fn commit_import_questions(
     .await
 }
 
+fn is_active_bank(conn: &Connection, bank_id: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM qb_banks WHERE id = ?1 AND owner_space_id = ?2 AND deleted_at IS NULL)",
+        params![bank_id, active_owner_space_id(conn)?],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("查询题库存在性失败：{}", e))
+}
+
 /// 更新题库配置（名称、目标考试日、每日计划、默认选项乱序、连续答对消错阈值）。
 pub async fn update_bank(
     db: &Database,
@@ -1009,15 +1040,7 @@ pub async fn update_bank(
     let bank_id = input.bank_id.clone();
 
     db.write_tx(move |tx| {
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM qb_banks WHERE id = ?1)",
-                [&bank_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|v| v != 0)
-            .map_err(|e| format!("查询题库存在性失败：{}", e))?;
-        if !exists {
+        if !is_active_bank(tx, &bank_id)? {
             return Ok(None);
         }
 
@@ -1090,7 +1113,7 @@ pub async fn update_bank(
         }
 
         tx.execute(
-            "UPDATE qb_banks SET updated_at = ?1 WHERE id = ?2",
+            "UPDATE qb_banks SET updated_at = ?1, revision = revision + 1 WHERE id = ?2",
             params![&now_iso, &bank_id],
         )
         .map_err(|e| format!("更新题库修改时间失败：{}", e))?;
@@ -1133,6 +1156,9 @@ pub async fn reset_bank_progress(
 ) -> Result<usize, String> {
     let now_iso = now_iso_shanghai();
     db.write_tx(move |tx| {
+        if !is_active_bank(tx, &bank_id)? {
+            return Err("题库不存在".into());
+        }
         let affected = if wrong_only {
             tx.execute(
                 "UPDATE qb_question_states SET is_wrong = 0, wrong_reason = NULL, consecutive_correct = 0 WHERE bank_id = ?1 AND is_wrong = 1",
@@ -1235,15 +1261,7 @@ pub async fn upsert_question(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let bid: String = tx
-                .query_row(
-                    "SELECT bank_id FROM qb_questions WHERE id = ?1 AND owner_space_id = ?2 AND deleted_at IS NULL",
-                    params![existing_id, &space],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| format!("查询待编辑题目失败：{}", e))?
-                .ok_or_else(|| "待编辑的题目不存在".to_string())?;
+            let bid = active_question_bank_id(tx, existing_id)?;
             tx.execute(
                 "UPDATE qb_questions
                  SET question_type = ?1, type_label = ?2, chapter = ?3, section = ?4, stem = ?5,
@@ -1280,15 +1298,7 @@ pub async fn upsert_question(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let exists: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM qb_banks WHERE id = ?1 AND owner_space_id = ?2 AND deleted_at IS NULL)",
-                        params![bid, &space],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map(|v| v != 0)
-                    .unwrap_or(false);
-                if !exists {
+                if !is_active_bank(tx, bid)? {
                     return Err("目标题库不存在".to_string());
                 }
                 bid.to_string()
@@ -1376,6 +1386,19 @@ pub async fn delete_question(db: &Database, question_id: String) -> Result<bool,
     .await
 }
 
+fn active_question_bank_id(conn: &Connection, question_id: &str) -> Result<String, String> {
+    conn.query_row(
+        "SELECT q.bank_id FROM qb_questions q JOIN qb_banks b ON b.id = q.bank_id
+         WHERE q.id = ?1 AND q.owner_space_id = ?2 AND b.owner_space_id = ?2
+           AND q.deleted_at IS NULL AND b.deleted_at IS NULL",
+        params![question_id, active_owner_space_id(conn)?],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("查询题目失败：{}", e))?
+    .ok_or_else(|| "题目不存在".to_string())
+}
+
 /// 切换或设置题目收藏状态，并追加 `favorite_set` 不可变学习事件。
 pub async fn toggle_favorite(
     db: &Database,
@@ -1384,15 +1407,7 @@ pub async fn toggle_favorite(
 ) -> Result<QuestionStateView, String> {
     let now_iso = now_iso_shanghai();
     db.write_tx(move |tx| {
-        let bank_id: String = tx
-            .query_row(
-                "SELECT bank_id FROM qb_questions WHERE id = ?1 AND deleted_at IS NULL",
-                [&question_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("查询题目失败：{}", e))?
-            .ok_or_else(|| "题目不存在".to_string())?;
+        let bank_id = active_question_bank_id(tx, &question_id)?;
 
         ensure_question_state_row(tx, &question_id, &bank_id)?;
         let current: i64 = tx
@@ -1443,8 +1458,8 @@ pub async fn update_note(
             .execute(
                 "UPDATE qb_questions
                  SET user_note = ?1, updated_at = ?2, revision = revision + 1
-                 WHERE id = ?3 AND deleted_at IS NULL",
-                params![val, now_iso, question_id],
+                 WHERE id = ?3 AND owner_space_id = ?4 AND deleted_at IS NULL",
+                params![val, now_iso, question_id, active_owner_space_id(tx)?],
             )
             .map_err(|e| format!("保存个人笔记失败：{}", e))?;
         if updated == 0 {
@@ -1462,15 +1477,7 @@ pub async fn remove_from_wrong(
 ) -> Result<QuestionStateView, String> {
     let now_iso = now_iso_shanghai();
     db.write_tx(move |tx| {
-        let bank_id: String = tx
-            .query_row(
-                "SELECT bank_id FROM qb_questions WHERE id = ?1 AND deleted_at IS NULL",
-                [&question_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("查询题目失败：{}", e))?
-            .ok_or_else(|| "题目不存在".to_string())?;
+        let bank_id = active_question_bank_id(tx, &question_id)?;
         ensure_question_state_row(tx, &question_id, &bank_id)?;
         tx.execute(
             "UPDATE qb_question_states SET is_wrong = 0, wrong_reason = NULL WHERE question_id = ?1",
@@ -1845,9 +1852,12 @@ const PRACTICE_SLOT_FIELDS: &str = "s.slot_id, s.question_id, s.retry_of IS NOT 
 fn load_practice_slots(conn: &Connection, session_id: &str) -> Result<Vec<PracticeSessionSlot>, String> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {PRACTICE_SLOT_FIELDS} FROM qb_practice_slots s
-         WHERE s.session_id = ?1 ORDER BY s.position, s.slot_id",
+         JOIN qb_practice_sessions p ON p.id = s.session_id
+         JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = p.owner_space_id
+         WHERE s.session_id = ?1 AND p.owner_space_id = ?2 AND q.deleted_at IS NULL
+         ORDER BY s.position, s.slot_id",
     )).map_err(|err| format!("查询练习作答失败：{err}"))?;
-    let rows = stmt.query_map([session_id], map_practice_slot)
+    let rows = stmt.query_map(params![session_id, active_owner_space_id(conn)?], map_practice_slot)
         .map_err(|err| format!("读取练习作答失败：{err}"))?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|err| format!("解析练习作答失败：{err}"))
@@ -1862,17 +1872,23 @@ fn select_question_ids_for_mode(
     now: DateTime<FixedOffset>,
 ) -> Result<Vec<String>, String> {
     if let Some(custom_ids) = filter.custom_question_ids.as_ref() {
+        // 全库搜题可以跨题库练习，但所有题目必须属于当前空间。
+        let space = active_owner_space_id(conn)?;
         let mut seen = HashSet::new();
         let mut valid_ids = Vec::new();
         let mut stmt = conn
-            .prepare("SELECT id FROM qb_questions WHERE id = ?1 AND deleted_at IS NULL")
+            .prepare(
+                "SELECT q.id FROM qb_questions q JOIN qb_banks b ON b.id = q.bank_id
+                 WHERE q.id = ?1 AND q.owner_space_id = ?2 AND b.owner_space_id = ?2
+                   AND q.deleted_at IS NULL AND b.deleted_at IS NULL",
+            )
             .map_err(|e| format!("校验自定义题单失败：{}", e))?;
         for raw_id in custom_ids {
             let trimmed = raw_id.trim();
             if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
                 continue;
             }
-            if let Ok(found) = stmt.query_row([trimmed], |row| row.get::<_, String>(0)) {
+            if let Ok(found) = stmt.query_row(params![trimmed, &space], |row| row.get::<_, String>(0)) {
                 valid_ids.push(found);
             }
         }
@@ -2075,20 +2091,28 @@ fn parse_shanghai_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(raw.trim()).ok()
 }
 
+// 全库校准与单库学习趋势必须使用同一批有效作答，避免旧空间或已删题目影响复习计划。
+const REVIEW_LOGS_SQL: &str =
+    "SELECT l.question_id, l.rating, l.is_correct, l.answered_at, l.result
+     FROM qb_review_logs l
+     JOIN qb_questions q ON q.id = l.question_id AND q.owner_space_id = l.owner_space_id
+     JOIN qb_banks b ON b.id = q.bank_id AND b.owner_space_id = q.owner_space_id
+     WHERE l.owner_space_id = ?1 AND (?2 IS NULL OR l.bank_id = ?2)
+       AND l.is_in_session_retry = 0 AND q.deleted_at IS NULL AND b.deleted_at IS NULL
+     ORDER BY l.question_id, l.answered_at, l.id";
+
 /// 跨全部题库与全部正式作答模式采集近 90 天延迟回忆样本（≥12h），执行贝叶斯 MAP 全局个性化校准。
 pub(super) fn global_recall_calibration(
     conn: &Connection,
     now: DateTime<FixedOffset>,
 ) -> GlobalCalibrationStats {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT question_id, rating, is_correct, answered_at, result
-         FROM qb_review_logs
-         WHERE is_in_session_retry = 0
-         ORDER BY question_id ASC, answered_at ASC, id ASC",
-    ) else {
+    let Ok(space) = active_owner_space_id(conn) else {
         return calibrate_global_recall_scale(&[]);
     };
-    let Ok(rows) = stmt.query_map([], |row| {
+    let Ok(mut stmt) = conn.prepare(REVIEW_LOGS_SQL) else {
+        return calibrate_global_recall_scale(&[]);
+    };
+    let Ok(rows) = stmt.query_map(params![space, None::<String>], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?,
@@ -2169,12 +2193,14 @@ pub async fn get_bank_memory_analytics(
         .map(ToOwned::to_owned);
 
     db.read(move |conn| {
+        let space = active_owner_space_id(conn)?;
         let (target_exam_date, days_until_exam, total_questions): (Option<String>, Option<i64>, u32) =
             if let Some(ref bid) = scoped_bank_id {
                 let bank_row: Option<Option<String>> = conn
                     .query_row(
-                        "SELECT target_exam_date FROM qb_banks WHERE id = ?1",
-                        [bid],
+                        "SELECT target_exam_date FROM qb_banks
+                         WHERE id = ?1 AND owner_space_id = ?2 AND deleted_at IS NULL",
+                        params![bid, &space],
                         |row| row.get::<_, Option<String>>(0),
                     )
                     .optional()
@@ -2184,8 +2210,9 @@ pub async fn get_bank_memory_analytics(
                 };
                 let total: u32 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM qb_questions WHERE bank_id = ?1",
-                        [bid],
+                        "SELECT COUNT(*) FROM qb_questions
+                         WHERE bank_id = ?1 AND owner_space_id = ?2 AND deleted_at IS NULL",
+                        params![bid, &space],
                         |row| row.get::<_, i64>(0),
                     )
                     .map_err(|e| format!("统计题库总题数失败：{}", e))?
@@ -2194,17 +2221,22 @@ pub async fn get_bank_memory_analytics(
                 (exam_date, days, total)
             } else {
                 let total: u32 = conn
-                    .query_row("SELECT COUNT(*) FROM qb_questions", [], |row| {
-                        row.get::<_, i64>(0)
-                    })
+                    .query_row(
+                        "SELECT COUNT(*) FROM qb_questions q JOIN qb_banks b ON b.id = q.bank_id
+                         WHERE q.owner_space_id = ?1 AND b.owner_space_id = ?1
+                           AND q.deleted_at IS NULL AND b.deleted_at IS NULL",
+                        [&space],
+                        |row| row.get::<_, i64>(0),
+                    )
                     .map_err(|e| format!("统计全库总题数失败：{}", e))?
                     .max(0) as u32;
                 let mut stmt = conn
-                    .prepare("SELECT target_exam_date FROM qb_banks WHERE target_exam_date IS NOT NULL AND target_exam_date != ''")
+                    .prepare("SELECT target_exam_date FROM qb_banks
+                              WHERE owner_space_id = ?1 AND deleted_at IS NULL AND target_exam_date != ''")
                     .map_err(|e| format!("查询全库目标考试日失败：{}", e))?;
                 let mut nearest: Option<i64> = None;
                 let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
+                    .query_map([&space], |row| row.get::<_, String>(0))
                     .map_err(|e| format!("读取全库目标考试日失败：{}", e))?;
                 for r in rows.flatten() {
                     if let Some(days) = days_until_exam_date(Some(&r), now) {
@@ -2254,21 +2286,18 @@ pub async fn get_bank_memory_analytics(
         let mut current_retention_sum = 0.0_f64;
 
         {
-            let mut stmt = if scoped_bank_id.is_some() {
-                conn.prepare(
-                    "SELECT attempts_count, is_wrong, last_answered_at, srs_stage, srs_ease, srs_interval_minutes, srs_due_at
-                     FROM qb_question_states
-                     WHERE bank_id = ?1",
-                )
-            } else {
-                conn.prepare(
-                    "SELECT attempts_count, is_wrong, last_answered_at, srs_stage, srs_ease, srs_interval_minutes, srs_due_at
-                     FROM qb_question_states",
-                )
-            }
+            let mut stmt = conn.prepare(
+                "SELECT s.attempts_count, s.is_wrong, s.last_answered_at, s.srs_stage,
+                        s.srs_ease, s.srs_interval_minutes, s.srs_due_at
+                 FROM qb_question_states s
+                 JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = s.owner_space_id
+                 JOIN qb_banks b ON b.id = q.bank_id AND b.owner_space_id = q.owner_space_id
+                 WHERE s.owner_space_id = ?1 AND (?2 IS NULL OR s.bank_id = ?2)
+                   AND q.deleted_at IS NULL AND b.deleted_at IS NULL",
+            )
             .map_err(|e| format!("查询题库记忆状态失败：{}", e))?;
 
-            let mut collect_state = |row: &Row<'_>| -> rusqlite::Result<_> {
+            let rows = stmt.query_map(params![&space, &scoped_bank_id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?.max(0) as u32,
                     row.get::<_, i64>(1)? != 0,
@@ -2278,22 +2307,11 @@ pub async fn get_bank_memory_analytics(
                     row.get::<_, i64>(5)?.max(0),
                     row.get::<_, Option<String>>(6)?,
                 ))
-            };
-            let rows_vec: Vec<_> = if let Some(ref bid) = scoped_bank_id {
-                stmt.query_map([bid], &mut collect_state)
-                    .map_err(|e| format!("读取题库记忆状态失败：{}", e))?
-                    .flatten()
-                    .collect()
-            } else {
-                stmt.query_map([], &mut collect_state)
-                    .map_err(|e| format!("读取全库记忆状态失败：{}", e))?
-                    .flatten()
-                    .collect()
-            };
+            }).map_err(|e| format!("读取题库记忆状态失败：{}", e))?;
 
-            for (attempts, is_wrong, last_answered_at, stage, ease, interval_minutes, due_at) in
-                rows_vec
-            {
+            for row in rows {
+                let (attempts, is_wrong, last_answered_at, stage, ease, interval_minutes, due_at) =
+                    row.map_err(|e| format!("解析题库记忆状态失败：{}", e))?;
                 state_rows_count = state_rows_count.saturating_add(1);
 
                 if attempts == 0 {
@@ -2364,24 +2382,9 @@ pub async fn get_bank_memory_analytics(
         let mut review_pairs: Vec<(f64, bool)> = Vec::new();
 
         {
-            let mut stmt = if scoped_bank_id.is_some() {
-                conn.prepare(
-                    "SELECT question_id, rating, is_correct, answered_at, result
-                     FROM qb_review_logs
-                     WHERE bank_id = ?1 AND is_in_session_retry = 0
-                     ORDER BY question_id ASC, answered_at ASC, id ASC",
-                )
-            } else {
-                conn.prepare(
-                    "SELECT question_id, rating, is_correct, answered_at, result
-                     FROM qb_review_logs
-                     WHERE is_in_session_retry = 0
-                     ORDER BY question_id ASC, answered_at ASC, id ASC",
-                )
-            }
-            .map_err(|e| format!("查询题库复习日志失败：{}", e))?;
-
-            let mut collect_log = |row: &Row<'_>| -> rusqlite::Result<_> {
+            let mut stmt = conn.prepare(REVIEW_LOGS_SQL)
+                .map_err(|e| format!("查询题库复习日志失败：{}", e))?;
+            let log_rows = stmt.query_map(params![&space, &scoped_bank_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
@@ -2389,24 +2392,15 @@ pub async fn get_bank_memory_analytics(
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                 ))
-            };
-            let log_rows: Vec<_> = if let Some(ref bid) = scoped_bank_id {
-                stmt.query_map([bid], &mut collect_log)
-                    .map_err(|e| format!("读取题库复习日志失败：{}", e))?
-                    .flatten()
-                    .collect()
-            } else {
-                stmt.query_map([], &mut collect_log)
-                    .map_err(|e| format!("读取全库复习日志失败：{}", e))?
-                    .flatten()
-                    .collect()
-            };
+            }).map_err(|e| format!("读取题库复习日志失败：{}", e))?;
 
             let mut prev_qid: Option<String> = None;
             let mut prev_date: Option<NaiveDate> = None;
             let mut prev_ts: Option<DateTime<FixedOffset>> = None;
 
-            for (qid, rating, is_correct, answered_at, result) in log_rows {
+            for row in log_rows {
+                let (qid, rating, is_correct, answered_at, result) =
+                    row.map_err(|e| format!("解析题库复习日志失败：{}", e))?;
                 let Some(day) = review_date(&answered_at) else {
                     continue;
                 };
@@ -2508,8 +2502,10 @@ pub async fn update_session_cursor(
         let current_index: i64 = tx.query_row(
             "SELECT (SELECT COUNT(*) FROM qb_practice_slots AS earlier
                      WHERE earlier.session_id = s.session_id AND earlier.position < s.position)
-             FROM qb_practice_slots AS s WHERE s.session_id = ?1 AND s.slot_id = ?2",
-            params![input.session_id, input.slot_id], |row| row.get(0),
+             FROM qb_practice_slots s JOIN qb_practice_sessions p ON p.id = s.session_id
+             JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = p.owner_space_id
+             WHERE s.session_id = ?1 AND s.slot_id = ?2 AND p.owner_space_id = ?3 AND q.deleted_at IS NULL",
+            params![input.session_id, input.slot_id, active_owner_space_id(tx)?], |row| row.get(0),
         ).optional().map_err(|err| format!("查找练习位置失败：{err}"))?
             .ok_or_else(|| "这道题的练习记录已不存在".to_string())?;
         let mark_completed = input.mark_completed.unwrap_or(false);
@@ -2540,8 +2536,9 @@ pub async fn abandon_session(db: &Database, session_id: String) -> Result<(), St
     let now_iso = now_iso_shanghai();
     db.write_tx(move |tx| {
         tx.execute(
-            "UPDATE qb_practice_sessions SET status = 'completed', updated_at = ?1 WHERE id = ?2",
-            params![now_iso, session_id],
+            "UPDATE qb_practice_sessions SET status = 'completed', updated_at = ?1
+             WHERE id = ?2 AND owner_space_id = ?3",
+            params![now_iso, session_id, active_owner_space_id(tx)?],
         )
         .map_err(|e| format!("关闭练习会话失败：{}", e))?;
         Ok(())
@@ -2636,8 +2633,9 @@ fn load_question_by_id_on_conn(
          FROM qb_questions q
          JOIN qb_banks b ON b.id = q.bank_id
          LEFT JOIN qb_question_states s ON s.question_id = q.id
-         WHERE q.id = ?1 AND q.deleted_at IS NULL",
-        [question_id],
+         WHERE q.id = ?1 AND q.owner_space_id = ?2 AND b.owner_space_id = ?2
+           AND q.deleted_at IS NULL AND b.deleted_at IS NULL",
+        params![question_id, active_owner_space_id(conn)?],
         |row| map_question_row(row, now_iso),
     )
     .optional()

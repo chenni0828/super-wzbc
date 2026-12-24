@@ -70,8 +70,8 @@ function buildExamCardView(
     data.items
       .map((item) => ({
         item,
-        startMs: Date.parse(item.startsAt),
-        endMs: Date.parse(item.endsAt),
+        startMs: item.startsAt ? Date.parse(item.startsAt) : Number.NaN,
+        endMs: item.endsAt ? Date.parse(item.endsAt) : Number.NaN,
       }))
       .sort((a, b) => {
         const aTime = Number.isNaN(a.startMs)
@@ -123,7 +123,7 @@ function buildExamCardView(
 
   const next = activeList[0];
   if (Number.isNaN(next.startMs)) {
-    const courseName = next.item.courseName || "待核对考试时间";
+    const courseName = next.item.courseName ? `${next.item.courseName} · 时间待定` : "考试时间待定";
     return {
       valueText: String(activeList.length),
       unitText: "场",
@@ -191,8 +191,8 @@ export function ExamsMetricCard({
     if (!data || data.items.length === 0) return false;
     const now = nowMsOverride ?? Date.now();
     return data.items.some((item) => {
-      const startMs = Date.parse(item.startsAt);
-      const endMs = Date.parse(item.endsAt);
+      const startMs = item.startsAt ? Date.parse(item.startsAt) : Number.NaN;
+      const endMs = item.endsAt ? Date.parse(item.endsAt) : Number.NaN;
       if (Number.isNaN(endMs) || endMs <= now) return false;
       return Number.isNaN(startMs) || startMs - now <= ONE_DAY_MS;
     });

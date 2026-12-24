@@ -6,7 +6,7 @@ use crate::features::sync_center::models::{
     CloudSyncScopePreferences, DueCatchupReport, SyncCenterSnapshot, UpdateFetchPolicyInput,
 };
 use crate::features::sync_center::repository as repo;
-use crate::features::tasks::{models::TaskSyncScope, service as tasks_service};
+use crate::features::tasks::service as tasks_service;
 use crate::shared::storage::AppState;
 use crate::shared::time::now_shanghai;
 use crate::shared::ApiResponse;
@@ -34,11 +34,14 @@ pub async fn update_policy(
     state: &AppState,
     input: UpdateFetchPolicyInput,
 ) -> ApiResponse<SyncCenterSnapshot> {
+    if !repo::is_module_supported(&input.module_id) {
+        return ApiResponse::validation_error("当前学校不支持该获取模块");
+    }
     if !ALLOWED_FREQUENCIES.contains(&input.frequency.as_str()) {
         return ApiResponse::validation_error("不支持的获取频率选项");
     }
     if input.frequency == "interval" {
-        if !matches!(input.module_id.as_str(), "tasks_near" | "tasks_full") {
+        if input.module_id != "tasks_full" {
             return ApiResponse::validation_error("仅学习通待办支持定时后台轮询间隔");
         }
         let mins = input.interval_minutes.unwrap_or(60);
@@ -58,12 +61,8 @@ pub async fn update_policy(
 
 pub async fn update_cloud_preferences(
     state: &AppState,
-    mut prefs: CloudSyncScopePreferences,
+    prefs: CloudSyncScopePreferences,
 ) -> ApiResponse<SyncCenterSnapshot> {
-    // 个人题库在开启云同步后默认启用；其余校园类可选项目完全遵循用户独立勾选
-    if prefs.cloud_sync_enabled {
-        prefs.question_bank = true;
-    }
     if let Err(err) = state
         .db
         .write_tx(move |tx| {
@@ -106,10 +105,15 @@ pub async fn run_due_local_fetches(
         let has_session = match policy.module_id.as_str() {
             "schedule" | "exams" => has_jwxt,
             "electricity" | "library_seat" => has_elec,
-            "tasks_near" | "tasks_full" => has_chaoxing,
+            "tasks_full" => has_chaoxing,
             _ => false,
         };
         if !has_session {
+            // 定时器每分钟触发，未登录时不重复写入相同的跳过记录。
+            if trigger == "timer" {
+                report.skipped_modules.push(policy.module_id);
+                continue;
+            }
             let mid = policy.module_id.clone();
             let _ = state
                 .db
@@ -144,24 +148,8 @@ pub async fn run_due_local_fetches(
                 let res = library_seat_service::refresh_my_seat(state).await;
                 (res.ok, res.message)
             }
-            "tasks_near" => {
-                let res = tasks_service::refresh_tasks(
-                    state,
-                    Some(crate::features::tasks::models::TasksRefreshInput {
-                        mode: TaskSyncScope::Near,
-                    }),
-                )
-                .await;
-                (res.ok, res.message)
-            }
             "tasks_full" => {
-                let res = tasks_service::refresh_tasks(
-                    state,
-                    Some(crate::features::tasks::models::TasksRefreshInput {
-                        mode: TaskSyncScope::Full,
-                    }),
-                )
-                .await;
+                let res = tasks_service::refresh_tasks(state).await;
                 (res.ok, res.message)
             }
             _ => (false, "未知同步模块".to_string()),

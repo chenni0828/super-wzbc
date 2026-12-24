@@ -5,7 +5,6 @@ import type {
   OpenTaskActionInput,
   TasksListResponse,
   TasksQuery,
-  TasksRefreshInput,
   TasksSummary,
   TasksSyncProgress,
   UpdateTaskIgnoreInput,
@@ -19,14 +18,12 @@ export function getTasksSummary(): Promise<ApiResponse<TasksSummary>> {
     code: "EMPTY",
     message: "尚未同步学习通待办数据",
     data: {
-      syncScope: null,
       pendingCount: null,
       overdueCount: null,
       nearestPendingTitle: null,
       nearestPendingDueAt: null,
       nearestOverdueTitle: null,
       nearestOverdueDueAt: null,
-      cacheGenerateTime: null,
       lastSyncedAt: null,
       failedCourses: null,
       syncWarning: null,
@@ -42,7 +39,6 @@ export function listTasks(
     code: "EMPTY",
     message: "尚未同步任务列表",
     data: {
-      syncScope: null,
       items: [],
       pendingCount: null,
       overdueCount: null,
@@ -50,7 +46,6 @@ export function listTasks(
       ignoredCount: 0,
       ignoredCourses: [],
       ignoredTasks: [],
-      cacheGenerateTime: null,
       lastSyncedAt: null,
       failedCourses: null,
       syncWarning: null,
@@ -58,17 +53,11 @@ export function listTasks(
   }));
 }
 
-export function refreshTasks(
-  input: TasksRefreshInput = { mode: "near" }
-): Promise<ApiResponse<TasksListResponse>> {
-  const modeLabel =
-    input.mode === "full"
-      ? "完整实时同步（本学期在修课程作业与考试）"
-      : "临近聚合同步（4 小时缓存接口）";
-  return invokeBackend<TasksListResponse>("tasks_refresh", { input }, () => ({
+export function refreshTasks(): Promise<ApiResponse<TasksListResponse>> {
+  return invokeBackend<TasksListResponse>("tasks_refresh", undefined, () => ({
     ok: false,
     code: "NOT_IMPLEMENTED",
-    message: `学习通${modeLabel}接口已预留，待接入 Cookie 会话与抓取解析服务`,
+    message: "请在 Windows 或 Android 客户端中同步学习通待办",
     data: null,
   }));
 }

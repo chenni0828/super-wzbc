@@ -28,7 +28,19 @@ pub fn replay_learning_events(
     ordered.sort_by(|a, b| {
         let sa = a.server_seq.unwrap_or(i64::MAX);
         let sb = b.server_seq.unwrap_or(i64::MAX);
+        let ta = DateTime::parse_from_rfc3339(&a.client_ts)
+            .map(|value| value.timestamp_millis())
+            .ok();
+        let tb = DateTime::parse_from_rfc3339(&b.client_ts)
+            .map(|value| value.timestamp_millis())
+            .ok();
         sa.cmp(&sb)
+            .then_with(|| match (ta, tb) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
             .then_with(|| a.client_ts.cmp(&b.client_ts))
             .then_with(|| a.event_id.cmp(&b.event_id))
     });
@@ -67,16 +79,24 @@ pub fn replay_learning_events(
             continue;
         };
         let ts_sh = ts.with_timezone(&shanghai_offset());
-        let rating = ev.rating.unwrap_or(if ev.is_correct.unwrap_or(false) { 3 } else { 1 });
+        let rating = ev
+            .rating
+            .unwrap_or(if ev.is_correct.unwrap_or(false) { 3 } else { 1 })
+            .clamp(1, 3);
+        let outcome = match ev.result {
+            Some(PracticeResult::Correct) => 1.0,
+            Some(PracticeResult::Partial) => 0.5,
+            Some(PracticeResult::Wrong | PracticeResult::Unknown) => 0.0,
+            None => match rating {
+                3 => 1.0,
+                2 => 0.5,
+                _ => 0.0,
+            },
+        };
         if let Some((prev_ts, prev_stage)) = last_attempt_ts.get(qid) {
             let elapsed_minutes = (ts_sh - *prev_ts).num_seconds() as f64 / 60.0;
-            if elapsed_minutes >= 60.0 {
-                let outcome = match rating {
-                    3 => 1.0,
-                    2 => 0.5,
-                    _ => 0.0,
-                };
-                let age_days = ((now - ts_sh).num_seconds() as f64 / 86400.0).max(0.0);
+            let age_days = ((now - ts_sh).num_seconds() as f64 / 86400.0).max(0.0);
+            if elapsed_minutes >= 720.0 && age_days <= 90.0 {
                 cal_samples.push(CalibrationSample {
                     elapsed_minutes,
                     expected_stability_minutes: baseline_stage_minutes(*prev_stage),
@@ -84,10 +104,16 @@ pub fn replay_learning_events(
                     age_days,
                 });
             }
-            let next_stage = if rating >= 3 { prev_stage.saturating_add(1) } else if rating == 2 { (*prev_stage).max(1) } else { 0 };
+            let next_stage = if outcome >= 0.99 {
+                prev_stage.saturating_add(1)
+            } else if outcome >= 0.49 {
+                (*prev_stage).max(1)
+            } else {
+                0
+            };
             last_attempt_ts.insert(qid, (ts_sh, next_stage));
         } else {
-            last_attempt_ts.insert(qid, (ts_sh, if rating >= 3 { 1 } else { 0 }));
+            last_attempt_ts.insert(qid, (ts_sh, if outcome >= 0.99 { 1 } else { 0 }));
         }
     }
     let calibration = calibrate_global_recall_scale(&cal_samples);
@@ -118,8 +144,11 @@ pub fn replay_learning_events(
                         continue;
                     }
                     if wrong_only {
-                        st.is_wrong = false;
-                        st.wrong_reason = None;
+                        if st.is_wrong {
+                            st.is_wrong = false;
+                            st.wrong_reason = None;
+                            st.consecutive_correct = 0;
+                        }
                     } else {
                         let fav = st.is_favorite;
                         *st = QuestionStateView::default();
@@ -164,16 +193,20 @@ pub fn replay_learning_events(
                     .map(|t| t.with_timezone(&shanghai_offset()))
                     .unwrap_or(now);
 
-                let rating = ev
+                let requested_rating = ev
                     .rating
                     .unwrap_or_else(|| if ev.is_correct.unwrap_or(false) { 3 } else { 1 })
                     .clamp(1, 3);
-                let result = ev.result.unwrap_or_else(|| match rating {
+                let result = ev.result.unwrap_or_else(|| match requested_rating {
                     3 => PracticeResult::Correct,
                     2 => PracticeResult::Partial,
                     _ => PracticeResult::Wrong,
                 });
-                let passed = matches!(result, PracticeResult::Correct) || rating >= 3;
+                let rating = match result {
+                    PracticeResult::Wrong | PracticeResult::Unknown => 1,
+                    _ => requested_rating,
+                };
+                let passed = result == PracticeResult::Correct;
 
                 let srs = schedule_review_with_recall(
                     SrsSnapshot {
@@ -193,21 +226,40 @@ pub fn replay_learning_events(
                 st.attempts_count = st.attempts_count.saturating_add(1);
                 if passed {
                     st.correct_count = st.correct_count.saturating_add(1);
-                } else {
+                } else if result == PracticeResult::Wrong {
                     st.wrong_count = st.wrong_count.saturating_add(1);
                 }
-                st.consecutive_correct = srs.consecutive_correct;
-                st.is_wrong = srs.is_wrong;
-                st.wrong_reason = if srs.is_wrong {
-                    if result == PracticeResult::Unknown {
-                        Some(WrongReason::Unknown)
-                    } else {
-                        Some(WrongReason::Wrong)
+                match result {
+                    PracticeResult::Wrong => {
+                        st.is_wrong = true;
+                        st.wrong_reason = Some(WrongReason::Wrong);
+                        st.consecutive_correct = 0;
                     }
-                } else {
-                    None
-                };
-                st.last_result = Some(result.as_db_str().to_string());
+                    PracticeResult::Unknown => {
+                        st.is_wrong = true;
+                        st.wrong_reason = Some(WrongReason::Unknown);
+                        st.consecutive_correct = 0;
+                    }
+                    _ if srs.is_wrong => {
+                        st.is_wrong = true;
+                        st.wrong_reason = st.wrong_reason.or(Some(WrongReason::Wrong));
+                        st.consecutive_correct = srs.consecutive_correct;
+                    }
+                    _ => {
+                        st.is_wrong = false;
+                        st.wrong_reason = None;
+                        st.consecutive_correct = srs.consecutive_correct;
+                    }
+                }
+                st.last_result = Some(
+                    if ev.source_mode.as_deref() == Some("memorize")
+                        && result == PracticeResult::Correct
+                    {
+                        "memorized".to_string()
+                    } else {
+                        result.as_db_str().to_string()
+                    },
+                );
                 st.last_answered_at = Some(ev.client_ts.clone());
                 st.srs_stage = srs.next_stage;
                 st.srs_ease = srs.next_ease;

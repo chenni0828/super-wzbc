@@ -614,7 +614,9 @@ fn parse_json_question_object(val: &Value) -> Result<DraftQuestion, String> {
     );
 
     let answer = extract_answer_from_json(question_type, answer_val, &options)?;
-    let fingerprint = compute_question_fingerprint(question_type, &stem);
+    let fingerprint = obj.get("officialKey").and_then(Value::as_str)
+        .map(|key| format!("official:{key}"))
+        .unwrap_or_else(|| compute_question_fingerprint(question_type, &stem));
 
     Ok(DraftQuestion {
         question_type,

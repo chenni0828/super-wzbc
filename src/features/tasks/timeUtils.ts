@@ -1,7 +1,6 @@
 import { formatShanghaiMonthDayTime } from "../../shared/time";
 import type { TaskEventType, TaskItem, TaskStatus } from "./types";
 
-const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * DAY_MS;
 
@@ -134,27 +133,6 @@ export function getTaskUrgency(
   if (diffMs <= DAY_MS) return "critical";
   if (diffMs <= SEVEN_DAYS_MS) return "soon";
   return "later";
-}
-
-/**
- * 判断聚合接口的 `cacheGenerateTime`（YYYY-MM-DD HH:mm 北京时间）是否已超过 4 小时。
- */
-export function isNearCacheStale(
-  cacheGenerateTime: string | null,
-  nowMs: number = Date.now()
-): boolean {
-  if (!cacheGenerateTime) return false;
-  const normalized = cacheGenerateTime.trim().replace(" ", "T");
-  const hasTz = /([zZ]|[+-]\d{2}:\d{2})$/.test(normalized);
-  const hasSeconds = /T\d{1,2}:\d{2}:\d{2}/.test(normalized);
-  const withTz = hasTz
-    ? normalized
-    : hasSeconds
-      ? `${normalized}+08:00`
-      : `${normalized}:00+08:00`;
-  const generatedMs = Date.parse(withTz);
-  if (Number.isNaN(generatedMs)) return false;
-  return nowMs - generatedMs > FOUR_HOURS_MS;
 }
 
 export function getTaskEventTypeLabel(type: TaskEventType): string {

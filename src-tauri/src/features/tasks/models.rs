@@ -16,14 +16,6 @@ pub enum TaskEventType {
     Other,
 }
 
-/// 同步口径："near"=学习通规划助手4小时缓存子集；"full"=遍历本学期在修课程实时全量
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TaskSyncScope {
-    Near,
-    Full,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskItem {
@@ -129,15 +121,12 @@ pub struct UpdateTaskIgnoreInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TasksSummary {
-    pub sync_scope: Option<TaskSyncScope>,
     pub pending_count: Option<u32>,
     pub overdue_count: Option<u32>,
     pub nearest_pending_title: Option<String>,
     pub nearest_pending_due_at: Option<String>,
     pub nearest_overdue_title: Option<String>,
     pub nearest_overdue_due_at: Option<String>,
-    /// 学习通服务端 4 小时缓存生成时间（YYYY-MM-DD HH:mm）
-    pub cache_generate_time: Option<String>,
     pub last_synced_at: Option<String>,
     /// 最近一次完整同步失败的课程数
     #[serde(default)]
@@ -154,17 +143,10 @@ pub struct TasksQuery {
     pub filter: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TasksRefreshInput {
-    pub mode: TaskSyncScope,
-}
-
 /// 学习通手动同步实时进度事件负载（透传逐门课程同步进度）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TasksSyncProgress {
-    pub mode: TaskSyncScope,
     /// "running" | "completed" | "failed"
     pub phase: String,
     pub current: Option<u32>,
@@ -183,7 +165,6 @@ pub struct OpenTaskActionInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TasksListResponse {
-    pub sync_scope: Option<TaskSyncScope>,
     pub items: Vec<TaskItem>,
     pub pending_count: Option<u32>,
     pub overdue_count: Option<u32>,
@@ -195,7 +176,6 @@ pub struct TasksListResponse {
     pub ignored_courses: Vec<IgnoredCourseRule>,
     #[serde(default)]
     pub ignored_tasks: Vec<IgnoredTaskRule>,
-    pub cache_generate_time: Option<String>,
     pub last_synced_at: Option<String>,
     /// 最近一次完整同步失败的课程数
     #[serde(default)]

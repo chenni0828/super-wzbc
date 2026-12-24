@@ -73,6 +73,13 @@ export const FORBIDDEN_UPLOAD_KEYS = new Set([
   "webview_cache",
 ]);
 
+const normalizeForbiddenUploadKey = (key: string) =>
+  key.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+const FORBIDDEN_UPLOAD_KEYS_COMPACT = new Set(
+  [...FORBIDDEN_UPLOAD_KEYS].map(normalizeForbiddenUploadKey)
+);
+
 /** 递归扫描任意上传 JSON 对象，拦截任何敏感键名或疑似 Cookie/Bearer 凭证串。 */
 export function findForbiddenUploadViolation(
   value: unknown,
@@ -94,8 +101,7 @@ export function findForbiddenUploadViolation(
   }
   if (typeof value === "object") {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      const lower = k.toLowerCase();
-      if (FORBIDDEN_UPLOAD_KEYS.has(lower)) {
+      if (FORBIDDEN_UPLOAD_KEYS_COMPACT.has(normalizeForbiddenUploadKey(k))) {
         return `包含禁止上传的敏感字段：${path}.${k}`;
       }
       const hit = findForbiddenUploadViolation(v, `${path}.${k}`);
@@ -137,6 +143,7 @@ export const SyncCommitRequestSchema = z
     mcpSnapshot: z
       .object({
         generatedAt: z.string(),
+        truncated: z.boolean().optional(),
         study: z.record(z.unknown()).optional(),
         schedule: z.record(z.unknown()).optional(),
         exams: z.record(z.unknown()).optional(),
@@ -145,6 +152,46 @@ export const SyncCommitRequestSchema = z
       })
       .strict()
       .optional(),
+  })
+  .strict();
+
+const LearningEventPayloadItemSchema = z
+  .object({
+    eventId: z.string().min(1).max(128),
+    deviceId: z.string().min(1).max(128).nullable().optional(),
+    bankId: z.string().min(1).max(128),
+    questionId: z.string().min(1).max(128),
+    eventType: z.enum([
+      "answer",
+      "attempt",
+      "revoke",
+      "favorite_set",
+      "wrong_dismiss",
+      "bank_progress_reset",
+    ]),
+    targetEventId: z.string().min(1).max(128).nullable().optional(),
+    sourceMode: z.string().min(1).max(64).nullable().optional(),
+    rating: z.number().int().min(0).max(5).nullable().optional(),
+    result: z
+      .enum(["correct", "wrong", "unknown", "partial"])
+      .nullable()
+      .optional(),
+    boolValue: z.boolean().nullable().optional(),
+    occurredAt: z
+      .string()
+      .min(1)
+      .max(64)
+      .refine((value) => !Number.isNaN(Date.parse(value)), "学习事件时间格式无效"),
+  })
+  .strict();
+
+export const ProgressEventsPayloadSchema = z
+  .object({
+    kind: z.literal("progress_events"),
+    schemaVersion: z.literal(1),
+    schoolId: z.string().min(2).max(32),
+    deviceId: z.string().min(1).max(128),
+    events: z.array(LearningEventPayloadItemSchema).max(500),
   })
   .strict();
 
@@ -189,12 +236,18 @@ export const PublishCatalogItemSchema = z
     itemId: z.string().min(2).max(64).optional(),
     schoolId: z.string().min(2).max(32),
     kind: z.enum(["announcement", "official_bank"]),
-    title: z.string().min(1).max(120),
-    summary: z.string().max(500).default(""),
+    title: z.string().trim().min(1).max(120),
+    summary: z.string().trim().max(500).default(""),
     active: z.boolean().default(true),
-    startsAt: z.string().optional(),
-    endsAt: z.string().optional(),
+    startsAt: z.string().datetime({ offset: true }).nullable().optional(),
+    endsAt: z.string().datetime({ offset: true }).nullable().optional(),
     payloadGzipBase64: z.string().optional(),
     contentSha256: z.string().optional(),
+  })
+  .strict();
+
+export const ToggleCatalogActiveSchema = z
+  .object({
+    active: z.boolean(),
   })
   .strict();

@@ -25,7 +25,7 @@ import {
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import { deleteCourse, getScheduleSnapshot } from "./api";
-import { CourseFormModal } from "./CourseFormModal";
+import { CourseFormModal, parseWeeksExpression } from "./CourseFormModal";
 import { WEEKDAY_SHORT_LABELS, toIsoDate } from "./dateUtils";
 import {
   ScheduleSettingsPanel,
@@ -41,6 +41,46 @@ import { ScheduleUpdates } from "./ScheduleUpdates";
 import "./ScheduleEditorPage.css";
 
 export type CourseManagerTab = "courses" | "settings";
+
+const COURSE_MARK_LABELS: Record<string, string> = {
+  "★": "讲课",
+  "☆": "实验",
+  "〇": "课外",
+  "■": "实践",
+  "◆": "上机",
+};
+
+function unscheduledCourseToEditable(
+  item: UnscheduledCourseItem,
+  totalWeeks: number
+): CourseItem {
+  const parsedWeeks = parseWeeksExpression(item.weeksText ?? "");
+  const fallbackEnd = Math.max(1, Math.min(16, totalWeeks || 16));
+  const fallbackWeeks = Array.from({ length: fallbackEnd }, (_, index) => index + 1);
+  const courseMark =
+    Object.keys(COURSE_MARK_LABELS).find((mark) =>
+      item.description?.includes(mark)
+    ) ?? null;
+  return {
+    id: item.id,
+    name: item.name,
+    teacher: item.teacher,
+    location: null,
+    campus: item.campus,
+    courseCode: null,
+    courseMark,
+    courseMarkLabel: courseMark ? COURSE_MARK_LABELS[courseMark] : null,
+    credits: item.credits,
+    courseNature: item.category,
+    teachingClass: null,
+    weekday: 1,
+    startSection: 1,
+    endSection: 2,
+    weeks: parsedWeeks.length > 0 ? parsedWeeks : fallbackWeeks,
+    weeksText: item.weeksText,
+    note: item.description,
+  };
+}
 
 interface CourseManagerPageProps {
   refreshKey?: number;
@@ -422,23 +462,50 @@ export function CourseManagerPage({
                 />
               ) : (
                 <ul className="schedule-editor__list">
-                  {unscheduledCourses.map((item) => (
-                    <li key={item.id} className="schedule-editor__item">
-                      <div className="course-row__main">
-                        <div className="course-row__name">{item.name}</div>
-                        <div className="course-row__meta tabular">
-                          {[
-                            item.teacher,
-                            item.weeksText,
-                            item.credits ? `${item.credits} 学分` : null,
-                            item.campus,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ") || "无排课时间说明"}
+                  {unscheduledCourses.map((item) => {
+                    const editable = unscheduledCourseToEditable(item, totalWeeks);
+                    return (
+                      <li key={item.id} className="schedule-editor__item">
+                        <div className="course-row__main">
+                          <div className="course-row__name">{item.name}</div>
+                          <div className="course-row__meta tabular">
+                            {[
+                              item.teacher,
+                              item.weeksText,
+                              item.credits ? `${item.credits} 学分` : null,
+                              item.campus,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ") || "无排课时间说明"}
+                          </div>
                         </div>
-                      </div>
-                    </li>
-                  ))}
+                        <div className="course-row__actions">
+                          <button
+                            type="button"
+                            className="course-row__icon-btn"
+                            onClick={() => {
+                              setEditingCourse(editable);
+                              setFormOpen(true);
+                            }}
+                            aria-label={`编辑 ${item.name}`}
+                            data-testid={`course-edit-btn-${item.id}`}
+                          >
+                            <Pencil size={15} strokeWidth={1.8} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="course-row__icon-btn"
+                            disabled={deletingCourseId === item.id}
+                            onClick={() => setConfirmDeleteCourse(editable)}
+                            aria-label={`删除 ${item.name}`}
+                            data-testid={`course-delete-btn-${item.id}`}
+                          >
+                            <Trash2 size={15} strokeWidth={1.8} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               ))}
           </section>

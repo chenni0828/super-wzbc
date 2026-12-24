@@ -3,7 +3,6 @@
   --week-columns: 7;
   --week-axis-width: 48px;
   --section-row-height: 60px;
-  --week-break-height: 24px;
   height: clamp(500px, 66vh, 620px);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-board);
@@ -640,9 +639,11 @@
 }
 
 .schedule-live-banner__hairline-fill {
+  width: 100%;
   height: 100%;
   background-color: var(--course-border, var(--ink-primary));
-  transition: width 300ms ease;
+  transform-origin: left center;
+  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 @media (hover: hover) {
@@ -743,7 +744,7 @@
   --course-hover: var(--course-hover-7);
 }
 
-/* 周视图网格（去硬框线 + 午休/晚休呼吸分隔 + 顶色条轻卡片） */
+/* 周视图网格（去硬框线 + 顶色条轻卡片） */
 .week-grid {
   width: 100%;
   min-width: 0;
@@ -850,10 +851,6 @@
   background-color: var(--bg-canvas);
 }
 
-.week-grid__axis-break {
-  height: 100%;
-}
-
 .week-grid__section-label {
   display: flex;
   flex-direction: column;
@@ -882,7 +879,7 @@
   min-width: 0;
 }
 
-/* 轻量化背景网格层：无垂直硬框线，仅今日列极淡底色 + 每两节极淡参考线 + 午休/晚休留白标签 */
+/* 轻量化背景网格层：无垂直硬框线，仅今日列极淡底色 + 每两节极淡参考线 */
 .week-grid__backdrop {
   position: absolute;
   inset: 0;
@@ -908,17 +905,6 @@
 
 .week-grid__cell.is-pair-end {
   border-bottom-color: color-mix(in srgb, var(--border-subtle) 55%, transparent);
-}
-
-.week-grid__break-row {
-  grid-column: 1 / -1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  color: var(--ink-muted);
 }
 
 /* 跨周极淡当前时间参考线（位于课程卡下方，避免切断非今日课程文字） */
@@ -1455,10 +1441,12 @@
 
 .day-card__progress-fill {
   display: block;
+  width: 100%;
   height: 100%;
   border-radius: var(--radius-pill);
   background-color: var(--course-border, var(--ink-primary));
-  transition: width 300ms ease;
+  transform-origin: left center;
+  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 /* 精简单行「明日 / 下一有课日」轻预告条（仅当日无课或课程全部结束后出现） */
@@ -1758,7 +1746,6 @@
   .schedule-board {
     --week-axis-width: 34px;
     --section-row-height: 44px;
-    --week-break-height: 18px;
     height: clamp(430px, 57dvh, 520px);
   }
 
@@ -2006,5 +1993,12 @@
     min-width: 26px;
     height: 26px;
     padding: 0 5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .schedule-live-dot,
+  .week-grid__live-dot {
+    animation: none;
   }
 }

@@ -1,29 +1,19 @@
 use crate::features::tasks::models::{
     IgnoredCourseRule, IgnoredTaskRule, TaskEventType, TaskIgnoreRules, TaskItem, TaskStatus,
-    TaskSyncScope, TasksListResponse, TasksSummary,
+    TasksListResponse, TasksSummary,
 };
 use crate::shared::time::{
     parse_iso_to_ms, parse_shanghai_md_hm_pair_end_to_iso, parse_shanghai_md_hm_to_iso,
-    parse_shanghai_ymd_hms_to_iso, unix_ms_to_iso_shanghai,
+    parse_shanghai_ymd_hms_to_iso,
 };
 use chrono::{DateTime, FixedOffset};
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use url::Url;
 
 const MOOC1_ORIGIN: &str = "https://mooc1.chaoxing.com";
-
-#[derive(Debug, Clone)]
-pub enum ChaoxingNearOutcome {
-    Ok {
-        cache_generate_time: Option<String>,
-        items: Vec<TaskItem>,
-    },
-    SessionExpired,
-}
 
 #[derive(Debug, Clone)]
 pub struct CourseCardRef {
@@ -192,209 +182,6 @@ pub fn is_chaoxing_rate_limited(status: u16, body: &str) -> bool {
         return true;
     }
     false
-}
-
-/// 解析学习通聚合主接口 `GET stat2-ans.chaoxing.com/stat2/learning/plan/recommended-course-list`。
-/// 自动剥离未登录响应常见的前导 `@` 字符，并对 `allNearTasks`、`courseList[].nearTaskList`
-/// 与 `otherCourseList[].nearTaskList` 取并集去重（v1.1 §12.3-7），同时尽量补全 `courseId` 并对齐 `workId`。
-pub fn parse_recommended_course_list(
-    raw: &str,
-    now_ms: i64,
-) -> Result<ChaoxingNearOutcome, String> {
-    let cleaned = raw.trim().trim_start_matches('@').trim();
-    if cleaned.starts_with('<') || is_chaoxing_login_html(cleaned) {
-        return Ok(ChaoxingNearOutcome::SessionExpired);
-    }
-
-    let root: Value = serde_json::from_str(cleaned)
-        .map_err(|e| format!("解析学习通聚合接口 JSON 失败：{}", e))?;
-
-    let code = root.get("code").and_then(Value::as_i64).unwrap_or(-1);
-    let msg = root.get("msg").and_then(Value::as_str).unwrap_or("");
-    if code == -1 || msg.contains("未登录") {
-        return Ok(ChaoxingNearOutcome::SessionExpired);
-    }
-
-    let data = root.get("data").unwrap_or(&Value::Null);
-    let cache_generate_time = data.get("cacheGenerateTime").and_then(val_str);
-
-    let mut course_pairs: Vec<(Option<String>, Option<String>)> = Vec::new();
-    for list_key in ["courseList", "otherCourseList"] {
-        if let Some(courses) = data.get(list_key).and_then(Value::as_array) {
-            for course in courses {
-                let c_name = course
-                    .get("courseName")
-                    .and_then(val_str)
-                    .map(|s| collapse_whitespace(&s))
-                    .filter(|s| !s.is_empty());
-                let c_id = course
-                    .get("courseId")
-                    .and_then(val_str)
-                    .or_else(|| course.get("courseid").and_then(val_str));
-                if c_id.is_some() && c_name.is_some() {
-                    course_pairs.push((c_id, c_name));
-                }
-            }
-        }
-    }
-    let near_course_map = build_unique_course_name_map(
-        course_pairs
-            .iter()
-            .map(|(cid, name)| (cid.as_deref(), name.as_deref())),
-    );
-
-    // 同一条目可能同时出现在总表和课程表，只有其中一份携带官方链接。
-    let mut entries = Vec::new();
-    let mut aliases = HashMap::<String, Option<String>>::new();
-    let mut collect = |item: TaskItem| {
-        let canonical = canonical_task_id(&item);
-        if let Some(id) = &canonical {
-            aliases
-                .entry(item.id.clone())
-                .and_modify(|existing| {
-                    if existing.as_ref() != Some(id) {
-                        *existing = None;
-                    }
-                })
-                .or_insert_with(|| Some(id.clone()));
-        }
-        entries.push((item, canonical));
-    };
-
-    if let Some(arr) = data.get("allNearTasks").and_then(Value::as_array) {
-        for raw_item in arr {
-            if let Some(item) = parse_near_task_value(raw_item, None, None, now_ms) {
-                collect(item);
-            }
-        }
-    }
-
-    for list_key in ["courseList", "otherCourseList"] {
-        if let Some(courses) = data.get(list_key).and_then(Value::as_array) {
-            for course in courses {
-                let fallback_course_name = course
-                    .get("courseName")
-                    .and_then(val_str)
-                    .map(|s| collapse_whitespace(&s))
-                    .filter(|s| !s.is_empty());
-                let fallback_course_id = course
-                    .get("courseId")
-                    .and_then(val_str)
-                    .or_else(|| course.get("courseid").and_then(val_str));
-                if let Some(near_list) = course.get("nearTaskList").and_then(Value::as_array) {
-                    for raw_item in near_list {
-                        if let Some(item) = parse_near_task_value(
-                            raw_item,
-                            fallback_course_name.as_deref(),
-                            fallback_course_id.as_deref(),
-                            now_ms,
-                        ) {
-                            collect(item);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut items = Vec::with_capacity(entries.len());
-    let mut by_id = HashMap::new();
-    for (mut item, canonical) in entries {
-        if let Some(id) = canonical.or_else(|| aliases.get(&item.id).cloned().flatten()) {
-            item.id = id;
-        }
-        insert_by_id(&mut items, &mut by_id, item);
-    }
-    backfill_missing_course_ids(&mut items, Some(&near_course_map));
-
-    Ok(ChaoxingNearOutcome::Ok {
-        cache_generate_time,
-        items,
-    })
-}
-
-fn parse_near_task_value(
-    raw_item: &Value,
-    fallback_course_name: Option<&str>,
-    fallback_course_id: Option<&str>,
-    now_ms: i64,
-) -> Option<TaskItem> {
-    let raw_id = raw_item.get("id").and_then(val_str)?;
-    let event_type_str = raw_item
-        .get("eventType")
-        .and_then(val_str)
-        .unwrap_or_else(|| "other".to_string());
-    let event_type = match event_type_str.as_str() {
-        "work" => TaskEventType::Work,
-        "exam" => TaskEventType::Exam,
-        _ => TaskEventType::Other,
-    };
-    let title = raw_item
-        .get("name")
-        .and_then(val_str)
-        .map(|s| collapse_whitespace(&s))
-        .filter(|s| !s.is_empty())?;
-    let end_time_ms = raw_item.get("endTime").and_then(Value::as_i64);
-    let due_at = end_time_ms.and_then(unix_ms_to_iso_shanghai);
-
-    // 严禁使用 remainTimeStr 做逻辑判断，完全以绝对时间戳 endTime 为准
-    let status = match end_time_ms {
-        Some(ms) if ms <= now_ms => TaskStatus::Overdue,
-        _ => TaskStatus::Pending,
-    };
-
-    let question_num = raw_item
-        .get("questionNum")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
-
-    let action_url = raw_item.get("url").and_then(val_str);
-
-    let course_name = raw_item
-        .get("courseName")
-        .and_then(val_str)
-        .or_else(|| fallback_course_name.map(ToOwned::to_owned))
-        .map(|s| collapse_whitespace(&s))
-        .filter(|s| !s.is_empty());
-    let course_id = raw_item
-        .get("courseId")
-        .and_then(val_str)
-        .or_else(|| raw_item.get("courseid").and_then(val_str))
-        .or_else(|| fallback_course_id.map(ToOwned::to_owned))
-        .or_else(|| action_url.as_deref().and_then(extract_course_id_from_url));
-
-    Some(TaskItem {
-        id: format!("{event_type_str}-{raw_id}"),
-        event_type,
-        title,
-        course_name,
-        course_id,
-        source_provider: "chaoxing".to_string(),
-        due_at,
-        time_range: raw_item.get("timeRange").and_then(val_str),
-        remain_hint: None,
-        question_num,
-        action_url,
-        status,
-        ignored: false,
-        ignored_by_course: false,
-    })
-}
-
-// 同一来源只按明确 ID 合并，重复的标题和截止时间不能证明两条作业相同。
-fn insert_by_id(items: &mut Vec<TaskItem>, by_id: &mut HashMap<String, usize>, incoming: TaskItem) {
-    if let Some(&idx) = by_id.get(&incoming.id) {
-        let existing = &mut items[idx];
-        if incoming.status == TaskStatus::Completed && existing.status != TaskStatus::Completed {
-            let old = std::mem::replace(existing, incoming);
-            enrich_primary_from_secondary(existing, &old);
-        } else {
-            enrich_primary_from_secondary(existing, &incoming);
-        }
-    } else {
-        by_id.insert(incoming.id.clone(), items.len());
-        items.push(incoming);
-    }
 }
 
 /// 解析 `POST mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata` 返回的课程卡片 HTML 片段。
@@ -1143,55 +930,6 @@ pub(super) fn course_ids_for_rules(
     )
 }
 
-/// 为缺失 `course_id` 的任务条目按唯一规范化课程名映射补全 `course_id`（优先从 URL 提取，再查映射表）。
-pub fn backfill_missing_course_ids(
-    items: &mut [TaskItem],
-    extra_course_map: Option<&HashMap<String, String>>,
-) {
-    for item in items.iter_mut() {
-        if item
-            .course_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-        {
-            if let Some(url_cid) = item
-                .action_url
-                .as_deref()
-                .and_then(extract_course_id_from_url)
-            {
-                item.course_id = Some(url_cid);
-            }
-        }
-    }
-
-    let known_ids = build_unique_course_name_map(
-        items
-            .iter()
-            .map(|i| (i.course_id.as_deref(), i.course_name.as_deref()))
-            .chain(
-                extra_course_map
-                    .into_iter()
-                    .flatten()
-                    .map(|(name, id)| (Some(id.as_str()), Some(name.as_str()))),
-            ),
-    );
-    for item in items {
-        if item
-            .course_id
-            .as_deref()
-            .is_none_or(|id| id.trim().is_empty())
-        {
-            item.course_id = item
-                .course_name
-                .as_deref()
-                .and_then(|name| known_ids.get(&normalize_match_text(name)))
-                .cloned();
-        }
-    }
-}
-
 fn canonical_task_id(item: &TaskItem) -> Option<String> {
     let url = item.action_url.as_deref()?;
     match item.event_type {
@@ -1218,249 +956,34 @@ pub(super) fn is_encoded_work(id: &str) -> bool {
     })
 }
 
-fn enrich_primary_from_secondary(primary: &mut TaskItem, secondary: &TaskItem) {
-    if primary.due_at.is_none() {
-        primary.due_at = secondary.due_at.clone();
-    }
-    if primary.action_url.is_none() {
-        primary.action_url = secondary.action_url.clone();
-    }
-    if primary.question_num.is_none() {
-        primary.question_num = secondary.question_num;
-    }
-    if primary.time_range.is_none() {
-        primary.time_range = secondary.time_range.clone();
-    }
-    if primary.course_name.is_none() {
-        primary.course_name = secondary.course_name.clone();
-    }
-    if primary.course_id.is_none() {
-        primary.course_id = secondary.course_id.clone();
-    }
-    if primary.due_at.is_some() || matches!(primary.status, TaskStatus::Completed) {
-        primary.remain_hint = None;
-    }
-}
-
-// 先按 URL 或任务 ID 建索引。只有不同来源的一对一候选才允许用课名、标题和时间补齐。
-fn merge_task_items(
-    full: Vec<TaskItem>,
-    near: Vec<TaskItem>,
-    course_map: Option<&HashMap<String, String>>,
-    legacy: bool,
-) -> Vec<TaskItem> {
-    let mut items = Vec::with_capacity(full.len() + near.len());
-    let mut by_id = HashMap::new();
-    let mut append = |source: Vec<TaskItem>| {
-        for mut item in source {
-            if let Some(id) = canonical_task_id(&item) {
-                item.id = id;
-            }
-            insert_by_id(&mut items, &mut by_id, item);
-        }
-        items.len()
-    };
-    let full_count = append(full);
-    append(near);
-    backfill_missing_course_ids(&mut items, course_map);
-    // 相同 ID 已经合并，后续新增项的下标即表示其来自聚合接口。
-    if full_count == 0 || (!legacy && full_count == items.len()) {
-        return items;
-    }
-    let mut groups: HashMap<_, Vec<usize>> = HashMap::new();
-    for (idx, item) in items.iter().enumerate() {
-        if item.event_type != TaskEventType::Work {
-            continue;
-        }
-        if let Some(key) =
-            normalize_course_key(item.course_id.as_deref(), item.course_name.as_deref())
-        {
-            let title = normalize_match_text(&item.title);
-            if !title.is_empty() {
-                groups.entry((key, title)).or_default().push(idx);
-            }
-        }
-    }
-    let mut removed = HashSet::new();
-    for group in groups.values() {
-        let &[a, b] = group.as_slice() else { continue };
-        let (agg, rt) = if is_aggregate_work(&items[a]) {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let aggregate = &items[agg];
-        let realtime = &items[rt];
-        if !is_aggregate_work(aggregate)
-            || !is_encoded_work(&realtime.id)
-            || rt >= full_count
-            || !is_due_at_compatible(aggregate.due_at.as_deref(), realtime.due_at.as_deref())
-        {
-            continue;
-        }
-        let from_near = agg >= full_count;
-        // 只在读取旧混合缓存时修复已有重复，实时列表内部不按名称合并。
-        if !from_near
-            && !(legacy && (aggregate.question_num.is_some() || aggregate.time_range.is_some()))
-        {
-            continue;
-        }
-        if aggregate
-            .due_at
-            .as_deref()
-            .and_then(parse_iso_to_ms)
-            .is_none()
-            || (realtime.due_at.is_none()
-                && (!from_near || realtime.status == TaskStatus::Completed))
-        {
-            continue;
-        }
-        let extra = aggregate.clone();
-        enrich_primary_from_secondary(&mut items[rt], &extra);
-        removed.insert(agg);
-    }
-    if removed.is_empty() {
-        return items;
-    }
-    items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, item)| (!removed.contains(&i)).then_some(item))
-        .collect()
-}
-
-/// 合并、去重（实时条目优先覆盖聚合缓存）、排序并生成严格拆分的统计摘要。
-pub fn merge_sort_and_build_list(
-    near_items: Vec<TaskItem>,
-    realtime_items: Vec<TaskItem>,
-    sync_scope: TaskSyncScope,
-    cache_generate_time: Option<String>,
+/// 将完整同步的结果整理成持久化列表并计算严格拆分的统计摘要。
+pub fn build_tasks_list(
+    mut items: Vec<TaskItem>,
     last_synced_at: String,
     now_ms: i64,
 ) -> TasksListResponse {
-    merge_sort_and_build_list_with_course_map(
-        near_items,
-        realtime_items,
-        sync_scope,
-        cache_generate_time,
-        last_synced_at,
-        now_ms,
-        None,
-    )
-}
-
-/// 带外部课程名→`course_id` 映射的语义融合去重（供完整同步回填 `near` 缺失的 `course_id` 并消除跨源重复）。
-pub fn merge_sort_and_build_list_with_course_map(
-    near_items: Vec<TaskItem>,
-    realtime_items: Vec<TaskItem>,
-    sync_scope: TaskSyncScope,
-    cache_generate_time: Option<String>,
-    last_synced_at: String,
-    now_ms: i64,
-    extra_course_map: Option<&HashMap<String, String>>,
-) -> TasksListResponse {
-    let mut merged = merge_task_items(realtime_items, near_items, extra_course_map, false);
-    for item in &mut merged {
+    for item in &mut items {
         if item.due_at.is_some() || matches!(item.status, TaskStatus::Completed) {
             item.remain_hint = None;
         }
     }
-
-    refresh_overdue_statuses(&mut merged, now_ms);
-    sort_tasks(&mut merged);
-
-    // 4 小时缓存提示仅对聚合口径（Near）生效，完整实时同步置 None
-    let effective_cache_time = match sync_scope {
-        TaskSyncScope::Near => cache_generate_time,
-        TaskSyncScope::Full => None,
-    };
+    refresh_overdue_statuses(&mut items, now_ms);
+    sort_tasks(&mut items);
 
     let mut list = TasksListResponse {
-        sync_scope: Some(sync_scope),
-        items: merged,
+        items,
         pending_count: None,
         overdue_count: None,
         completed_count: None,
         ignored_count: Some(0),
         ignored_courses: Vec::new(),
         ignored_tasks: Vec::new(),
-        cache_generate_time: effective_cache_time,
         last_synced_at: Some(last_synced_at),
         failed_courses: None,
         sync_warning: None,
     };
     recompute_counts(&mut list);
     list
-}
-
-/// 语义融合 `near`（快捷刷新）与 `full`（完整同步）双缓存（v1.1 §12.2 P1-3）：
-/// - 快捷刷新绝不丢弃完整同步中的已完成历史与非临近课程任务；
-/// - 完整同步中已实时确认 `Completed` 的任务，不被 4 小时滞后的 `near` 缓存回退为 `Pending`；
-/// - 跨来源匹配必须唯一，避免把同名但 ID 不同的任务当作重复项。
-pub fn merge_near_and_full_caches(
-    near_opt: Option<&TasksListResponse>,
-    full_opt: Option<&TasksListResponse>,
-    now_ms: i64,
-) -> Option<TasksListResponse> {
-    match (near_opt, full_opt) {
-        (None, None) => None,
-        (Some(single), None) | (None, Some(single)) => {
-            let mut res = single.clone();
-            if full_opt.is_some() {
-                res.items = merge_task_items(res.items, vec![], None, true);
-            } else {
-                backfill_missing_course_ids(&mut res.items, None);
-            }
-            refresh_overdue_statuses(&mut res.items, now_ms);
-            sort_tasks(&mut res.items);
-            recompute_counts(&mut res);
-            Some(res)
-        }
-        (Some(near), Some(full)) => {
-            let mut items = merge_task_items(full.items.clone(), near.items.clone(), None, true);
-            refresh_overdue_statuses(&mut items, now_ms);
-            sort_tasks(&mut items);
-
-            let full_ms = full.last_synced_at.as_deref().and_then(parse_iso_to_ms);
-            let near_ms = near.last_synced_at.as_deref().and_then(parse_iso_to_ms);
-            let near_is_newer = match (near_ms, full_ms) {
-                (Some(n), Some(f)) => n > f,
-                (Some(_), None) => true,
-                _ => false,
-            };
-
-            let last_synced_at = if near_is_newer {
-                near.last_synced_at
-                    .clone()
-                    .or_else(|| full.last_synced_at.clone())
-            } else {
-                full.last_synced_at
-                    .clone()
-                    .or_else(|| near.last_synced_at.clone())
-            };
-
-            let mut merged = TasksListResponse {
-                sync_scope: Some(TaskSyncScope::Full),
-                items,
-                pending_count: None,
-                overdue_count: None,
-                completed_count: None,
-                ignored_count: None,
-                ignored_courses: Vec::new(),
-                ignored_tasks: Vec::new(),
-                cache_generate_time: if near_is_newer {
-                    near.cache_generate_time.clone()
-                } else {
-                    None
-                },
-                last_synced_at,
-                failed_courses: full.failed_courses,
-                sync_warning: full.sync_warning.clone(),
-            };
-            recompute_counts(&mut merged);
-            Some(merged)
-        }
-    }
 }
 
 /// 生成课程级忽略规则唯一键（有 courseId 时优先 `id:<courseId>`，缺省按 `name:<courseName>` 兜底）。
@@ -1722,31 +1245,14 @@ pub fn build_tasks_summary(list: &TasksListResponse) -> TasksSummary {
     let nearest_overdue = overdue_items.first().copied();
 
     TasksSummary {
-        sync_scope: list.sync_scope.clone(),
         pending_count: Some(pending_items.len() as u32),
         overdue_count: Some(overdue_items.len() as u32),
         nearest_pending_title: nearest_pending.map(|i| i.title.clone()),
         nearest_pending_due_at: nearest_pending.and_then(|i| i.due_at.clone()),
         nearest_overdue_title: nearest_overdue.map(|i| i.title.clone()),
         nearest_overdue_due_at: nearest_overdue.and_then(|i| i.due_at.clone()),
-        cache_generate_time: list.cache_generate_time.clone(),
         last_synced_at: list.last_synced_at.clone(),
         failed_courses: list.failed_courses,
         sync_warning: list.sync_warning.clone(),
-    }
-}
-
-fn val_str(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        }
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
     }
 }

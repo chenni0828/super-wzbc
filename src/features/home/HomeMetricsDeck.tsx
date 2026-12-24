@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
 interface HomeMetricsDeckProps {
@@ -19,11 +26,27 @@ function prefersReducedMotion(): boolean {
  * - 窄桌面与移动端（< 1200px）保持舒适 2 列槽位，超过 2 张卡时支持手势横滑与下方指示器平滑切换。
  */
 export function HomeMetricsDeck({ cardCount, children }: HomeMetricsDeckProps) {
-  const stopCount = Math.max(1, cardCount - 1);
+  const [measuredCount, setMeasuredCount] = useState(cardCount);
+  const [entering, setEntering] = useState(true);
   const [activeStop, setActiveStop] = useState(0);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const programmaticUntilRef = useRef(0);
+
+  useLayoutEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const count = el.querySelectorAll(":scope > .metric-card").length;
+    setMeasuredCount((prev) => (prev === count ? prev : count));
+  }, [children]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setEntering(false), 700);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const effectiveCount = Math.max(1, measuredCount);
+  const stopCount = Math.max(1, effectiveCount - 1);
 
   useEffect(() => {
     setActiveStop((prev) => Math.min(prev, stopCount - 1));
@@ -96,7 +119,7 @@ export function HomeMetricsDeck({ cardCount, children }: HomeMetricsDeckProps) {
 
   return (
     <section
-      className="home-metrics"
+      className={`home-metrics${entering ? " is-entering" : ""}`}
       aria-label="快捷指标"
       data-testid="home-metrics-deck"
       data-active-stop={activeStop}

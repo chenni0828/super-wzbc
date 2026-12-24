@@ -125,7 +125,7 @@ export function MySeatBanner({
             >
               <div
                 className="seat-progress__fill"
-                style={{ width: `${attendanceProgress}%` }}
+                style={{ transform: `scaleX(${attendanceProgress / 100})` }}
               />
             </div>
             <span className="seat-hero__sub tabular">

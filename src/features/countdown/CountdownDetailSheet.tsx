@@ -102,7 +102,9 @@ export function CountdownDetailSheet({
                   <div className="countdown-progress__track" aria-hidden="true">
                     <div
                       className="countdown-progress__fill"
-                      style={{ width: `${metrics.progress.percent}%` }}
+                      style={{
+                        transform: `scaleX(${metrics.progress.percent / 100})`,
+                      }}
                     />
                   </div>
                   <div className="countdown-progress__meta tabular">

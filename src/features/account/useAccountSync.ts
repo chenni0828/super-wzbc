@@ -56,16 +56,8 @@ function createOptimisticProgress(input: AccountSyncInput): AccountSyncProgress 
         ]
       : [
           {
-            id: "tasks_near",
-            label: "临近待办",
-            status: "pending",
-            detail: "等待开始",
-            current: null,
-            total: null,
-          },
-          {
             id: "tasks_full",
-            label: "全部课程待办",
+            label: "学习通待办",
             status: "pending",
             detail: "等待开始",
             current: null,

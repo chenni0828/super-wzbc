@@ -579,6 +579,27 @@ fn find_course_meta_on_conn(
             return Ok(found);
         }
     }
+    let unscheduled = conn
+        .query_row(
+            "SELECT credits, category
+             FROM schedule_unscheduled_courses
+             WHERE owner_space_id = ?1 AND academic_year = ?2 AND term_code = ?3
+               AND course_id = ?4",
+            params![space, y, t, course_id],
+            |row| {
+                Ok((
+                    None,
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    None,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("查询未排课课程继承元信息失败：{}", e))?;
+    if unscheduled.is_some() {
+        return Ok(unscheduled);
+    }
     Ok(None)
 }
 

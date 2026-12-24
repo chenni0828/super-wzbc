@@ -1,6 +1,6 @@
 use crate::features::tasks::models::{
-    OpenTaskActionInput, TaskSyncScope, TasksListResponse, TasksQuery, TasksRefreshInput,
-    TasksSummary, TasksSyncProgress, UpdateTaskIgnoreInput,
+    OpenTaskActionInput, TasksListResponse, TasksQuery, TasksSummary, TasksSyncProgress,
+    UpdateTaskIgnoreInput,
 };
 use crate::features::tasks::service;
 use crate::shared::storage::AppState;
@@ -32,36 +32,24 @@ pub async fn tasks_list(
     Ok(service::list_tasks(&state, query).await)
 }
 
-/// 手动同步学习通任务：mode=near 聚合缓存接口；mode=full 完整实时同步，并通过 `tasks://sync-progress` 推送实时进度。
+/// 手动同步学习通待办，并通过 `tasks://sync-progress` 推送逐门课程进度。
 #[tauri::command]
 pub async fn tasks_refresh(
     app: AppHandle,
     state: State<'_, AppState>,
-    input: Option<TasksRefreshInput>,
 ) -> Result<ApiResponse<TasksListResponse>, String> {
-    let mode = input
-        .as_ref()
-        .map(|i| i.mode.clone())
-        .unwrap_or(TaskSyncScope::Near);
-
-    let initial_msg = match mode {
-        TaskSyncScope::Full => "正在获取学习通在修课程列表…",
-        TaskSyncScope::Near => "正在连接学习通同步近期待办…",
-    };
     let _ = app.emit(
         service::TASKS_SYNC_PROGRESS_EVENT,
         TasksSyncProgress {
-            mode: mode.clone(),
             phase: "running".to_string(),
             current: None,
             total: None,
             percent: Some(8),
-            message: initial_msg.to_string(),
+            message: "正在获取学习通在修课程列表…".to_string(),
         },
     );
 
     let app_for_cb = app.clone();
-    let mode_for_cb = mode.clone();
     let on_progress: Arc<dyn Fn(Option<u32>, Option<u32>, String) + Send + Sync> =
         Arc::new(move |current, total, message| {
             let percent = match (current, total) {
@@ -74,7 +62,6 @@ pub async fn tasks_refresh(
             let _ = app_for_cb.emit(
                 service::TASKS_SYNC_PROGRESS_EVENT,
                 TasksSyncProgress {
-                    mode: mode_for_cb.clone(),
                     phase: "running".to_string(),
                     current,
                     total,
@@ -84,11 +71,10 @@ pub async fn tasks_refresh(
             );
         });
 
-    let res = service::refresh_tasks_with_progress(&state, input, on_progress).await;
+    let res = service::refresh_tasks_with_progress(&state, on_progress).await;
     let _ = app.emit(
         service::TASKS_SYNC_PROGRESS_EVENT,
         TasksSyncProgress {
-            mode,
             phase: if res.ok {
                 "completed".to_string()
             } else {

@@ -2,8 +2,6 @@ export type TaskStatus = "pending" | "overdue" | "completed";
 
 export type TaskEventType = "work" | "exam" | "other";
 
-export type TaskSyncScope = "near" | "full";
-
 export type TaskFilterOption = "pending" | "overdue" | "completed" | "ignored";
 
 export type TaskQueryFilter =
@@ -78,18 +76,15 @@ export interface TaskItem {
  * 首页待办摘要：
  * - pendingCount 严格统计未忽略的“待完成”；
  * - overdueCount 严格统计未忽略的“已逾期”；
- * - 首页主数字展示 pendingCount + overdueCount，并按 syncScope 区分“临近待办 / 全部待办”。
+ * - 首页主数字展示 pendingCount + overdueCount。
  */
 export interface TasksSummary {
-  syncScope: TaskSyncScope | null;
   pendingCount: number | null;
   overdueCount: number | null;
   nearestPendingTitle: string | null;
   nearestPendingDueAt: string | null;
   nearestOverdueTitle: string | null;
   nearestOverdueDueAt: string | null;
-  /** 学习通服务端 4 小时缓存生成时间 */
-  cacheGenerateTime: string | null;
   lastSyncedAt: string | null;
   /** 最近一次完整同步失败的课程数 */
   failedCourses?: number | null;
@@ -101,12 +96,7 @@ export interface TasksQuery {
   filter?: TaskQueryFilter;
 }
 
-export interface TasksRefreshInput {
-  mode: TaskSyncScope;
-}
-
 export interface TasksSyncProgress {
-  mode: TaskSyncScope;
   phase: "running" | "completed" | "failed";
   current: number | null;
   total: number | null;
@@ -120,7 +110,6 @@ export interface OpenTaskActionInput {
 }
 
 export interface TasksListResponse {
-  syncScope: TaskSyncScope | null;
   items: TaskItem[];
   pendingCount: number | null;
   overdueCount: number | null;
@@ -128,7 +117,6 @@ export interface TasksListResponse {
   ignoredCount?: number | null;
   ignoredCourses?: IgnoredCourseRule[];
   ignoredTasks?: IgnoredTaskRule[];
-  cacheGenerateTime: string | null;
   lastSyncedAt: string | null;
   /** 最近一次完整同步失败的课程数 */
   failedCourses?: number | null;

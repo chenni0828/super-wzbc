@@ -70,7 +70,7 @@ pub async fn refresh_exams(
     let page_size = EXAMS_PAGE_SIZE.to_string();
     let mut pages = super::parser::ExamPages::default();
     let mut page = 1;
-    let parsed = loop {
+    let mut parsed = loop {
         let number = page.to_string();
         let form = [
             ("xnm", xnm.as_str()),
@@ -140,6 +140,42 @@ pub async fn refresh_exams(
         return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
     }
 
+    let count = parsed.items.len();
+    let pending = parsed
+        .items
+        .iter()
+        .filter(|item| item.starts_at.is_none() || item.ends_at.is_none())
+        .count();
+    let skipped = pages.row_count() - count;
+    if skipped > 0 {
+        if let Ok(Some(previous)) =
+            repo::load_scope(&state.db, xnm.clone(), xqm.clone(), exam_type_id.clone()).await
+        {
+            let mut merged = parsed.items.clone();
+            for previous_item in previous.items {
+                let same_identity = previous_item.exam_number.is_some()
+                    && merged.iter().any(|item| {
+                        item.exam_number.is_some()
+                            && item.exam_number == previous_item.exam_number
+                    });
+                if !same_identity && !merged.iter().any(|item| item.id == previous_item.id) {
+                    merged.push(previous_item);
+                }
+            }
+            parsed.items = merged;
+            parsed.can_match_rescheduled = false;
+        }
+    }
+    let term_display = format_term_display(&xnm, &xqm, parsed.semester_label.as_deref());
+    if count == 0 && skipped > 0 {
+        return match repo::load_scope(&state.db, xnm, xqm, exam_type_id).await {
+            Ok(previous) => ApiResponse::ok(
+                previous.unwrap_or(parsed),
+                format!("{term_display} {skipped} 场考试时间待公布，未覆盖本地安排"),
+            ),
+            Err(err) => ApiResponse::internal_error(err),
+        };
+    }
     if let Err(err) = repo::save_scope(
         &state.db,
         xnm.clone(),
@@ -152,9 +188,22 @@ pub async fn refresh_exams(
         return ApiResponse::internal_error(err);
     }
 
-    let count = parsed.items.len();
-    let term_display = format_term_display(&xnm, &xqm, parsed.semester_label.as_deref());
-    if count == 0 {
+    if skipped > 0 {
+        let pending_summary = if pending > 0 {
+            format!("，其中 {pending} 场考试时间待公布")
+        } else {
+            String::new()
+        };
+        ApiResponse::ok(
+            parsed,
+            format!("已同步 {count} 场{pending_summary}，跳过 {skipped} 条无法解析记录 · {term_display}"),
+        )
+    } else if pending > 0 {
+        ApiResponse::ok(
+            parsed,
+            format!("已同步 {count} 场，其中 {pending} 场考试时间待公布 · {term_display}"),
+        )
+    } else if count == 0 {
         ApiResponse::ok(parsed, format!("{} 暂无已公布的考试安排", term_display))
     } else {
         ApiResponse::ok(

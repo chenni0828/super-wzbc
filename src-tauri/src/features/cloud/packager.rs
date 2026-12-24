@@ -1,7 +1,7 @@
-use crate::features::cloud::models::{
-    CloudSyncBundle, ExecuteRestoreResult, RestorePreview, SensitiveScanFinding,
-};
+use crate::features::cloud::models::{CloudSyncBundle, RestorePreview, SensitiveScanFinding};
+pub use super::restore::apply_restore_bundle_on_tx;
 use crate::features::sync_center::models::CloudSyncScopePreferences;
+use crate::features::sync_center::repository::CLOUD_PREFS_KEY;
 use crate::shared::db::{active_owner_space_id, local_device_id};
 use crate::shared::school::active_school_manifest;
 use crate::shared::time::now_iso_shanghai;
@@ -9,15 +9,15 @@ use base64::Engine;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 
 pub const CLOUD_BUNDLE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SYNC_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_MCP_SNAPSHOT_BYTES: usize = 512 * 1024;
 
 const FORBIDDEN_KEYS: &[&str] = &[
     "password",
@@ -39,6 +39,7 @@ const FORBIDDEN_KEYS: &[&str] = &[
     "student_id",
     "xh",
     "action_url",
+    "room",
     "room_label",
     "custom_room_alias",
     "recharge_records",
@@ -73,7 +74,8 @@ pub fn assert_no_forbidden_payload_fields(value: &Value, path: &str) -> Result<(
         Value::Object(map) => {
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
-                if FORBIDDEN_KEYS.contains(&lower.as_str()) {
+                let compact = lower.replace('_', "");
+                if FORBIDDEN_KEYS.iter().any(|key| key.replace('_', "") == compact) {
                     return Err(format!("安全校验拦截：禁止上传敏感字段 {}.{}", path, k));
                 }
                 assert_no_forbidden_payload_fields(v, &format!("{}.{}", path, k))?;
@@ -283,6 +285,7 @@ pub fn build_full_whitelist_bundle_on_conn(
             questions.push(r.map_err(|e| e.to_string())?);
         }
 
+        if prefs.exams {
         let mut l_stmt = conn
             .prepare(
                 "SELECT bank_id, academic_year, term_code, exam_type_id, exam_id, exam_number,
@@ -314,6 +317,7 @@ pub fn build_full_whitelist_bundle_on_conn(
             .map_err(|e| e.to_string())?;
         for r in l_rows {
             bank_exam_links.push(r.map_err(|e| e.to_string())?);
+        }
         }
 
         let mut ev_stmt = conn
@@ -475,7 +479,7 @@ pub fn build_full_whitelist_bundle_on_conn(
                     "includeStartDay": r.get::<_, i64>(6)? != 0,
                     "isPinned": r.get::<_, i64>(7)? != 0,
                     "note": r.get::<_, Option<String>>(8)?,
-                    "sourceExamRef": r.get::<_, Option<String>>(9)?,
+                    "sourceExamRef": if prefs.exams { r.get::<_, Option<String>>(9)? } else { None },
                     "createdAt": r.get::<_, String>(10)?,
                     "updatedAt": r.get::<_, String>(11)?,
                     "revision": r.get::<_, i64>(12)?,
@@ -525,6 +529,7 @@ pub fn build_full_whitelist_bundle_on_conn(
         school_id,
         exported_at: now_iso_shanghai(),
         device_id,
+        question_bank_included: Some(prefs.question_bank),
         banks,
         questions,
         bank_exam_links,
@@ -611,6 +616,31 @@ fn export_schedule_section(conn: &Connection, space: &str) -> Result<Value, Stri
         courses.push(r.map_err(|e| e.to_string())?);
     }
 
+    let mut unscheduled = Vec::new();
+    let mut u_stmt = conn.prepare(
+        "SELECT academic_year, term_code, course_id, name, teacher, weeks_text, credits,
+                campus, category, description, sort_order
+         FROM schedule_unscheduled_courses WHERE owner_space_id = ?1
+         ORDER BY academic_year, term_code, sort_order, course_id"
+    ).map_err(|e| e.to_string())?;
+    for row in u_stmt.query_map([space], |r| {
+        Ok(json!({
+            "academicYear": r.get::<_, String>(0)?,
+            "termCode": r.get::<_, String>(1)?,
+            "courseId": r.get::<_, String>(2)?,
+            "name": r.get::<_, String>(3)?,
+            "teacher": r.get::<_, Option<String>>(4)?,
+            "weeksText": r.get::<_, Option<String>>(5)?,
+            "credits": r.get::<_, Option<String>>(6)?,
+            "campus": r.get::<_, Option<String>>(7)?,
+            "category": r.get::<_, Option<String>>(8)?,
+            "description": r.get::<_, Option<String>>(9)?,
+            "sortOrder": r.get::<_, i64>(10)?,
+        }))
+    }).map_err(|e| e.to_string())? {
+        unscheduled.push(row.map_err(|e| e.to_string())?);
+    }
+
     let mut hidden = Vec::new();
     let mut h_stmt = conn
         .prepare(
@@ -633,9 +663,12 @@ fn export_schedule_section(conn: &Connection, space: &str) -> Result<Value, Stri
         hidden.push(r.map_err(|e| e.to_string())?);
     }
 
+    let settings = crate::features::schedule::repository::load_settings_on_conn(conn)?;
     Ok(json!({
+        "settings": settings,
         "terms": terms,
         "courses": courses,
+        "unscheduledCourses": unscheduled,
         "hidden": hidden,
     }))
 }
@@ -683,8 +716,8 @@ fn export_exams_section(conn: &Connection, space: &str) -> Result<Value, String>
                 "examId": r.get::<_, String>(3)?,
                 "courseName": r.get::<_, String>(4)?,
                 "examName": r.get::<_, String>(5)?,
-                "startsAt": r.get::<_, String>(6)?,
-                "endsAt": r.get::<_, String>(7)?,
+                "startsAt": r.get::<_, Option<String>>(6)?,
+                "endsAt": r.get::<_, Option<String>>(7)?,
                 "location": r.get::<_, Option<String>>(8)?,
                 "campus": r.get::<_, Option<String>>(9)?,
                 "examMethod": r.get::<_, Option<String>>(10)?,
@@ -710,35 +743,93 @@ fn export_tasks_section(conn: &Connection, space: &str) -> Result<Value, String>
     let mut items = Vec::new();
     let mut stmt = conn
         .prepare(
-            "SELECT sync_scope, task_id, event_type, title, course_name, course_id,
+            "SELECT task_id, event_type, title, course_name, course_id,
                     source_provider, due_at, time_range, remain_hint, question_num, status, sort_order
-             FROM task_items WHERE owner_space_id = ?1
-             ORDER BY sync_scope ASC, sort_order ASC, task_id ASC",
+             FROM task_items
+             WHERE owner_space_id = ?1 AND sync_scope = 'full'
+             ORDER BY sort_order ASC, task_id ASC",
         )
         .map_err(|e| e.to_string())?;
     for r in stmt
         .query_map([space], |r| {
             Ok(json!({
-                "syncScope": r.get::<_, String>(0)?,
-                "taskId": r.get::<_, String>(1)?,
-                "eventType": r.get::<_, String>(2)?,
-                "title": r.get::<_, String>(3)?,
-                "courseName": r.get::<_, Option<String>>(4)?,
-                "courseId": r.get::<_, Option<String>>(5)?,
-                "sourceProvider": r.get::<_, String>(6)?,
-                "dueAt": r.get::<_, Option<String>>(7)?,
-                "timeRange": r.get::<_, Option<String>>(8)?,
-                "remainHint": r.get::<_, Option<String>>(9)?,
-                "questionNum": r.get::<_, Option<i64>>(10)?,
-                "status": r.get::<_, String>(11)?,
-                "sortOrder": r.get::<_, i64>(12)?,
+                "taskId": r.get::<_, String>(0)?,
+                "eventType": r.get::<_, String>(1)?,
+                "title": r.get::<_, String>(2)?,
+                "courseName": r.get::<_, Option<String>>(3)?,
+                "courseId": r.get::<_, Option<String>>(4)?,
+                "sourceProvider": r.get::<_, String>(5)?,
+                "dueAt": r.get::<_, Option<String>>(6)?,
+                "timeRange": r.get::<_, Option<String>>(7)?,
+                "remainHint": r.get::<_, Option<String>>(8)?,
+                "questionNum": r.get::<_, Option<i64>>(9)?,
+                "status": r.get::<_, String>(10)?,
+                "sortOrder": r.get::<_, i64>(11)?,
             }))
         })
         .map_err(|e| e.to_string())?
     {
         items.push(r.map_err(|e| e.to_string())?);
     }
-    Ok(json!({ "items": items }))
+
+    let mut ignored_tasks = Vec::new();
+    let mut ignored_stmt = conn
+        .prepare(
+            "SELECT task_id, aggregate_id, title, course_name, course_id, event_type,
+                    due_at, ignored_at, sort_order
+             FROM task_ignored_tasks
+             WHERE owner_space_id = ?1
+             ORDER BY sort_order ASC, task_id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    for row in ignored_stmt
+        .query_map([space], |r| {
+            Ok(json!({
+                "taskId": r.get::<_, String>(0)?,
+                "aggregateId": r.get::<_, Option<i64>>(1)?.map(|value| value != 0),
+                "title": r.get::<_, String>(2)?,
+                "courseName": r.get::<_, Option<String>>(3)?,
+                "courseId": r.get::<_, Option<String>>(4)?,
+                "eventType": r.get::<_, Option<String>>(5)?,
+                "dueAt": r.get::<_, Option<String>>(6)?,
+                "ignoredAt": r.get::<_, String>(7)?,
+                "sortOrder": r.get::<_, i64>(8)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+    {
+        ignored_tasks.push(row.map_err(|e| e.to_string())?);
+    }
+
+    let mut ignored_courses = Vec::new();
+    let mut ignored_course_stmt = conn
+        .prepare(
+            "SELECT course_key, course_id, course_name, ignored_at, sort_order
+             FROM task_ignored_courses
+             WHERE owner_space_id = ?1
+             ORDER BY sort_order ASC, course_key ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    for row in ignored_course_stmt
+        .query_map([space], |r| {
+            Ok(json!({
+                "key": r.get::<_, String>(0)?,
+                "courseId": r.get::<_, Option<String>>(1)?,
+                "courseName": r.get::<_, String>(2)?,
+                "ignoredAt": r.get::<_, String>(3)?,
+                "sortOrder": r.get::<_, i64>(4)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+    {
+        ignored_courses.push(row.map_err(|e| e.to_string())?);
+    }
+
+    Ok(json!({
+        "items": items,
+        "ignoredTasks": ignored_tasks,
+        "ignoredCourses": ignored_courses,
+    }))
 }
 
 fn load_campus_snapshot_value(
@@ -753,8 +844,10 @@ fn load_campus_snapshot_value(
             params![space, snapshot_type],
             |r| r.get(0),
         )
-        .ok();
-    Ok(raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+        .optional()
+        .map_err(|e| format!("读取校园摘要失败：{e}"))?;
+    raw.map(|s| serde_json::from_str::<Value>(&s).map_err(|e| format!("校园摘要格式无效：{e}")))
+        .transpose()
 }
 
 fn export_preferences_section(conn: &Connection, space: &str) -> Result<Value, String> {
@@ -762,12 +855,12 @@ fn export_preferences_section(conn: &Connection, space: &str) -> Result<Value, S
     let mut stmt = conn
         .prepare(
             "SELECT pref_key, value_json FROM app_preferences
-             WHERE owner_space_id = ?1 AND pref_key NOT LIKE 'cloud.%'
+             WHERE owner_space_id = ?1 AND pref_key NOT LIKE 'cloud.%' AND pref_key != ?2
              ORDER BY pref_key ASC",
         )
         .map_err(|e| e.to_string())?;
     for r in stmt
-        .query_map([space], |r| {
+        .query_map(params![space, CLOUD_PREFS_KEY], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })
         .map_err(|e| e.to_string())?
@@ -924,14 +1017,102 @@ pub fn build_mcp_snapshot_on_conn(
     }
     snap.insert("countdowns".to_string(), json!({ "items": countdowns }));
 
-    let out = Value::Object(snap);
+    let mut out = Value::Object(snap);
+    fit_mcp_snapshot_to_limit(&mut out);
     assert_no_forbidden_payload_fields(&out, "$mcpSnapshot")?;
     Ok(out)
+}
+
+fn trim_mcp_array(snapshot: &mut Value, path: &[&str]) -> bool {
+    let mut current = snapshot;
+    for key in path {
+        let Some(next) = current.get_mut(*key) else {
+            return false;
+        };
+        current = next;
+    }
+    let Some(items) = current.as_array_mut() else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
+    }
+    let next_len = if items.len() <= 1 {
+        0
+    } else {
+        (items.len() * 3) / 4
+    };
+    items.truncate(next_len);
+    true
+}
+
+fn fit_mcp_snapshot_to_limit(snapshot: &mut Value) {
+    let target = MAX_MCP_SNAPSHOT_BYTES.saturating_sub(64);
+    let paths: &[&[&str]] = &[
+        &["study", "wrongQuestions"],
+        &["tasks", "items"],
+        &["exams", "items"],
+        &["schedule", "courses"],
+        &["study", "weakTopics"],
+        &["study", "reviewPlan"],
+        &["schedule", "unscheduledCourses"],
+        &["countdowns", "items"],
+        &["schedule", "hidden"],
+    ];
+    let mut truncated = false;
+    while serde_json::to_vec(snapshot).map(|bytes| bytes.len()).unwrap_or(usize::MAX) > target {
+        let changed = paths
+            .iter()
+            .any(|path| trim_mcp_array(snapshot, path));
+        if !changed {
+            break;
+        }
+        truncated = true;
+    }
+    if serde_json::to_vec(snapshot).map(|bytes| bytes.len()).unwrap_or(usize::MAX) > target {
+        for key in ["tasks", "schedule", "exams", "countdowns"] {
+            let removed = snapshot
+                .as_object_mut()
+                .and_then(|obj| obj.remove(key))
+                .is_some();
+            if removed {
+                truncated = true;
+            }
+            if serde_json::to_vec(snapshot)
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX)
+                <= target
+            {
+                break;
+            }
+        }
+    }
+    if serde_json::to_vec(snapshot).map(|bytes| bytes.len()).unwrap_or(usize::MAX) > target {
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert(
+                "study".to_string(),
+                json!({ "reviewPlan": [], "weakTopics": [], "wrongQuestions": [] }),
+            );
+            truncated = true;
+        }
+    }
+    if truncated {
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("truncated".to_string(), Value::Bool(true));
+        }
+    }
 }
 
 /// 打包并 gzip 压缩白名单 JSON；返回 `(gzip_base64, sha256_hex, byte_length, content_fingerprint)`。
 /// 其中 `content_fingerprint` 忽略 `exportedAt` 变化，确保「相同课表/题库连续刷新十次零新增上传」。
 pub fn pack_gzip_payload(payload: &Value) -> Result<(String, String, usize, String), String> {
+    pack_gzip_payload_with_limit(payload, MAX_SYNC_CHUNK_BYTES)
+}
+
+pub fn pack_gzip_payload_with_limit(
+    payload: &Value,
+    max_bytes: usize,
+) -> Result<(String, String, usize, String), String> {
     assert_no_forbidden_payload_fields(payload, "$")?;
 
     // 计算稳定内容指纹（剥离 exportedAt，仅看真实业务变更）
@@ -952,10 +1133,11 @@ pub fn pack_gzip_payload(payload: &Value) -> Result<(String, String, usize, Stri
         .finish()
         .map_err(|e| format!("完成压缩同步包失败：{}", e))?;
 
-    if gz_bytes.len() > MAX_SYNC_CHUNK_BYTES {
+    if gz_bytes.len() > max_bytes {
         return Err(format!(
-            "单次压缩同步包体积 {} 字节超出 2 MB 安全上限，请先归档或拆分大题库",
-            gz_bytes.len()
+            "单次压缩同步包体积 {} 字节超出当前 {} 字节安全上限，请先归档或拆分大题库",
+            gz_bytes.len(),
+            max_bytes
         ));
     }
 
@@ -972,23 +1154,26 @@ pub fn decode_and_verify_backup(
     let gz_bytes = base64::engine::general_purpose::STANDARD
         .decode(payload_gzip_base64.trim())
         .map_err(|_| "BACKUP_INVALID: 备份内容 Base64 解码失败".to_string())?;
-    if let Some(expected) = expected_sha256 {
-        let actual = hex_sha256(&gz_bytes);
-        if actual != expected {
-            return Err("BACKUP_INVALID: 备份 SHA-256 完整性校验失败".to_string());
-        }
+    let expected = expected_sha256.ok_or_else(|| "BACKUP_INVALID: 缺少备份校验值".to_string())?;
+    if gz_bytes.len() > MAX_SYNC_CHUNK_BYTES || hex_sha256(&gz_bytes) != expected {
+        return Err("BACKUP_INVALID: 备份大小或 SHA-256 完整性校验失败".to_string());
     }
-    let mut decoder = GzDecoder::new(&gz_bytes[..]);
+    const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
     let mut raw_text = String::new();
-    decoder
+    GzDecoder::new(&gz_bytes[..])
+        .take(MAX_DECODED_BYTES + 1)
         .read_to_string(&mut raw_text)
         .map_err(|_| "BACKUP_INVALID: 备份 Gzip 解压失败，文件可能已损坏".to_string())?;
+    if raw_text.len() as u64 > MAX_DECODED_BYTES {
+        return Err("BACKUP_INVALID: 备份解压后体积超过安全上限".to_string());
+    }
     let value: Value = serde_json::from_str(&raw_text)
         .map_err(|_| "BACKUP_INVALID: 备份 JSON 结构已损坏".to_string())?;
     assert_no_forbidden_payload_fields(&value, "$restore")?;
 
-    let bundle: CloudSyncBundle = serde_json::from_value(value)
+    let mut bundle: CloudSyncBundle = serde_json::from_value(value)
         .map_err(|e| format!("BACKUP_INVALID: 备份结构不兼容（{}）", e))?;
+    super::restore::normalize_backup(&mut bundle)?;
     if bundle.schema_version != CLOUD_BUNDLE_SCHEMA_VERSION {
         return Err(format!(
             "BACKUP_INVALID: 不支持的备份格式版本 v{}",
@@ -1037,358 +1222,21 @@ pub fn decode_and_verify_backup(
     Ok((bundle, preview))
 }
 
-/// 恢复前在磁盘留存当前 SQLite 文件的安全快照副本，确保异常断电/校验失败时零数据丢失。
+/// 由恢复事务持有写锁时，通过独立读连接复制一致性快照，包含尚未 checkpoint 的 WAL。
 pub fn create_pre_restore_safety_snapshot(db_path: Option<&Path>) -> Result<Option<String>, String> {
     let Some(path) = db_path else {
         return Ok(None);
     };
-    if !path.exists() {
-        return Ok(None);
-    }
     let ts = crate::shared::time::now_shanghai_ms();
     let backup_path = path.with_file_name(format!("superwzbc_v3.pre_restore_{}.db.bak", ts));
-    fs::copy(path, &backup_path).map_err(|e| format!("创建恢复前本机安全副本失败：{}", e))?;
-    Ok(Some(backup_path.to_string_lossy().to_string()))
+    let dest = backup_path.to_str().ok_or("备份目录名无法解析")?;
+    let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("打开恢复前快照源库失败：{e}"))?;
+    source.execute("VACUUM INTO ?1", [dest])
+        .map_err(|e| format!("创建恢复前本机安全副本失败：{e}"))?;
+    Ok(Some(dest.to_string()))
 }
 
-/// 在单个 SQLite `BEGIN IMMEDIATE` 事务中安全恢复备份包至当前 `owner_space_id` 的 Layer B 表。
-/// 严禁触碰 Layer A 的 `accounts` / `account_sub_sessions` / `CookieVault` 校园会话！
-pub fn apply_restore_bundle_on_tx(
-    tx: &Transaction<'_>,
-    bundle: &CloudSyncBundle,
-    mode: &str,
-    safety_backup_path: Option<String>,
-) -> Result<ExecuteRestoreResult, String> {
-    let current_school = &active_school_manifest().school_id;
-    if &bundle.school_id != current_school {
-        return Err(format!(
-            "SCHOOL_MISMATCH: 备份归属学校（{}）与当前应用（{}）不匹配",
-            bundle.school_id, current_school
-        ));
-    }
-
-    let space = active_owner_space_id(tx)?;
-    let now_iso = now_iso_shanghai();
-    let is_overwrite = mode == "overwrite";
-
-    if is_overwrite {
-        // 仅清理当前空间的 Layer B 数据，绝不触碰 Layer A 校园登录态
-        for sql in [
-            "DELETE FROM qb_exam_items WHERE exam_id IN (SELECT id FROM qb_exam_sessions WHERE owner_space_id = ?1)",
-            "DELETE FROM qb_exam_sessions WHERE owner_space_id = ?1",
-            "DELETE FROM qb_question_states WHERE owner_space_id = ?1",
-            "DELETE FROM qb_learning_events WHERE owner_space_id = ?1",
-            "DELETE FROM qb_bank_exam_links WHERE owner_space_id = ?1",
-            "DELETE FROM qb_questions WHERE owner_space_id = ?1",
-            "DELETE FROM qb_banks WHERE owner_space_id = ?1",
-            "DELETE FROM countdown_items WHERE owner_space_id = ?1",
-            "DELETE FROM schedule_courses WHERE owner_space_id = ?1",
-            "DELETE FROM schedule_terms WHERE owner_space_id = ?1",
-            "DELETE FROM schedule_hidden_courses WHERE owner_space_id = ?1",
-            "DELETE FROM exam_items WHERE owner_space_id = ?1",
-            "DELETE FROM exam_terms WHERE owner_space_id = ?1",
-            "DELETE FROM task_items WHERE owner_space_id = ?1",
-            "DELETE FROM task_sync_meta WHERE owner_space_id = ?1",
-            "DELETE FROM campus_snapshots WHERE owner_space_id = ?1",
-        ] {
-            tx.execute(sql, [&space])
-                .map_err(|e| format!("覆盖恢复清理旧数据时出错：{}", e))?;
-        }
-    }
-
-    let mut restored_banks = 0usize;
-    let mut restored_questions = 0usize;
-    let mut restored_events = 0usize;
-    let mut restored_courses = 0usize;
-
-    // 1. 恢复题库（copy 模式使用独立后缀 ID 防止静默覆盖现有本机题库）
-    let mut bank_id_map = std::collections::HashMap::<String, String>::new();
-    for b in &bundle.banks {
-        let orig_id = b["id"].as_str().unwrap_or_default().to_string();
-        if orig_id.is_empty() {
-            continue;
-        }
-        let target_id = if is_overwrite {
-            orig_id.clone()
-        } else {
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM qb_banks WHERE id = ?1)",
-                    [&orig_id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|v| v != 0)
-                .unwrap_or(false);
-            if exists {
-                format!("{}_restored_{}", orig_id, crate::shared::time::now_shanghai_ms() % 100_000)
-            } else {
-                orig_id.clone()
-            }
-        };
-        let target_name = if target_id != orig_id {
-            format!("{}（云端副本）", b["name"].as_str().unwrap_or("未命名题库"))
-        } else {
-            b["name"].as_str().unwrap_or("未命名题库").to_string()
-        };
-        bank_id_map.insert(orig_id, target_id.clone());
-
-        tx.execute(
-            "INSERT OR REPLACE INTO qb_banks (
-                 id, owner_space_id, name, description, target_exam_date,
-                 shuffle_options_default, wrong_auto_resolve_streak, daily_new_limit,
-                 daily_plan_mode, exam_finish_buffer_days, created_at, updated_at, revision, deleted_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                &target_id,
-                &space,
-                &target_name,
-                b["description"].as_str(),
-                b["targetExamDate"].as_str(),
-                if b["shuffleOptionsDefault"].as_bool().unwrap_or(false) { 1i64 } else { 0i64 },
-                b["wrongAutoResolveStreak"].as_i64().unwrap_or(2),
-                b["dailyNewLimit"].as_i64().unwrap_or(20),
-                b["dailyPlanMode"].as_str().unwrap_or("auto"),
-                b["examFinishBufferDays"].as_i64().unwrap_or(1),
-                b["createdAt"].as_str().unwrap_or(&now_iso),
-                b["updatedAt"].as_str().unwrap_or(&now_iso),
-                b["revision"].as_i64().unwrap_or(1),
-                b["deletedAt"].as_str(),
-            ],
-        )
-        .map_err(|e| format!("恢复题库失败：{}", e))?;
-        restored_banks += 1;
-    }
-
-    // 2. 恢复题目
-    let mut question_id_map = std::collections::HashMap::<String, String>::new();
-    for q in &bundle.questions {
-        let orig_qid = q["id"].as_str().unwrap_or_default().to_string();
-        let orig_bid = q["bankId"].as_str().unwrap_or_default();
-        let Some(mapped_bid) = bank_id_map.get(orig_bid) else {
-            continue;
-        };
-        let target_qid = if mapped_bid == orig_bid {
-            orig_qid.clone()
-        } else {
-            format!("{}_{}", mapped_bid, orig_qid)
-        };
-        question_id_map.insert(orig_qid, target_qid.clone());
-        tx.execute(
-            "INSERT OR REPLACE INTO qb_questions (
-                 id, owner_space_id, bank_id, grading_revision, question_type, type_label,
-                 chapter, section, order_in_bank, stem, options_json, answer_json,
-                 explanation, user_note, media_json, fingerprint, created_at, updated_at, revision, deleted_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-            params![
-                &target_qid,
-                &space,
-                mapped_bid,
-                q["gradingRevision"].as_i64().unwrap_or(1),
-                q["questionType"].as_str().unwrap_or("single_choice"),
-                q["typeLabel"].as_str().unwrap_or(""),
-                q["chapter"].as_str().unwrap_or(""),
-                q["section"].as_str().unwrap_or(""),
-                q["orderInBank"].as_i64().unwrap_or(0),
-                q["stem"].as_str().unwrap_or(""),
-                q["optionsJson"].as_str(),
-                q["answerJson"].as_str().unwrap_or("\"\""),
-                q["explanation"].as_str(),
-                q["userNote"].as_str(),
-                q["mediaJson"].as_str(),
-                q["fingerprint"].as_str().unwrap_or(""),
-                q["createdAt"].as_str().unwrap_or(&now_iso),
-                q["updatedAt"].as_str().unwrap_or(&now_iso),
-                q["revision"].as_i64().unwrap_or(1),
-                q["deletedAt"].as_str(),
-            ],
-        )
-        .map_err(|e| format!("恢复题目失败：{}", e))?;
-        restored_questions += 1;
-    }
-
-    // 3. 恢复学习事件（追加幂等去重）与物化状态
-    for ev in &bundle.learning_events {
-        let ev_id = ev["eventId"].as_str().unwrap_or_default();
-        let orig_bid = ev["bankId"].as_str().unwrap_or_default();
-        let orig_qid = ev["questionId"].as_str().unwrap_or_default();
-        if ev_id.is_empty() {
-            continue;
-        }
-        let mapped_bid = bank_id_map
-            .get(orig_bid)
-            .map(String::as_str)
-            .unwrap_or(orig_bid);
-        let mapped_qid = question_id_map
-            .get(orig_qid)
-            .map(String::as_str)
-            .unwrap_or(orig_qid);
-        tx.execute(
-            "INSERT OR IGNORE INTO qb_learning_events (
-                 event_id, owner_space_id, device_id, bank_id, question_id, event_type,
-                 target_event_id, source_mode, rating, result, bool_value, occurred_at, synced_batch_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'restored')",
-            params![
-                ev_id,
-                &space,
-                ev["deviceId"].as_str().unwrap_or("cloud"),
-                mapped_bid,
-                mapped_qid,
-                ev["eventType"].as_str().unwrap_or("answer"),
-                ev["targetEventId"].as_str(),
-                ev["sourceMode"].as_str(),
-                ev["rating"].as_i64(),
-                ev["result"].as_str(),
-                ev["boolValue"].as_bool().map(|b| if b { 1i64 } else { 0i64 }),
-                ev["occurredAt"].as_str().unwrap_or(&now_iso),
-            ],
-        )
-        .map_err(|e| format!("恢复学习事件失败：{}", e))?;
-        restored_events += 1;
-    }
-
-    for st in &bundle.question_states {
-        let orig_qid = st["questionId"].as_str().unwrap_or_default();
-        let orig_bid = st["bankId"].as_str().unwrap_or_default();
-        let Some(mapped_qid) = question_id_map.get(orig_qid) else {
-            continue;
-        };
-        let Some(mapped_bid) = bank_id_map.get(orig_bid) else {
-            continue;
-        };
-        tx.execute(
-            "INSERT OR REPLACE INTO qb_question_states (
-                 question_id, owner_space_id, bank_id, attempts_count, correct_count, wrong_count,
-                 consecutive_correct, is_wrong, is_favorite, last_result, last_answered_at,
-                 srs_stage, srs_ease, srs_interval_minutes, srs_due_at, wrong_reason
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                mapped_qid,
-                &space,
-                mapped_bid,
-                st["attemptsCount"].as_i64().unwrap_or(0),
-                st["correctCount"].as_i64().unwrap_or(0),
-                st["wrongCount"].as_i64().unwrap_or(0),
-                st["consecutiveCorrect"].as_i64().unwrap_or(0),
-                if st["isWrong"].as_bool().unwrap_or(false) { 1i64 } else { 0i64 },
-                if st["isFavorite"].as_bool().unwrap_or(false) { 1i64 } else { 0i64 },
-                st["lastResult"].as_str(),
-                st["lastAnsweredAt"].as_str(),
-                st["srsStage"].as_i64().unwrap_or(0),
-                st["srsEase"].as_f64().unwrap_or(2.5),
-                st["srsIntervalMinutes"].as_i64().unwrap_or(0),
-                st["srsDueAt"].as_str(),
-                st["wrongReason"].as_str(),
-            ],
-        )
-        .map_err(|e| format!("恢复题目记忆状态失败：{}", e))?;
-    }
-
-    // 4. 恢复课表副本（标记 origin = 'cloud_replica'，新设备无需教务登录立即可看）
-    if let Some(sched) = bundle.schedule.as_ref() {
-        if let Some(terms) = sched["terms"].as_array() {
-            for t in terms {
-                tx.execute(
-                    "INSERT OR REPLACE INTO schedule_terms (
-                         owner_space_id, academic_year, term_code, origin, semester_label,
-                         semester_start_date, total_weeks, current_week_override, last_synced_at, revision, updated_at
-                     ) VALUES (?1, ?2, ?3, 'cloud_replica', ?4, ?5, ?6, ?7, ?8, 1, ?8)",
-                    params![
-                        &space,
-                        t["academicYear"].as_str().unwrap_or(""),
-                        t["termCode"].as_str().unwrap_or(""),
-                        t["semesterLabel"].as_str(),
-                        t["semesterStartDate"].as_str(),
-                        t["totalWeeks"].as_i64().unwrap_or(18),
-                        t["currentWeekOverride"].as_i64(),
-                        &bundle.exported_at,
-                    ],
-                )
-                .map_err(|e| format!("恢复课表学期失败：{}", e))?;
-            }
-        }
-        if let Some(courses) = sched["courses"].as_array() {
-            for c in courses {
-                let source = c["source"].as_str().unwrap_or("jwxt");
-                let origin = if source == "local" { "manual" } else { "cloud_replica" };
-                let weeks_json = c["weeksJson"].as_str().unwrap_or("[]");
-                let weeks: Vec<u8> = serde_json::from_str(weeks_json).unwrap_or_default();
-                let mask = crate::features::schedule::repository::weeks_to_mask(&weeks);
-                tx.execute(
-                    "INSERT OR REPLACE INTO schedule_courses (
-                         owner_space_id, academic_year, term_code, source, origin, course_id,
-                         name, teacher, location, campus, course_code, course_mark, course_mark_label,
-                         credits, course_nature, teaching_class, weekday, start_section, end_section,
-                         weeks_json, weeks_mask, weeks_text, note, sort_order, revision, updated_at, deleted_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, 1, ?25, NULL)",
-                    params![
-                        &space,
-                        c["academicYear"].as_str().unwrap_or(""),
-                        c["termCode"].as_str().unwrap_or(""),
-                        source,
-                        origin,
-                        c["courseId"].as_str().unwrap_or(""),
-                        c["name"].as_str().unwrap_or(""),
-                        c["teacher"].as_str(),
-                        c["location"].as_str(),
-                        c["campus"].as_str(),
-                        c["courseCode"].as_str(),
-                        c["courseMark"].as_str(),
-                        c["courseMarkLabel"].as_str(),
-                        c["credits"].as_str(),
-                        c["courseNature"].as_str(),
-                        c["teachingClass"].as_str(),
-                        c["weekday"].as_i64().unwrap_or(1),
-                        c["startSection"].as_i64().unwrap_or(1),
-                        c["endSection"].as_i64().unwrap_or(2),
-                        weeks_json,
-                        mask,
-                        c["weeksText"].as_str(),
-                        c["note"].as_str(),
-                        c["sortOrder"].as_i64().unwrap_or(0),
-                        &now_iso,
-                    ],
-                )
-                .map_err(|e| format!("恢复课程失败：{}", e))?;
-                restored_courses += 1;
-            }
-        }
-    }
-
-    // 5. 恢复脱敏校园摘要快照（电费余额摘要 & 图书馆座位摘要）
-    for (snap_type, opt_val) in [
-        ("electricity_summary", &bundle.electricity_summary),
-        ("library_seat_summary", &bundle.library_seat_summary),
-    ] {
-        if let Some(val) = opt_val {
-            let payload_json = serde_json::to_string(val).map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT OR REPLACE INTO campus_snapshots (
-                     owner_space_id, snapshot_type, origin, payload_json, synced_at, revision, updated_at
-                 ) VALUES (?1, ?2, 'cloud_replica', ?3, ?4, 1, ?5)",
-                params![&space, snap_type, payload_json, &bundle.exported_at, &now_iso],
-            )
-            .map_err(|e| format!("恢复脱敏校园摘要失败：{}", e))?;
-        }
-    }
-
-    // 6. 恢复后一致性校验（PRAGMA quick_check）
-    let quick_check: String = tx
-        .query_row("PRAGMA quick_check", [], |r| r.get(0))
-        .map_err(|e| format!("恢复后完整性检查失败：{}", e))?;
-    if quick_check.to_ascii_lowercase() != "ok" {
-        return Err(format!("恢复后数据库校验失败（{}），已自动回滚", quick_check));
-    }
-
-    Ok(ExecuteRestoreResult {
-        mode: mode.to_string(),
-        safety_backup_path,
-        restored_banks,
-        restored_questions,
-        restored_events,
-        restored_courses,
-        verified_ok: true,
-    })
-}
 
 pub fn hex_sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -1415,12 +1263,12 @@ mod tests {
             ).map_err(|e| e.to_string())?;
             tx.execute(
                 "INSERT INTO task_items (owner_space_id, sync_scope, origin, task_id, event_type, title, source_provider, status)
-                 VALUES ('local', 'near', 'live', 't1', 'work', '高数作业', 'chaoxing', 'pending')",
+                 VALUES ('local', 'full', 'live', 't1', 'work', '高数作业', 'chaoxing', 'pending')",
                 [],
             ).map_err(|e| e.to_string())?;
             tx.execute(
                 "INSERT INTO task_local_actions (sync_scope, task_id, action_url)
-                 VALUES ('near', 't1', 'https://mooc.chaoxing.com/?cx_p_token=SECRET')",
+                 VALUES ('full', 't1', 'https://mooc.chaoxing.com/?cx_p_token=SECRET')",
                 [],
             ).map_err(|e| e.to_string())?;
             tx.execute(

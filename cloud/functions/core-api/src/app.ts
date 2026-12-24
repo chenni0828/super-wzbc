@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { Hono } from "hono";
+import { checkOfficialBank } from "../../../shared/officialBank.ts";
 import {
   CreateInviteBatchSchema,
+  ProgressEventsPayloadSchema,
   PublishCatalogItemSchema,
   RegisterWithInviteSchema,
   SyncCommitRequestSchema,
+  ToggleCatalogActiveSchema,
   UpdateMcpGrantSchema,
   UpdateQuotaPolicySchema,
   apiErr,
@@ -20,16 +23,24 @@ import {
 } from "../../../shared/constants.ts";
 import {
   generateInviteCode,
-  generateRecoveryCode,
   hashInviteCode,
   sha256Hex,
 } from "../../../shared/crypto.ts";
 import type {
   AuthenticatedActor,
   BackupRef,
+  CatalogItemRecord,
   CloudStore,
   McpGrantRecord,
+  QuotaPolicyRecord,
+  SyncHeadRecord,
 } from "./repositories/store.ts";
+import { defaultQuotaPolicy, matchSyncBatch } from "./repositories/store.ts";
+
+const MAX_UNCOMPRESSED_SYNC_BYTES = 64 * 1024 * 1024;
+const MAX_MCP_SNAPSHOT_BYTES = 512 * 1024;
+let lastMaintenanceAt = 0;
+const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
 
 export interface CoreApiDeps {
   store: CloudStore;
@@ -39,6 +50,88 @@ export interface CoreApiDeps {
 
 function jsonStatus(c: { json: (body: unknown, status?: number) => Response }, body: unknown, status = 200) {
   return c.json(body, status as never);
+}
+
+// 把完整归属及内容摘要纳入 ID。Appwrite 的 36 字符限制不能截掉末尾的摘要。
+function blobId(prefix: string, ...parts: string[]): string {
+  return prefix + sha256Hex(JSON.stringify(parts)).slice(0, 36 - prefix.length);
+}
+
+// Appwrite users.updateLabels 仅允许字母数字（最多 36 字符），不支持连字符或点号。
+export function appwriteLabel(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9]+/g, "").slice(0, 36);
+  return cleaned || "user";
+}
+
+function officialFilePrefix(schoolId: string): string {
+  return `official_${sha256Hex(schoolId).slice(0, 8)}_`;
+}
+
+const MAX_OFFICIAL_BANK_PLAIN_BYTES = 4 * 1024 * 1024;
+
+function validateOfficialBankPayload(bytes: Buffer): string | null {
+  if (bytes.byteLength === 0) return "官方题库内容为空";
+  let plain: Buffer = bytes;
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    try {
+      plain = gunzipSync(bytes, { maxOutputLength: MAX_OFFICIAL_BANK_PLAIN_BYTES + 1 });
+    } catch {
+      return "官方题库内容解压失败或超过 4 MB 上限";
+    }
+  }
+  if (plain.byteLength > MAX_OFFICIAL_BANK_PLAIN_BYTES) {
+    return "官方题库内容超过 4 MB 安全上限";
+  }
+  try {
+    return checkOfficialBank(new TextDecoder("utf-8", { fatal: true }).decode(plain)).error;
+  } catch {
+    return "官方题库不是有效的 UTF-8 文本";
+  }
+}
+
+async function collectProgressCleanup(
+  store: CloudStore,
+  userId: string,
+  schoolId: string,
+  throughVersion: number | null,
+  protectedFileIds: Set<string>
+): Promise<{ fileIds: string[]; bytes: number }> {
+  const batches = await store.listSyncBatchesForUser(userId, schoolId);
+  const files = new Map<string, number>();
+  for (const batch of batches) {
+    if (batch.kind !== "progress_events" || batch.status !== "committed" || !batch.receiptJson) {
+      continue;
+    }
+    let receipt: Record<string, unknown>;
+    try {
+      receipt = JSON.parse(batch.receiptJson) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const version = Number(receipt.headVersion);
+    if (throughVersion !== null && Number.isFinite(version) && version > throughVersion) {
+      continue;
+    }
+    const fileId = typeof receipt.manifestFileId === "string" ? receipt.manifestFileId : "";
+    if (!fileId || protectedFileIds.has(fileId.slice(0, 36))) continue;
+    let bytes = Number(receipt.byteLength);
+    if (!Number.isFinite(bytes) || bytes < 0) {
+      bytes = (await store.getPrivateBlob(fileId))?.bytes.byteLength ?? 0;
+    }
+    files.set(fileId, Math.max(files.get(fileId) ?? 0, bytes));
+  }
+  return {
+    fileIds: [...files.keys()],
+    bytes: [...files.values()].reduce((sum, bytes) => sum + bytes, 0),
+  };
+}
+
+function conflictResponse(head: SyncHeadRecord | null) {
+  // v0.3.0 旧指针也可能是增量事件包，不能交给客户端做覆盖恢复。
+  return apiErr("VERSION_CONFLICT", "云端已有更新版本，请先拉取并解决冲突后再提交", {
+    serverVersion: head?.headVersion ?? 0,
+    manifestFileId: head?.backupRefs[0]?.fileId ?? null,
+  });
 }
 
 /**
@@ -93,46 +186,59 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     const now = getNow();
     const nowIso = now.toISOString();
     const codeHash = hashInviteCode(parsed.data.inviteCode);
-    const redeemed = await deps.store.redeemInviteCodeAtomically(codeHash, nowIso);
+    let redeemed = await deps.store.redeemInviteCodeAtomically(codeHash, nowIso);
+    // 兼容早期 provision 脚本按去掉连字符的文本生成的首批邀请码。
+    if (!redeemed.ok && redeemed.missing && parsed.data.inviteCode.includes("-")) {
+      const legacyHash = hashInviteCode(parsed.data.inviteCode.replace(/-/g, ""));
+      redeemed = await deps.store.redeemInviteCodeAtomically(legacyHash, nowIso);
+    }
     if (!redeemed.ok) {
       return jsonStatus(c, apiErr("INVITE_INVALID", redeemed.reason), 403);
     }
 
     const userId = `u_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-    const recoveryCode = generateRecoveryCode();
-    const recoveryCodeHash = sha256Hex(`superwzbc:recovery:v3:${userId}:${recoveryCode}`);
     const displayName =
       parsed.data.displayName || parsed.data.email.split("@")[0]?.slice(0, 24) || "同学";
 
+    const invite = redeemed.invite;
+    let authCreated = false;
     try {
       await deps.store.createAuthUser({
         userId,
         email: parsed.data.email,
         password: parsed.data.password,
         name: displayName,
-        labels: ["invited", `school_${redeemed.invite.schoolId}`],
+        labels: ["invited", appwriteLabel(`school-${invite.schoolId}`)],
+      });
+      authCreated = true;
+      await deps.store.createUserProfile({
+        userId,
+        email: parsed.data.email.toLowerCase(),
+        displayName,
+        schoolId: invite.schoolId,
+        status: "active",
+        inviteCodeHash: invite.codeHash,
+        tier: "pilot",
+        createdAt: nowIso,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("EMAIL_ALREADY_EXISTS") || msg.includes("already exists")) {
-        return jsonStatus(c, apiErr("VALIDATION_ERROR", "该邮箱已注册，请直接登录"), 409);
+      // 请求可能在写入已成功、回执尚未到达时失败，先确认本次生成的账号是否真的未激活。
+      if (!authCreated || !(await deps.store.getUserProfile(userId))) {
+        try {
+          if (authCreated) await deps.store.deleteAuthUser(userId);
+        } finally {
+          await deps.store.releaseInviteUse(invite.codeHash);
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("EMAIL_ALREADY_EXISTS") || msg.includes("already exists")) {
+          return jsonStatus(c, apiErr("VALIDATION_ERROR", "该邮箱已注册，请直接登录"), 409);
+        }
+        return jsonStatus(c, apiErr("INTERNAL_ERROR", "创建云账号失败，邀请码名额已退回"), 500);
       }
-      return jsonStatus(c, apiErr("INTERNAL_ERROR", `创建云账号失败：${msg}`), 500);
     }
 
-    await deps.store.createUserProfile({
-      userId,
-      email: parsed.data.email.toLowerCase(),
-      displayName,
-      schoolId: redeemed.invite.schoolId,
-      status: "active",
-      inviteCodeHash: codeHash,
-      recoveryCodeHash,
-      tier: "pilot",
-      createdAt: nowIso,
-    });
-
-    await deps.store.upsertMcpGrant({
+    // 账号激活后，辅助写入失败不能阻断注册成功。
+    await Promise.allSettled([deps.store.upsertMcpGrant({
       userId,
       schoolId: redeemed.invite.schoolId,
       revokedBefore: nowIso,
@@ -142,13 +248,11 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       allowTasks: false,
       allowCountdowns: false,
       updatedAt: nowIso,
-    });
-
-    await deps.store.incrementGlobalUsageShard(userId, billingCycleKey(now), {
+    }), deps.store.incrementGlobalUsageShard(userId, billingCycleKey(now), {
       dbReads: 2,
       dbWrites: 3,
       functionExecutions: 1,
-    });
+    })]);
 
     return jsonStatus(
       c,
@@ -158,47 +262,10 @@ export function createCoreApiApp(deps: CoreApiDeps) {
           email: parsed.data.email.toLowerCase(),
           schoolId: redeemed.invite.schoolId,
           displayName,
-          recoveryCode,
         },
-        "注册成功，请妥善保存一次性恢复码"
+        "注册成功"
       ),
       201
-    );
-  });
-
-  // 无 SMTP 阶段使用一次性恢复码重置密码
-  app.post("/auth/recover-password", async (c) => {
-    const body = (await c.req.json().catch(() => null)) as {
-      email?: string;
-      recoveryCode?: string;
-      newPassword?: string;
-    } | null;
-    if (
-      !body?.email ||
-      !body?.recoveryCode ||
-      !body?.newPassword ||
-      body.newPassword.length < 8
-    ) {
-      return jsonStatus(c, apiErr("VALIDATION_ERROR", "请填写邮箱、恢复码及至少 8 位新密码"), 400);
-    }
-    const profile = await deps.store.getUserProfileByEmail(body.email);
-    if (!profile || profile.status !== "active") {
-      return jsonStatus(c, apiErr("VALIDATION_ERROR", "账号不存在或恢复码无效"), 403);
-    }
-    const expected = sha256Hex(
-      `superwzbc:recovery:v3:${profile.userId}:${body.recoveryCode.trim().toUpperCase()}`
-    );
-    if (expected !== profile.recoveryCodeHash) {
-      return jsonStatus(c, apiErr("VALIDATION_ERROR", "恢复码不匹配"), 403);
-    }
-    const nextRecovery = generateRecoveryCode();
-    const nextHash = sha256Hex(`superwzbc:recovery:v3:${profile.userId}:${nextRecovery}`);
-    await deps.store.updateAuthPassword(profile.userId, body.newPassword);
-    await deps.store.updateUserProfile(profile.userId, { recoveryCodeHash: nextHash });
-    await deps.store.deleteAllUserSessions(profile.userId);
-    return jsonStatus(
-      c,
-      apiOk({ nextRecoveryCode: nextRecovery }, "密码已重置，旧设备会话已退出，请保存新恢复码")
     );
   });
 
@@ -255,6 +322,9 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     const schoolId = c.req.query("schoolId") || undefined;
     const auth = await requireActiveUser(c.req.raw, schoolId);
     if (!auth.ok) return jsonStatus(c, auth.response, auth.status);
+    if (c.req.query("view") === "session") {
+      return jsonStatus(c, apiOk({ profile: { userId: auth.profile.userId, schoolId: auth.profile.schoolId } }));
+    }
 
     const now = getNow();
     const dateKey = beijingDateKey(now);
@@ -263,7 +333,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       deps.store.getSyncHead(auth.profile.userId),
       deps.store.getUserDailyUsage(auth.profile.userId, dateKey),
       deps.store.getActivePolicy(),
-      deps.store.listCatalog(auth.profile.schoolId),
+      c.req.query("view") === "sync" ? Promise.resolve([]) : deps.store.listCatalog(auth.profile.schoolId),
     ]);
     const globalUsage = await deps.store.getAggregatedGlobalUsage(period, policy.budgetRatio);
 
@@ -276,8 +346,12 @@ export function createCoreApiApp(deps: CoreApiDeps) {
         ? null
         : (auth.profile.customProgressDaily ?? policy.normalProgressDaily);
 
+    const visible = (item: CatalogItemRecord) => item.active &&
+      (!item.startsAt || Date.parse(item.startsAt) <= now.getTime()) &&
+      (!item.endsAt || Date.parse(item.endsAt) > now.getTime());
     await deps.store.incrementGlobalUsageShard(auth.profile.userId, period, {
-      dbReads: 4,
+      dbReads: 4 + (c.req.query("view") === "sync" ? 0 : Math.max(1, catalog.length)),
+      dbWrites: 3,
       functionExecutions: 1,
     });
 
@@ -303,8 +377,90 @@ export function createCoreApiApp(deps: CoreApiDeps) {
           maxChunkBytes: policy.maxChunkBytes,
           backupRetentionCount: policy.backupRetentionCount,
         },
-        announcements: catalog.filter((i) => i.kind === "announcement" && i.active),
-        officialBanks: catalog.filter((i) => i.kind === "official_bank" && i.active),
+        announcements: catalog.filter((i) => i.kind === "announcement" && visible(i))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+          .map(({ itemId, title, summary, updatedAt }) => ({ itemId, title, summary, updatedAt })),
+        officialBanks: catalog.filter((i) => i.kind === "official_bank" && visible(i)),
+      })
+    );
+  });
+
+  // 增量学习事件的受控批量描述。客户端再逐个走 /sync/download 下载并重放。
+  app.get("/sync/progress", async (c) => {
+    const schoolId = c.req.query("schoolId") || undefined;
+    const auth = await requireActiveUser(c.req.raw, schoolId);
+    if (!auth.ok) return jsonStatus(c, auth.response, auth.status);
+
+    const afterVersion = Math.max(
+      0,
+      Math.trunc(Number(c.req.query("afterVersion") || 0)) || 0
+    );
+    const head = await deps.store.getSyncHead(auth.profile.userId);
+    const headVersion = head?.headVersion ?? 0;
+    const fullVersion = (head?.backupRefs ?? []).reduce(
+      (latest, backup) => Math.max(latest, backup.version),
+      0
+    );
+    const batches = await deps.store.listSyncBatchesForUser(
+      auth.profile.userId,
+      auth.profile.schoolId
+    );
+    const entries = batches
+      .filter(
+        (batch) =>
+          batch.kind === "progress_events" &&
+          batch.status === "committed" &&
+          Boolean(batch.receiptJson)
+      )
+      .map((batch) => {
+        try {
+          const receipt = JSON.parse(batch.receiptJson!) as Record<string, unknown>;
+          return {
+            batchId: batch.batchId,
+            version: Number(receipt.headVersion ?? 0),
+            fileId:
+              typeof receipt.manifestFileId === "string"
+                ? receipt.manifestFileId
+                : null,
+            contentSha256:
+              typeof receipt.contentSha256 === "string"
+                ? receipt.contentSha256
+                : batch.contentSha256,
+            byteLength: Number(receipt.byteLength ?? 0),
+            committedAt:
+              typeof receipt.committedAt === "string"
+                ? receipt.committedAt
+                : batch.createdAt,
+          };
+        } catch {
+          return null;
+        }
+      })
+      .filter(
+        (
+          entry
+        ): entry is {
+          batchId: string;
+          version: number;
+          fileId: string;
+          contentSha256: string;
+          byteLength: number;
+          committedAt: string;
+        } =>
+          entry !== null &&
+          entry.version > Math.max(afterVersion, fullVersion) &&
+          entry.version <= headVersion &&
+          Boolean(entry.fileId)
+      )
+      .sort((a, b) => a.version - b.version);
+
+    return jsonStatus(
+      c,
+      apiOk({
+        headVersion,
+        fullVersion,
+        fullRestoreRequired: fullVersion > afterVersion,
+        entries,
       })
     );
   });
@@ -331,6 +487,10 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     const dateKey = beijingDateKey(now);
     const period = billingCycleKey(now);
     const policy = await deps.store.getActivePolicy();
+    if (now.getTime() - lastMaintenanceAt >= MAINTENANCE_INTERVAL_MS) {
+      lastMaintenanceAt = now.getTime();
+      await runScheduledMaintenance(deps.store, now).catch(() => undefined);
+    }
 
     // 1. 紧急停写（管理员亦不可绕过）
     if (policy.writePaused) {
@@ -374,9 +534,23 @@ export function createCoreApiApp(deps: CoreApiDeps) {
 
     let decodedPayload: unknown;
     try {
-      const plainBytes = gunzipSync(gzipBytes);
+      const plainBytes = gunzipSync(gzipBytes, {
+        maxOutputLength: MAX_UNCOMPRESSED_SYNC_BYTES,
+      });
       decodedPayload = JSON.parse(plainBytes.toString("utf-8"));
-    } catch {
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.name === "RangeError" ||
+          err.message.includes("maxOutputLength") ||
+          (err as Error & { code?: string }).code === "ERR_BUFFER_TOO_LARGE")
+      ) {
+        return jsonStatus(
+          c,
+          apiErr("BACKUP_INVALID", "同步包解压后超过 64 MB 安全上限"),
+          400
+        );
+      }
       return jsonStatus(c, apiErr("BACKUP_INVALID", "上传包无法解压或不是合法 JSON 结构"), 400);
     }
 
@@ -384,67 +558,48 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     if (violation) {
       return jsonStatus(c, apiErr("VALIDATION_ERROR", `安全策略拦截：${violation}`), 400);
     }
+    if (input.kind === "progress_events") delete input.mcpSnapshot;
     if (input.mcpSnapshot) {
       const mcpViolation = findForbiddenUploadViolation(input.mcpSnapshot);
       if (mcpViolation) {
         return jsonStatus(c, apiErr("VALIDATION_ERROR", `MCP 摘要安全拦截：${mcpViolation}`), 400);
       }
+      if (Buffer.byteLength(JSON.stringify(input.mcpSnapshot), "utf-8") > MAX_MCP_SNAPSHOT_BYTES) {
+        return jsonStatus(c, apiErr("VALIDATION_ERROR", "MCP 摘要超过 512 KB 上限"), 413);
+      }
     }
 
-    // 学习进度小批量接口禁止夹带题库正文/完整备份
-    if (input.kind === "progress_events" && typeof decodedPayload === "object" && decodedPayload !== null) {
-      const obj = decodedPayload as Record<string, unknown>;
-      if ("questions" in obj || "banks" in obj || "fullBackup" in obj) {
+    // 学习进度小批量接口只允许严格的事件队列结构，禁止夹带任意嵌套业务数据。
+    if (input.kind === "progress_events") {
+      const progress = ProgressEventsPayloadSchema.safeParse(decodedPayload);
+      if (!progress.success) {
         return jsonStatus(
           c,
           apiErr("VALIDATION_ERROR", "学习进度接口禁止夹带题库正文或完整备份数据"),
           400
         );
       }
+      if (
+        progress.data.schoolId !== input.schoolId ||
+        progress.data.deviceId !== input.deviceId
+      ) {
+        return jsonStatus(
+          c,
+          apiErr("VALIDATION_ERROR", "学习进度包的学校或设备标识与提交请求不一致"),
+          400
+        );
+      }
     }
 
-    // 4. 内容未变化零上传短路（不消耗个人日额度）
     const currentHead = await deps.store.getSyncHead(auth.profile.userId);
-    if (
-      currentHead &&
-      currentHead.contentSha256 === input.contentSha256 &&
-      currentHead.headVersion === input.baseVersion
-    ) {
-      return jsonStatus(
-        c,
-        apiOk(
-          {
-            skipped: true,
-            headVersion: currentHead.headVersion,
-            manifestFileId: currentHead.manifestFileId,
-          },
-          "数据无变化，已跳过云端上传（未扣减个人额度）"
-        )
-      );
-    }
-
-    // 5. 乐观版本检查（避免静默覆盖）
     const currentVersion = currentHead?.headVersion ?? 0;
-    if (input.baseVersion !== currentVersion) {
-      return jsonStatus(
-        c,
-        apiErr("VERSION_CONFLICT", "云端已有更新版本，请先拉取并解决冲突后再提交", {
-          serverVersion: currentVersion,
-          manifestFileId: currentHead?.manifestFileId ?? null,
-        }),
-        409
-      );
-    }
-
-    // 6. 原子预留个人日额度与批次幂等锁
     const personalLimit =
       auth.actor.isAdmin && policy.adminBypassPersonalQuota
         ? null
         : input.kind === "full_backup"
           ? (auth.profile.customFullDaily ?? policy.normalFullDaily)
           : (auth.profile.customProgressDaily ?? policy.normalProgressDaily);
-
-    const reservation = await deps.store.reserveSyncBatchAtomically({
+    const batch = {
       userId: auth.profile.userId,
       schoolId: auth.profile.schoolId,
       batchId: input.batchId,
@@ -452,8 +607,35 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       contentSha256: input.contentSha256,
       limit: personalLimit,
       dateKey,
-    });
+    };
 
+    // 首次提交可能已成功但客户端未收到响应。只给同一用户、同一内容重放原回执。
+    if (input.baseVersion !== currentVersion) {
+      const existing = await deps.store.getSyncBatch(input.batchId);
+      const duplicate = existing && matchSyncBatch(existing, batch);
+      if (duplicate?.outcome === "duplicate_committed" && duplicate.existingReceiptJson) {
+        return jsonStatus(c, apiOk(JSON.parse(duplicate.existingReceiptJson), "批次已提交，未重复扣额"));
+      }
+      return jsonStatus(c, conflictResponse(currentHead), 409);
+    }
+
+    const previousBackup = currentHead?.backupRefs[0];
+    if (input.kind === "full_backup" && previousBackup?.contentSha256 === actualSha) {
+      // 旧文件名可能被截断，只有真实内容一致才允许跳过重传。
+      const stored = await deps.store.getPrivateBlob(previousBackup.fileId);
+      if (stored?.ownerUserId === batch.userId && sha256Hex(stored.bytes) === actualSha) {
+        return jsonStatus(c, apiOk({
+          skipped: true,
+          headVersion: currentVersion,
+          manifestFileId: previousBackup.fileId,
+        }, "数据无变化，已跳过云端上传（未扣减个人额度）"));
+      }
+    }
+
+    const reservation = await deps.store.reserveSyncBatchAtomically(batch);
+    if (reservation.outcome === "batch_mismatch") {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "批次编号与待提交数据不匹配"), 409);
+    }
     if (reservation.outcome === "duplicate_committed") {
       const cachedReceipt = reservation.existingReceiptJson
         ? JSON.parse(reservation.existingReceiptJson)
@@ -476,111 +658,137 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       );
     }
 
-    // 7. 写入私有暂存文件（单 Bucket + 空公开权限）并在失败时补偿回滚
-    const blobFileId = `blob_${auth.profile.schoolId}_${auth.profile.userId}_${actualSha.slice(0, 16)}`;
-    let mcpFileId = currentHead?.mcpSnapshotFileId ?? null;
+    // 每次预留独占暂存文件，并发失败只清理本次写入。旧恢复点必须等指针和回执一起提交后才可轮换。
+    const attemptId = randomUUID();
+    const blobFileId = blobId("blob_", batch.schoolId, batch.userId, actualSha, attemptId);
+    const mcpBytes = input.mcpSnapshot ? Buffer.from(JSON.stringify(input.mcpSnapshot), "utf-8") : null;
+    const mcpFileId = mcpBytes
+      ? blobId("mcp_", batch.schoolId, batch.userId, attemptId)
+      : currentHead?.mcpSnapshotFileId ?? null;
+    const nextVersion = currentVersion + 1;
+    const backups = [...(currentHead?.backupRefs ?? [])];
+    if (input.kind === "full_backup") {
+      backups.unshift({
+        backupId: `bk_${nextVersion}_${actualSha.slice(0, 8)}`,
+        version: nextVersion,
+        fileId: blobFileId,
+        contentSha256: actualSha,
+        byteLength: gzipBytes.byteLength,
+        createdAt: nowIso,
+        deviceId: input.deviceId,
+      });
+    }
+
+    // v0.3.0 旧备份的多个长 ID 可能指向同一个实际文件。仍有引用时不得删除它。
+    const retainedBackups = backups.slice(0, policy.backupRetentionCount);
+    const activeFileIds = new Set(retainedBackups.map((b) => b.fileId.slice(0, 36)));
+    const obsolete = new Map<string, BackupRef>();
+    for (const old of backups.slice(policy.backupRetentionCount)) {
+      const physicalId = old.fileId.slice(0, 36);
+      if (!activeFileIds.has(physicalId)) obsolete.set(physicalId, old);
+    }
+    const obsoleteBytes = [...obsolete.values()].reduce(
+      (total, old) => total + old.byteLength,
+      0
+    );
+    const progressCleanup =
+      input.kind === "full_backup" &&
+      (decodedPayload as { questionBankIncluded?: boolean } | null)?.questionBankIncluded === true
+        ? await collectProgressCleanup(
+            deps.store,
+            batch.userId,
+            batch.schoolId,
+            nextVersion,
+            activeFileIds
+          )
+        : { fileIds: [], bytes: 0 };
+    const previousMcpBytes =
+      mcpBytes && currentHead?.mcpSnapshotFileId
+        ? (await deps.store.getPrivateBlob(currentHead.mcpSnapshotFileId))?.bytes.byteLength ?? 0
+        : 0;
+    const deltaBytes =
+      gzipBytes.byteLength -
+      obsoleteBytes -
+      progressCleanup.bytes +
+      (mcpBytes?.byteLength ?? 0) -
+      previousMcpBytes;
+    const nextHead: SyncHeadRecord = {
+      userId: batch.userId,
+      schoolId: batch.schoolId,
+      headVersion: nextVersion,
+      manifestFileId: retainedBackups[0]?.fileId ?? null,
+      contentSha256: retainedBackups[0]?.contentSha256 ?? null,
+      mcpSnapshotFileId: mcpFileId,
+      backupRefs: retainedBackups,
+      totalStorageBytes: Math.max(0, (currentHead?.totalStorageBytes ?? 0) + deltaBytes),
+      updatedAt: nowIso,
+    };
+    const receipt = {
+      batchId: input.batchId,
+      headVersion: nextVersion,
+      manifestFileId: blobFileId,
+      contentSha256: actualSha,
+      byteLength: gzipBytes.byteLength,
+      committedAt: nowIso,
+      usedToday: reservation.usedAfter ?? 0,
+    };
+    const stagedFiles: string[] = [];
     try {
-      const existingBlob = await deps.store.getPrivateBlob(blobFileId);
-      let addedStorageBytes = 0;
-      if (!existingBlob) {
-        const projectedStorage = (currentHead?.totalStorageBytes ?? 0) + gzipBytes.byteLength;
-        if (projectedStorage > DEFAULT_USER_QUOTAS.maxUserStorageBytes && !auth.actor.isAdmin) {
-          throw new Error("USER_STORAGE_LIMIT_EXCEEDED");
-        }
-        await deps.store.putPrivateBlob(blobFileId, gzipBytes, auth.profile.userId);
-        addedStorageBytes += gzipBytes.byteLength;
+      if (nextHead.totalStorageBytes > DEFAULT_USER_QUOTAS.maxUserStorageBytes && !auth.actor.isAdmin) {
+        throw new Error("USER_STORAGE_LIMIT_EXCEEDED");
       }
-
-      if (input.mcpSnapshot) {
-        const mcpBytes = Buffer.from(JSON.stringify(input.mcpSnapshot), "utf-8");
-        mcpFileId = `mcp_${auth.profile.schoolId}_${auth.profile.userId}`;
-        await deps.store.putPrivateBlob(mcpFileId, mcpBytes, auth.profile.userId);
+      await deps.store.putPrivateBlob(blobFileId, gzipBytes, batch.userId);
+      stagedFiles.push(blobFileId);
+      await deps.store.setSyncBatchStagingFile(input.batchId, batch.userId, blobFileId);
+      if (mcpBytes && mcpFileId) {
+        await deps.store.putPrivateBlob(mcpFileId, mcpBytes, batch.userId);
+        stagedFiles.push(mcpFileId);
       }
-
-      const nextVersion = currentVersion + 1;
-      const backups: BackupRef[] = [...(currentHead?.backupRefs ?? [])];
-      if (input.kind === "full_backup") {
-        backups.unshift({
-          backupId: `bk_${nextVersion}_${actualSha.slice(0, 8)}`,
-          version: nextVersion,
-          fileId: blobFileId,
-          contentSha256: actualSha,
-          byteLength: gzipBytes.byteLength,
-          createdAt: nowIso,
-          deviceId: input.deviceId,
-        });
-      }
-
-      // 轮换旧恢复点（保留最近 policy.backupRetentionCount 个，且共享内容块仅在无任何引用时删除）
-      const retainedBackups = backups.slice(0, policy.backupRetentionCount);
-      const evictedBackups = backups.slice(policy.backupRetentionCount);
-      const activeFileIds = new Set<string>([
-        blobFileId,
-        ...retainedBackups.map((b) => b.fileId),
-      ]);
-      let reclaimedBytes = 0;
-      for (const old of evictedBackups) {
-        if (!activeFileIds.has(old.fileId)) {
-          await deps.store.deletePrivateBlob(old.fileId);
-          reclaimedBytes += old.byteLength;
-        }
-      }
-
-      const nextHead = {
-        userId: auth.profile.userId,
-        schoolId: auth.profile.schoolId,
-        headVersion: nextVersion,
-        manifestFileId: blobFileId,
-        contentSha256: actualSha,
-        mcpSnapshotFileId: mcpFileId,
-        backupRefs: retainedBackups,
-        totalStorageBytes: Math.max(
-          0,
-          (currentHead?.totalStorageBytes ?? 0) + addedStorageBytes - reclaimedBytes
-        ),
-        updatedAt: nowIso,
-      };
-
-      const receipt = {
-        batchId: input.batchId,
-        headVersion: nextVersion,
-        manifestFileId: blobFileId,
-        contentSha256: actualSha,
-        committedAt: nowIso,
-        usedToday: reservation.usedAfter ?? 0,
-      };
-
       await deps.store.commitSyncBatch({
         batchId: input.batchId,
-        userId: auth.profile.userId,
-        schoolId: auth.profile.schoolId,
+        userId: batch.userId,
+        schoolId: batch.schoolId,
         head: nextHead,
         receiptJson: JSON.stringify(receipt),
       });
+    } catch (err) {
+      await deps.store.abortSyncBatchAndReleaseQuota(input.batchId, batch.userId, input.kind, dateKey);
+      const saved = await deps.store.getSyncBatch(input.batchId);
+      // 提交成功后连接中断时，不应释放额度或删除已发布的文件。
+      if (saved && matchSyncBatch(saved, batch)?.outcome === "duplicate_committed" && saved.receiptJson) {
+        return jsonStatus(c, apiOk(JSON.parse(saved.receiptJson), "同步提交成功"));
+      }
+      await Promise.allSettled(stagedFiles.map((fileId) => deps.store.deletePrivateBlob(fileId)));
+      const latest = await deps.store.getSyncHead(batch.userId);
+      if ((latest?.headVersion ?? 0) !== currentVersion) {
+        return jsonStatus(c, conflictResponse(latest), 409);
+      }
+      if (err instanceof Error && err.message === "USER_STORAGE_LIMIT_EXCEEDED") {
+        return jsonStatus(c, apiErr("QUOTA_EXCEEDED", "个人云端存储空间已达上限"), 413);
+      }
+      return jsonStatus(c, apiErr("INTERNAL_ERROR", "同步提交失败并已回滚额度"), 500);
+    }
 
-      await deps.store.incrementGlobalUsageShard(auth.profile.userId, period, {
+    // 统计或删除旧文件失败不能将已成功提交的批次改回 aborted。
+    const cleanup = [...obsolete.values()].map((old) => deps.store.deletePrivateBlob(old.fileId));
+    if (mcpBytes && currentHead?.mcpSnapshotFileId) {
+      cleanup.push(deps.store.deletePrivateBlob(currentHead.mcpSnapshotFileId));
+    }
+    cleanup.push(
+      ...progressCleanup.fileIds.map((fileId) => deps.store.deletePrivateBlob(fileId))
+    );
+    await Promise.allSettled([
+      ...cleanup,
+      deps.store.incrementGlobalUsageShard(batch.userId, period, {
         dbReads: 4,
-        dbWrites: 4,
-        storageBytes: addedStorageBytes - reclaimedBytes,
+        dbWrites: 4 + (deltaBytes ? 6 : 5),
+        storageBytes: deltaBytes,
         bandwidthBytes: gzipBytes.byteLength,
         functionExecutions: 1,
         functionGbHours: 0.0002,
-      });
-
-      return jsonStatus(c, apiOk(receipt, "同步提交成功"));
-    } catch (err) {
-      await deps.store.abortSyncBatchAndReleaseQuota(
-        input.batchId,
-        auth.profile.userId,
-        input.kind,
-        dateKey
-      );
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "USER_STORAGE_LIMIT_EXCEEDED") {
-        return jsonStatus(c, apiErr("QUOTA_EXCEEDED", "个人云端存储空间已达上限"), 413);
-      }
-      return jsonStatus(c, apiErr("INTERNAL_ERROR", `同步提交失败并已回滚额度：${msg}`), 500);
-    }
+      }),
+    ]);
+    return jsonStatus(c, apiOk(receipt, "同步提交成功"));
   });
 
   // 受控文件下载（严格归属与学校校验 + 流量统计）
@@ -588,17 +796,6 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     const schoolId = c.req.query("schoolId") || undefined;
     const auth = await requireActiveUser(c.req.raw, schoolId);
     if (!auth.ok) return jsonStatus(c, auth.response, auth.status);
-
-    const fileId = c.req.param("fileId");
-    const blob = await deps.store.getPrivateBlob(fileId);
-    if (!blob) {
-      return jsonStatus(c, apiErr("BACKUP_INVALID", "未找到对应的云端数据块"), 404);
-    }
-    const isOfficial = fileId.startsWith(`official_${auth.profile.schoolId}_`);
-    if (!isOfficial && blob.ownerUserId !== auth.profile.userId) {
-      return jsonStatus(c, apiErr("FORBIDDEN", "无权访问其他用户的私人同步数据"), 403);
-    }
-
     const now = getNow();
     const policy = await deps.store.getActivePolicy();
     const globalUsage = await deps.store.getAggregatedGlobalUsage(
@@ -609,8 +806,28 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       return jsonStatus(c, apiErr("UPLOAD_PAUSED", "全站流量已达月度上限，受控下载已暂停"), 503);
     }
 
+
+    const fileId = c.req.param("fileId");
+    const blob = await deps.store.getPrivateBlob(fileId);
+    if (!blob) {
+      return jsonStatus(c, apiErr("BACKUP_INVALID", "未找到对应的云端数据块"), 404);
+    }
+    const isOfficial = fileId.startsWith("official_");
+    if (isOfficial) {
+      const entries = await deps.store.listCatalog(auth.profile.schoolId, "official_bank");
+      if (!entries.some(item => item.active &&
+          (!item.startsAt || Date.parse(item.startsAt) <= now.getTime()) &&
+          (!item.endsAt || Date.parse(item.endsAt) > now.getTime()) && item.fileId === fileId &&
+          item.contentSha256 === sha256Hex(blob.bytes))) {
+        return jsonStatus(c, apiErr("BACKUP_INVALID", "题库已更新或下架，请刷新目录"), 404);
+      }
+    }
+    if (!isOfficial && blob.ownerUserId !== auth.profile.userId) {
+      return jsonStatus(c, apiErr("FORBIDDEN", "无权访问其他用户的私人同步数据"), 403);
+    }
+
     await deps.store.incrementGlobalUsageShard(auth.profile.userId, billingCycleKey(now), {
-      bandwidthBytes: blob.bytes.byteLength,
+      bandwidthBytes: 4 * Math.ceil(blob.bytes.byteLength / 3),
       functionExecutions: 1,
     });
 
@@ -669,12 +886,25 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       updatedAt: nowIso,
     };
     await deps.store.upsertMcpGrant(next);
+    let grantMessage = parsed.data.revokeAllTokensNow
+      ? "已立即撤销全部 MCP 访问令牌"
+      : "已更新 MCP 权限开关";
+    if (parsed.data.revokeAllTokensNow) {
+      // 仅比较 revokedBefore 挡不住 refresh_token 换发的新令牌（新令牌 iat 更晚），
+      // 还需撤销 Appwrite 侧对 MCP 资源的 OAuth 同意，才能让 refresh_token 一并失效。
+      const authHeader = c.req.header("authorization") ?? "";
+      const jwt =
+        c.req.header("x-appwrite-user-jwt") ||
+        (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "");
+      if (jwt) {
+        const revoked = await deps.store.revokeMcpOAuthConsents(jwt).catch(() => -1);
+        if (revoked < 0) grantMessage = "已撤销访问令牌，但清理 OAuth 同意失败，请重试撤销";
+        else if (revoked > 0) grantMessage = `已立即撤销全部 MCP 访问令牌（清理 ${revoked} 项 OAuth 同意）`;
+      }
+    }
     return jsonStatus(
       c,
-      apiOk(
-        next,
-        parsed.data.revokeAllTokensNow ? "已立即撤销全部 MCP 访问令牌" : "已更新 MCP 权限开关"
-      )
+      apiOk(next, grantMessage)
     );
   });
 
@@ -684,6 +914,37 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     if (!auth.ok) return jsonStatus(c, auth.response, auth.status);
     const nowIso = getNow().toISOString();
     const head = await deps.store.getSyncHead(auth.profile.userId);
+    const protectedFileIds = new Set<string>();
+    if (head) {
+      if (head.manifestFileId) protectedFileIds.add(head.manifestFileId.slice(0, 36));
+      if (head.mcpSnapshotFileId) protectedFileIds.add(head.mcpSnapshotFileId.slice(0, 36));
+      for (const backup of head.backupRefs) {
+        protectedFileIds.add(backup.fileId.slice(0, 36));
+      }
+    }
+    const progressCleanup = await collectProgressCleanup(
+      deps.store,
+      auth.profile.userId,
+      auth.profile.schoolId,
+      null,
+      protectedFileIds
+    );
+    const batches = await deps.store.listSyncBatchesForUser(
+      auth.profile.userId,
+      auth.profile.schoolId
+    );
+    const stagedFileIds = new Set<string>(
+      batches
+        .map((batch) => batch.stagingFileId)
+        .filter((fileId): fileId is string => Boolean(fileId))
+        .filter((fileId) => !protectedFileIds.has(fileId.slice(0, 36)))
+    );
+    for (const fileId of new Set([
+      ...progressCleanup.fileIds,
+      ...stagedFileIds,
+    ])) {
+      await deps.store.deletePrivateBlob(fileId);
+    }
     if (head) {
       if (head.manifestFileId) await deps.store.deletePrivateBlob(head.manifestFileId);
       if (head.mcpSnapshotFileId) await deps.store.deletePrivateBlob(head.mcpSnapshotFileId);
@@ -702,8 +963,9 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       allowCountdowns: false,
       updatedAt: nowIso,
     });
-    await deps.store.updateUserProfile(auth.profile.userId, { status: "deleted" });
     await deps.store.deleteAllUserSessions(auth.profile.userId);
+    await deps.store.deleteAuthUser(auth.profile.userId);
+    await deps.store.deleteUserProfile(auth.profile.userId);
     return jsonStatus(c, apiOk({ deleted: true }, "已注销云账号并清理全部云端私人数据"));
   });
 
@@ -791,7 +1053,23 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       billingCycleKey(getNow()),
       active.budgetRatio
     );
-    return jsonStatus(c, apiOk({ active, history, globalUsage: usage }));
+    const globalUsage = {
+      ...usage,
+      totals: {
+        dbReads: usage.dbReads,
+        dbWrites: usage.dbWrites,
+        storageBytes: usage.storageBytes,
+        bandwidthBytes: usage.bandwidthBytes,
+        functionExecutions: usage.functionExecutions,
+        functionGbHours: usage.functionGbHours,
+      },
+      ratios: {
+        ...usage.ratios,
+        storageBytes: usage.ratios.storage,
+        bandwidthBytes: usage.ratios.bandwidth,
+      },
+    };
+    return jsonStatus(c, apiOk({ active, history, globalUsage }));
   });
 
   app.put("/admin/policy", async (c) => {
@@ -826,18 +1104,27 @@ export function createCoreApiApp(deps: CoreApiDeps) {
   app.post("/admin/policy/rollback", async (c) => {
     const admin = await requireAdmin(c.req.raw);
     if (!admin.ok) return jsonStatus(c, admin.response, admin.status);
-    const history = (await deps.store.listPolicyHistory())
-      .filter((p) => p.policyId !== "active")
-      .sort((a, b) => a.version - b.version);
-    const ordered = history.length >= 2 ? history : (await deps.store.listPolicyHistory()).sort((a, b) => a.version - b.version);
-    if (ordered.length < 2) {
-      return jsonStatus(c, apiErr("VALIDATION_ERROR", "没有可回滚的历史策略版本"), 400);
+    const byVersion = new Map<number, QuotaPolicyRecord>();
+    for (const policy of await deps.store.listPolicyHistory()) {
+      const existing = byVersion.get(policy.version);
+      if (!existing || policy.updatedAt >= existing.updatedAt) {
+        byVersion.set(policy.version, policy);
+      }
     }
+    const active = await deps.store.getActivePolicy();
+    byVersion.set(active.version, active);
+    const ordered = [...byVersion.values()].sort((a, b) => a.version - b.version);
     const current = ordered[ordered.length - 1];
-    const target = ordered[ordered.length - 2];
+    const target =
+      ordered[ordered.length - 2] ??
+      ({
+        ...defaultQuotaPolicy(),
+        version: 1,
+      } as QuotaPolicyRecord);
     const nowIso = getNow().toISOString();
     const restored = {
       ...target,
+      policyId: "active",
       version: current.version + 1,
       updatedBy: admin.profile.userId,
       updatedAt: nowIso,
@@ -855,6 +1142,23 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     return jsonStatus(c, apiOk(restored, `已回滚至历史策略并发布为 v${restored.version}`));
   });
 
+  app.get("/admin/catalog", async (c) => {
+    const admin = await requireAdmin(c.req.raw);
+    if (!admin.ok) return jsonStatus(c, admin.response, admin.status);
+    const schoolId = c.req.query("schoolId") || admin.profile.schoolId;
+    if (schoolId !== admin.profile.schoolId) {
+      return jsonStatus(c, apiErr("FORBIDDEN", "只能查看本校的内容"), 403);
+    }
+    const kindRaw = c.req.query("kind");
+    const kind =
+      kindRaw === "official_bank" || kindRaw === "announcement" ? kindRaw : undefined;
+    const items = await deps.store.listCatalog(schoolId, kind);
+    const sorted = [...items].sort((a, b) =>
+      a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0
+    );
+    return jsonStatus(c, apiOk(sorted));
+  });
+
   app.post("/admin/catalog", async (c) => {
     const admin = await requireAdmin(c.req.raw);
     if (!admin.ok) return jsonStatus(c, admin.response, admin.status);
@@ -862,27 +1166,64 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     if (!parsed.success) {
       return jsonStatus(c, apiErr("VALIDATION_ERROR", "公告或官方题库参数无效"), 400);
     }
+    if (parsed.data.schoolId !== admin.profile.schoolId) {
+      return jsonStatus(c, apiErr("FORBIDDEN", "只能管理本校的内容"), 403);
+    }
+    const existing = parsed.data.itemId
+      ? await deps.store.getCatalogItem(parsed.data.itemId)
+      : null;
+    if (existing && existing.schoolId !== parsed.data.schoolId) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "该内容不属于当前学校"), 400);
+    }
+    if (existing && existing.kind !== parsed.data.kind) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "该内容类型与发布类型不一致"), 400);
+    }
+    if (parsed.data.kind === "announcement" && !parsed.data.summary) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "请填写公告内容"), 400);
+    }
+    const startsAt = parsed.data.startsAt === undefined ? existing?.startsAt ?? null : parsed.data.startsAt;
+    const endsAt = parsed.data.endsAt === undefined ? existing?.endsAt ?? null : parsed.data.endsAt;
+    if (startsAt && endsAt && Date.parse(startsAt) >= Date.parse(endsAt)) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "结束时间必须晚于开始时间"), 400);
+    }
     const nowIso = getNow().toISOString();
     const itemId = parsed.data.itemId || `cat_${randomUUID().slice(0, 12)}`;
-    let fileId: string | null = null;
+    let fileId: string | null = existing?.fileId ?? null;
+    let resolvedSha256: string | null =
+      existing?.contentSha256 ?? parsed.data.contentSha256 ?? null;
+    if (parsed.data.kind === "official_bank" && !fileId && !parsed.data.payloadGzipBase64) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "请提供题库文件"), 400);
+    }
     if (parsed.data.kind === "official_bank" && parsed.data.payloadGzipBase64) {
       const bytes = Buffer.from(parsed.data.payloadGzipBase64, "base64");
+      if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+        return jsonStatus(c, apiErr("VALIDATION_ERROR", "题库文件必须使用 gzip 压缩"), 400);
+      }
+      const payloadError = validateOfficialBankPayload(bytes);
+      if (payloadError) {
+        return jsonStatus(c, apiErr("VALIDATION_ERROR", payloadError), 400);
+      }
       const sha = sha256Hex(bytes);
-      fileId = `official_${parsed.data.schoolId}_${sha.slice(0, 16)}`;
+      if (parsed.data.contentSha256 && parsed.data.contentSha256 !== sha) {
+        return jsonStatus(c, apiErr("VALIDATION_ERROR", "官方题库内容 SHA-256 与声明不一致"), 400);
+      }
+      resolvedSha256 = sha;
+      const prefix = officialFilePrefix(parsed.data.schoolId);
+      fileId = `${prefix}${sha.slice(0, 36 - prefix.length)}`;
       await deps.store.putPrivateBlob(fileId, bytes, "official");
     }
-    const item = {
+    const item: CatalogItemRecord = {
       itemId,
       schoolId: parsed.data.schoolId,
       kind: parsed.data.kind,
-      version: 1,
+      version: existing ? existing.version + 1 : 1,
       title: parsed.data.title,
       summary: parsed.data.summary,
       active: parsed.data.active,
-      startsAt: parsed.data.startsAt ?? null,
-      endsAt: parsed.data.endsAt ?? null,
+      startsAt,
+      endsAt,
       fileId,
-      contentSha256: parsed.data.contentSha256 ?? null,
+      contentSha256: resolvedSha256,
       updatedBy: admin.profile.userId,
       updatedAt: nowIso,
     };
@@ -892,11 +1233,52 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       operatorId: admin.profile.userId,
       action: "PUBLISH_CATALOG",
       target: itemId,
-      beforeJson: null,
+      beforeJson: existing
+        ? JSON.stringify({
+            kind: existing.kind,
+            title: existing.title,
+            active: existing.active,
+          })
+        : null,
       afterJson: JSON.stringify({ kind: item.kind, title: item.title, active: item.active }),
       createdAt: nowIso,
     });
-    return jsonStatus(c, apiOk(item, "发布成功"));
+    return jsonStatus(c, apiOk(item, existing ? "更新成功" : "发布成功"));
+  });
+
+  app.post("/admin/catalog/:itemId/active", async (c) => {
+    const admin = await requireAdmin(c.req.raw);
+    if (!admin.ok) return jsonStatus(c, admin.response, admin.status);
+    const parsed = ToggleCatalogActiveSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "上下架参数无效"), 400);
+    }
+    const itemId = c.req.param("itemId");
+    const existing = await deps.store.getCatalogItem(itemId);
+    if (!existing) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "内容不存在"), 404);
+    }
+    if (existing.schoolId !== admin.profile.schoolId) {
+      return jsonStatus(c, apiErr("FORBIDDEN", "只能管理本校的内容"), 403);
+    }
+    const nowIso = getNow().toISOString();
+    const updated: CatalogItemRecord = {
+      ...existing,
+      active: parsed.data.active,
+      updatedBy: admin.profile.userId,
+      updatedAt: nowIso,
+    };
+    await deps.store.upsertCatalogItem(updated);
+    await deps.store.appendAuditLog({
+      logId: `aud_${randomUUID().slice(0, 16)}`,
+      operatorId: admin.profile.userId,
+      action: "SET_CATALOG_ACTIVE",
+      target: itemId,
+      beforeJson: JSON.stringify({ active: existing.active }),
+      afterJson: JSON.stringify({ active: updated.active }),
+      createdAt: nowIso,
+    });
+    return jsonStatus(c, apiOk(updated, updated.active ? "已重新上架" : "已下架"));
   });
 
   app.get("/admin/audit-logs", async (c) => {
@@ -916,7 +1298,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
   return app;
 }
 
-/** 定时维护任务（Function 1 `schedule` 触发，每小时执行：释放过期未确认批次 + 清理孤儿暂存块）。 */
+/** 定时维护任务（释放超时暂存批次，并清理过期的幂等、日额度和审计记录）。 */
 export async function runScheduledMaintenance(store: CloudStore, now: Date = new Date()) {
   const cutoffIso = new Date(now.getTime() - 30 * 60 * 1000).toISOString();
   const orphans = await store.listOrphanPendingBatches(cutoffIso);
@@ -933,5 +1315,17 @@ export async function runScheduledMaintenance(store: CloudStore, now: Date = new
     }
     released += 1;
   }
-  return { releasedOrphans: released, checkedAt: now.toISOString() };
+  const dayMs = 24 * 60 * 60 * 1000;
+  const cleaned = await store.cleanupOperationalRecords({
+    batchBeforeIso: new Date(now.getTime() - 30 * dayMs).toISOString(),
+    usageBeforeDate: beijingDateKey(new Date(now.getTime() - 90 * dayMs)),
+    auditBeforeIso: new Date(now.getTime() - 365 * dayMs).toISOString(),
+  });
+  return {
+    releasedOrphans: released,
+    cleanedBatches: cleaned.batches,
+    cleanedUsageRows: cleaned.userDailyUsage,
+    cleanedAuditLogs: cleaned.auditLogs,
+    checkedAt: now.toISOString(),
+  };
 }

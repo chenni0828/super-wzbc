@@ -1,5 +1,5 @@
 -- =============================================================================
--- SuperWZBC v0.3.0 Clean-Slate SQLite Schema (v1, superwzbc_v3.db)
+-- SuperWZBC v0.3.0 SQLite Schema (v2, superwzbc_v3.db)
 --
 -- 分层隔离设计：
 --   Layer A：本机私有与运维表（绝对禁止云端同步）
@@ -51,7 +51,6 @@ CREATE TABLE cloud_sessions (
     owner_space_id   TEXT NOT NULL,
     role             TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
     mfa_enabled      INTEGER NOT NULL DEFAULT 0,
-    recovery_hint    TEXT,
     last_verified_at TEXT,
     updated_at       TEXT NOT NULL
 );
@@ -148,10 +147,11 @@ CREATE TABLE schedule_attempts (
 
 -- 本机学习通待办认证跳转链接隔离表（彻底避免 task_items 携带登录参数 action_url）
 CREATE TABLE task_local_actions (
-    sync_scope TEXT NOT NULL CHECK (sync_scope IN ('near', 'full')),
-    task_id    TEXT NOT NULL,
-    action_url TEXT NOT NULL,
-    PRIMARY KEY (sync_scope, task_id)
+    owner_space_id TEXT NOT NULL DEFAULT 'local',
+    sync_scope     TEXT NOT NULL CHECK (sync_scope = 'full'),
+    task_id        TEXT NOT NULL,
+    action_url     TEXT NOT NULL,
+    PRIMARY KEY (owner_space_id, sync_scope, task_id)
 );
 
 -- 本机电费完整明细缓存（房间号与人民币充值记录严格留存本机，云端仅同步脱敏摘要 campus_snapshots）
@@ -437,8 +437,8 @@ CREATE TABLE exam_items (
     exam_id        TEXT NOT NULL,
     course_name    TEXT NOT NULL,
     exam_name      TEXT NOT NULL,
-    starts_at      TEXT NOT NULL,
-    ends_at        TEXT NOT NULL,
+    starts_at      TEXT,
+    ends_at        TEXT,
     location       TEXT,
     campus         TEXT,
     exam_method    TEXT,
@@ -457,7 +457,7 @@ CREATE TABLE exam_items (
 
 CREATE TABLE task_sync_meta (
     owner_space_id      TEXT NOT NULL DEFAULT 'local',
-    sync_scope          TEXT NOT NULL CHECK (sync_scope IN ('near', 'full')),
+    sync_scope          TEXT NOT NULL CHECK (sync_scope = 'full'),
     origin              TEXT NOT NULL DEFAULT 'live' CHECK (origin IN ('live', 'cloud_replica')),
     cache_generate_time TEXT,
     last_synced_at      TEXT,
@@ -469,7 +469,7 @@ CREATE TABLE task_sync_meta (
 -- 洁净待办表：不含 action_url（已物理剥离至 Layer A task_local_actions）
 CREATE TABLE task_items (
     owner_space_id  TEXT NOT NULL DEFAULT 'local',
-    sync_scope      TEXT NOT NULL CHECK (sync_scope IN ('near', 'full')),
+    sync_scope      TEXT NOT NULL CHECK (sync_scope = 'full'),
     origin          TEXT NOT NULL DEFAULT 'live' CHECK (origin IN ('live', 'cloud_replica')),
     task_id         TEXT NOT NULL,
     event_type      TEXT NOT NULL,

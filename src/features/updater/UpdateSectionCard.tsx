@@ -180,7 +180,11 @@ export function UpdateSectionCard({
               className={`updater-progress__fill${progress.percent == null ? " updater-progress__fill--indeterminate" : ""}`}
               style={
                 progress.percent != null
-                  ? { width: `${Math.max(0, Math.min(100, progress.percent))}%` }
+                  ? {
+                      transform: `scaleX(${
+                        Math.max(0, Math.min(100, progress.percent)) / 100
+                      })`,
+                    }
                   : undefined
               }
             />

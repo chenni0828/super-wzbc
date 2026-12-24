@@ -7,7 +7,7 @@
  *   APPWRITE_PROJECT_ID 必填：Appwrite 项目 ID
  *   APPWRITE_API_KEY    必填：具备 databases/tables/storage/teams 写权限的 Server API Key
  *   SCHOOL_ID           默认 wzbc（用于生成首批试点邀请码）
- *   SEED_INVITES        可选，默认 5（首次初始化生成若干邀请码并打印明文一次）
+ *   SEED_INVITES        可选，默认 0（明确需要首次引导时再设置数量，避免重跑重复签发）
  */
 import {
   Client,
@@ -25,7 +25,7 @@ const ENDPOINT = process.env.APPWRITE_ENDPOINT || "https://sgp.cloud.appwrite.io
 const PROJECT_ID = process.env.APPWRITE_PROJECT_ID || "";
 const API_KEY = process.env.APPWRITE_API_KEY || "";
 const SCHOOL_ID = process.env.SCHOOL_ID || "wzbc";
-const SEED_INVITES = Number(process.env.SEED_INVITES || "5");
+const SEED_INVITES = Number(process.env.SEED_INVITES || "0");
 
 const DATABASE_ID = "superwzbc_v3";
 const BUCKET_ID = "sync_blobs";
@@ -109,7 +109,6 @@ async function run() {
         ["string", "schoolId", 32, true],
         ["string", "status", 24, true],
         ["string", "inviteCodeHash", 64, true],
-        ["string", "recoveryCodeHash", 64, true],
         ["string", "tier", 24, true],
         ["integer", "customFullDaily", false],
         ["integer", "customProgressDaily", false],
@@ -356,6 +355,28 @@ async function run() {
       },
     })
   );
+  await ensure("Seed quota policy history v1", () =>
+    tablesDb.createRow({
+      databaseId: DATABASE_ID,
+      tableId: "quota_policies",
+      rowId: "v_1",
+      data: {
+        policyId: "v_1",
+        version: 1,
+        writePaused: false,
+        normalFullDaily: 1,
+        normalProgressDaily: 3,
+        normalMcpDaily: 60,
+        adminBypassPersonalQuota: true,
+        adminFollowGlobalBudget: true,
+        backupRetentionCount: 2,
+        maxChunkBytes: 2 * 1024 * 1024,
+        budgetRatio: 0.8,
+        updatedBy: "provision",
+        updatedAt: new Date().toISOString(),
+      },
+    })
+  );
 
   // 可选生成首批试点邀请码
   if (SEED_INVITES > 0) {
@@ -370,7 +391,7 @@ async function run() {
           .join("");
       const code = `${SCHOOL_ID.slice(0, 4).toUpperCase()}-${seg()}-${seg()}`;
       const codeHash = createHash("sha256")
-        .update(`superwzbc:invite:v3:${code.replace(/[^A-Z0-9]/g, "")}`)
+        .update(`superwzbc:invite:v3:${code.trim().toUpperCase().replace(/\s+/g, "")}`)
         .digest("hex");
       await tablesDb.createRow({
         databaseId: DATABASE_ID,

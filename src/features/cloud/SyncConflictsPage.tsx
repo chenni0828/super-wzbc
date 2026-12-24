@@ -52,6 +52,7 @@ export function SyncConflictsPage({ onBack, onResolved }: SyncConflictsPageProps
     conflictId: string,
     resolution: "keep_local" | "keep_remote" | "keep_both"
   ) => {
+    if (resolution === "keep_remote" && !window.confirm("采用云端将覆盖本机数据，未同步修改可能丢失。确认继续？")) return;
     setBusy(true);
     try {
       const res = await resolveSyncConflict(conflictId, resolution);

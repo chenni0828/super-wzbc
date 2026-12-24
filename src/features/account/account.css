@@ -800,30 +800,6 @@
   flex-shrink: 0;
 }
 
-.account-cloud-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-
-.account-cloud-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 0 12px;
-  border-radius: var(--radius-control);
-  background-color: var(--bg-surface);
-  color: var(--ink-primary);
-  font-size: 13px;
-  font-weight: 500;
-  transition: background-color var(--transition-fast);
-}
-
-.account-cloud-chip:hover {
-  background-color: var(--bg-surface-hover);
-}
-
 @media (max-width: 767px) {
   .account-page {
     gap: var(--space-4);
@@ -881,5 +857,11 @@
 
   .account-subsessions__action {
     min-height: 34px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .account-load-state__spinner {
+    animation: none;
   }
 }

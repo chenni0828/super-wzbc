@@ -1,142 +1,140 @@
-import { useCallback, useEffect, useState } from "react";
-import { Account, AuthenticationFactor } from "appwrite";
 import {
-  Copy,
-  KeyRound,
-  LogOut,
-  Megaphone,
-  RotateCcw,
-  ShieldAlert,
-  ShieldCheck,
-  Trash2,
-  Upload,
-} from "lucide-react";
+  useCallback,
+  useEffect,
+  useState,
+  type KeyboardEvent,
+} from "react";
+import { Account } from "appwrite";
+import { CircleAlert, Loader2, LogOut } from "lucide-react";
 import { createAppwriteClient } from "../../lib/appwrite";
 import type { ApiResponse } from "../../platform/contracts";
 import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
-import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
+import {
+  FloatingNotice,
+  type FloatingNoticeTone,
+} from "../../shared/FloatingNotice";
+import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
+import { copyTextToClipboard } from "../system/api";
+import { AdminAnnouncementPanel } from "./AdminAnnouncementPanel";
+import { AdminBankPanel } from "./AdminBankPanel";
+import { AdminInvitesPanel } from "./AdminInvitesPanel";
+import { AdminLoginCard } from "./AdminLoginCard";
+import { AdminPolicyPanel } from "./AdminPolicyPanel";
+import type {
+  AdminActionOutcome,
+  AdminConnection,
+  AdminTab,
+  AuditLogItem,
+  CatalogItemView,
+  CreateInviteInput,
+  GlobalUsageSummary,
+  InviteItem,
+  PublishAnnouncementInput,
+  PublishBankInput,
+  QuotaPolicy,
+  QuotaPolicyPatch,
+} from "./types";
 import "../cloud/cloud.css";
 import "../sync-center/syncCenter.css";
 import "./admin.css";
 
-type AdminTab = "invites" | "banks" | "announcements" | "policy";
-
-interface InviteItem {
-  codeHash: string;
-  codePreview: string;
-  schoolId: string;
-  maxUses: number;
-  usedCount: number;
-  expiresAt: string;
-  revoked: boolean;
-  note: string;
-}
-
-interface QuotaPolicy {
-  policyId: string;
-  version: number;
-  writePaused: boolean;
-  normalFullDaily: number;
-  normalProgressDaily: number;
-  normalMcpDaily: number;
-  adminBypassPersonalQuota: boolean;
-  adminFollowGlobalBudget: boolean;
-  backupRetentionCount: number;
-  maxChunkBytes: number;
-  budgetRatio: number;
-  updatedBy: string;
-  updatedAt: string;
-}
-
-interface GlobalUsageSummary {
-  period: string;
-  level: string;
-  totals: {
-    dbReads: number;
-    dbWrites: number;
-    storageBytes: number;
-    bandwidthBytes: number;
-    functionExecutions: number;
-    functionGbHours: number;
-  };
-  ratios: Record<string, number>;
-}
-
-interface AuditLogItem {
-  logId: string;
-  operatorId: string;
-  action: string;
-  target: string;
-  createdAt: string;
-}
-
-const RESOURCE_LABELS: ReadonlyArray<{ key: keyof GlobalUsageSummary["totals"]; label: string; unit: string }> = [
-  { key: "dbReads", label: "数据库读取（50万/月）", unit: "次" },
-  { key: "dbWrites", label: "数据库写入（25万/月）", unit: "次" },
-  { key: "storageBytes", label: "Storage 容量（2 GB）", unit: "B" },
-  { key: "bandwidthBytes", label: "API 流量（5 GB/月）", unit: "B" },
-  { key: "functionExecutions", label: "函数执行（75万/月）", unit: "次" },
-  { key: "functionGbHours", label: "函数计算量（100 GB-h）", unit: "GB-h" },
+const TABS: ReadonlyArray<{ id: AdminTab; label: string }> = [
+  { id: "invites", label: "邀请码" },
+  { id: "banks", label: "官方题库" },
+  { id: "announcements", label: "公告" },
+  { id: "policy", label: "额度与用量" },
 ];
 
+const TAB_ORDER: readonly AdminTab[] = TABS.map((item) => item.id);
+
+async function encodeOfficialBankPayload(content: string): Promise<string> {
+  const bytes = new TextEncoder().encode(content);
+  let payloadBytes: Uint8Array = bytes;
+  if (typeof CompressionStream !== "undefined") {
+    try {
+      const stream = new CompressionStream("gzip");
+      const writer = stream.writable.getWriter();
+      await writer.write(bytes);
+      await writer.close();
+      const compressed = await new Response(stream.readable).arrayBuffer();
+      payloadBytes = new Uint8Array(compressed);
+    } catch {
+      payloadBytes = bytes;
+    }
+  }
+  let binary = "";
+  for (let offset = 0; offset < payloadBytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(
+      ...payloadBytes.subarray(offset, offset + 0x8000)
+    );
+  }
+  return btoa(binary);
+}
+
 export function AdminPortalPage() {
-  const [endpoint, setEndpoint] = useState(
-    SCHOOL_MANIFEST.cloud.appwriteEndpoint || "https://sgp.cloud.appwrite.io/v1"
-  );
-  const [projectId, setProjectId] = useState(
-    SCHOOL_MANIFEST.cloud.appwriteProjectId || "6b2b3c4b000b0a7ae457"
-  );
-  const [coreApiUrl, setCoreApiUrl] = useState(SCHOOL_MANIFEST.cloud.coreApiUrl || "");
+  const [connection, setConnection] = useState<AdminConnection>({
+    endpoint:
+      SCHOOL_MANIFEST.cloud.appwriteEndpoint || "https://sgp.cloud.appwrite.io/v1",
+    projectId:
+      SCHOOL_MANIFEST.cloud.appwriteProjectId || "6b2b3c4b000b0a7ae457",
+    coreApiUrl: SCHOOL_MANIFEST.cloud.coreApiUrl || "",
+  });
 
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [mfaChallengeId, setMfaChallengeId] = useState<string | null>(null);
-  const [mfaOtp, setMfaOtp] = useState("");
   const [authenticated, setAuthenticated] = useState(false);
-
+  const [adminEmail, setAdminEmail] = useState("");
   const [tab, setTab] = useState<AdminTab>("invites");
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ message: string; tone: FloatingNoticeTone } | null>(
-    null
-  );
+  const [loading, setLoading] = useState(false);
+  const [loadedOnce, setLoadedOnce] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [sectionErrors, setSectionErrors] = useState<{
+    invites: string | null;
+    policy: string | null;
+    audit: string | null;
+    catalog: string | null;
+  }>({ invites: null, policy: null, audit: null, catalog: null });
+  const [notice, setNotice] = useState<{
+    message: string;
+    tone: FloatingNoticeTone;
+  } | null>(null);
 
-  // Invite tab state
   const [invites, setInvites] = useState<InviteItem[]>([]);
-  const [inviteCount, setInviteCount] = useState(5);
-  const [inviteMaxUses, setInviteMaxUses] = useState(1);
-  const [inviteDays, setInviteDays] = useState(30);
-  const [inviteNote, setInviteNote] = useState("pilot-batch");
   const [generatedCodes, setGeneratedCodes] = useState<string[]>([]);
-
-  // Official bank tab state
-  const [bankTitle, setBankTitle] = useState("");
-  const [bankSummary, setBankSummary] = useState("");
-  const [bankJsonl, setBankJsonl] = useState("");
-
-  // Announcement tab state
-  const [annTitle, setAnnTitle] = useState("");
-  const [annSummary, setAnnSummary] = useState("");
-  const [annActive, setAnnActive] = useState(true);
-
-  // Policy & audit tab state
   const [policy, setPolicy] = useState<QuotaPolicy | null>(null);
   const [globalUsage, setGlobalUsage] = useState<GlobalUsageSummary | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [catalogItems, setCatalogItems] = useState<CatalogItemView[]>([]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const previous = document.title;
+    document.title = `${SCHOOL_MANIFEST.appName} 管理后台`;
+    return () => {
+      document.title = previous;
+    };
+  }, []);
 
   const adminFetch = useCallback(
-    async <T,>(method: string, path: string, body?: unknown): Promise<ApiResponse<T>> => {
-      const base = coreApiUrl.trim().replace(/\/+$/, "");
+    async <T,>(
+      method: string,
+      path: string,
+      body?: unknown
+    ): Promise<ApiResponse<T>> => {
+      const base = connection.coreApiUrl.trim().replace(/\/+$/, "");
       if (!base) {
         return {
           ok: false,
           code: "VALIDATION_ERROR",
-          message: "请先填入 Core API Function URL",
+          message: "还没有填写后台接口地址，请展开「高级设置」补全",
           data: null,
         };
       }
       try {
-        const client = createAppwriteClient(endpoint, projectId);
+        const client = createAppwriteClient(
+          connection.endpoint,
+          connection.projectId
+        );
         const jwt = await new Account(client).createJWT();
         const resp = await fetch(`${base}${path}`, {
           method,
@@ -151,7 +149,7 @@ export function AdminPortalPage() {
           json ?? {
             ok: false,
             code: "INTERNAL_ERROR",
-            message: `HTTP ${resp.status}`,
+            message: `服务器返回异常（HTTP ${resp.status}）`,
             data: null,
           }
         );
@@ -159,37 +157,111 @@ export function AdminPortalPage() {
         return {
           ok: false,
           code: "INTERNAL_ERROR",
-          message: err instanceof Error ? err.message : String(err),
+          message:
+            err instanceof Error
+              ? err.message
+              : "请求失败，请检查网络后重试",
           data: null,
         };
       }
     },
-    [coreApiUrl, endpoint, projectId]
+    [connection]
   );
 
-  const loadAdminData = useCallback(async () => {
-    setBusy(true);
-    try {
-      const [invRes, polRes, audRes] = await Promise.all([
-        adminFetch<InviteItem[]>("GET", `/admin/invites?schoolId=${SCHOOL_MANIFEST.schoolId}`),
-        adminFetch<{ active: QuotaPolicy; globalUsage: GlobalUsageSummary }>(
-          "GET",
-          "/admin/policy"
-        ),
-        adminFetch<AuditLogItem[]>("GET", "/admin/audit-logs"),
-      ]);
-      if (invRes.ok && invRes.data) setInvites(invRes.data);
-      if (polRes.ok && polRes.data) {
-        setPolicy(polRes.data.active);
-        setGlobalUsage(polRes.data.globalUsage);
-      } else if (!polRes.ok) {
-        setNotice({ message: polRes.message, tone: "error" });
+  const loadAdminData = useCallback(
+    async (notifyOnError = true) => {
+      setLoading(true);
+      try {
+        const [invRes, polRes, audRes, catRes] = await Promise.all([
+          adminFetch<InviteItem[]>(
+            "GET",
+            `/admin/invites?schoolId=${SCHOOL_MANIFEST.schoolId}`
+          ),
+          adminFetch<{ active: QuotaPolicy; globalUsage: GlobalUsageSummary }>(
+            "GET",
+            "/admin/policy"
+          ),
+          adminFetch<AuditLogItem[]>("GET", "/admin/audit-logs"),
+          adminFetch<CatalogItemView[]>(
+            "GET",
+            `/admin/catalog?schoolId=${SCHOOL_MANIFEST.schoolId}`
+          ),
+        ]);
+        const accessBlocked = [invRes, polRes, audRes, catRes].find(
+          (res) =>
+            !res.ok &&
+            (res.code === "FORBIDDEN" ||
+              res.code === "MFA_REQUIRED" ||
+              res.code === "UNAUTHENTICATED" ||
+              res.code === "SESSION_EXPIRED")
+        );
+        if (accessBlocked) {
+          setAuthenticated(false);
+          setAdminEmail("");
+          setInvites([]);
+          setGeneratedCodes([]);
+          setPolicy(null);
+          setGlobalUsage(null);
+          setAuditLogs([]);
+          setCatalogItems([]);
+          setLoadError(null);
+          setSectionErrors({
+            invites: null,
+            policy: null,
+            audit: null,
+            catalog: null,
+          });
+          setLoadedOnce(false);
+          setNotice({
+            message:
+              accessBlocked.code === "FORBIDDEN"
+                ? "当前账号没有管理员权限，已退出"
+                : accessBlocked.code === "MFA_REQUIRED"
+                  ? "当前账号需要完成双重验证（TOTP）后才能进入后台"
+                  : "登录已过期，请重新登录",
+            tone: "error",
+          });
+          return;
+        }
+        let firstError: string | null = null;
+        if (invRes.ok && invRes.data) {
+          setInvites(invRes.data);
+        } else if (!invRes.ok) {
+          firstError = firstError ?? invRes.message;
+        }
+        if (polRes.ok && polRes.data) {
+          setPolicy(polRes.data.active);
+          setGlobalUsage(polRes.data.globalUsage);
+        } else if (!polRes.ok) {
+          firstError = firstError ?? polRes.message;
+        }
+        if (audRes.ok && audRes.data) {
+          setAuditLogs(audRes.data);
+        } else if (!audRes.ok) {
+          firstError = firstError ?? audRes.message;
+        }
+        if (catRes.ok && catRes.data) {
+          setCatalogItems(catRes.data);
+        } else if (!catRes.ok) {
+          firstError = firstError ?? catRes.message;
+        }
+        setSectionErrors({
+          invites: invRes.ok ? null : invRes.message,
+          policy: polRes.ok ? null : polRes.message,
+          audit: audRes.ok ? null : audRes.message,
+          catalog: catRes.ok ? null : catRes.message,
+        });
+        setLoadError(firstError);
+        if (firstError && notifyOnError) {
+          setNotice({ message: firstError, tone: "error" });
+        }
+      } finally {
+        setLoading(false);
+        setLoadedOnce(true);
       }
-      if (audRes.ok && audRes.data) setAuditLogs(audRes.data);
-    } finally {
-      setBusy(false);
-    }
-  }, [adminFetch]);
+    },
+    [adminFetch]
+  );
 
   useEffect(() => {
     if (authenticated) {
@@ -197,64 +269,54 @@ export function AdminPortalPage() {
     }
   }, [authenticated, loadAdminData]);
 
-  const handleAdminLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const client = createAppwriteClient(endpoint, projectId);
-      const account = new Account(client);
-      await account.createEmailPasswordSession({ email: email.trim(), password });
-      try {
-        await account.get();
-        setAuthenticated(true);
-        setNotice({ message: "管理员认证通过", tone: "info" });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes("mfa") || msg.toLowerCase().includes("more factors")) {
-          const challenge = await account.createMfaChallenge({
-            factor: AuthenticationFactor.Totp,
-          });
-          setMfaChallengeId(challenge.$id);
-          setNotice({ message: "请输入 TOTP 验证器 6 位动态码完成双因素认证", tone: "info" });
-        } else {
-          throw err;
-        }
-      }
-    } catch (err) {
-      setNotice({
-        message: `登录失败：${err instanceof Error ? err.message : String(err)}`,
-        tone: "error",
-      });
-    } finally {
-      setBusy(false);
-    }
+  const handleAuthenticated = (email: string) => {
+    setAdminEmail(email);
+    setAuthenticated(true);
+    setLoadedOnce(false);
+    setLoadError(null);
+    setNotice({ message: "登录成功", tone: "info" });
   };
 
-  const handleVerifyMfa = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!mfaChallengeId) return;
-    setBusy(true);
+  const handleSignOut = async () => {
     try {
-      const client = createAppwriteClient(endpoint, projectId);
-      await new Account(client).updateMfaChallenge({
-        challengeId: mfaChallengeId,
-        otp: mfaOtp.trim(),
-      });
-      setMfaChallengeId(null);
-      setMfaOtp("");
-      setAuthenticated(true);
-      setNotice({ message: "TOTP MFA 验证通过", tone: "info" });
-    } catch (err) {
-      setNotice({
-        message: `MFA 校验失败：${err instanceof Error ? err.message : String(err)}`,
-        tone: "error",
-      });
-    } finally {
-      setBusy(false);
+      const client = createAppwriteClient(
+        connection.endpoint,
+        connection.projectId
+      );
+      await new Account(client).deleteSession({ sessionId: "current" });
+    } catch {
+      void 0;
     }
+    setAuthenticated(false);
+    setAdminEmail("");
+    setInvites([]);
+    setGeneratedCodes([]);
+    setPolicy(null);
+    setGlobalUsage(null);
+    setAuditLogs([]);
+    setCatalogItems([]);
+    setLoadError(null);
+    setSectionErrors({ invites: null, policy: null, audit: null, catalog: null });
+    setLoadedOnce(false);
+    setTab("invites");
+    setNotice({ message: "已退出登录", tone: "info" });
   };
 
-  const handleCreateInvites = async () => {
+  const handleCopy = useCallback(
+    async (text: string, successMessage: string) => {
+      const copied = await copyTextToClipboard(text);
+      setNotice(
+        copied
+          ? { message: successMessage, tone: "info" }
+          : { message: "复制失败，请手动选中后复制", tone: "error" }
+      );
+    },
+    []
+  );
+
+  const handleCreateInvites = async (
+    input: CreateInviteInput
+  ): Promise<AdminActionOutcome> => {
     setBusy(true);
     try {
       const res = await adminFetch<{ codes: Array<{ code: string }> }>(
@@ -262,140 +324,251 @@ export function AdminPortalPage() {
         "/admin/invites",
         {
           schoolId: SCHOOL_MANIFEST.schoolId,
-          count: inviteCount,
-          maxUses: inviteMaxUses,
-          expiresInDays: inviteDays,
+          count: input.count,
+          maxUses: input.maxUses,
+          expiresInDays: input.expiresInDays,
           prefix: SCHOOL_MANIFEST.schoolId.slice(0, 4).toUpperCase(),
-          note: inviteNote,
+          note: input.note,
         }
       );
       if (res.ok && res.data) {
-        setGeneratedCodes(res.data.codes.map((c) => c.code));
-        setNotice({ message: res.message, tone: "info" });
-        await loadAdminData();
-      } else {
-        setNotice({ message: res.message, tone: "error" });
+        setGeneratedCodes(res.data.codes.map((code) => code.code));
+        setNotice({
+          message: res.message || `已生成 ${input.count} 个邀请码`,
+          tone: "info",
+        });
+        await loadAdminData(false);
+        return { ok: true, message: res.message };
       }
+      return {
+        ok: false,
+        message: res.message || "生成失败，请稍后重试",
+      };
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRevokeInvite = async (codeHash: string) => {
+  const handleRevokeInvite = async (
+    codeHash: string
+  ): Promise<AdminActionOutcome> => {
     setBusy(true);
     try {
       const res = await adminFetch("DELETE", `/admin/invites/${codeHash}`);
-      setNotice({ message: res.message, tone: res.ok ? "info" : "error" });
-      await loadAdminData();
+      if (res.ok) {
+        setNotice({ message: res.message || "邀请码已作废", tone: "info" });
+        await loadAdminData(false);
+      }
+      return {
+        ok: res.ok,
+        message: res.message || "作废失败，请稍后重试",
+      };
     } finally {
       setBusy(false);
     }
   };
 
-  const handlePublishOfficialBank = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handlePublishOfficialBank = async (
+    input: PublishBankInput,
+    itemId?: string
+  ): Promise<AdminActionOutcome> => {
     setBusy(true);
     try {
-      const bytes = new TextEncoder().encode(bankJsonl.trim());
-      let b64 = "";
-      for (let i = 0; i < bytes.length; i++) b64 += String.fromCharCode(bytes[i]);
-      const res = await adminFetch("POST", "/admin/catalog", {
+      const existing = itemId
+        ? catalogItems.find((item) => item.itemId === itemId) ?? null
+        : null;
+      const body: Record<string, unknown> = {
         schoolId: SCHOOL_MANIFEST.schoolId,
         kind: "official_bank",
-        title: bankTitle.trim(),
-        summary: bankSummary.trim(),
-        active: true,
-        payloadGzipBase64: btoa(b64),
-      });
-      setNotice({ message: res.message, tone: res.ok ? "info" : "error" });
-      if (res.ok) {
-        setBankTitle("");
-        setBankSummary("");
-        setBankJsonl("");
-        await loadAdminData();
+        title: input.title,
+        summary: input.summary,
+        active: existing ? existing.active : true,
+      };
+      if (itemId) body.itemId = itemId;
+      if (input.content) {
+        body.payloadGzipBase64 = await encodeOfficialBankPayload(input.content);
       }
+      const res = await adminFetch("POST", "/admin/catalog", body);
+      if (res.ok) {
+        setNotice({ message: res.message || "题库已保存", tone: "info" });
+        await loadAdminData(false);
+      }
+      return {
+        ok: res.ok,
+        message: res.message || "保存失败，请稍后重试",
+      };
     } finally {
       setBusy(false);
     }
   };
 
-  const handlePublishAnnouncement = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handlePublishAnnouncement = async (
+    input: PublishAnnouncementInput,
+    itemId?: string
+  ): Promise<AdminActionOutcome> => {
     setBusy(true);
     try {
-      const res = await adminFetch("POST", "/admin/catalog", {
+      const body: Record<string, unknown> = {
         schoolId: SCHOOL_MANIFEST.schoolId,
         kind: "announcement",
-        title: annTitle.trim(),
-        summary: annSummary.trim(),
-        active: annActive,
-      });
-      setNotice({ message: res.message, tone: res.ok ? "info" : "error" });
+        startsAt: input.startsAt,
+        endsAt: input.endsAt,
+        title: input.title,
+        summary: input.summary,
+        active: input.active,
+      };
+      if (itemId) body.itemId = itemId;
+      const res = await adminFetch("POST", "/admin/catalog", body);
       if (res.ok) {
-        setAnnTitle("");
-        setAnnSummary("");
-        await loadAdminData();
+        setNotice({ message: res.message || "公告已保存", tone: "info" });
+        await loadAdminData(false);
       }
+      return {
+        ok: res.ok,
+        message: res.message || "保存失败，请稍后重试",
+      };
     } finally {
       setBusy(false);
     }
   };
 
-  const handleSavePolicy = async (patch: Partial<QuotaPolicy>) => {
+  const handleToggleCatalogActive = async (
+    itemId: string,
+    active: boolean
+  ): Promise<AdminActionOutcome> => {
+    setBusy(true);
+    try {
+      const res = await adminFetch(
+        "POST",
+        `/admin/catalog/${encodeURIComponent(itemId)}/active`,
+        { active }
+      );
+      if (res.ok) {
+        setNotice({
+          message: res.message || (active ? "已重新上架" : "已下架"),
+          tone: "info",
+        });
+        await loadAdminData(false);
+        return { ok: true, message: res.message };
+      }
+      setNotice({
+        message: res.message || "操作失败，请稍后重试",
+        tone: "error",
+      });
+      return { ok: false, message: res.message || "操作失败，请稍后重试" };
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSavePolicy = async (
+    patch: QuotaPolicyPatch
+  ): Promise<AdminActionOutcome> => {
     setBusy(true);
     try {
       const res = await adminFetch<QuotaPolicy>("PUT", "/admin/policy", patch);
       if (res.ok && res.data) {
         setPolicy(res.data);
-        setNotice({ message: res.message, tone: "info" });
-        await loadAdminData();
-      } else {
-        setNotice({ message: res.message, tone: "error" });
+        const successMessage =
+          patch.writePaused === true
+            ? "已暂停所有上传"
+            : patch.writePaused === false
+              ? "已恢复上传"
+              : "额度已保存";
+        setNotice({ message: successMessage, tone: "info" });
+        await loadAdminData(false);
+        return { ok: true, message: successMessage };
       }
+      return {
+        ok: false,
+        message: res.message || "保存失败，请稍后重试",
+      };
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRollbackPolicy = async () => {
+  const handleRollbackPolicy = async (): Promise<AdminActionOutcome> => {
     setBusy(true);
     try {
-      const res = await adminFetch<QuotaPolicy>("POST", "/admin/policy/rollback");
-      setNotice({ message: res.message, tone: res.ok ? "info" : "error" });
-      await loadAdminData();
+      const res = await adminFetch<QuotaPolicy>(
+        "POST",
+        "/admin/policy/rollback"
+      );
+      if (res.ok) {
+        setNotice({ message: "已恢复到上一版额度", tone: "info" });
+        await loadAdminData(false);
+        return { ok: true, message: "已恢复到上一版额度" };
+      }
+      return {
+        ok: false,
+        message: res.message || "恢复失败，请稍后重试",
+      };
     } finally {
       setBusy(false);
     }
   };
 
-  const handleSignOut = async () => {
-    try {
-      const client = createAppwriteClient(endpoint, projectId);
-      await new Account(client).deleteSession({ sessionId: "current" });
-    } catch {
-      // ignore
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const currentIndex = TAB_ORDER.indexOf(tab);
+    let nextIndex = -1;
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % TAB_ORDER.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = TAB_ORDER.length - 1;
     }
-    setAuthenticated(false);
+    if (nextIndex < 0) return;
+    event.preventDefault();
+    const nextTab = TAB_ORDER[nextIndex];
+    setTab(nextTab);
+    if (typeof document !== "undefined") {
+      document.getElementById(`admin-tab-${nextTab}`)?.focus();
+    }
   };
 
+  const hasData =
+    invites.length > 0 ||
+    policy !== null ||
+    auditLogs.length > 0 ||
+    catalogItems.length > 0;
+  const showInitialLoading = authenticated && !loadedOnce;
+  const showLoadError = authenticated && loadedOnce && Boolean(loadError) && !hasData;
+
   return (
-    <div className="admin-shell">
-      <div className="admin-container">
+    <div className={`admin-shell${authenticated ? "" : " admin-shell--auth"}`}>
+      <div
+        className={`admin-container${
+          authenticated ? "" : " admin-container--narrow"
+        }`}
+      >
         <header className="admin-header">
-          <div>
+          <div className="admin-header__lead">
             <h1 className="admin-header__title">
-              {SCHOOL_MANIFEST.appName} 管理后台（/admin）
+              {SCHOOL_MANIFEST.appName} 管理后台
             </h1>
             <p className="admin-header__sub">
-              唯一 admins Team + TOTP MFA 强鉴权 · 学校隔离域：{SCHOOL_MANIFEST.schoolId}
+              {SCHOOL_MANIFEST.schoolName} · 仅管理员可进入
             </p>
           </div>
-          <div className="cloud-actions">
-            <a href="/" className="btn-secondary" style={{ textDecoration: "none" }}>
-              返回网页题库
+          <div className="admin-header__actions">
+            {authenticated && adminEmail && (
+              <span className="admin-header__who" title={adminEmail}>
+                {adminEmail}
+              </span>
+            )}
+            <a className="subpage-topbar__action admin-header__link" href="/">
+              返回题库
             </a>
             {authenticated && (
-              <button type="button" className="btn-ghost" onClick={() => void handleSignOut()}>
+              <button
+                type="button"
+                className="subpage-topbar__action"
+                onClick={() => void handleSignOut()}
+              >
                 <LogOut size={14} strokeWidth={2} aria-hidden="true" />
                 <span>退出</span>
               </button>
@@ -410,522 +583,125 @@ export function AdminPortalPage() {
         />
 
         {!authenticated ? (
-          <section className="cloud-card" aria-label="管理员认证">
-            <h2 className="cloud-card__title">管理员安全登录</h2>
-            <p className="cloud-card__subtitle">
-              仅加入 Appwrite <code>admins</code> 团队且开启 TOTP 双因素认证的管理员可写入配置。
-            </p>
-            <div className="admin-grid-3">
-              <div className="cloud-field">
-                <label className="cloud-field__label" htmlFor="adm-ep">
-                  Appwrite Endpoint
-                </label>
-                <input
-                  id="adm-ep"
-                  className="cloud-input"
-                  value={endpoint}
-                  onChange={(e) => setEndpoint(e.target.value)}
-                />
-              </div>
-              <div className="cloud-field">
-                <label className="cloud-field__label" htmlFor="adm-pid">
-                  Project ID
-                </label>
-                <input
-                  id="adm-pid"
-                  className="cloud-input"
-                  value={projectId}
-                  onChange={(e) => setProjectId(e.target.value)}
-                />
-              </div>
-              <div className="cloud-field">
-                <label className="cloud-field__label" htmlFor="adm-api">
-                  Core API URL
-                </label>
-                <input
-                  id="adm-api"
-                  className="cloud-input"
-                  placeholder="https://xxxx.appwrite.global"
-                  value={coreApiUrl}
-                  onChange={(e) => setCoreApiUrl(e.target.value)}
-                />
-              </div>
-            </div>
-
-            {mfaChallengeId ? (
-              <form className="cloud-form" onSubmit={(e) => void handleVerifyMfa(e)}>
-                <div className="cloud-field">
-                  <label className="cloud-field__label" htmlFor="adm-otp">
-                    TOTP 6 位动态验证码
-                  </label>
-                  <input
-                    id="adm-otp"
-                    className="cloud-input"
-                    required
-                    value={mfaOtp}
-                    onChange={(e) => setMfaOtp(e.target.value)}
-                  />
-                </div>
-                <button type="submit" className="btn-primary" disabled={busy}>
-                  <ShieldCheck size={15} strokeWidth={2} aria-hidden="true" />
-                  <span>验证并进入后台</span>
-                </button>
-              </form>
-            ) : (
-              <form className="cloud-form" onSubmit={(e) => void handleAdminLogin(e)}>
-                <div className="admin-grid-2">
-                  <div className="cloud-field">
-                    <label className="cloud-field__label" htmlFor="adm-email">
-                      管理员邮箱
-                    </label>
-                    <input
-                      id="adm-email"
-                      type="email"
-                      required
-                      className="cloud-input"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                    />
-                  </div>
-                  <div className="cloud-field">
-                    <label className="cloud-field__label" htmlFor="adm-pwd">
-                      密码
-                    </label>
-                    <input
-                      id="adm-pwd"
-                      type="password"
-                      required
-                      className="cloud-input"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                    />
-                  </div>
-                </div>
-                <button type="submit" className="btn-primary" disabled={busy}>
-                  <ShieldCheck size={15} strokeWidth={2} aria-hidden="true" />
-                  <span>{busy ? "校验中…" : "登录管理后台"}</span>
-                </button>
-              </form>
-            )}
-          </section>
+          <AdminLoginCard
+            connection={connection}
+            onConnectionChange={setConnection}
+            onAuthenticated={handleAuthenticated}
+            onNotice={(message, tone) => setNotice({ message, tone })}
+          />
         ) : (
           <>
-            <div className="admin-tabs" role="tablist" aria-label="管理模块">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "invites"}
-                className={`admin-tabs__item${tab === "invites" ? " is-active" : ""}`}
-                onClick={() => setTab("invites")}
-              >
-                邀请码管理
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "banks"}
-                className={`admin-tabs__item${tab === "banks" ? " is-active" : ""}`}
-                onClick={() => setTab("banks")}
-              >
-                官方云题库
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "announcements"}
-                className={`admin-tabs__item${tab === "announcements" ? " is-active" : ""}`}
-                onClick={() => setTab("announcements")}
-              >
-                全局公告
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "policy"}
-                className={`admin-tabs__item${tab === "policy" ? " is-active" : ""}`}
-                onClick={() => setTab("policy")}
-              >
-                额度与熔断
-              </button>
+            <div
+              className="admin-tabs"
+              role="tablist"
+              aria-label="管理模块"
+              onKeyDown={handleTabKeyDown}
+            >
+              {TABS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  id={`admin-tab-${item.id}`}
+                  aria-selected={tab === item.id}
+                  aria-controls={`admin-panel-${item.id}`}
+                  tabIndex={tab === item.id ? 0 : -1}
+                  className={`admin-tabs__item${
+                    tab === item.id ? " is-active" : ""
+                  }`}
+                  onClick={() => setTab(item.id)}
+                >
+                  {item.label}
+                </button>
+              ))}
             </div>
 
-            {tab === "invites" && (
-              <section className="cloud-page">
-                <div className="cloud-card">
-                  <h2 className="cloud-card__title">批量签发试点邀请码</h2>
-                  <div className="admin-grid-3">
-                    <div className="cloud-field">
-                      <label className="cloud-field__label" htmlFor="inv-cnt">
-                        生成数量（1–50）
-                      </label>
-                      <input
-                        id="inv-cnt"
-                        type="number"
-                        min={1}
-                        max={50}
-                        className="cloud-input"
-                        value={inviteCount}
-                        onChange={(e) => setInviteCount(Number(e.target.value))}
-                      />
-                    </div>
-                    <div className="cloud-field">
-                      <label className="cloud-field__label" htmlFor="inv-uses">
-                        单码可用次数
-                      </label>
-                      <input
-                        id="inv-uses"
-                        type="number"
-                        min={1}
-                        max={100}
-                        className="cloud-input"
-                        value={inviteMaxUses}
-                        onChange={(e) => setInviteMaxUses(Number(e.target.value))}
-                      />
-                    </div>
-                    <div className="cloud-field">
-                      <label className="cloud-field__label" htmlFor="inv-days">
-                        有效天数
-                      </label>
-                      <input
-                        id="inv-days"
-                        type="number"
-                        min={1}
-                        max={365}
-                        className="cloud-input"
-                        value={inviteDays}
-                        onChange={(e) => setInviteDays(Number(e.target.value))}
-                      />
-                    </div>
-                  </div>
-                  <div className="cloud-field">
-                    <label className="cloud-field__label" htmlFor="inv-note">
-                      批次备注
-                    </label>
-                    <input
-                      id="inv-note"
-                      className="cloud-input"
-                      value={inviteNote}
-                      onChange={(e) => setInviteNote(e.target.value)}
-                    />
-                  </div>
-                  <div className="cloud-actions">
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={busy}
-                      onClick={() => void handleCreateInvites()}
-                    >
-                      <KeyRound size={15} strokeWidth={2} aria-hidden="true" />
-                      <span>生成邀请码</span>
-                    </button>
-                  </div>
-                  {generatedCodes.length > 0 && (
-                    <div className="cloud-code-box">
-                      {generatedCodes.join("\n")}
-                      <div style={{ marginTop: 8 }}>
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(generatedCodes.join("\n"));
-                            setNotice({ message: "已复制全部新邀请码", tone: "info" });
-                          }}
-                        >
-                          <Copy size={14} strokeWidth={2} aria-hidden="true" />
-                          <span>一键复制明文</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {invites.length === 0 ? (
-                  <EmptyStateCard
-                    title="暂无邀请码记录"
-                    description="签发邀请码后，云端仅保存 SHA-256 哈希与脱敏预览。"
+            {showInitialLoading ? (
+              <EmptyStateCard
+                busy
+                icon={
+                  <Loader2
+                    size={17}
+                    strokeWidth={1.8}
+                    className="admin-spin"
+                    aria-hidden="true"
                   />
-                ) : (
-                  <div className="cloud-card cloud-card--flush">
-                    {invites.map((inv) => (
-                      <div key={inv.codeHash} className="cloud-list-row">
-                        <div className="cloud-list-row__body">
-                          <span className="cloud-list-row__title tabular">
-                            {inv.codePreview} · 已用 {inv.usedCount}/{inv.maxUses}
-                            {inv.revoked ? "（已作废）" : ""}
-                          </span>
-                          <span className="cloud-list-row__meta tabular">
-                            备注：{inv.note || "—"} · 过期：{inv.expiresAt.slice(0, 10)}
-                          </span>
-                        </div>
-                        {!inv.revoked && (
-                          <button
-                            type="button"
-                            className="btn-ghost"
-                            disabled={busy}
-                            onClick={() => void handleRevokeInvite(inv.codeHash)}
-                          >
-                            <Trash2 size={14} strokeWidth={2} aria-hidden="true" />
-                            <span>作废</span>
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
+                }
+                title="正在读取后台数据"
+                description="稍等片刻…"
+              />
+            ) : showLoadError ? (
+              <EmptyStateCard
+                tone="error"
+                role="alert"
+                icon={<CircleAlert size={17} strokeWidth={1.8} />}
+                title="读取后台数据失败"
+                description={loadError ?? ""}
+                actions={[
+                  {
+                    label: "重试",
+                    onClick: () => void loadAdminData(),
+                  },
+                ]}
+              />
+            ) : (
+              <>
+                {loading && (
+                  <InlineSyncProgress
+                    message="正在刷新后台数据"
+                    testId="admin-refresh-progress"
+                  />
                 )}
-              </section>
-            )}
-
-            {tab === "banks" && (
-              <form className="cloud-card" onSubmit={(e) => void handlePublishOfficialBank(e)}>
-                <h2 className="cloud-card__title">发布官方云题库</h2>
-                <div className="cloud-field">
-                  <label className="cloud-field__label" htmlFor="ob-title">
-                    题库标题
-                  </label>
-                  <input
-                    id="ob-title"
-                    required
-                    className="cloud-input"
-                    value={bankTitle}
-                    onChange={(e) => setBankTitle(e.target.value)}
+                {tab === "invites" && (
+                  <AdminInvitesPanel
+                    invites={invites}
+                    generatedCodes={generatedCodes}
+                    busy={busy}
+                    error={sectionErrors.invites}
+                    onRetry={() => void loadAdminData()}
+                    onCreate={handleCreateInvites}
+                    onRevoke={handleRevokeInvite}
+                    onCopy={(text, successMessage) =>
+                      void handleCopy(text, successMessage)
+                    }
+                    onDismissCodes={() => setGeneratedCodes([])}
                   />
-                </div>
-                <div className="cloud-field">
-                  <label className="cloud-field__label" htmlFor="ob-sum">
-                    简介说明
-                  </label>
-                  <input
-                    id="ob-sum"
-                    className="cloud-input"
-                    value={bankSummary}
-                    onChange={(e) => setBankSummary(e.target.value)}
-                  />
-                </div>
-                <div className="cloud-field">
-                  <label className="cloud-field__label" htmlFor="ob-jsonl">
-                    标准 JSON / JSONL 题库内容
-                  </label>
-                  <textarea
-                    id="ob-jsonl"
-                    required
-                    className="admin-textarea"
-                    placeholder='{"t":"single","q":"...","o":["A","B"],"a":"A"}'
-                    value={bankJsonl}
-                    onChange={(e) => setBankJsonl(e.target.value)}
-                  />
-                </div>
-                <button type="submit" className="btn-primary" disabled={busy}>
-                  <Upload size={15} strokeWidth={2} aria-hidden="true" />
-                  <span>发布到本校官方目录</span>
-                </button>
-              </form>
-            )}
-
-            {tab === "announcements" && (
-              <form className="cloud-card" onSubmit={(e) => void handlePublishAnnouncement(e)}>
-                <h2 className="cloud-card__title">发布 / 撤回全局公告</h2>
-                <div className="cloud-field">
-                  <label className="cloud-field__label" htmlFor="ann-title">
-                    公告标题
-                  </label>
-                  <input
-                    id="ann-title"
-                    required
-                    className="cloud-input"
-                    value={annTitle}
-                    onChange={(e) => setAnnTitle(e.target.value)}
-                  />
-                </div>
-                <div className="cloud-field">
-                  <label className="cloud-field__label" htmlFor="ann-sum">
-                    公告正文摘要
-                  </label>
-                  <textarea
-                    id="ann-sum"
-                    required
-                    className="admin-textarea"
-                    value={annSummary}
-                    onChange={(e) => setAnnSummary(e.target.value)}
-                  />
-                </div>
-                <label className="cloud-card__subtitle" style={{ display: "flex", gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={annActive}
-                    onChange={(e) => setAnnActive(e.target.checked)}
-                  />
-                  <span>立即生效（取消勾选即撤回）</span>
-                </label>
-                <button type="submit" className="btn-primary" disabled={busy}>
-                  <Megaphone size={15} strokeWidth={2} aria-hidden="true" />
-                  <span>提交公告</span>
-                </button>
-              </form>
-            )}
-
-            {tab === "policy" && policy && (
-              <section className="cloud-page">
-                {globalUsage && (
-                  <div className="cloud-card">
-                    <div className="cloud-card__head">
-                      <div>
-                        <h2 className="cloud-card__title">
-                          全站 6 项资源实时水位（周期 {globalUsage.period}）
-                        </h2>
-                        <p className="cloud-card__subtitle">
-                          当前状态：{globalUsage.level.toUpperCase()}（80% 预警 · 95% 限流 · 100% 熔断，默认按平台额度{" "}
-                          {Math.round(policy.budgetRatio * 100)}% 设安全预算）
-                        </p>
-                      </div>
-                    </div>
-                    <div className="admin-grid-3">
-                      {RESOURCE_LABELS.map((item) => {
-                        const rawVal = globalUsage.totals[item.key] ?? 0;
-                        const pct = Math.min(
-                          100,
-                          Math.round((globalUsage.ratios[item.key] ?? 0) * 100)
-                        );
-                        return (
-                          <div key={item.key} className="admin-metric">
-                            <div className="admin-metric__row">
-                              <span className="admin-metric__label">{item.label}</span>
-                              <span className="admin-metric__value tabular">{pct}%</span>
-                            </div>
-                            <div className="cloud-meter">
-                              <div
-                                className={`cloud-meter__fill${pct >= 80 ? " cloud-meter__fill--critical" : ""}`}
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                            <span className="cloud-list-row__meta tabular">
-                              已用：{rawVal.toLocaleString()} {item.unit}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
                 )}
-
-                <div className="cloud-card">
-                  <div className="cloud-card__head">
-                    <div>
-                      <h2 className="cloud-card__title tabular">
-                        额度与紧急停写策略（当前 v{policy.version}）
-                      </h2>
-                      <p className="cloud-card__subtitle">
-                        紧急停写开启后所有上传立即暂停（管理员亦不可绕过），客户端保留本地队列。
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={busy}
-                      onClick={() => void handleRollbackPolicy()}
-                    >
-                      <RotateCcw size={14} strokeWidth={2} aria-hidden="true" />
-                      <span>回滚上一版</span>
-                    </button>
-                  </div>
-
-                  <div className="admin-grid-3">
-                    <div className="cloud-field">
-                      <label className="cloud-field__label" htmlFor="pol-full">
-                        普通账号每日完整同步次数
-                      </label>
-                      <input
-                        id="pol-full"
-                        type="number"
-                        min={0}
-                        max={50}
-                        className="cloud-input"
-                        value={policy.normalFullDaily}
-                        onChange={(e) =>
-                          setPolicy({ ...policy, normalFullDaily: Number(e.target.value) })
-                        }
-                      />
-                    </div>
-                    <div className="cloud-field">
-                      <label className="cloud-field__label" htmlFor="pol-prog">
-                        普通账号每日学习进度次数
-                      </label>
-                      <input
-                        id="pol-prog"
-                        type="number"
-                        min={0}
-                        max={100}
-                        className="cloud-input"
-                        value={policy.normalProgressDaily}
-                        onChange={(e) =>
-                          setPolicy({ ...policy, normalProgressDaily: Number(e.target.value) })
-                        }
-                      />
-                    </div>
-                    <div className="cloud-field">
-                      <label className="cloud-field__label" htmlFor="pol-ret">
-                        历史恢复点保留个数（1–3）
-                      </label>
-                      <input
-                        id="pol-ret"
-                        type="number"
-                        min={1}
-                        max={3}
-                        className="cloud-input"
-                        value={policy.backupRetentionCount}
-                        onChange={(e) =>
-                          setPolicy({ ...policy, backupRetentionCount: Number(e.target.value) })
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  <div className="cloud-actions">
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={busy}
-                      onClick={() =>
-                        void handleSavePolicy({
-                          normalFullDaily: policy.normalFullDaily,
-                          normalProgressDaily: policy.normalProgressDaily,
-                          backupRetentionCount: policy.backupRetentionCount,
-                        })
-                      }
-                    >
-                      保存额度策略
-                    </button>
-                    <button
-                      type="button"
-                      className="cloud-btn-critical"
-                      disabled={busy}
-                      onClick={() => void handleSavePolicy({ writePaused: !policy.writePaused })}
-                    >
-                      <ShieldAlert size={15} strokeWidth={2} aria-hidden="true" />
-                      <span>{policy.writePaused ? "解除紧急停写" : "立即开启紧急停写"}</span>
-                    </button>
-                  </div>
-                </div>
-
-                {auditLogs.length > 0 && (
-                  <div className="cloud-card cloud-card--flush">
-                    <div className="cloud-list-row">
-                      <h2 className="cloud-card__title">最近管理审计日志</h2>
-                    </div>
-                    {auditLogs.slice(0, 20).map((log) => (
-                      <div key={log.logId} className="cloud-list-row">
-                        <div className="cloud-list-row__body">
-                          <span className="cloud-list-row__title">
-                            {log.action} · {log.target}
-                          </span>
-                          <span className="cloud-list-row__meta tabular">
-                            操作人：{log.operatorId} · {log.createdAt.replace("T", " ").slice(0, 19)}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+                {tab === "banks" && (
+                  <AdminBankPanel
+                    banks={catalogItems.filter((item) => item.kind === "official_bank")}
+                    busy={busy}
+                    error={sectionErrors.catalog}
+                    onRetry={() => void loadAdminData()}
+                    onPublish={handlePublishOfficialBank}
+                    onToggleActive={handleToggleCatalogActive}
+                  />
                 )}
-              </section>
+                {tab === "announcements" && (
+                  <AdminAnnouncementPanel
+                    announcements={catalogItems.filter(
+                      (item) => item.kind === "announcement"
+                    )}
+                    busy={busy}
+                    error={sectionErrors.catalog}
+                    onRetry={() => void loadAdminData()}
+                    onPublish={handlePublishAnnouncement}
+                    onToggleActive={handleToggleCatalogActive}
+                  />
+                )}
+                {tab === "policy" && (
+                  <AdminPolicyPanel
+                    policy={policy}
+                    usage={globalUsage}
+                    auditLogs={auditLogs}
+                    busy={busy}
+                    error={sectionErrors.policy}
+                    onRetry={() => void loadAdminData()}
+                    onSavePolicy={handleSavePolicy}
+                    onRollback={handleRollbackPolicy}
+                  />
+                )}
+              </>
             )}
           </>
         )}

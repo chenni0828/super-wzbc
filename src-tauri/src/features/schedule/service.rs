@@ -197,8 +197,8 @@ fn merge_snapshot(
     edits: ScheduleLocalEdits,
     today: chrono::NaiveDate,
 ) -> (ScheduleSnapshot, bool) {
-    let hidden_set: HashSet<&str> = edits.hidden_course_ids.iter().map(String::as_str).collect();
-    let override_ids: HashSet<&str> = edits.custom_courses.iter().map(|c| c.id.as_str()).collect();
+    let hidden_set: HashSet<String> = edits.hidden_course_ids.iter().cloned().collect();
+    let override_ids: HashSet<String> = edits.custom_courses.iter().map(|c| c.id.clone()).collect();
 
     let mut merged: Vec<CourseItem> = cache
         .courses
@@ -206,6 +206,11 @@ fn merge_snapshot(
         .filter(|c| !hidden_set.contains(c.id.as_str()) && !override_ids.contains(c.id.as_str()))
         .collect();
     merged.extend(edits.custom_courses);
+    let unscheduled_courses = cache
+        .unscheduled_courses
+        .into_iter()
+        .filter(|c| !hidden_set.contains(c.id.as_str()) && !override_ids.contains(c.id.as_str()))
+        .collect::<Vec<_>>();
 
     let data_max_section = merged.iter().map(|c| c.end_section).max().unwrap_or(0);
     let grouped_sections = settings
@@ -215,7 +220,7 @@ fn merge_snapshot(
     let max_sections = grouped_sections.max(data_max_section).clamp(1, 20);
     let current_week = compute_current_week(&settings, today);
     let has_data = !merged.is_empty()
-        || !cache.unscheduled_courses.is_empty()
+        || !unscheduled_courses.is_empty()
         || cache.last_synced_at.is_some();
 
     let snapshot = ScheduleSnapshot {
@@ -239,7 +244,7 @@ fn merge_snapshot(
         evening_sections: settings.evening_sections,
         week_start_day: settings.week_start_day,
         courses: merged,
-        unscheduled_courses: cache.unscheduled_courses,
+        unscheduled_courses,
         period_times: settings.period_times,
         last_synced_at: cache.last_synced_at,
     };

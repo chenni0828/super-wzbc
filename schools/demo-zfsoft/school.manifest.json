@@ -45,7 +45,7 @@
     "chaoxing": {
       "enabled": true,
       "name": "学习通",
-      "scopeSummary": "通过学习通扫码登录，同步临近待办与课程作业",
+      "scopeSummary": "通过学习通扫码登录，同步课程作业与考试",
       "loginUrl": "https://passport2.chaoxing.com/login?fid=&newversion=true&refer=https%3A%2F%2Fwww.chaoxing.com%2F",
       "authSteps": [
         "在独立 WebView 中打开学习通官方登录页，推荐扫码登录",

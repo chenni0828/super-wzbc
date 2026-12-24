@@ -40,8 +40,7 @@ const PORTAL_FREQ_OPTIONS: readonly SelectFieldOption[] = [
   { value: "every_login", label: "每次登录" },
   { value: "daily_first_open", label: "每日首次打开" },
   { value: "daily_midnight", label: "每天零点补取" },
-  { value: "manual", label: "仅手动刷新" },
-  { value: "off", label: "关闭" },
+  { value: "manual", label: "不自动刷新" },
 ];
 
 const CHAOXING_FREQ_OPTIONS: readonly SelectFieldOption[] = [
@@ -51,14 +50,14 @@ const CHAOXING_FREQ_OPTIONS: readonly SelectFieldOption[] = [
   { value: "interval:360", label: "每次登录 + 每 6 小时" },
   { value: "daily_first_open", label: "每次登录 + 每日首次打开" },
   { value: "every_login", label: "仅每次登录" },
-  { value: "manual", label: "仅手动刷新" },
-  { value: "off", label: "关闭" },
+  { value: "manual", label: "不自动刷新" },
 ];
 
 function policySelectValue(policy: LocalFetchPolicyView): string {
   if (policy.providerId === "chaoxing" && policy.frequency === "interval") {
     return `interval:${policy.intervalMinutes ?? 60}`;
   }
+  if (policy.frequency === "off") return "manual";
   return policy.frequency;
 }
 
@@ -261,7 +260,7 @@ export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProp
         <section className="sync-panel" aria-label="本机自动获取策略">
           <div className="sync-note">
             本机自动获取仅与本校教务或学习通直连，<strong>零 Appwrite 云端请求、不消耗云同步额度</strong>。
-            系统休眠或离线期间错过的任务会在恢复运行后自动补取。
+            系统休眠或离线期间错过的任务会在恢复运行后自动补取；选择「不自动刷新」后，只会在你手动刷新时获取。
           </div>
 
           {isWeb ? (
@@ -385,6 +384,46 @@ export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProp
             </div>
 
             <div className="sync-list">
+              <div className="sync-row">
+                <div className="sync-row__main">
+                  <span className="sync-row__title">每日错峰自动完整备份</span>
+                  <span className="sync-row__meta">
+                    应用打开或回到前台时检查，北京时间错峰窗口内每天最多自动执行一次
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={prefs.autoNightlySync}
+                  aria-label="每日错峰自动完整备份"
+                  className="sync-switch"
+                  disabled={busy || !prefs.cloudSyncEnabled}
+                  onClick={() => void handleToggleCloudPref("autoNightlySync")}
+                >
+                  <span className="sync-switch__thumb" />
+                </button>
+              </div>
+
+              <div className="sync-row">
+                <div className="sync-row__main">
+                  <span className="sync-row__title">自动同步学习进度</span>
+                  <span className="sync-row__meta">
+                    存在未同步事件时最多每 10 分钟尝试一次，仍受每日额度限制
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={prefs.autoProgressSync}
+                  aria-label="自动同步学习进度"
+                  className="sync-switch"
+                  disabled={busy || !prefs.cloudSyncEnabled}
+                  onClick={() => void handleToggleCloudPref("autoProgressSync")}
+                >
+                  <span className="sync-switch__thumb" />
+                </button>
+              </div>
+
               <div className="sync-row">
                 <div className="sync-row__main">
                   <span className="sync-row__title">题库、错题、收藏、笔记与复习计划</span>
@@ -516,7 +555,7 @@ export function SyncSettingsPage({ onBack, onOpenSubPage }: SyncSettingsPageProp
               <div className="sync-row">
                 <div className="sync-row__main">
                   <span className="sync-row__title">应用偏好设置</span>
-                  <span className="sync-row__meta">默认关闭；同步主题与界面偏好</span>
+              <span className="sync-row__meta">默认关闭，主题仅保存在本机</span>
                 </div>
                 <button
                   type="button"

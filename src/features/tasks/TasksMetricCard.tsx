@@ -144,7 +144,7 @@ export function TasksMetricCard({
 
   const listCounts = useMemo(() => {
     if (!listSnapshot) return null;
-    if (listSnapshot.lastSyncedAt === null && listSnapshot.syncScope === null) {
+    if (listSnapshot.lastSyncedAt === null) {
       return null;
     }
     return countTaskViewStatuses(listSnapshot.items, nowMs);
@@ -161,11 +161,7 @@ export function TasksMetricCard({
       ? summaryActionable
       : (listActionable ?? summaryActionable);
 
-  const effectiveScope =
-    summaryOverride !== undefined
-      ? summary?.syncScope
-      : (listSnapshot?.syncScope ?? summary?.syncScope);
-  const titleLabel = effectiveScope === "full" ? "全部待办" : "临近待办";
+  const titleLabel = "全部待办";
 
   const derivedHighlight = useMemo(() => {
     if (
@@ -270,11 +266,10 @@ export function TasksMetricCard({
   } else if (effectivePendingTitle) {
     footerText = effectivePendingTitle;
   } else if (effectiveOverdueTitle || effectiveOverdueDueAt) {
-    const overdueTitle = effectiveOverdueTitle ?? "临近任务";
+    const overdueTitle = effectiveOverdueTitle ?? "待办任务";
     footerText = `${overdueTitle}（已逾期）`;
   } else if ((hasCount || listActionable !== null) && totalActionable === 0) {
-    footerText =
-      effectiveScope === "full" ? "当前无待处理任务" : "当前无临近待办";
+    footerText = "当前无待处理任务";
   }
 
   const valueText = totalActionable != null ? String(totalActionable) : "--";

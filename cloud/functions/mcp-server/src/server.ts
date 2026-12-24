@@ -171,16 +171,39 @@ function rpcError(id: string | number | null | undefined, code: number, message:
   };
 }
 
+function setBearerChallenge(
+  c: { header: (name: string, value: string) => unknown },
+  resourceOrigin: string
+) {
+  c.header(
+    "WWW-Authenticate",
+    `Bearer resource_metadata="${resourceOrigin.replace(/\/$/, "")}/.well-known/oauth-protected-resource"`
+  );
+}
+
+function jsonByteLength(payload: unknown): number {
+  return Buffer.byteLength(JSON.stringify(payload), "utf8");
+}
+
 /**
  * 基于 Appwrite 2.0 OAuth 2.1 JWKS 的默认 Bearer JWT 校验器。
  */
-export function createJwksTokenVerifier(jwksUrl: string, expectedIssuer?: string) {
+export function createJwksTokenVerifier(
+  jwksUrl: string,
+  expectedIssuer: string,
+  expectedAudience: string
+) {
   const jwks = createRemoteJWKSet(new URL(jwksUrl));
   return async (token: string): Promise<McpTokenClaims | null> => {
     try {
-      const { payload } = await jwtVerify(token, jwks, {
-        issuer: expectedIssuer || undefined,
+      const { payload, protectedHeader } = await jwtVerify(token, jwks, {
+        issuer: expectedIssuer,
+        audience: expectedAudience,
       });
+      const tokenType = protectedHeader.typ?.toLowerCase();
+      if (tokenType !== "at+jwt" && tokenType !== "application/at+jwt") {
+        return null;
+      }
       if (typeof payload.sub !== "string" || typeof payload.iat !== "number" || typeof payload.exp !== "number") {
         return null;
       }
@@ -231,6 +254,10 @@ export function createMcpServerApp(deps: McpServerDeps) {
       service: "superwzbc-mcp-server",
       version: "0.3.0",
       protocolVersion: "2025-03-26",
+      oauthConfigured:
+        Boolean(deps.authorizationServerOrigin) &&
+        deps.authorizationServerOrigin.includes("/oauth2/") &&
+        /^https?:\/\//i.test(deps.resourceOrigin),
       timestamp: getNow().toISOString(),
     })
   );
@@ -239,20 +266,19 @@ export function createMcpServerApp(deps: McpServerDeps) {
     const authHeader = c.req.header("authorization") ?? "";
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (!bearer) {
-      c.header(
-        "WWW-Authenticate",
-        `Bearer resource_metadata="${deps.resourceOrigin.replace(/\/$/, "")}/.well-known/oauth-protected-resource"`
-      );
+      setBearerChallenge(c, deps.resourceOrigin);
       return c.json(rpcError(null, -32001, "缺少 OAuth Bearer 令牌"), 401);
     }
 
     const claims = await deps.verifyBearerToken(bearer);
     if (!claims) {
+      setBearerChallenge(c, deps.resourceOrigin);
       return c.json(rpcError(null, -32001, "无效或已过期的 OAuth 令牌"), 401);
     }
 
     const now = getNow();
     if (claims.exp * 1000 <= now.getTime()) {
+      setBearerChallenge(c, deps.resourceOrigin);
       return c.json(rpcError(null, -32001, "OAuth 令牌已过期"), 401);
     }
 
@@ -278,6 +304,7 @@ export function createMcpServerApp(deps: McpServerDeps) {
     const revokedAtMs = Date.parse(grant.revokedBefore);
     const issuedAtMs = claims.iat * 1000;
     if (!Number.isNaN(revokedAtMs) && issuedAtMs <= revokedAtMs) {
+      setBearerChallenge(c, deps.resourceOrigin);
       return c.json(
         rpcError(body.id, -32001, "该 MCP 授权已被用户立即撤销，请重新授权"),
         401
@@ -286,6 +313,14 @@ export function createMcpServerApp(deps: McpServerDeps) {
 
     // 检查全站预算是否触及 100% 熔断
     const period = billingCycleKey(now);
+    await deps.store.incrementGlobalUsageShard(profile.userId, period, {
+      functionExecutions: 1,
+    });
+    const recordResponseBytes = async (payload: unknown) => {
+      await deps.store.incrementGlobalUsageShard(profile.userId, period, {
+        bandwidthBytes: jsonByteLength(payload),
+      });
+    };
     const globalUsage = await deps.store.getAggregatedGlobalUsage(period, policy.budgetRatio);
     if (globalUsage.level === "block") {
       return c.json(
@@ -294,38 +329,20 @@ export function createMcpServerApp(deps: McpServerDeps) {
       );
     }
 
-    // 个人 MCP 日额度检查（tools/call 计次）
-    if (body.method === "tools/call") {
-      const dateKey = beijingDateKey(now);
-      const limit = profile.customMcpDaily ?? policy.normalMcpDaily;
-      const quota = await deps.store.incrementMcpCallAtomically(profile.userId, dateKey, limit);
-      if (!quota.allowed) {
-        return c.json(
-          rpcError(body.id, -32029, `今日 MCP 调用额度已用完（上限 ${limit} 次/天）`),
-          429
-        );
-      }
-      await deps.store.incrementGlobalUsageShard(profile.userId, period, {
-        dbReads: 3,
-        dbWrites: 1,
-        functionExecutions: 1,
-      });
-    }
-
     switch (body.method) {
       case "initialize": {
-        return c.json(
-          rpcResult(body.id, {
-            protocolVersion: "2025-03-26",
-            capabilities: {
-              tools: { listChanged: false },
-            },
-            serverInfo: {
-              name: "superwzbc-mcp",
-              version: "0.3.0",
-            },
-          })
-        );
+        const responseBody = rpcResult(body.id, {
+          protocolVersion: "2025-03-26",
+          capabilities: {
+            tools: { listChanged: false },
+          },
+          serverInfo: {
+            name: "superwzbc-mcp",
+            version: "0.3.0",
+          },
+        });
+        await recordResponseBytes(responseBody);
+        return c.json(responseBody);
       }
 
       case "notifications/initialized": {
@@ -333,7 +350,9 @@ export function createMcpServerApp(deps: McpServerDeps) {
       }
 
       case "ping": {
-        return c.json(rpcResult(body.id, {}));
+        const responseBody = rpcResult(body.id, {});
+        await recordResponseBytes(responseBody);
+        return c.json(responseBody);
       }
 
       case "tools/list": {
@@ -350,7 +369,9 @@ export function createMcpServerApp(deps: McpServerDeps) {
             idempotentHint: true,
           },
         }));
-        return c.json(rpcResult(body.id, { tools: visibleTools }));
+        const responseBody = rpcResult(body.id, { tools: visibleTools });
+        await recordResponseBytes(responseBody);
+        return c.json(responseBody);
       }
 
       case "tools/call": {
@@ -358,82 +379,122 @@ export function createMcpServerApp(deps: McpServerDeps) {
         const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
         const tool = MCP_TOOLS.find((t) => t.name === toolName);
         if (!tool) {
-          return c.json(rpcError(body.id, -32602, `未知或不支持的 MCP 工具：${toolName}`), 400);
+          const responseBody = rpcError(body.id, -32602, `未知或不支持的 MCP 工具：${toolName}`);
+          await recordResponseBytes(responseBody);
+          return c.json(responseBody, 400);
         }
         if (!hasScope(claims.scope, tool.requiredScope)) {
-          return c.json(
-            rpcError(body.id, -32003, `当前 OAuth 令牌缺少权限范围 ${tool.requiredScope}`),
-            403
+          const responseBody = rpcError(
+            body.id,
+            -32003,
+            `当前 OAuth 令牌缺少权限范围 ${tool.requiredScope}`
           );
+          await recordResponseBytes(responseBody);
+          return c.json(responseBody, 403);
         }
         if (!isGrantAllowed(grant, tool.category)) {
-          return c.json(
-            rpcError(body.id, -32003, `用户未开启「${tool.category}」类数据的 MCP 访问开关`),
-            403
+          const responseBody = rpcError(
+            body.id,
+            -32003,
+            `用户未开启「${tool.category}」类数据的 MCP 访问开关`
           );
+          await recordResponseBytes(responseBody);
+          return c.json(responseBody, 403);
         }
+
+        const dateKey = beijingDateKey(now);
+        const limit = profile.customMcpDaily ?? policy.normalMcpDaily;
+        const quota = await deps.store.incrementMcpCallAtomically(
+          profile.userId,
+          dateKey,
+          limit
+        );
+        if (!quota.allowed) {
+          const responseBody = rpcError(
+            body.id,
+            -32029,
+            `今日 MCP 调用额度已用完（上限 ${limit} 次/天）`
+          );
+          await recordResponseBytes(responseBody);
+          return c.json(responseBody, 429);
+        }
+        await deps.store.incrementGlobalUsageShard(profile.userId, period, {
+          dbReads: 3,
+          dbWrites: 1,
+        });
 
         const head = await deps.store.getSyncHead(profile.userId);
         if (!head || head.schoolId !== profile.schoolId || !head.mcpSnapshotFileId) {
-          return c.json(
-            rpcResult(body.id, {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify(
-                    {
-                      syncedAt: null,
-                      schoolId: profile.schoolId,
-                      data: null,
-                      message: "尚未有已同步到云端的快照数据，请先在客户端完成一次云同步",
-                    },
-                    null,
-                    2
-                  ),
-                },
-              ],
-            })
-          );
-        }
-
-        const blob = await deps.store.getPrivateBlob(head.mcpSnapshotFileId);
-        if (!blob || blob.ownerUserId !== profile.userId) {
-          return c.json(rpcError(body.id, -32003, "快照归属校验失败，拒绝读取"), 403);
-        }
-
-        let snapshot: McpSnapshotDocument;
-        try {
-          const isGzip = blob.bytes.length >= 2 && blob.bytes[0] === 0x1f && blob.bytes[1] === 0x8b;
-          const rawText = (isGzip ? gunzipSync(blob.bytes) : Buffer.from(blob.bytes)).toString("utf8");
-          snapshot = JSON.parse(rawText) as McpSnapshotDocument;
-        } catch {
-          return c.json(rpcError(body.id, -32603, "云端 MCP 快照解析失败"), 500);
-        }
-
-        const payload = selectToolData(tool.name, snapshot, args);
-        return c.json(
-          rpcResult(body.id, {
+          const responseBody = rpcResult(body.id, {
             content: [
               {
                 type: "text",
                 text: JSON.stringify(
                   {
-                    tool: tool.name,
+                    syncedAt: null,
                     schoolId: profile.schoolId,
-                    syncedAt: snapshot.generatedAt ?? head.updatedAt,
-                    data: payload,
+                    data: null,
+                    message: "尚未有已同步到云端的快照数据，请先在客户端完成一次云同步",
                   },
                   null,
                   2
                 ),
               },
             ],
-          })
-        );
+          });
+          await recordResponseBytes(responseBody);
+          return c.json(responseBody);
+        }
+
+        const blob = await deps.store.getPrivateBlob(head.mcpSnapshotFileId);
+        if (!blob || blob.ownerUserId !== profile.userId) {
+          const responseBody = rpcError(body.id, -32003, "快照归属校验失败，拒绝读取");
+          await recordResponseBytes(responseBody);
+          return c.json(responseBody, 403);
+        }
+
+        let snapshot: McpSnapshotDocument;
+        try {
+          const isGzip = blob.bytes.length >= 2 && blob.bytes[0] === 0x1f && blob.bytes[1] === 0x8b;
+          const rawText = (
+            isGzip
+              ? gunzipSync(blob.bytes, { maxOutputLength: 8 * 1024 * 1024 })
+              : Buffer.from(blob.bytes)
+          ).toString("utf8");
+          snapshot = JSON.parse(rawText) as McpSnapshotDocument;
+        } catch {
+          const responseBody = rpcError(body.id, -32603, "云端 MCP 快照解析失败");
+          await recordResponseBytes(responseBody);
+          return c.json(responseBody, 500);
+        }
+
+        const payload = selectToolData(tool.name, snapshot, args);
+        const responseBody = rpcResult(body.id, {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  tool: tool.name,
+                  schoolId: profile.schoolId,
+                  syncedAt: snapshot.generatedAt ?? head.updatedAt,
+                  data: payload,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        });
+        await recordResponseBytes(responseBody);
+        return c.json(responseBody);
       }
 
-      default:
-        return c.json(rpcError(body.id, -32601, `不支持的方法：${body.method}`), 400);
+      default: {
+        const responseBody = rpcError(body.id, -32601, `不支持的方法：${body.method}`);
+        await recordResponseBytes(responseBody);
+        return c.json(responseBody, 400);
+      }
     }
   });
 

@@ -34,17 +34,28 @@ export function useExamsEntryStatus(refreshKey = 0): EntryStatus | null {
       return { text: data.lastSyncedAt ? "本学期暂无考试" : "等待同步" };
     }
     const nowMs = Date.now();
-    const sorted = [...data.items].sort(
-      (a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt)
+    const sorted = [...data.items].sort((a, b) => {
+      const aMs = a.startsAt ? Date.parse(a.startsAt) : Number.POSITIVE_INFINITY;
+      const bMs = b.startsAt ? Date.parse(b.startsAt) : Number.POSITIVE_INFINITY;
+      return aMs - bMs;
+    });
+    const upcoming = sorted.find(
+      (item) =>
+        Boolean(item.startsAt && item.endsAt) &&
+        Date.parse(item.endsAt as string) > nowMs
     );
-    const upcoming = sorted.find((item) => Date.parse(item.endsAt) > nowMs);
-    if (!upcoming) {
-      return { text: `已全部结束 · 共 ${data.items.length} 场` };
+    if (upcoming && upcoming.startsAt) {
+      const md = formatShanghaiMonthDay(upcoming.startsAt);
+      if (md) {
+        return { text: `${md}起 · 共 ${data.items.length} 场` };
+      }
     }
-    const md = formatShanghaiMonthDay(upcoming.startsAt);
-    if (md) {
-      return { text: `${md}起 · 共 ${data.items.length} 场` };
+    const pendingCount = data.items.filter(
+      (item) => !item.startsAt || !item.endsAt
+    ).length;
+    if (pendingCount > 0) {
+      return { text: `时间待公布 · 共 ${data.items.length} 场` };
     }
-    return { text: `共 ${data.items.length} 场` };
+    return { text: `已全部结束 · 共 ${data.items.length} 场` };
   }, [data]);
 }

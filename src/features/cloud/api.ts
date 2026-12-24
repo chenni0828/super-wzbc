@@ -58,6 +58,12 @@ export interface OfficialBankView {
   updatedAt: string;
 }
 
+export interface OfficialBankDownload {
+  itemId: string;
+  contentSha256: string;
+  content: string;
+}
+
 export interface CloudStatusOverview {
   configured: boolean;
   runtimeConfig: CloudRuntimeConfig;
@@ -86,18 +92,11 @@ export interface CloudRegisterResult {
   userId: string;
   email: string;
   schoolId: string;
-  recoveryCode: string;
 }
 
 export interface CloudLoginInput {
   email: string;
   password: string;
-}
-
-export interface CloudRecoveryResetInput {
-  email: string;
-  recoveryCode: string;
-  newPassword: string;
 }
 
 export interface SensitiveScanFinding {
@@ -121,6 +120,14 @@ export interface CloudSyncResult {
   byteLength: number;
   sensitiveWarnings: SensitiveScanFinding[];
   syncedAt: string;
+}
+
+export interface AutoCloudSyncReport {
+  checkedAt: string;
+  fullExecuted: boolean;
+  progressExecuted: boolean;
+  skippedReasons: string[];
+  messages: string[];
 }
 
 export interface SyncConflictView {
@@ -229,16 +236,6 @@ export function loginCloudAccount(
   );
 }
 
-export function recoverCloudPassword(
-  input: CloudRecoveryResetInput
-): Promise<ApiResponse<{ nextRecoveryCode?: string }>> {
-  return invokeBackend<{ nextRecoveryCode?: string }>(
-    "cloud_recover_password",
-    { input },
-    () => NOT_AVAILABLE()
-  );
-}
-
 export function logoutCloudAccount(): Promise<ApiResponse<CloudStatusOverview>> {
   return invokeBackend<CloudStatusOverview>("cloud_logout", undefined, () => NOT_AVAILABLE());
 }
@@ -336,6 +333,36 @@ export function deleteCloudAccount(): Promise<ApiResponse<CloudStatusOverview>> 
   return invokeBackend<CloudStatusOverview>(
     "cloud_delete_account",
     undefined,
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function runDueCloudSyncs(): Promise<ApiResponse<AutoCloudSyncReport>> {
+  return invokeBackend<AutoCloudSyncReport>(
+    "cloud_run_due_syncs",
+    undefined,
+    () => ({
+      ok: true,
+      code: "OK",
+      message: "网页端由当前页面负责自动同步",
+      data: {
+        checkedAt: new Date().toISOString(),
+        fullExecuted: false,
+        progressExecuted: false,
+        skippedReasons: [],
+        messages: [],
+      },
+    })
+  );
+}
+
+export function downloadOfficialBank(
+  itemId: string,
+  fileId: string
+): Promise<ApiResponse<OfficialBankDownload>> {
+  return invokeBackend<OfficialBankDownload>(
+    "cloud_download_official_bank",
+    { itemId, fileId },
     () => NOT_AVAILABLE()
   );
 }

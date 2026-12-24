@@ -184,7 +184,6 @@ pub fn run() {
             features::cloud::commands::cloud_save_runtime_config,
             features::cloud::commands::cloud_register_with_invite,
             features::cloud::commands::cloud_login,
-            features::cloud::commands::cloud_recover_password,
             features::cloud::commands::cloud_logout,
             features::cloud::commands::cloud_claim_local_data,
             features::cloud::commands::cloud_scan_sensitive_text,
@@ -197,6 +196,8 @@ pub fn run() {
             features::cloud::commands::cloud_get_mcp_grants,
             features::cloud::commands::cloud_update_mcp_grants,
             features::cloud::commands::cloud_delete_account,
+            features::cloud::commands::cloud_run_due_syncs,
+            features::cloud::commands::cloud_download_official_bank,
             // 跨端原生主题同步与安全区读取（Windows 标题栏 / Android 状态栏与安全区）
             shared::theme::app_set_native_theme,
             shared::theme::app_get_safe_area_insets,

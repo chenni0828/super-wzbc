@@ -47,22 +47,25 @@ function getShanghaiDayKey(ms: number): string {
   return toShanghaiDate(ms).toISOString().slice(0, 10);
 }
 
-function extractExamDateParts(startsAt: string, endsAt: string): {
+function extractExamDateParts(
+  startsAt: string | null,
+  endsAt: string | null
+): {
   monthKey: string;
   monthLabel: string;
   monthDay: string;
   weekday: string;
   timeRange: string;
 } {
-  const startMs = Date.parse(startsAt);
-  const endMs = Date.parse(endsAt);
+  const startMs = startsAt ? Date.parse(startsAt) : Number.NaN;
+  const endMs = endsAt ? Date.parse(endsAt) : Number.NaN;
   if (Number.isNaN(startMs)) {
     return {
-      monthKey: "9999-99",
-      monthLabel: "待定日期",
+      monthKey: "pending",
+      monthLabel: "待公布",
       monthDay: "--",
-      weekday: "待定",
-      timeRange: "时间待定",
+      weekday: "待公布",
+      timeRange: "考试时间待公布",
     };
   }
   const s = toShanghaiDate(startMs);
@@ -89,18 +92,18 @@ function extractExamDateParts(startsAt: string, endsAt: string): {
 }
 
 function formatExamStatusBadge(
-  startsAt: string,
-  endsAt: string,
+  startsAt: string | null,
+  endsAt: string | null,
   nowMs: number
 ): {
   label: string;
   ended: boolean;
   notice: boolean;
 } {
-  const startMs = Date.parse(startsAt);
-  const endMs = Date.parse(endsAt);
+  const startMs = startsAt ? Date.parse(startsAt) : Number.NaN;
+  const endMs = endsAt ? Date.parse(endsAt) : Number.NaN;
   if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
-    return { label: "待核对", ended: false, notice: false };
+    return { label: "待公布", ended: false, notice: false };
   }
   if (nowMs >= endMs) {
     return { label: "已结束", ended: true, notice: false };
@@ -295,8 +298,8 @@ export function ExamsDetailPage({
 
   const monthGroups = useMemo<ExamMonthGroup[]>(() => {
     const sorted = [...items].sort((a, b) => {
-      const aMs = Date.parse(a.startsAt);
-      const bMs = Date.parse(b.startsAt);
+      const aMs = a.startsAt ? Date.parse(a.startsAt) : Number.NaN;
+      const bMs = b.startsAt ? Date.parse(b.startsAt) : Number.NaN;
       if (Number.isNaN(aMs) && Number.isNaN(bMs)) return 0;
       if (Number.isNaN(aMs)) return 1;
       if (Number.isNaN(bMs)) return -1;
@@ -661,10 +664,12 @@ export function ExamsDetailPage({
               <div className="exam-detail-list__row">
                 <dt>考试时间</dt>
                 <dd className="tabular">
-                  {formatShanghaiDateTimeRange(
-                    selectedExam.startsAt,
-                    selectedExam.endsAt
-                  )}
+                  {selectedExam.startsAt && selectedExam.endsAt
+                    ? formatShanghaiDateTimeRange(
+                        selectedExam.startsAt,
+                        selectedExam.endsAt
+                      )
+                    : "考试时间待公布"}
                 </dd>
               </div>
               <div className="exam-detail-list__row">

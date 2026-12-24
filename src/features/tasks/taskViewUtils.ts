@@ -6,7 +6,6 @@ import type {
   TaskItem,
   TaskFilterOption,
   TaskStatus,
-  TaskSyncScope,
   TasksListResponse,
   UpdateTaskIgnoreInput,
 } from "./types";
@@ -61,7 +60,6 @@ export const TASKS_LOADING_EMPTY_VIEW: TasksEmptyViewModel = {
 
 export function resolveTasksEmptyView(params: {
   accountStatus: AccountConnectionStatus;
-  syncScope: TaskSyncScope | null;
   lastSyncedAt: string | null;
   filter: TaskFilterOption | "all";
   /** 本地任务列表读取失败时优先展示独立错误态，不展示任何授权/同步空态 CTA */
@@ -71,13 +69,12 @@ export function resolveTasksEmptyView(params: {
 }): TasksEmptyViewModel {
   const {
     accountStatus,
-    syncScope,
     lastSyncedAt,
     filter,
     hasLoadError = false,
     loadErrorMessage,
   } = params;
-  const hasSynced = lastSyncedAt !== null || syncScope !== null;
+  const hasSynced = lastSyncedAt !== null;
 
   if (hasLoadError) {
     return {
@@ -102,7 +99,7 @@ export function resolveTasksEmptyView(params: {
         kind: "unsynced",
         title: "已连接学习通，尚未同步任务",
         description:
-          "账号会话已就绪，点击下方按钮即可快速拉取临近待办，或发起本学期在修课程完整实时同步。",
+          "账号会话已就绪，点击下方按钮即可同步本学期在修课程的作业与考试。",
       };
     }
 
@@ -110,7 +107,7 @@ export function resolveTasksEmptyView(params: {
       kind: "unauthenticated",
       title: "暂无学习通任务数据",
       description:
-        "在个人中心通过 WebView 授权登录学习通后，可获取每 4 小时更新的临近待办或发起本学期在修课程完整实时同步；倒计时均按绝对截止时间本地计算。",
+        "在个人中心通过 WebView 授权登录学习通后，可同步本学期在修课程的作业与考试；倒计时均按绝对截止时间本地计算。",
     };
   }
 
@@ -125,19 +122,13 @@ export function resolveTasksEmptyView(params: {
       return {
         kind: "filtered_empty",
         title: "暂无待完成任务",
-        description:
-          syncScope === "near"
-            ? "当前临近待办均已处理完毕；如需核对本学期在修课程，可发起完整同步。"
-            : "当前本学期在修课程下均无待完成的作业或考试。",
+        description: "当前本学期在修课程下均无待完成的作业或考试。",
       };
     case "completed":
       return {
         kind: "filtered_empty",
         title: "暂无已完成任务",
-        description:
-          syncScope === "near"
-            ? "当前为聚合临近口径，仅包含近期未完成项；点击「完整同步」可获取本学期在修课程已完成记录。"
-            : "当前筛选条件下暂无已完成记录。",
+        description: "当前筛选条件下暂无已完成记录。",
       };
     case "ignored":
       return {
@@ -151,17 +142,13 @@ export function resolveTasksEmptyView(params: {
       return {
         kind: "filtered_empty",
         title: "当前暂无学习通任务",
-        description:
-          syncScope === "near"
-            ? "已完成临近待办同步，当前无临近待处理项；可点击「完整同步」核对本学期在修课程。"
-            : "已完成本学期在修课程实时同步，当前暂无作业或考试任务。",
+        description: "已完成本学期在修课程同步，当前暂无作业或考试任务。",
       };
   }
 }
 
 export function createEmptyTasksListResponse(): TasksListResponse {
   return {
-    syncScope: null,
     items: [],
     pendingCount: null,
     overdueCount: null,
@@ -169,7 +156,6 @@ export function createEmptyTasksListResponse(): TasksListResponse {
     ignoredCount: 0,
     ignoredCourses: [],
     ignoredTasks: [],
-    cacheGenerateTime: null,
     lastSyncedAt: null,
     failedCourses: 0,
     syncWarning: null,

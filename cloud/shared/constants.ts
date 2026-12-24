@@ -64,10 +64,34 @@ export function beijingDateKey(now: Date = new Date()): string {
   return shifted.toISOString().slice(0, 10);
 }
 
-/** 返回当前计费周期标识 YYYY-MM（UTC+8 对齐，后台可覆盖实际 Appwrite 账期起止）。 */
-export function billingCycleKey(now: Date = new Date()): string {
+function configuredBillingStartDay(): number {
+  const raw =
+    typeof process !== "undefined"
+      ? Number(process.env.APPWRITE_BILLING_CYCLE_START_DAY ?? "1")
+      : 1;
+  return Number.isInteger(raw) && raw >= 1 && raw <= 28 ? raw : 1;
+}
+
+/**
+ * 返回当前 Appwrite 账期标识。账期起始日由
+ * APPWRITE_BILLING_CYCLE_START_DAY 配置；未配置时保持自然月账期 `YYYY-MM`。
+ */
+export function billingCycleKey(
+  now: Date = new Date(),
+  startDay: number = configuredBillingStartDay()
+): string {
   const shifted = new Date(now.getTime() + 8 * 3600 * 1000);
-  return shifted.toISOString().slice(0, 7);
+  let year = shifted.getUTCFullYear();
+  let month = shifted.getUTCMonth();
+  if (shifted.getUTCDate() < startDay) {
+    month -= 1;
+    if (month < 0) {
+      month = 11;
+      year -= 1;
+    }
+  }
+  const anchor = `${year}-${String(month + 1).padStart(2, "0")}-${String(startDay).padStart(2, "0")}`;
+  return startDay === 1 ? anchor.slice(0, 7) : anchor;
 }
 
 /** 确定性用户分片桶编号（0..7），用于分散 global_usage 写入避免 TablesDB 乐观锁冲突。 */

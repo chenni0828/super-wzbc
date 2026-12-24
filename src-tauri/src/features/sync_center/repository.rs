@@ -38,11 +38,6 @@ const MODULE_DESCRIPTORS: &[ModuleDescriptor] = &[
         provider_id: "portal",
     },
     ModuleDescriptor {
-        id: "tasks_near",
-        label: "学习通临近待办",
-        provider_id: "chaoxing",
-    },
-    ModuleDescriptor {
         id: "tasks_full",
         label: "学习通全部待办",
         provider_id: "chaoxing",
@@ -56,7 +51,7 @@ pub fn is_module_supported(module_id: &str) -> bool {
         "exams" => caps.exams,
         "electricity" => caps.electricity,
         "library_seat" => caps.library_seat,
-        "tasks_near" | "tasks_full" => caps.tasks,
+        "tasks_full" => caps.tasks,
         _ => false,
     }
 }
@@ -88,7 +83,6 @@ pub fn load_policies_on_conn(conn: &Connection) -> Result<Vec<LocalFetchPolicyVi
         let (frequency, interval_minutes, enabled, last_run_at, last_status, last_message, next_due_at) =
             row.unwrap_or_else(|| {
                 let default_freq = match desc.id {
-                    "tasks_near" => ("interval".to_string(), Some(60)),
                     "tasks_full" => ("daily_first_open".to_string(), None),
                     _ => ("daily_first_login".to_string(), None),
                 };
@@ -354,14 +348,25 @@ pub fn is_policy_due(
     if !policy.enabled || !policy.supported {
         return false;
     }
+    if trigger != "manual" && policy.last_status.as_deref() == Some("error") {
+        if let Some(last) = policy.last_run_at.as_deref().and_then(|ts| DateTime::parse_from_rfc3339(ts).ok()) {
+            if (now - last).num_minutes() < 10 {
+                return false;
+            }
+            if matches!(policy.frequency.as_str(), "daily_first_open" | "daily_midnight") {
+                return true;
+            }
+        }
+    }
     let today_prefix = now.format("%Y-%m-%d").to_string();
     let ran_today = policy
         .last_run_at
         .as_deref()
-        .is_some_and(|ts| ts.starts_with(&today_prefix));
+        .is_some_and(|ts| policy.last_status.as_deref() == Some("ok") && ts.starts_with(&today_prefix));
 
     match policy.frequency.as_str() {
-        "off" | "manual" => trigger == "manual",
+        "off" => false,
+        "manual" => trigger == "manual",
         "every_login" => {
             (trigger == "portal_login" && policy.provider_id == "portal")
                 || (trigger == "chaoxing_login" && policy.provider_id == "chaoxing")
@@ -376,7 +381,8 @@ pub fn is_policy_due(
             matching_login && !ran_today
         }
         "daily_first_open" | "daily_midnight" => {
-            if trigger == "manual" {
+            if trigger == "manual" || (policy.frequency == "daily_first_open"
+                && trigger == "chaoxing_login" && policy.provider_id == "chaoxing") {
                 return true;
             }
             !ran_today

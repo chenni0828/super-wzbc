@@ -228,7 +228,7 @@ export function UpdateModal({
                     className={`updater-progress__fill${clampedPercent == null ? " updater-progress__fill--indeterminate" : ""}`}
                     style={
                       clampedPercent != null
-                        ? { width: `${clampedPercent}%` }
+                        ? { transform: `scaleX(${clampedPercent / 100})` }
                         : undefined
                     }
                   />

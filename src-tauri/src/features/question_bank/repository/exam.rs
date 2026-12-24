@@ -34,11 +34,13 @@ pub async fn start_exam(
             };
 
             let mut sql = String::from(
-                "SELECT id FROM qb_questions WHERE bank_id = ?1 AND type_label = ?2 AND deleted_at IS NULL",
+                "SELECT id FROM qb_questions WHERE bank_id = ?1 AND type_label = ?2
+                 AND owner_space_id = ?3 AND deleted_at IS NULL",
             );
             let mut bind_values: Vec<rusqlite::types::Value> = vec![
                 input.bank_id.clone().into(),
                 rule.type_label.trim().to_string().into(),
+                space.clone().into(),
             ];
             if !input.chapters.is_empty() {
                 let mut clauses = Vec::new();
@@ -128,15 +130,30 @@ pub async fn start_exam(
     .await
 }
 
+fn exam_status(conn: &Connection, exam_id: &str) -> Result<String, String> {
+    conn.query_row(
+        "SELECT e.status FROM qb_exam_sessions e JOIN qb_banks b ON b.id = e.bank_id
+         WHERE e.id = ?1 AND e.owner_space_id = ?2 AND b.owner_space_id = ?2
+           AND e.deleted_at IS NULL AND b.deleted_at IS NULL",
+        params![exam_id, active_owner_space_id(conn)?],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("查询模拟考状态失败：{e}"))?
+    .ok_or_else(|| "未找到该模拟考试记录".to_string())
+}
+
 /// 实时保存模拟考试单题作答、疑难标记与已用时间。
 pub async fn save_exam_answer(
     db: &Database,
     input: SaveExamAnswerInput,
 ) -> Result<(), String> {
     db.write_tx(move |tx| {
+        if exam_status(tx, &input.exam_id)? != "in_progress" {
+            return Err("试卷已交卷".into());
+        }
         let active: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM qb_exam_sessions e JOIN qb_exam_items i ON i.exam_id=e.id
-             WHERE e.id=?1 AND i.question_id=?2 AND e.status='in_progress')",
+            "SELECT EXISTS(SELECT 1 FROM qb_exam_items WHERE exam_id=?1 AND question_id=?2)",
             params![input.exam_id, input.question_id], |r| r.get(0),
         ).map_err(|e| e.to_string())?;
         if !active { return Err("试卷已交卷或题目不存在".into()); }
@@ -179,14 +196,7 @@ pub async fn submit_exam(
     let now_iso = now.format("%Y-%m-%dT%H:%M:%S+08:00").to_string();
 
     db.write_tx(move |tx| {
-        let status: String = tx
-            .query_row(
-                "SELECT status FROM qb_exam_sessions WHERE id=?1",
-                [&exam_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if status != "in_progress" {
+        if exam_status(tx, &exam_id)? != "in_progress" {
             return load_exam_detail_on_conn(tx, &exam_id, &now_iso)?
                 .ok_or_else(|| "找不到试卷".to_string());
         }
@@ -406,8 +416,9 @@ fn apply_exam_outcome_to_state(
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM qb_questions q JOIN qb_exam_items i
                 ON i.question_id=q.id AND i.grading_revision=q.grading_revision
-                WHERE q.id=?1 AND q.bank_id=?2 AND i.exam_id=?3)",
-            params![question_id, bank_id, exam_id],
+                WHERE q.id=?1 AND q.bank_id=?2 AND i.exam_id=?3
+                  AND q.owner_space_id=?4 AND q.deleted_at IS NULL)",
+            params![question_id, bank_id, exam_id, active_owner_space_id(tx)?],
             |r| r.get::<_, bool>(0),
         )
         .map_err(|e| e.to_string())?
@@ -508,18 +519,7 @@ fn apply_exam_outcome_to_state(
 /// 放弃并删除未交卷的模拟考试（仅限 `in_progress`，不写入错题本或记忆状态）。
 pub async fn abandon_exam(db: &Database, exam_id: String) -> Result<bool, String> {
     db.write_tx(move |tx| {
-        let status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM qb_exam_sessions WHERE id = ?1",
-                [&exam_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("查询模拟考状态失败：{e}"))?;
-        let Some(status) = status else {
-            return Err("未找到该模拟考试记录".to_string());
-        };
-        if status != "in_progress" {
+        if exam_status(tx, &exam_id)? != "in_progress" {
             return Err("已交卷的模拟考试记录不可放弃".to_string());
         }
         let deleted = tx
@@ -553,14 +553,15 @@ pub(super) fn load_exam_history_on_conn(
                 e.id, e.bank_id, e.title, e.duration_minutes, e.total_score,
                 e.earned_score, e.status, e.started_at, e.submitted_at, e.elapsed_seconds,
                 (SELECT COUNT(*) FROM qb_exam_items i WHERE i.exam_id = e.id) AS q_cnt
-             FROM qb_exam_sessions e
-             WHERE e.bank_id = ?1
+             FROM qb_exam_sessions e JOIN qb_banks b ON b.id = e.bank_id
+             WHERE e.bank_id = ?1 AND e.owner_space_id = ?3 AND b.owner_space_id = ?3
+               AND e.deleted_at IS NULL AND b.deleted_at IS NULL
              ORDER BY e.started_at DESC
              LIMIT ?2",
         )
         .map_err(|e| format!("查询模拟考历史失败：{}", e))?;
     let rows = stmt
-        .query_map(params![bank_id, limit], |row| {
+        .query_map(params![bank_id, limit, active_owner_space_id(conn)?], |row| {
             Ok(ExamSessionSummary {
                 id: row.get(0)?,
                 bank_id: row.get(1)?,
@@ -606,8 +607,9 @@ fn load_exam_detail_on_conn(
                 b.name
              FROM qb_exam_sessions e
              JOIN qb_banks b ON b.id = e.bank_id
-             WHERE e.id = ?1",
-            [exam_id],
+             WHERE e.id = ?1 AND e.owner_space_id = ?2 AND b.owner_space_id = ?2
+               AND e.deleted_at IS NULL AND b.deleted_at IS NULL",
+            params![exam_id, active_owner_space_id(conn)?],
             |row| {
                 Ok((
                     ExamSessionSummary {
@@ -647,10 +649,11 @@ fn load_exam_detail_on_conn(
                 COALESCE(s.srs_stage, 0), COALESCE(s.srs_ease, 2.5), COALESCE(s.srs_interval_minutes, 0),
                 s.srs_due_at, i.type_label, s.wrong_reason
              FROM qb_exam_items i
-             LEFT JOIN qb_questions q ON q.id = i.question_id AND q.grading_revision=i.grading_revision
              JOIN qb_exam_sessions es ON es.id=i.exam_id
              JOIN qb_banks b ON b.id=es.bank_id
-             LEFT JOIN qb_question_states s ON s.question_id = q.id
+             LEFT JOIN qb_questions q ON q.id = i.question_id AND q.grading_revision=i.grading_revision
+                AND q.owner_space_id = es.owner_space_id AND q.deleted_at IS NULL
+             LEFT JOIN qb_question_states s ON s.question_id = q.id AND s.owner_space_id = q.owner_space_id
              WHERE i.exam_id = ?1
              ORDER BY i.item_order ASC",
         )

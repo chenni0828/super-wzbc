@@ -276,7 +276,11 @@ pub fn parse_my_seat_response(
     let days_since_start = map.get("days_since_start").and_then(val_u32);
     let total_attendance_days = map.get("total_attendance_days").and_then(val_u32);
     let absence_days = map.get("absence_days").and_then(val_u32);
-    let check_in_time = normalize_check_in_time(map.get("check_in_time").and_then(val_str));
+    let check_in_time = normalize_check_in_time(
+        map.get("sign_in_time")
+            .and_then(val_str)
+            .or_else(|| map.get("check_in_time").and_then(val_str)),
+    );
 
     let has_seat = zone.is_some() || subarea.is_some() || seat_number.is_some();
     if !has_seat {

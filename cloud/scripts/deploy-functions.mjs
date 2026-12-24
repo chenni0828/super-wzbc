@@ -18,7 +18,12 @@ const CLOUD_DIR = path.resolve(__dirname, "..");
 const ENDPOINT = process.env.APPWRITE_ENDPOINT || "https://sgp.cloud.appwrite.io/v1";
 const PROJECT_ID = process.env.APPWRITE_PROJECT_ID || "";
 const API_KEY = process.env.APPWRITE_API_KEY || "";
-const BUNDLE_ONLY = process.env.BUNDLE_ONLY === "1";
+const BUNDLE_ONLY =
+  process.argv.includes("--bundle-only") || process.env.BUNDLE_ONLY === "1";
+const ONLY =
+  (process.argv.find((arg) => arg.startsWith("--only=")) || "").slice("--only=".length) ||
+  process.env.ONLY_FUNCTION ||
+  "";
 
 const FUNCTION_SPECS = [
   {
@@ -58,10 +63,11 @@ const FUNCTION_SPECS = [
 
 function bundleFunction(spec) {
   fs.mkdirSync(path.dirname(spec.outMjs), { recursive: true });
-  const esbuildBin = path.join(CLOUD_DIR, "node_modules/.bin/esbuild");
+  const esbuildCli = path.join(CLOUD_DIR, "node_modules/esbuild/bin/esbuild");
   execFileSync(
-    esbuildBin,
+    process.execPath,
     [
+      esbuildCli,
       spec.entryTs,
       "--bundle",
       "--platform=node",
@@ -82,13 +88,18 @@ function bundleFunction(spec) {
 }
 
 async function deployAll() {
+  const specs = ONLY ? FUNCTION_SPECS.filter((spec) => spec.id === ONLY) : FUNCTION_SPECS;
+  if (ONLY && specs.length === 0) {
+    console.error(`未知函数：${ONLY}（可选：${FUNCTION_SPECS.map((s) => s.id).join(", ")}）`);
+    process.exit(1);
+  }
   const tarballs = new Map();
-  for (const spec of FUNCTION_SPECS) {
+  for (const spec of specs) {
     tarballs.set(spec.id, bundleFunction(spec));
   }
 
   if (BUNDLE_ONLY) {
-    console.log("BUNDLE_ONLY=1：已完成函数打包。");
+    console.log("已完成函数打包（bundle-only，不发布）。");
     return;
   }
 
@@ -100,7 +111,7 @@ async function deployAll() {
   const client = new Client().setEndpoint(ENDPOINT).setProject(PROJECT_ID).setKey(API_KEY);
   const functions = new Functions(client);
 
-  for (const spec of FUNCTION_SPECS) {
+  for (const spec of specs) {
     try {
       await functions.create({
         functionId: spec.id,
@@ -160,7 +171,7 @@ async function deployAll() {
   }
 
   // 查询并输出分配的访问域名（Appwrite 会在部署就绪后提供默认 *.appwrite.global 域名或函数详情）
-  for (const spec of FUNCTION_SPECS) {
+  for (const spec of specs) {
     const fnInfo = await functions.get({ functionId: spec.id });
     console.log(
       `[ready]   ${spec.id} deploymentId=${fnInfo.deploymentId} live=${fnInfo.live}`

@@ -251,23 +251,15 @@ pub async fn undo_practice_answer(
             let prior = slot.prior_state.as_ref().ok_or_else(|| "缺少撤销所需的作答记录".to_string())?;
             write_question_review(tx, &slot.view.question_id, prior)?;
         }
-        let target_event_id: Option<String> = tx
+        let (target_event_id, bank_id): (Option<String>, String) = tx
             .query_row(
-                "SELECT learning_event_id FROM qb_review_logs WHERE id = ?1",
-                [log_id],
-                |row| row.get(0),
+                "SELECT learning_event_id, bank_id FROM qb_review_logs
+                 WHERE id = ?1 AND owner_space_id = ?2 AND question_id = ?3",
+                params![log_id, active_owner_space_id(tx)?, &slot.view.question_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()
-            .map_err(|err| format!("读取原学习事件编号失败：{err}"))?
-            .flatten();
+            .map_err(|err| format!("读取原学习事件编号失败：{err}"))?;
         if let Some(ev_id) = target_event_id.as_deref() {
-            let bank_id: String = tx
-                .query_row(
-                    "SELECT bank_id FROM qb_practice_sessions WHERE id = ?1",
-                    [&input.session_id],
-                    |row| row.get(0),
-                )
-                .map_err(|err| format!("读取练习所属题库失败：{err}"))?;
             append_learning_event_on_tx(
                 tx,
                 &bank_id,
@@ -313,9 +305,12 @@ fn active_slot(
         &format!(
             "SELECT {PRACTICE_SLOT_FIELDS}, p.mode, s.prior_state_json, s.applied_state_json
          FROM qb_practice_slots s JOIN qb_practice_sessions p ON p.id = s.session_id
-         WHERE s.session_id = ?1 AND s.slot_id = ?2 AND p.status = 'active' AND p.study_day IS NOT NULL"
+         JOIN qb_banks b ON b.id = p.bank_id AND b.owner_space_id = p.owner_space_id
+         JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = p.owner_space_id
+         WHERE s.session_id = ?1 AND s.slot_id = ?2 AND p.status = 'active' AND p.study_day IS NOT NULL
+           AND p.owner_space_id = ?3 AND b.deleted_at IS NULL AND q.deleted_at IS NULL"
         ),
-        params![session_id, slot_id],
+        params![session_id, slot_id, active_owner_space_id(tx)?],
         |row| {
             let mode: String = row.get(9)?;
             let prior: Option<String> = row.get(10)?;

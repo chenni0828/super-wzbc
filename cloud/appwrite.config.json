@@ -48,13 +48,13 @@
   "buckets": [
     {
       "$id": "sync_blobs",
-      "name": "Sync Blobs & Backups (Private)",
+      "name": "Sync Blobs (Private)",
       "enabled": true,
       "fileSecurity": true,
       "maximumFileSize": 5242880,
-      "allowedFileExtensions": ["gz", "json"],
+      "allowedFileExtensions": [],
       "compression": "none",
-      "encryption": false,
+      "encryption": true,
       "antivirus": false,
       "permissions": []
     }

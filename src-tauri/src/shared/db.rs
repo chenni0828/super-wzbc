@@ -11,8 +11,8 @@ use crate::shared::time::now_iso_shanghai;
 /// 旧版 `superwzbc.db` 原样保留不自动删除。
 pub const DB_FILENAME: &str = "superwzbc_v3.db";
 
-/// v0.3.0 洁净架构起始 Schema 版本号（已移除 v7 -> v10 全部历史兼容迁移）。
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// 仅用于 superwzbc_v3.db，独立于旧版 superwzbc.db 的版本序列。
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// 默认访客数据空间标识。
@@ -456,7 +456,6 @@ fn seed_default_runtime_and_policies(tx: &Transaction<'_>) -> Result<(), String>
         ("exams", "daily_first_login", None),
         ("electricity", "daily_first_login", None),
         ("library_seat", "daily_first_login", None),
-        ("tasks_near", "interval", Some(60)),
         ("tasks_full", "daily_first_open", None),
     ];
     for &(module_id, frequency, interval_minutes) in defaults {
@@ -498,28 +497,55 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), String> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("无法启动数据库初始化：{e}"))?;
     let version = query_user_version(&tx)?;
-    if version == CURRENT_SCHEMA_VERSION {
-        seed_default_runtime_and_policies(&tx)?;
-        tx.commit().map_err(|e| format!("提交运行态检查失败：{e}"))?;
-        return Ok(());
-    }
-    let empty: bool = tx
+    if version == 1 {
+        // v1 的跳转链接没有账号归属。仅迁移能唯一匹配本机实时任务的记录，
+        // 同一编号出现在多个空间时等待下次刷新重建，避免串用其他账号的链接。
+        tx.execute_batch(
+            "ALTER TABLE task_local_actions RENAME TO task_local_actions_v1;
+             CREATE TABLE task_local_actions (
+                 owner_space_id TEXT NOT NULL DEFAULT 'local',
+                 sync_scope TEXT NOT NULL CHECK (sync_scope = 'full'),
+                 task_id TEXT NOT NULL,
+                 action_url TEXT NOT NULL,
+                 PRIMARY KEY (owner_space_id, sync_scope, task_id)
+             );
+             INSERT INTO task_local_actions (owner_space_id, sync_scope, task_id, action_url)
+             SELECT MIN(t.owner_space_id), a.sync_scope, a.task_id, a.action_url
+             FROM task_local_actions_v1 a
+             JOIN task_items t ON t.sync_scope = a.sync_scope AND t.task_id = a.task_id
+             WHERE t.origin = 'live'
+             GROUP BY a.sync_scope, a.task_id HAVING COUNT(*) = 1;
+             DROP TABLE task_local_actions_v1;",
+        )
+        .map_err(|e| format!("迁移本机任务链接失败：{e}"))?;
+    } else if version == 0 && tx
         .query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, bool>(0),
         )
-        .map_err(|e| e.to_string())?;
-    if version != 0 || !empty {
+        .map_err(|e| e.to_string())?
+    {
+        tx.execute_batch(SCHEMA)
+            .map_err(|e| format!("初始化 v0.3.0 数据库失败：{e}"))?;
+    } else if version != CURRENT_SCHEMA_VERSION {
         return Err(format!(
             "当前 v0.3.0 数据目录包含不兼容的数据库版本 v{version}，原文件已保留"
         ));
     }
-    tx.execute_batch(SCHEMA)
-        .map_err(|e| format!("初始化 v0.3.0 数据库失败：{e}"))?;
     seed_default_runtime_and_policies(&tx)?;
-    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
-        .map_err(|e| e.to_string())?;
+    tx.execute_batch(
+        "DELETE FROM task_items WHERE sync_scope <> 'full';
+         DELETE FROM task_local_actions WHERE sync_scope <> 'full';
+         DELETE FROM task_sync_meta WHERE sync_scope <> 'full';
+         DELETE FROM local_fetch_policies WHERE module_id = 'tasks_near';
+         DELETE FROM local_fetch_logs WHERE module_id = 'tasks_near';",
+    )
+    .map_err(|e| format!("清理已移除的临近待办数据失败：{e}"))?;
+    if version != CURRENT_SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .map_err(|e| e.to_string())?;
+    }
     tx.commit()
         .map_err(|e| format!("提交数据库初始化失败：{e}"))
 }
@@ -529,10 +555,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_v1_schema_initializes_and_isolates_privacy_fields() {
-        let db = Database::open_in_memory().expect("open clean v1 db");
+    fn clean_schema_initializes_and_isolates_privacy_fields() {
+        let db = Database::open_in_memory().expect("open clean db");
         db.read_sync(|conn| {
-            assert_eq!(query_user_version(conn)?, 1);
+            assert_eq!(query_user_version(conn)?, CURRENT_SCHEMA_VERSION);
             assert_eq!(active_owner_space_id(conn)?, "local");
             assert!(local_device_id(conn)?.starts_with("dev_"));
 

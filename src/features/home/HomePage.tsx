@@ -238,6 +238,7 @@ export function HomePage({
       <HomeUrgentStrip items={urgentItems} />
 
       <div className="home-layout">
+        {isCapabilityEnabled("schedule") && (
         <div className="home-layout__schedule">
           <ScheduleBoard
             viewport={viewport}
@@ -246,6 +247,7 @@ export function HomePage({
             onOpenScheduleEditor={() => onOpenToolboxFeature("schedule-editor")}
           />
         </div>
+        )}
 
         <aside className="home-layout__aside" aria-label="校园状态概览">
           <HomeMetricsDeck cardCount={Math.max(1, metricCardCount)}>

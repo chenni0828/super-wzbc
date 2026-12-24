@@ -228,7 +228,7 @@ export function SyncProgressToast({
       >
         <div
           className="sync-toast__bar-fill"
-          style={{ width: `${percent}%` }}
+          style={{ transform: `scaleX(${percent / 100})` }}
         />
       </div>
 

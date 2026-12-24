@@ -2,7 +2,6 @@ import {
   APPWRITE_FREE_LIMITS,
   DEFAULT_PILOT_BUDGET_RATIO,
   DEFAULT_USER_QUOTAS,
-  GLOBAL_USAGE_SHARD_COUNT,
   MAX_SYNC_CHUNK_BYTES,
   beijingDateKey,
   billingCycleKey,
@@ -29,7 +28,6 @@ export interface UserProfileRecord {
   schoolId: string;
   status: "active" | "suspended" | "deleted";
   inviteCodeHash: string;
-  recoveryCodeHash: string;
   tier: "pilot" | "custom";
   customFullDaily?: number | null;
   customProgressDaily?: number | null;
@@ -146,6 +144,12 @@ export interface AdminAuditLogRecord {
   createdAt: string;
 }
 
+export interface OperationalCleanupResult {
+  batches: number;
+  userDailyUsage: number;
+  auditLogs: number;
+}
+
 export interface AuthenticatedActor {
   userId: string;
   email: string;
@@ -191,10 +195,26 @@ export interface ReserveQuotaInput {
 }
 
 export interface ReserveQuotaResult {
-  outcome: "reserved" | "quota_exceeded" | "duplicate_committed" | "duplicate_pending";
+  outcome: "reserved" | "quota_exceeded" | "duplicate_committed" | "duplicate_pending" | "batch_mismatch";
   existingReceiptJson?: string | null;
   usedAfter?: number;
 }
+
+export function matchSyncBatch(batch: SyncBatchRecord, input: ReserveQuotaInput): ReserveQuotaResult | null {
+  if (batch.batchId !== input.batchId || batch.userId !== input.userId ||
+      batch.schoolId !== input.schoolId || batch.kind !== input.kind ||
+      batch.contentSha256 !== input.contentSha256) {
+    return { outcome: "batch_mismatch" };
+  }
+  if (batch.status === "committed") {
+    return { outcome: "duplicate_committed", existingReceiptJson: batch.receiptJson };
+  }
+  return batch.status === "pending" ? { outcome: "duplicate_pending" } : null;
+}
+
+export type InviteRedemption =
+  | { ok: true; invite: InviteCodeRecord }
+  | { ok: false; reason: string; missing?: boolean };
 
 export interface CloudStore {
   // Auth & Users
@@ -205,7 +225,7 @@ export interface CloudStore {
     name: string;
     labels: string[];
   }): Promise<void>;
-  updateAuthPassword(userId: string, newPassword: string): Promise<void>;
+  deleteAuthUser(userId: string): Promise<void>;
   deleteAllUserSessions(userId: string): Promise<void>;
 
   // Invite codes (atomic redemption)
@@ -215,13 +235,15 @@ export interface CloudStore {
   redeemInviteCodeAtomically(
     codeHash: string,
     nowIso: string
-  ): Promise<{ ok: true; invite: InviteCodeRecord } | { ok: false; reason: string }>;
+  ): Promise<InviteRedemption>;
+  releaseInviteUse(codeHash: string): Promise<void>;
 
   // User Profiles
   createUserProfile(profile: UserProfileRecord): Promise<void>;
   getUserProfile(userId: string): Promise<UserProfileRecord | null>;
   getUserProfileByEmail(email: string): Promise<UserProfileRecord | null>;
   updateUserProfile(userId: string, patch: Partial<UserProfileRecord>): Promise<void>;
+  deleteUserProfile(userId: string): Promise<void>;
 
   // Quota Policy & Global Usage Shards
   getActivePolicy(): Promise<QuotaPolicyRecord>;
@@ -236,6 +258,7 @@ export interface CloudStore {
 
   // Personal Daily Quota & Batch Idempotency (Atomic Transaction)
   getUserDailyUsage(userId: string, dateKey: string): Promise<UserDailyUsageRecord>;
+  getSyncBatch(batchId: string): Promise<SyncBatchRecord | null>;
   reserveSyncBatchAtomically(input: ReserveQuotaInput): Promise<ReserveQuotaResult>;
   commitSyncBatch(input: {
     batchId: string;
@@ -244,6 +267,12 @@ export interface CloudStore {
     head: SyncHeadRecord;
     receiptJson: string;
   }): Promise<void>;
+  setSyncBatchStagingFile(
+    batchId: string,
+    userId: string,
+    fileId: string
+  ): Promise<void>;
+  listSyncBatchesForUser(userId: string, schoolId: string): Promise<SyncBatchRecord[]>;
   abortSyncBatchAndReleaseQuota(
     batchId: string,
     userId: string,
@@ -266,13 +295,21 @@ export interface CloudStore {
   // MCP Grants (1-read immediate revocation)
   getMcpGrant(userId: string): Promise<McpGrantRecord | null>;
   upsertMcpGrant(grant: McpGrantRecord): Promise<void>;
+  revokeMcpOAuthConsents(userJwt: string): Promise<number>;
 
   // Official Catalog & Audit Logs
   listCatalog(schoolId: string, kind?: "announcement" | "official_bank"): Promise<CatalogItemRecord[]>;
+  getCatalogItem(itemId: string): Promise<CatalogItemRecord | null>;
   upsertCatalogItem(item: CatalogItemRecord): Promise<void>;
   deleteCatalogItem(itemId: string): Promise<boolean>;
   appendAuditLog(entry: AdminAuditLogRecord): Promise<void>;
   listAuditLogs(limit?: number): Promise<AdminAuditLogRecord[]>;
+  cleanupOperationalRecords(input: {
+    batchBeforeIso: string;
+    usageBeforeDate: string;
+    auditBeforeIso: string;
+    limit?: number;
+  }): Promise<OperationalCleanupResult>;
 }
 
 export function defaultQuotaPolicy(): QuotaPolicyRecord {
@@ -300,12 +337,14 @@ export function computeAggregatedGlobalUsage(
 ): AggregatedGlobalUsage {
   const sum = shards.reduce(
     (acc, s) => {
-      acc.dbReads += s.dbReads;
-      acc.dbWrites += s.dbWrites;
       acc.storageBytes += s.storageBytes;
-      acc.bandwidthBytes += s.bandwidthBytes;
-      acc.functionExecutions += s.functionExecutions;
-      acc.functionGbHours += s.functionGbHours;
+      if (s.period === period) {
+        acc.dbReads += s.dbReads;
+        acc.dbWrites += s.dbWrites;
+        acc.bandwidthBytes += s.bandwidthBytes;
+        acc.functionExecutions += s.functionExecutions;
+        acc.functionGbHours += s.functionGbHours;
+      }
       return acc;
     },
     {
@@ -317,6 +356,7 @@ export function computeAggregatedGlobalUsage(
       functionGbHours: 0,
     }
   );
+  sum.storageBytes = Math.max(0, sum.storageBytes);
 
   const budget = {
     dbReadsMonthly: Math.floor(APPWRITE_FREE_LIMITS.dbReadsMonthly * budgetRatio),
@@ -387,6 +427,11 @@ export class InMemoryCloudStore implements CloudStore {
         throw new Error("EMAIL_ALREADY_EXISTS");
       }
     }
+    for (const label of input.labels) {
+      if (!/^[A-Za-z0-9]{1,36}$/.test(label)) {
+        throw new Error(`INVALID_LABEL: ${label}`);
+      }
+    }
     this.authUsers.set(input.userId, {
       email: input.email.toLowerCase(),
       password: input.password,
@@ -395,10 +440,8 @@ export class InMemoryCloudStore implements CloudStore {
     });
   }
 
-  async updateAuthPassword(userId: string, newPassword: string): Promise<void> {
-    const existing = this.authUsers.get(userId);
-    if (!existing) throw new Error("USER_NOT_FOUND");
-    existing.password = newPassword;
+  async deleteAuthUser(userId: string): Promise<void> {
+    this.authUsers.delete(userId);
   }
 
   async deleteAllUserSessions(userId: string): Promise<void> {
@@ -427,14 +470,19 @@ export class InMemoryCloudStore implements CloudStore {
   async redeemInviteCodeAtomically(
     codeHash: string,
     nowIso: string
-  ): Promise<{ ok: true; invite: InviteCodeRecord } | { ok: false; reason: string }> {
+  ): Promise<InviteRedemption> {
     const invite = this.invites.get(codeHash);
-    if (!invite) return { ok: false, reason: "邀请码不存在" };
+    if (!invite) return { ok: false, reason: "邀请码不存在", missing: true };
     if (invite.revoked) return { ok: false, reason: "邀请码已作废" };
     if (invite.expiresAt < nowIso) return { ok: false, reason: "邀请码已过期" };
     if (invite.usedCount >= invite.maxUses) return { ok: false, reason: "邀请码名额已用完" };
     invite.usedCount += 1;
     return { ok: true, invite: { ...invite } };
+  }
+
+  async releaseInviteUse(codeHash: string): Promise<void> {
+    const invite = this.invites.get(codeHash);
+    if (invite && invite.usedCount > 0) invite.usedCount -= 1;
   }
 
   async createUserProfile(profile: UserProfileRecord): Promise<void> {
@@ -458,6 +506,10 @@ export class InMemoryCloudStore implements CloudStore {
     const p = this.profiles.get(userId);
     if (!p) throw new Error("PROFILE_NOT_FOUND");
     this.profiles.set(userId, { ...p, ...patch });
+  }
+
+  async deleteUserProfile(userId: string): Promise<void> {
+    this.profiles.delete(userId);
   }
 
   async getActivePolicy(): Promise<QuotaPolicyRecord> {
@@ -492,7 +544,7 @@ export class InMemoryCloudStore implements CloudStore {
     };
     current.dbReads += delta.dbReads ?? 0;
     current.dbWrites += delta.dbWrites ?? 0;
-    current.storageBytes = Math.max(0, current.storageBytes + (delta.storageBytes ?? 0));
+    current.storageBytes += delta.storageBytes ?? 0;
     current.bandwidthBytes += delta.bandwidthBytes ?? 0;
     current.functionExecutions += delta.functionExecutions ?? 0;
     current.functionGbHours += delta.functionGbHours ?? 0;
@@ -503,12 +555,11 @@ export class InMemoryCloudStore implements CloudStore {
     period: string,
     budgetRatio: number
   ): Promise<AggregatedGlobalUsage> {
-    const matched: GlobalUsageShard[] = [];
-    for (let i = 0; i < GLOBAL_USAGE_SHARD_COUNT; i++) {
-      const shard = this.shards.get(`${period}:shard_${i}`);
-      if (shard) matched.push(shard);
-    }
-    return computeAggregatedGlobalUsage(period, matched, budgetRatio);
+    return computeAggregatedGlobalUsage(
+      period,
+      [...this.shards.values()].map((shard) => ({ ...shard })),
+      budgetRatio
+    );
   }
 
   async getUserDailyUsage(userId: string, dateKey: string): Promise<UserDailyUsageRecord> {
@@ -525,21 +576,16 @@ export class InMemoryCloudStore implements CloudStore {
     );
   }
 
+  async getSyncBatch(batchId: string): Promise<SyncBatchRecord | null> {
+    const batch = this.syncBatches.get(batchId);
+    return batch ? { ...batch } : null;
+  }
+
   async reserveSyncBatchAtomically(input: ReserveQuotaInput): Promise<ReserveQuotaResult> {
     const existing = this.syncBatches.get(input.batchId);
     if (existing) {
-      if (existing.userId !== input.userId) {
-        return { outcome: "duplicate_pending" };
-      }
-      if (existing.status === "committed") {
-        return {
-          outcome: "duplicate_committed",
-          existingReceiptJson: existing.receiptJson,
-        };
-      }
-      if (existing.status === "pending") {
-        return { outcome: "duplicate_pending" };
-      }
+      const duplicate = matchSyncBatch(existing, input);
+      if (duplicate) return duplicate;
     }
 
     const usageKey = `${input.userId}:${input.dateKey}`;
@@ -590,14 +636,40 @@ export class InMemoryCloudStore implements CloudStore {
     receiptJson: string;
   }): Promise<void> {
     const batch = this.syncBatches.get(input.batchId);
-    if (batch) {
-      batch.status = "committed";
-      batch.receiptJson = input.receiptJson;
+    if (!batch || batch.status !== "pending" || batch.userId !== input.userId ||
+        batch.schoolId !== input.schoolId) {
+      throw new Error("INVALID_SYNC_BATCH");
     }
+    if ((this.syncHeads.get(input.userId)?.headVersion ?? 0) !== input.head.headVersion - 1) {
+      throw new Error("VERSION_CONFLICT");
+    }
+    batch.status = "committed";
+    batch.receiptJson = input.receiptJson;
     this.syncHeads.set(input.userId, {
       ...input.head,
       backupRefs: input.head.backupRefs.map((b) => ({ ...b })),
     });
+  }
+
+  async setSyncBatchStagingFile(
+    batchId: string,
+    userId: string,
+    fileId: string
+  ): Promise<void> {
+    const batch = this.syncBatches.get(batchId);
+    if (!batch || batch.userId !== userId || batch.status !== "pending") {
+      throw new Error("INVALID_SYNC_BATCH");
+    }
+    batch.stagingFileId = fileId;
+  }
+
+  async listSyncBatchesForUser(
+    userId: string,
+    schoolId: string
+  ): Promise<SyncBatchRecord[]> {
+    return Array.from(this.syncBatches.values())
+      .filter((batch) => batch.userId === userId && batch.schoolId === schoolId)
+      .map((batch) => ({ ...batch }));
   }
 
   async abortSyncBatchAndReleaseQuota(
@@ -607,7 +679,7 @@ export class InMemoryCloudStore implements CloudStore {
     dateKey: string
   ): Promise<void> {
     const batch = this.syncBatches.get(batchId);
-    if (batch && batch.status === "pending") {
+    if (batch && batch.status === "pending" && batch.userId === userId && batch.kind === kind) {
       batch.status = "aborted";
       const usageKey = `${userId}:${dateKey}`;
       const usage = this.dailyUsage.get(usageKey);
@@ -673,6 +745,10 @@ export class InMemoryCloudStore implements CloudStore {
     this.mcpGrants.set(grant.userId, { ...grant });
   }
 
+  async revokeMcpOAuthConsents(_userJwt: string): Promise<number> {
+    return 0;
+  }
+
   async listCatalog(
     schoolId: string,
     kind?: "announcement" | "official_bank"
@@ -680,6 +756,11 @@ export class InMemoryCloudStore implements CloudStore {
     return Array.from(this.catalog.values()).filter(
       (item) => item.schoolId === schoolId && (!kind || item.kind === kind)
     );
+  }
+
+  async getCatalogItem(itemId: string): Promise<CatalogItemRecord | null> {
+    const item = this.catalog.get(itemId);
+    return item ? { ...item } : null;
   }
 
   async upsertCatalogItem(item: CatalogItemRecord): Promise<void> {
@@ -696,6 +777,40 @@ export class InMemoryCloudStore implements CloudStore {
 
   async listAuditLogs(limit = 50): Promise<AdminAuditLogRecord[]> {
     return this.auditLogs.slice(0, limit).map((e) => ({ ...e }));
+  }
+
+  async cleanupOperationalRecords(input: {
+    batchBeforeIso: string;
+    usageBeforeDate: string;
+    auditBeforeIso: string;
+    limit?: number;
+  }): Promise<OperationalCleanupResult> {
+    const limit = Math.max(1, Math.min(input.limit ?? 500, 1000));
+    let batches = 0;
+    for (const [key, batch] of this.syncBatches) {
+      if (batches >= limit) break;
+      if (batch.status !== "pending" && batch.createdAt < input.batchBeforeIso) {
+        this.syncBatches.delete(key);
+        batches += 1;
+      }
+    }
+    let userDailyUsage = 0;
+    for (const [key, usage] of this.dailyUsage) {
+      if (userDailyUsage >= limit) break;
+      if (usage.date < input.usageBeforeDate) {
+        this.dailyUsage.delete(key);
+        userDailyUsage += 1;
+      }
+    }
+    let auditLogs = 0;
+    this.auditLogs = this.auditLogs.filter((entry) => {
+      if (auditLogs < limit && entry.createdAt < input.auditBeforeIso) {
+        auditLogs += 1;
+        return false;
+      }
+      return true;
+    });
+    return { batches, userDailyUsage, auditLogs };
   }
 }
 

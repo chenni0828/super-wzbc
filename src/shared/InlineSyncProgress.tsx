@@ -60,7 +60,11 @@ export function InlineSyncProgress({
       >
         <div
           className={`inline-sync-progress__fill${clamped === null ? " is-indeterminate" : ""}`}
-          style={clamped !== null ? { width: `${clamped}%` } : undefined}
+          style={
+            clamped !== null
+              ? { transform: `scaleX(${clamped / 100})` }
+              : undefined
+          }
         />
       </div>
     </div>

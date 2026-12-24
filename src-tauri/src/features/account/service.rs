@@ -12,7 +12,6 @@ use crate::features::exams::service as exams_service;
 use crate::features::library_seat::service as library_seat_service;
 use crate::features::schedule::parser::StudentProfileInfo;
 use crate::features::schedule::service as schedule_service;
-use crate::features::tasks::models::{TaskSyncScope, TasksRefreshInput};
 use crate::features::tasks::service as tasks_service;
 use crate::shared::logger::log_info;
 use crate::shared::storage::AppState;
@@ -809,10 +808,7 @@ fn build_initial_sync_steps(
             ),
             "chaoxing" => (
                 "学习通",
-                vec![
-                    ("tasks_near", "临近待办"),
-                    ("tasks_full", "全部课程待办"),
-                ],
+                vec![("tasks_full", "全部课程待办")],
             ),
             _ => return None,
         };
@@ -1114,55 +1110,6 @@ pub async fn sync_provider_data_with_progress(
 
             for step_id in step_order {
                 match step_id.as_str() {
-                    "tasks_near" => {
-                        if !has_cx {
-                            update_step(
-                                "tasks_near",
-                                SyncStepStatus::Skipped,
-                                "学习通会话未授权，已跳过".to_string(),
-                                None,
-                                None,
-                            );
-                            continue;
-                        }
-                        update_step(
-                            "tasks_near",
-                            SyncStepStatus::Running,
-                            "正在获取学习通临近待办…".to_string(),
-                            None,
-                            None,
-                        );
-                        let res = tasks_service::refresh_tasks(
-                            state,
-                            Some(TasksRefreshInput {
-                                mode: TaskSyncScope::Near,
-                            }),
-                        )
-                        .await;
-                        if res.ok {
-                            update_step(
-                                "tasks_near",
-                                SyncStepStatus::Succeeded,
-                                res.message,
-                                None,
-                                None,
-                            );
-                        } else {
-                            if matches!(
-                                res.code,
-                                ApiCode::SessionExpired | ApiCode::Unauthenticated
-                            ) {
-                                chaoxing_session_invalid = true;
-                            }
-                            update_step(
-                                "tasks_near",
-                                SyncStepStatus::Failed,
-                                res.message,
-                                None,
-                                None,
-                            );
-                        }
-                    }
                     "tasks_full" => {
                         if !has_cx || chaoxing_session_invalid {
                             update_step(
@@ -1184,9 +1131,6 @@ pub async fn sync_provider_data_with_progress(
                         let step_updater = Arc::clone(&update_step);
                         let res = tasks_service::refresh_tasks_with_progress(
                             state,
-                            Some(TasksRefreshInput {
-                                mode: TaskSyncScope::Full,
-                            }),
                             Arc::new(move |cur, tot, msg| {
                                 step_updater(
                                     "tasks_full",

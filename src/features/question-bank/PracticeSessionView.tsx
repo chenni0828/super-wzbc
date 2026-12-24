@@ -1217,7 +1217,7 @@ export function PracticeSessionView({
       <div className="qb-session-progress" aria-hidden="true">
         <div
           className="qb-session-progress__fill"
-          style={{ width: `${progressPct}%` }}
+          style={{ transform: `scaleX(${progressPct / 100})` }}
         />
       </div>
 

@@ -337,9 +337,7 @@ export function formatLiveDuration(remainingMs: number): string {
   return `${totalMinutes} 分钟`;
 }
 
-export type WeekTimelineRow =
-  | { kind: "section"; section: number }
-  | { kind: "break"; id: "lunch" | "dinner" };
+export type WeekTimelineRow = { kind: "section"; section: number };
 
 export interface WeekCurrentTimePosition {
   /** 直接用于 CSS `top` 的表达式，自动响应桌面动态行高与移动端紧凑行高 */
@@ -352,19 +350,16 @@ function roundRatio(value: number): number {
   return Math.round(value * 10_000) / 10_000;
 }
 
-function formatWeekTopCss(sectionUnits: number, breakUnits: number): string {
+function formatWeekTopCss(sectionUnits: number): string {
   const s = roundRatio(sectionUnits);
-  const b = roundRatio(breakUnits);
-  if (s <= 0 && b <= 0) return "0px";
-  if (b <= 0) return `calc(${s} * var(--section-row-height))`;
-  if (s <= 0) return `calc(${b} * var(--week-break-height))`;
-  return `calc(${s} * var(--section-row-height) + ${b} * var(--week-break-height))`;
+  if (s <= 0) return "0px";
+  return `calc(${s} * var(--section-row-height))`;
 }
 
 /**
- * 根据周视图行结构（含午休/晚休分隔行）与作息时间表，按分段线性比例计算当前时间线的纵向位置。
+ * 根据周视图节次行与作息时间表，按节次进度线性计算当前时间线的纵向位置。
  * - 仅在首节开始至末节结束的在校上课时段返回位置，时段外返回 null；
- * - 落在节次内按本节进度插值，落在午休/晚休内按分隔行进度插值，落在普通小课间则停靠在相邻两节分界线。
+ * - 落在节次内按本节进度插值，课间停靠在下一节起始分界线。
  */
 export function computeWeekCurrentTimePosition(params: {
   rows: readonly WeekTimelineRow[];
@@ -379,48 +374,27 @@ export function computeWeekCurrentTimePosition(params: {
     nowDate.getHours() * 60 + nowDate.getMinutes() + nowDate.getSeconds() / 60;
 
   interface TimedSectionEntry {
-    rowIndex: number;
     section: number;
     startMin: number;
     endMin: number;
     precedingSections: number;
-    precedingBreaks: number;
-  }
-
-  interface BreakRowOffset {
-    precedingSections: number;
-    precedingBreaks: number;
   }
 
   const timedSections: TimedSectionEntry[] = [];
-  const breakOffsets = new Map<number, BreakRowOffset>();
 
   let sectionCount = 0;
-  let breakCount = 0;
 
-  for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
-    const row = rows[rowIndex];
-    if (row.kind === "break") {
-      breakOffsets.set(rowIndex, {
-        precedingSections: sectionCount,
-        precedingBreaks: breakCount,
-      });
-      breakCount += 1;
-      continue;
-    }
-
+  for (const row of rows) {
     const slot = periodTimeMap.get(row.section);
     if (slot) {
       const startMin = parseHhmmToMinutes(slot.startTime);
       const endMin = parseHhmmToMinutes(slot.endTime);
       if (startMin !== null && endMin !== null && endMin > startMin) {
         timedSections.push({
-          rowIndex,
           section: row.section,
           startMin,
           endMin,
           precedingSections: sectionCount,
-          precedingBreaks: breakCount,
         });
       }
     }
@@ -440,39 +414,15 @@ export function computeWeekCurrentTimePosition(params: {
     if (nowMinutes >= cur.startMin && nowMinutes <= cur.endMin) {
       const fraction = (nowMinutes - cur.startMin) / (cur.endMin - cur.startMin);
       return {
-        topCss: formatWeekTopCss(
-          cur.precedingSections + fraction,
-          cur.precedingBreaks
-        ),
+        topCss: formatWeekTopCss(cur.precedingSections + fraction),
         focusSection: cur.section,
       };
     }
 
     const next = timedSections[i + 1];
     if (next && nowMinutes > cur.endMin && nowMinutes < next.startMin) {
-      let breakOffset: BreakRowOffset | undefined;
-      for (let idx = cur.rowIndex + 1; idx < next.rowIndex; idx += 1) {
-        const candidate = breakOffsets.get(idx);
-        if (candidate) {
-          breakOffset = candidate;
-          break;
-        }
-      }
-
-      if (breakOffset) {
-        const fraction =
-          (nowMinutes - cur.endMin) / (next.startMin - cur.endMin);
-        return {
-          topCss: formatWeekTopCss(
-            breakOffset.precedingSections,
-            breakOffset.precedingBreaks + fraction
-          ),
-          focusSection: next.section,
-        };
-      }
-
       return {
-        topCss: formatWeekTopCss(next.precedingSections, next.precedingBreaks),
+        topCss: formatWeekTopCss(next.precedingSections),
         focusSection: next.section,
       };
     }

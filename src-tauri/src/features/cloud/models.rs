@@ -72,6 +72,14 @@ pub struct OfficialBankView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OfficialBankDownload {
+  pub item_id: String,
+  pub content_sha256: String,
+  pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudStatusOverview {
     pub configured: bool,
     pub runtime_config: CloudRuntimeConfig,
@@ -104,7 +112,6 @@ pub struct CloudRegisterResult {
     pub user_id: String,
     pub email: String,
     pub school_id: String,
-    pub recovery_code: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,14 +119,6 @@ pub struct CloudRegisterResult {
 pub struct CloudLoginInput {
     pub email: String,
     pub password: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudRecoveryResetInput {
-    pub email: String,
-    pub recovery_code: String,
-    pub new_password: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +150,16 @@ pub struct CloudSyncResult {
     pub byte_length: usize,
     pub sensitive_warnings: Vec<SensitiveScanFinding>,
     pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoCloudSyncReport {
+  pub checked_at: String,
+  pub full_executed: bool,
+  pub progress_executed: bool,
+  pub skipped_reasons: Vec<String>,
+  pub messages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +259,8 @@ pub struct CloudSyncBundle {
     pub school_id: String,
     pub exported_at: String,
     pub device_id: String,
+    /// 旧版 v1 不区分空题库与关闭题库同步，缺失时按有数据才覆盖处理。
+    pub question_bank_included: Option<bool>,
     pub banks: Vec<Value>,
     pub questions: Vec<Value>,
     pub bank_exam_links: Vec<Value>,

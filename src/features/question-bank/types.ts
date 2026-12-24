@@ -296,7 +296,7 @@ export const IMPORT_FORMAT_LABELS: Record<ImportFormat, string> = {
   csv: "CSV 表格",
 };
 
-export type DuplicateStrategy = "skip" | "overwrite_meta";
+export type DuplicateStrategy = "skip" | "overwrite_meta" | "official_update";
 
 export interface ImportPreviewInput {
   rawText: string;
@@ -332,6 +332,7 @@ export interface ImportCommitInput {
   linkedExam?: ExamReference;
   examAccountKey?: string;
   bankId?: string;
+  officialBankId?: string;
   newBankName?: string;
   description?: string;
   targetExamDate?: string;
@@ -418,6 +419,9 @@ export interface PracticeSessionSlot {
   canOverrideCorrect: boolean;
   reviewLogId: number | null;
   revealed: boolean;
+  priorState?: QuestionStateView | null;
+  appliedState?: QuestionStateView | null;
+  learningEventId?: string | null;
 }
 
 export interface PracticeSessionDetail {

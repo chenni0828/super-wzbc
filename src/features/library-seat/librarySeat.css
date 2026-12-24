@@ -320,10 +320,12 @@
 }
 
 .seat-progress__fill {
+  width: 100%;
   height: 100%;
   background-color: var(--bg-inverted);
   border-radius: var(--radius-pill);
-  transition: width var(--transition-fast);
+  transform-origin: left center;
+  transition: transform var(--transition-fast);
 }
 
 .seat-hero__foot {
@@ -1517,5 +1519,12 @@
   .btn-primary.seat-candidates__btn,
   .btn-secondary.seat-watch-expired__btn {
     min-height: 34px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .seat-spin,
+  .seat-watch-bar__pulse {
+    animation: none;
   }
 }

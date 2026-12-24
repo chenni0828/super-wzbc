@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { invokeBackend } from "../../platform/tauriBridge";
 import { ChevronLeft, CloudDownload, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
@@ -24,11 +26,11 @@ const CAMPUS_CATEGORIES: readonly {
   label: string;
   desc: string;
 }[] = [
-  { id: "schedule", label: "课表副本", desc: "关闭课表云同步并清除云端已上传课表快照" },
-  { id: "exams", label: "考试安排副本", desc: "关闭考试云同步并清除云端考试数据" },
-  { id: "tasks", label: "学习通待办副本", desc: "关闭待办云同步并清除云端待办副本" },
-  { id: "electricity_summary", label: "电费摘要", desc: "关闭并清除云端电费余额摘要" },
-  { id: "library_seat_summary", label: "座位状态摘要", desc: "关闭并清除云端座位状态摘要" },
+  { id: "schedule", label: "课表副本", desc: "关闭课表云同步并从最新云端快照清除课表" },
+  { id: "exams", label: "考试安排副本", desc: "关闭考试云同步并从最新云端快照清除考试数据" },
+  { id: "tasks", label: "学习通待办副本", desc: "关闭待办云同步并从最新云端快照清除待办" },
+  { id: "electricity_summary", label: "电费摘要", desc: "关闭并从最新云端快照清除电费余额摘要" },
+  { id: "library_seat_summary", label: "座位状态摘要", desc: "关闭并从最新云端快照清除座位状态摘要" },
 ];
 
 function formatBytes(bytes: number): string {
@@ -46,6 +48,22 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
   const [preview, setPreview] = useState<RestorePreview | null>(null);
   const [restoreMode, setRestoreMode] = useState<"copy" | "overwrite">("copy");
   const [overwriteConfirmed, setOverwriteConfirmed] = useState(false);
+  const [canRollback, setCanRollback] = useState(false);
+  const checkSnapshot = (confirmed: boolean) => invokeBackend<boolean>(
+    "cloud_web_rollback", { confirmed },
+    () => ({ ok: false, code: "BACKUP_INVALID", message: "未找到快照", data: null })
+  );
+  const rollback = async () => {
+    if (!window.confirm("回到上次覆盖恢复前的本机状态？之后新增的本机数据将被替换，云端不受影响。")) return;
+    setBusy(true);
+    try {
+      const result = await checkSnapshot(true);
+      setNotice({ message: result.message, tone: result.ok ? "info" : "error" });
+      if (result.ok) onRestored?.();
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const load = useCallback(async () => {
     setBusy(true);
@@ -63,6 +81,7 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
 
   useEffect(() => {
     void load();
+    if (!isTauri()) void checkSnapshot(false).then(result => setCanRollback(result.ok));
   }, [load]);
 
   const handleOpenPreview = async (bk: BackupPointView) => {
@@ -93,6 +112,7 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
       );
       if (res.ok && res.data) {
         setPreview(null);
+        if (!isTauri() && restoreMode === "overwrite") setCanRollback(true);
         onRestored?.();
         setNotice({
           message: `已安全恢复 ${res.data.restoredBanks} 个题库、${res.data.restoredQuestions} 道题目、${res.data.restoredCourses} 节课程（已通过完整性校验）`,
@@ -110,11 +130,12 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
     cat: "schedule" | "exams" | "tasks" | "electricity_summary" | "library_seat_summary",
     label: string
   ) => {
+    if (!window.confirm("停止同步「" + label + "」并提交移除此分类的新备份？将使用完整上传额度，历史备份仍可能保留此数据。")) return;
     setBusy(true);
     try {
       const res = await clearCampusCloudCategory(cat);
       setNotice({
-        message: res.ok ? `已停止并清理云端「${label}」` : res.message,
+        message: res.message,
         tone: res.ok ? "info" : "error",
       });
       await load();
@@ -155,8 +176,11 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
       <section className="cloud-card">
         <h2 className="cloud-card__title">安全恢复承诺</h2>
         <p className="cloud-card__subtitle">
-          下载和恢复不消耗个人每日上传额度。恢复前会在本机自动留存一份安全快照，默认恢复为独立副本（不覆盖现有题库），且绝不触碰本机教务或学习通登录态。
+          下载和恢复不消耗个人每日上传额度。默认恢复为独立副本，覆盖恢复前会在本机留存安全快照。校园登录状态不受影响。
         </p>
+        {canRollback && <button className="btn-secondary" disabled={busy} onClick={() => void rollback()}>
+          回到上次覆盖恢复前
+        </button>}
       </section>
 
       {backups.length === 0 ? (
@@ -197,7 +221,7 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
           <div className="cloud-list-row__body">
             <h2 className="cloud-card__title">停止并清除单类云端校园数据</h2>
             <p className="cloud-card__subtitle">
-              关闭某类校园数据同步后，可立即推送洁净快照清除云端历史副本（本机缓存保留）。
+              关闭某类校园数据同步后，立即推送洁净快照从云端最新副本中移除该类数据；历史恢复点仍按保留数量自动轮换。
             </p>
           </div>
         </div>

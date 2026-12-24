@@ -1,16 +1,11 @@
 use crate::features::tasks::models::{
     IgnoredCourseRule, IgnoredTaskRule, TaskEventType, TaskIgnoreRules, TaskItem, TaskStatus,
-    TaskSyncScope, TasksListResponse,
+    TasksListResponse,
 };
 use crate::shared::db::{active_owner_space_id, Database};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-pub fn scope_to_str(scope: &TaskSyncScope) -> &'static str {
-    match scope {
-        TaskSyncScope::Near => "near",
-        TaskSyncScope::Full => "full",
-    }
-}
+const FULL_SYNC_SCOPE: &str = "full";
 
 fn event_type_to_str(ev: &TaskEventType) -> &'static str {
     match ev {
@@ -44,51 +39,46 @@ fn status_from_str(raw: &str) -> TaskStatus {
     }
 }
 
-pub fn load_scope_cache_on_conn(
-    conn: &Connection,
-    scope: TaskSyncScope,
-) -> Result<Option<TasksListResponse>, String> {
+pub fn load_cache_on_conn(conn: &Connection) -> Result<Option<TasksListResponse>, String> {
     let space = active_owner_space_id(conn)?;
-    let scope_str = scope_to_str(&scope);
     let meta = conn
         .query_row(
-            "SELECT cache_generate_time, last_synced_at, failed_courses, sync_warning
+            "SELECT last_synced_at, failed_courses, sync_warning
              FROM task_sync_meta
              WHERE owner_space_id = ?1 AND sync_scope = ?2",
-            params![&space, scope_str],
+            params![&space, FULL_SYNC_SCOPE],
             |row| {
-                let failed: Option<i64> = row.get(2)?;
+                let failed: Option<i64> = row.get(1)?;
                 Ok((
                     row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
                     failed.map(|v| v.clamp(0, u32::MAX as i64) as u32),
-                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(2)?,
                 ))
             },
         )
         .optional()
-        .map_err(|e| format!("读取任务同步元信息（{}）失败：{}", scope_str, e))?;
+        .map_err(|e| format!("读取任务同步元信息失败：{}", e))?;
 
-    let Some((cache_generate_time, last_synced_at, failed_courses, sync_warning)) = meta else {
+    let Some((last_synced_at, failed_courses, sync_warning)) = meta else {
         return Ok(None);
     };
 
-    // 本机渲染时按需左连接 Layer A `task_local_actions` 以恢复当前设备可用跳转链接；
-    // 云端副本行在 Layer A 无记录，action_url 自然为 None，杜绝跨设备认证链接泄漏。
+    // 只为当前空间实时拉取的任务补回本机跳转链接。云端副本即使同编号也不能复用。
     let mut stmt = conn
         .prepare_cached(
             "SELECT t.task_id, t.event_type, t.title, t.course_name, t.course_id, t.source_provider,
                     t.due_at, t.time_range, t.remain_hint, t.question_num, a.action_url, t.status
              FROM task_items t
              LEFT JOIN task_local_actions a
-               ON a.sync_scope = t.sync_scope AND a.task_id = t.task_id
+               ON t.origin = 'live' AND a.owner_space_id = t.owner_space_id
+              AND a.sync_scope = t.sync_scope AND a.task_id = t.task_id
              WHERE t.owner_space_id = ?1 AND t.sync_scope = ?2
              ORDER BY t.sort_order ASC, t.task_id ASC",
         )
-        .map_err(|e| format!("准备查询任务列表语句（{}）失败：{}", scope_str, e))?;
+        .map_err(|e| format!("准备查询任务列表语句失败：{}", e))?;
 
     let iter = stmt
-        .query_map(params![&space, scope_str], |row| {
+        .query_map(params![&space, FULL_SYNC_SCOPE], |row| {
             let ev_raw: String = row.get(1)?;
             let status_raw: String = row.get(11)?;
             let qnum: Option<i64> = row.get(9)?;
@@ -109,7 +99,7 @@ pub fn load_scope_cache_on_conn(
                 ignored_by_course: false,
             })
         })
-        .map_err(|e| format!("查询任务列表（{}）失败：{}", scope_str, e))?;
+        .map_err(|e| format!("查询任务列表失败：{}", e))?;
 
     let mut items = Vec::new();
     let mut pending_count = 0u32;
@@ -127,7 +117,6 @@ pub fn load_scope_cache_on_conn(
     }
 
     Ok(Some(TasksListResponse {
-        sync_scope: Some(scope),
         items,
         pending_count: Some(pending_count),
         overdue_count: Some(overdue_count),
@@ -135,21 +124,18 @@ pub fn load_scope_cache_on_conn(
         ignored_count: Some(0),
         ignored_courses: Vec::new(),
         ignored_tasks: Vec::new(),
-        cache_generate_time,
         last_synced_at,
         failed_courses,
         sync_warning,
     }))
 }
 
-pub fn save_scope_cache_with_origin_on_tx(
+pub fn save_cache_with_origin_on_tx(
     tx: &Transaction<'_>,
     space: &str,
     origin: &str,
-    scope: TaskSyncScope,
     list: &TasksListResponse,
 ) -> Result<(), String> {
-    let scope_str = scope_to_str(&scope);
     tx.execute(
         "INSERT INTO task_sync_meta (
              owner_space_id, sync_scope, origin, cache_generate_time, last_synced_at, failed_courses, sync_warning
@@ -163,29 +149,27 @@ pub fn save_scope_cache_with_origin_on_tx(
              sync_warning = excluded.sync_warning",
         params![
             space,
-            scope_str,
+            FULL_SYNC_SCOPE,
             origin,
-            list.cache_generate_time,
+            Option::<String>::None,
             list.last_synced_at,
             list.failed_courses.map(|v| v as i64),
             list.sync_warning,
         ],
     )
-    .map_err(|e| format!("保存任务同步元信息（{}）失败：{}", scope_str, e))?;
+    .map_err(|e| format!("保存任务同步元信息失败：{}", e))?;
 
     tx.execute(
         "DELETE FROM task_items WHERE owner_space_id = ?1 AND sync_scope = ?2",
-        params![space, scope_str],
+        params![space, FULL_SYNC_SCOPE],
     )
-    .map_err(|e| format!("清理旧任务明细（{}）失败：{}", scope_str, e))?;
+    .map_err(|e| format!("清理旧任务明细失败：{}", e))?;
 
-    if origin == "live" {
-        tx.execute(
-            "DELETE FROM task_local_actions WHERE sync_scope = ?1",
-            [scope_str],
-        )
-        .map_err(|e| format!("清理旧任务本机链接（{}）失败：{}", scope_str, e))?;
-    }
+    tx.execute(
+        "DELETE FROM task_local_actions WHERE owner_space_id = ?1 AND sync_scope = ?2",
+        params![space, FULL_SYNC_SCOPE],
+    )
+    .map_err(|e| format!("清理旧任务本机链接失败：{}", e))?;
 
     if !list.items.is_empty() {
         let mut stmt = tx
@@ -197,19 +181,19 @@ pub fn save_scope_cache_with_origin_on_tx(
                  )
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )
-            .map_err(|e| format!("准备写入任务明细语句（{}）失败：{}", scope_str, e))?;
+            .map_err(|e| format!("准备写入任务明细语句失败：{}", e))?;
 
         let mut action_stmt = tx
             .prepare_cached(
-                "INSERT OR REPLACE INTO task_local_actions (sync_scope, task_id, action_url)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO task_local_actions (owner_space_id, sync_scope, task_id, action_url)
+                 VALUES (?1, ?2, ?3, ?4)",
             )
             .map_err(|e| format!("准备写入任务本机链接语句失败：{}", e))?;
 
         for (idx, item) in list.items.iter().enumerate() {
             stmt.execute(params![
                 space,
-                scope_str,
+                FULL_SYNC_SCOPE,
                 origin,
                 item.id,
                 event_type_to_str(&item.event_type),
@@ -229,7 +213,7 @@ pub fn save_scope_cache_with_origin_on_tx(
             if origin == "live" {
                 if let Some(url) = item.action_url.as_deref().filter(|u| !u.trim().is_empty()) {
                     action_stmt
-                        .execute(params![scope_str, item.id, url])
+                        .execute(params![space, FULL_SYNC_SCOPE, item.id, url])
                         .map_err(|e| format!("写入本机任务链接（{}）失败：{}", item.id, e))?;
                 }
             }
@@ -239,13 +223,12 @@ pub fn save_scope_cache_with_origin_on_tx(
     Ok(())
 }
 
-pub fn save_scope_cache_on_tx(
+pub fn save_cache_on_tx(
     tx: &Transaction<'_>,
-    scope: TaskSyncScope,
     list: &TasksListResponse,
 ) -> Result<(), String> {
     let space = active_owner_space_id(tx)?;
-    save_scope_cache_with_origin_on_tx(tx, &space, "live", scope, list)
+    save_cache_with_origin_on_tx(tx, &space, "live", list)
 }
 
 pub fn load_ignore_rules_on_conn(conn: &Connection) -> Result<TaskIgnoreRules, String> {
@@ -401,32 +384,15 @@ pub fn clear_all_on_tx(tx: &Transaction<'_>) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn load_scope_cache(
-    db: &Database,
-    scope: TaskSyncScope,
-) -> Result<Option<TasksListResponse>, String> {
-    db.read(move |conn| load_scope_cache_on_conn(conn, scope))
-        .await
+pub async fn load_cache(db: &Database) -> Result<Option<TasksListResponse>, String> {
+    db.read(load_cache_on_conn).await
 }
 
-pub async fn load_near_and_full_caches(
+pub async fn save_cache(
     db: &Database,
-) -> Result<(Option<TasksListResponse>, Option<TasksListResponse>), String> {
-    db.read(|conn| {
-        let near = load_scope_cache_on_conn(conn, TaskSyncScope::Near)?;
-        let full = load_scope_cache_on_conn(conn, TaskSyncScope::Full)?;
-        Ok((near, full))
-    })
-    .await
-}
-
-pub async fn save_scope_cache(
-    db: &Database,
-    scope: TaskSyncScope,
     list: TasksListResponse,
 ) -> Result<(), String> {
-    db.write_tx(move |tx| save_scope_cache_on_tx(tx, scope, &list))
-        .await
+    db.write_tx(move |tx| save_cache_on_tx(tx, &list)).await
 }
 
 pub async fn load_ignore_rules(db: &Database) -> Result<TaskIgnoreRules, String> {

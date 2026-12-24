@@ -25,7 +25,7 @@ pub struct UpdateFetchPolicyInput {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudSyncScopePreferences {
     pub cloud_sync_enabled: bool,

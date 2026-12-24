@@ -20,11 +20,3 @@ export function generateInviteCode(prefix = "WZBC"): string {
   const cleanPrefix = prefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6) || "WZBC";
   return `${cleanPrefix}-${chars.slice(0, 4).join("")}-${chars.slice(4, 8).join("")}`;
 }
-
-/** 生成 16 字符高熵恢复码（用于无 SMTP 阶段本地备份与自助找回）。 */
-export function generateRecoveryCode(): string {
-  const alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-  const bytes = randomBytes(16);
-  const chars = Array.from(bytes, (b) => alphabet[b % alphabet.length]);
-  return `${chars.slice(0, 4).join("")}-${chars.slice(4, 8).join("")}-${chars.slice(8, 12).join("")}-${chars.slice(12, 16).join("")}`;
-}

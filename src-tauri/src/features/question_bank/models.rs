@@ -160,6 +160,7 @@ pub struct ResetBankProgressInput {
 pub enum DuplicateStrategy {
     Skip,
     OverwriteMeta,
+    OfficialUpdate,
 }
 
 impl Default for DuplicateStrategy {
@@ -210,6 +211,7 @@ pub struct ImportCommitInput {
     pub linked_exam: Option<crate::features::exams::models::ExamReference>,
     pub exam_account_key: Option<String>,
     pub bank_id: Option<String>,
+    pub official_bank_id: Option<String>,
     pub new_bank_name: Option<String>,
     pub description: Option<String>,
     pub target_exam_date: Option<String>,

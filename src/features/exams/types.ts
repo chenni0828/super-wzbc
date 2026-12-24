@@ -6,10 +6,10 @@ export interface ExamItem {
   courseName: string;
   /** 考试名称（ksmc，如 期末集中考试 / 信工-分散） */
   examName: string;
-  /** 开考时间（ISO 8601 +08:00） */
-  startsAt: string;
-  /** 结束时间（ISO 8601 +08:00） */
-  endsAt: string;
+  /** 开考时间（ISO 8601 +08:00）；教务尚未公布时为 null */
+  startsAt: string | null;
+  /** 结束时间（ISO 8601 +08:00）；教务尚未公布时为 null */
+  endsAt: string | null;
   /** 考试地点（cdmc） */
   location: string | null;
   /** 校区（cdxqmc / xqmc） */

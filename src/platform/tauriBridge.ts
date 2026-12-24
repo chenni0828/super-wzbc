@@ -14,9 +14,18 @@ export async function invokeBackend<T>(
   browserFallback: () => ApiResponse<T>
 ): Promise<ApiResponse<T>> {
   if (!isTauri()) {
-    const handled = await handleWebCommand<T>(command, args);
-    if (handled !== null) {
-      return handled;
+    try {
+      const handled = await handleWebCommand<T>(command, args);
+      if (handled !== null) {
+        return handled;
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        code: "INTERNAL_ERROR",
+        message: `网页端本地数据操作失败：${error instanceof Error ? error.message : String(error)}`,
+        data: null,
+      };
     }
     return browserFallback();
   }

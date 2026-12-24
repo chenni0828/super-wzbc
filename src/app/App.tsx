@@ -12,7 +12,7 @@ import {
 } from "../features/cloud";
 import { useScheduleRefresh } from "../features/schedule/useScheduleRefresh";
 import { HomePage } from "../features/home";
-import { SyncSettingsPage } from "../features/sync-center";
+import { runDueLocalFetches, SyncSettingsPage, useAutoSyncScheduler } from "../features/sync-center";
 import { ToolboxPage } from "../features/toolbox";
 import { UpdateModal, useUpdater } from "../features/updater";
 import { useNativeSafeAreaInsets } from "../platform/safeArea";
@@ -84,6 +84,7 @@ export function App() {
   const accountSync = useAccountSync();
 
   const [sessionRevision, setSessionRevision] = useState(0);
+  useAutoSyncScheduler(() => setSessionRevision(value => value + 1));
   const [initialQuestionBankId, setInitialQuestionBankId] = useState<
     string | null
   >(null);
@@ -198,10 +199,14 @@ export function App() {
                 updater={updater}
                 dataRevision={dataRevision}
                 onOpenSubPage={(sub) => handleOpenAccountSubPage(sub)}
-                onStartDataSync={accountSync.startSync}
-                onSessionChange={(providerId) => {
+                onSessionChange={(providerId, loggedIn) => {
                   accountSync.clearProviderSync?.(providerId);
-                  setSessionRevision((value) => value + 1);
+                  setSessionRevision(value => value + 1);
+                  if (loggedIn) void runDueLocalFetches(
+                    providerId === "chaoxing" ? "chaoxing_login" : "portal_login"
+                  ).then(result => {
+                    if (result.data?.executedModules.length) setSessionRevision(value => value + 1);
+                  });
                 }}
               />
             )}
@@ -215,6 +220,7 @@ export function App() {
 
             {route.tab === "account" && route.accountSubPage === "cloud-account" && (
               <CloudAccountPage
+                  onOpenBank={questionBankId => handleOpenToolboxFeature("question-bank", { questionBankId })}
                 onBack={() => handleOpenAccountSubPage(null)}
                 onOpenSubPage={(sub) => handleOpenAccountSubPage(sub)}
                 onDataChanged={() => setSessionRevision((v) => v + 1)}

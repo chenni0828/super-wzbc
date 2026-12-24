@@ -56,7 +56,7 @@ export function useTasksEntryStatus(refreshKey = 0): EntryStatus | null {
   return useMemo<EntryStatus | null>(() => {
     if (cachedList) {
       const normalized = normalizeTasksSnapshot(cachedList);
-      if (normalized.lastSyncedAt === null && normalized.syncScope === null) {
+      if (normalized.lastSyncedAt === null) {
         return { text: "等待同步" };
       }
       const counts = countTaskViewStatuses(normalized.items, Date.now());

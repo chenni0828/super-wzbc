@@ -24,6 +24,8 @@ pub struct AppState {
     pub(crate) schedule_updated: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     pub(crate) schedule: Arc<Mutex<crate::features::schedule::service::Batch>>,
     pub(crate) sessions: Arc<Mutex<SessionVersions>>,
+    /// 串行化云端写操作与账号切换，防止跨账号套用下载结果或回执。
+    pub(crate) cloud_operation: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -54,6 +56,7 @@ impl AppState {
             schedule_updated: None,
             schedule: Default::default(),
             sessions: Arc::new(Mutex::default()),
+            cloud_operation: Arc::new(Mutex::new(())),
         })
     }
 

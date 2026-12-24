@@ -21,6 +21,7 @@ import {
 import type { ViewportMode } from "../../platform/viewport";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice } from "../../shared/FloatingNotice";
+import { prefersReducedMotion } from "../../shared/motion";
 import {
   readMemorySnapshot,
   snapshotGeneration,
@@ -194,7 +195,6 @@ export function ScheduleBoard({
   const [scrollHints, setScrollHints] = useState({ up: false, down: false });
   const [desktopRowMetrics, setDesktopRowMetrics] = useState<{
     rowHeight: number;
-    breakHeight: number;
   } | null>(null);
 
   useEffect(() => {
@@ -276,8 +276,6 @@ export function ScheduleBoard({
   const showWeekend = snapshot?.showWeekend ?? true;
   const showNonCurrentWeek = snapshot?.showNonCurrentWeek ?? false;
   const weekStartDay: WeekStartDay = snapshot?.weekStartDay ?? 1;
-  const morningSections = snapshot?.morningSections ?? 4;
-  const afternoonSections = snapshot?.afternoonSections ?? 4;
 
   const dataMaxSection = useMemo(
     () => courses.reduce((max, item) => Math.max(max, item.endSection), 0),
@@ -400,8 +398,9 @@ export function ScheduleBoard({
       if (pageWidth <= 0) return;
       const targetLeft = activeWeekPageIndex * pageWidth;
       if (Math.abs(strip.scrollLeft - targetLeft) < 2) return;
-      dateStripProgrammaticUntilRef.current = Date.now() + (smooth ? 380 : 80);
-      if (smooth && typeof strip.scrollTo === "function") {
+      const useSmooth = smooth && !prefersReducedMotion();
+      dateStripProgrammaticUntilRef.current = Date.now() + (useSmooth ? 380 : 80);
+      if (useSmooth && typeof strip.scrollTo === "function") {
         strip.scrollTo({ left: targetLeft, behavior: "smooth" });
       } else {
         strip.scrollLeft = targetLeft;
@@ -529,57 +528,21 @@ export function ScheduleBoard({
   const weekRowsData = useMemo(() => {
     const rows: WeekGridRowItem[] = [];
     const map = new Map<number, number>();
-    const total = sections.length;
-    const hasLunch = morningSections > 0 && morningSections < total;
-    const hasDinner =
-      afternoonSections > 0 && morningSections + afternoonSections < total;
-
     let currentRow = 1;
-    let breakCount = 0;
     for (const section of sections) {
       rows.push({ kind: "section", section, gridRow: currentRow });
       map.set(section, currentRow);
       currentRow += 1;
-
-      if (hasLunch && section === morningSections) {
-        rows.push({
-          kind: "break",
-          id: "lunch",
-          label: "午休",
-          gridRow: currentRow,
-        });
-        currentRow += 1;
-        breakCount += 1;
-      } else if (
-        hasDinner &&
-        section === morningSections + afternoonSections
-      ) {
-        rows.push({
-          kind: "break",
-          id: "dinner",
-          label: "晚休",
-          gridRow: currentRow,
-        });
-        currentRow += 1;
-        breakCount += 1;
-      }
     }
 
-    const template = rows
-      .map((row) =>
-        row.kind === "break"
-          ? "var(--week-break-height)"
-          : "var(--section-row-height)"
-      )
-      .join(" ");
+    const template = rows.map(() => "var(--section-row-height)").join(" ");
 
     return {
       weekRows: rows,
       sectionRowMap: map,
       gridTemplateRows: template,
-      breakCount,
     };
-  }, [sections, morningSections, afternoonSections]);
+  }, [sections]);
 
   const selectedWeekday = getWeekdayMondayFirst(selectedDate);
   const dayCourses = useMemo(
@@ -692,33 +655,20 @@ export function ScheduleBoard({
     const headerEl = el.querySelector<HTMLElement>(".week-grid__header");
     const headerHeight = headerEl?.offsetHeight || 52;
     const bodyBottomPadding = 8;
-    const breakCount = weekRowsData.breakCount;
-
-    const estAvailable =
-      viewportHeight - headerHeight - bodyBottomPadding - breakCount * 20;
-    const estRow = Math.floor(estAvailable / sections.length);
-    const breakHeight = estRow < 44 ? 18 : estRow < 52 ? 20 : 24;
-    const available =
-      viewportHeight -
-      headerHeight -
-      bodyBottomPadding -
-      breakCount * breakHeight;
+    const available = viewportHeight - headerHeight - bodyBottomPadding;
     const rowHeight = Math.max(
       DESKTOP_MIN_ROW_HEIGHT,
       Math.min(DESKTOP_MAX_ROW_HEIGHT, Math.floor(available / sections.length))
     );
 
     setDesktopRowMetrics((prev) =>
-      prev && prev.rowHeight === rowHeight && prev.breakHeight === breakHeight
-        ? prev
-        : { rowHeight, breakHeight }
+      prev && prev.rowHeight === rowHeight ? prev : { rowHeight }
     );
   }, [
     viewport,
     viewMode,
     weekPickerOpen,
     sections.length,
-    weekRowsData.breakCount,
   ]);
 
   useLayoutEffect(() => {
@@ -1100,7 +1050,7 @@ export function ScheduleBoard({
               data-testid="schedule-view-switch"
               aria-label={`当前为${getScheduleViewLabel(viewMode)}，点击切换至${getScheduleViewLabel(nextView)}`}
             >
-              <span>{getScheduleViewLabel(viewMode)}</span>
+              <span>{getScheduleViewShortLabel(viewMode)}</span>
             </button>
           )}
 
@@ -1305,8 +1255,6 @@ export function ScheduleBoard({
                 weekRows={weekRowsData.weekRows}
                 sectionRowMap={weekRowsData.sectionRowMap}
                 gridTemplateRows={weekRowsData.gridTemplateRows}
-                morningSections={morningSections}
-                afternoonSections={afternoonSections}
                 periodTimeMap={periodTimeMap}
                 courses={visibleDecoratedCourses}
                 courseColorMap={courseColorMap}
@@ -1457,7 +1405,7 @@ function ScheduleLiveBanner({
         >
           <div
             className="schedule-live-banner__hairline-fill"
-            style={{ width: `${state.progressWidthPercent}%` }}
+            style={{ transform: `scaleX(${state.progressWidthPercent / 100})` }}
           />
         </div>
       </button>
@@ -1515,14 +1463,7 @@ function ScheduleLiveBanner({
   return null;
 }
 
-type WeekGridRowItem =
-  | { kind: "section"; section: number; gridRow: number }
-  | {
-      kind: "break";
-      id: "lunch" | "dinner";
-      label: "午休" | "晚休";
-      gridRow: number;
-    };
+type WeekGridRowItem = { kind: "section"; section: number; gridRow: number };
 
 interface WeekGridViewProps {
   weekDays: ReturnType<typeof getWeekDays>;
@@ -1530,8 +1471,6 @@ interface WeekGridViewProps {
   weekRows: WeekGridRowItem[];
   sectionRowMap: Map<number, number>;
   gridTemplateRows: string;
-  morningSections: number;
-  afternoonSections: number;
   periodTimeMap: Map<number, PeriodTimeSlot>;
   courses: DecoratedCourse[];
   courseColorMap: ReadonlyMap<string, CourseColorIndex>;
@@ -1542,7 +1481,7 @@ interface WeekGridViewProps {
   liveCourseId: string | null;
   todayWeekday: number;
   currentTimePosition: WeekCurrentTimePosition | null;
-  desktopRowMetrics: { rowHeight: number; breakHeight: number } | null;
+  desktopRowMetrics: { rowHeight: number } | null;
   onSelectDay: (date: Date) => void;
   onOpenDetail: (items: DecoratedCourse[]) => void;
   onOpenAccountCenter: () => void;
@@ -1567,8 +1506,6 @@ const WeekGridView = memo(function WeekGridView({
   weekRows,
   sectionRowMap,
   gridTemplateRows,
-  morningSections,
-  afternoonSections,
   periodTimeMap,
   courses,
   courseColorMap,
@@ -1618,7 +1555,6 @@ const WeekGridView = memo(function WeekGridView({
         ...(desktopRowMetrics
           ? {
               "--section-row-height": `${desktopRowMetrics.rowHeight}px`,
-              "--week-break-height": `${desktopRowMetrics.breakHeight}px`,
             }
           : {}),
       }) as CSSProperties,
@@ -1651,15 +1587,6 @@ const WeekGridView = memo(function WeekGridView({
       <div className="week-grid__body">
         <div className="week-grid__sections">
           {weekRows.map((row) => {
-            if (row.kind === "break") {
-              return (
-                <div
-                  key={row.id}
-                  className="week-grid__axis-break"
-                  aria-hidden="true"
-                />
-              );
-            }
             const slot = periodTimeMap.get(row.section);
             return (
               <div
@@ -1679,7 +1606,7 @@ const WeekGridView = memo(function WeekGridView({
         </div>
 
         <div className="week-grid__canvas">
-          {/* 轻量化背景层：弱化网格线、突出今日列与午休/晚休呼吸分隔带 */}
+          {/* 轻量化背景层：弱化网格线、突出今日列 */}
           <div
             className="week-grid__backdrop"
             aria-hidden="true"
@@ -1693,25 +1620,10 @@ const WeekGridView = memo(function WeekGridView({
               />
             )}
             {weekRows.map((row) => {
-              if (row.kind === "break") {
-                return (
-                  <div
-                    key={row.id}
-                    className="week-grid__break-row"
-                    style={{ gridRow: row.gridRow }}
-                  >
-                    {!isEmpty && <span>{row.label}</span>}
-                  </div>
-                );
-              }
               const isLastSection =
                 row.section === sections[sections.length - 1];
-              const isBeforeBreak =
-                (morningSections > 0 && row.section === morningSections) ||
-                (afternoonSections > 0 &&
-                  row.section === morningSections + afternoonSections);
               const showRowRule =
-                row.section % 2 === 0 && !isBeforeBreak && !isLastSection;
+                row.section % 2 === 0 && !isLastSection;
 
               return weekDays.map((day, colIdx) => (
                 <div
@@ -1732,7 +1644,7 @@ const WeekGridView = memo(function WeekGridView({
             />
           )}
 
-          {/* 独立课程覆盖层：按节次映射到真实网格行，兼容跨午休/晚休与冲突并排 */}
+          {/* 独立课程覆盖层：按节次映射到真实网格行，兼容冲突并排 */}
           <div className="week-grid__courses" data-testid="week-grid-courses">
             {blocks.map((block) => {
               const colIndex = weekdayColumnMap.get(block.weekday);
@@ -1840,7 +1752,7 @@ const WeekGridView = memo(function WeekGridView({
             })}
           </div>
 
-          {/* 今日列当前时间指示条（置于今日列课程之上，精确映射当前节次/午晚休进度） */}
+          {/* 今日列当前时间指示条（置于今日列课程之上，精确映射当前节次进度） */}
           {todayColIndex !== null && currentTimePosition && (
             <div
               className="week-grid__now-line"
@@ -2151,7 +2063,7 @@ const DayListView = memo(function DayListView({
                       <span key={idx} className="day-card__progress-seg">
                         <span
                           className="day-card__progress-fill"
-                          style={{ width: `${widthPercent}%` }}
+                          style={{ transform: `scaleX(${widthPercent / 100})` }}
                         />
                       </span>
                     ))}

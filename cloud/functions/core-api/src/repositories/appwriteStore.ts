@@ -1,4 +1,5 @@
 import {
+  Account,
   Client,
   Permission,
   Query,
@@ -8,16 +9,17 @@ import {
   Users,
 } from "node-appwrite";
 import { InputFile } from "node-appwrite/file";
+import { sha256Hex } from "../../../../shared/crypto.ts";
 import {
   BUCKET_ID,
   DATABASE_ID,
-  GLOBAL_USAGE_SHARD_COUNT,
   TABLES,
   shardIndexForUser,
 } from "../../../../shared/constants.ts";
 import {
   computeAggregatedGlobalUsage,
   defaultQuotaPolicy,
+  matchSyncBatch,
   type AdminAuditLogRecord,
   type AggregatedGlobalUsage,
   type BackupRef,
@@ -25,7 +27,9 @@ import {
   type CloudStore,
   type GlobalUsageShard,
   type InviteCodeRecord,
+  type InviteRedemption,
   type McpGrantRecord,
+  type OperationalCleanupResult,
   type QuotaPolicyRecord,
   type ReserveQuotaInput,
   type ReserveQuotaResult,
@@ -67,6 +71,13 @@ function safeRowId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 36);
 }
 
+function batchRowId(batchId: string): string {
+  // 已发布客户端的批次 ID 直接复用旧行。超长或含特殊字符的 ID 不能截断后混用。
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,35}$/.test(batchId)
+    ? batchId
+    : sha256Hex(batchId).slice(0, 36);
+}
+
 /**
  * 基于 Appwrite Cloud 2.0 `TablesDB` + `Storage` + `Users` 的生产级 `CloudStore` 实现。
  * - 利用 `TablesDB.incrementRowColumn(..., max)` 与 `decrementRowColumn(..., min)` 实现数据库侧原子限额扣减与回滚；
@@ -79,6 +90,9 @@ export class AppwriteCloudStore implements CloudStore {
   private readonly users: Users;
   private readonly dbId: string;
   private readonly bucketId: string;
+  private readonly endpoint: string;
+  private readonly projectId: string;
+  private readonly apiKey: string;
 
   constructor(config: AppwriteStoreConfig) {
     const client = new Client()
@@ -90,6 +104,22 @@ export class AppwriteCloudStore implements CloudStore {
     this.users = new Users(client);
     this.dbId = config.databaseId ?? DATABASE_ID;
     this.bucketId = config.bucketId ?? BUCKET_ID;
+    this.endpoint = config.endpoint.replace(/\/$/, "");
+    this.projectId = config.projectId;
+    this.apiKey = config.apiKey;
+  }
+
+  private async inTransaction<T>(run: (transactionId: string) => Promise<T>): Promise<T> {
+    const { $id: transactionId } = await this.tablesDb.createTransaction();
+    try {
+      const result = await run(transactionId);
+      const committed = await this.tablesDb.updateTransaction({ transactionId, commit: true });
+      if (committed.status !== "committed") throw new Error("TRANSACTION_NOT_COMMITTED");
+      return result;
+    } catch (err) {
+      await this.tablesDb.updateTransaction({ transactionId, rollback: true }).catch(() => {});
+      throw err;
+    }
   }
 
   async createAuthUser(input: {
@@ -106,19 +136,50 @@ export class AppwriteCloudStore implements CloudStore {
       name: input.name,
     });
     if (input.labels.length > 0) {
-      await this.users.updateLabels({
-        userId: input.userId,
-        labels: input.labels,
-      });
+      try {
+        await this.users.updateLabels({ userId: input.userId, labels: input.labels });
+      } catch (err) {
+        await this.deleteAuthUser(input.userId);
+        throw err;
+      }
     }
   }
 
-  async updateAuthPassword(userId: string, newPassword: string): Promise<void> {
-    await this.users.updatePassword({ userId, password: newPassword });
+  async deleteAuthUser(userId: string): Promise<void> {
+    try {
+      await this.users.delete({ userId });
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+    }
   }
 
   async deleteAllUserSessions(userId: string): Promise<void> {
     await this.users.deleteSessions({ userId });
+  }
+
+  async revokeMcpOAuthConsents(userJwt: string): Promise<number> {
+    const client = new Client()
+      .setEndpoint(this.endpoint)
+      .setProject(this.projectId)
+      .setJWT(userJwt);
+    const account = new Account(client);
+    const list = await account.listConsents();
+    let revoked = 0;
+    for (const consent of list.consents ?? []) {
+      const resources = Array.isArray(consent.resources) ? consent.resources : [];
+      const isMcp = resources.some(
+        (resource) =>
+          typeof resource === "string" && resource.replace(/\/+$/, "").endsWith("/mcp")
+      );
+      if (!isMcp) continue;
+      try {
+        await account.deleteConsent({ consentId: consent.$id });
+        revoked += 1;
+      } catch (err) {
+        if (!isNotFound(err)) throw err;
+      }
+    }
+    return revoked;
   }
 
   async createInviteCode(record: InviteCodeRecord): Promise<void> {
@@ -170,7 +231,7 @@ export class AppwriteCloudStore implements CloudStore {
   async redeemInviteCodeAtomically(
     codeHash: string,
     nowIso: string
-  ): Promise<{ ok: true; invite: InviteCodeRecord } | { ok: false; reason: string }> {
+  ): Promise<InviteRedemption> {
     const rowId = safeRowId(codeHash);
     let row: Record<string, unknown>;
     try {
@@ -180,10 +241,11 @@ export class AppwriteCloudStore implements CloudStore {
         rowId,
       })) as unknown as Record<string, unknown>;
     } catch (err) {
-      if (isNotFound(err)) return { ok: false, reason: "邀请码不存在或输入有误" };
+      if (isNotFound(err)) return { ok: false, reason: "邀请码不存在或输入有误", missing: true };
       throw err;
     }
 
+    if (row.codeHash !== codeHash) return { ok: false, reason: "邀请码不匹配" };
     if (Boolean(row.revoked)) return { ok: false, reason: "该邀请码已被管理员撤销" };
     if (Date.parse(String(row.expiresAt)) <= Date.parse(nowIso)) {
       return { ok: false, reason: "该邀请码已过期" };
@@ -224,6 +286,17 @@ export class AppwriteCloudStore implements CloudStore {
       }
       throw err;
     }
+  }
+
+  async releaseInviteUse(codeHash: string): Promise<void> {
+    await this.tablesDb.decrementRowColumn({
+      databaseId: this.dbId,
+      tableId: TABLES.inviteCodes,
+      rowId: safeRowId(codeHash),
+      column: "usedCount",
+      value: 1,
+      min: 0,
+    });
   }
 
   async createUserProfile(profile: UserProfileRecord): Promise<void> {
@@ -272,6 +345,18 @@ export class AppwriteCloudStore implements CloudStore {
     });
   }
 
+  async deleteUserProfile(userId: string): Promise<void> {
+    try {
+      await this.tablesDb.deleteRow({
+        databaseId: this.dbId,
+        tableId: TABLES.userProfiles,
+        rowId: safeRowId(userId),
+      });
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+    }
+  }
+
   private mapProfile(r: Record<string, unknown>): UserProfileRecord {
     return {
       userId: String(r.userId),
@@ -280,7 +365,6 @@ export class AppwriteCloudStore implements CloudStore {
       schoolId: String(r.schoolId),
       status: (r.status as UserProfileRecord["status"]) ?? "active",
       inviteCodeHash: String(r.inviteCodeHash ?? ""),
-      recoveryCodeHash: String(r.recoveryCodeHash ?? ""),
       tier: (r.tier as UserProfileRecord["tier"]) ?? "pilot",
       customFullDaily: r.customFullDaily == null ? null : Number(r.customFullDaily),
       customProgressDaily: r.customProgressDaily == null ? null : Number(r.customProgressDaily),
@@ -417,7 +501,6 @@ export class AppwriteCloudStore implements CloudStore {
             rowId,
             column: "storageBytes",
             value: Math.abs(delta.storageBytes),
-            min: 0,
           })
         );
       }
@@ -462,7 +545,7 @@ export class AppwriteCloudStore implements CloudStore {
     const res = await this.tablesDb.listRows({
       databaseId: this.dbId,
       tableId: TABLES.globalUsageShards,
-      queries: [Query.equal("period", period), Query.limit(GLOBAL_USAGE_SHARD_COUNT)],
+      queries: [Query.limit(5000)],
     });
     const shards: GlobalUsageShard[] = res.rows.map((r) => ({
       shardKey: String(r.shardKey),
@@ -535,76 +618,75 @@ export class AppwriteCloudStore implements CloudStore {
     }
   }
 
-  async reserveSyncBatchAtomically(input: ReserveQuotaInput): Promise<ReserveQuotaResult> {
-    const batchRowId = safeRowId(input.batchId);
-    // 1. 先尝试插入唯一 batchId 行实现分布式幂等锁
+  async getSyncBatch(batchId: string, transactionId?: string): Promise<SyncBatchRecord | null> {
     try {
-      await this.tablesDb.createRow({
+      const row = await this.tablesDb.getRow({
         databaseId: this.dbId,
         tableId: TABLES.syncBatches,
-        rowId: batchRowId,
-        data: {
-          batchId: input.batchId,
-          userId: input.userId,
-          schoolId: input.schoolId,
-          kind: input.kind,
-          contentSha256: input.contentSha256,
-          status: "pending",
-          stagingFileId: null,
-          receiptJson: null,
-          createdAt: new Date().toISOString(),
-        },
+        rowId: batchRowId(batchId),
+        transactionId,
       });
+      return this.mapSyncBatch(row);
     } catch (err) {
-      if (!isAlreadyExists(err)) throw err;
-      const existing = (await this.tablesDb.getRow({
-        databaseId: this.dbId,
-        tableId: TABLES.syncBatches,
-        rowId: batchRowId,
-      })) as unknown as Record<string, unknown>;
-      if (existing.status === "committed") {
-        return {
-          outcome: "duplicate_committed",
-          existingReceiptJson: existing.receiptJson ? String(existing.receiptJson) : null,
-        };
-      }
-      if (existing.status === "pending") {
-        return { outcome: "duplicate_pending" };
-      }
-      // aborted 批次允许重试：重置为 pending
-      await this.tablesDb.updateRow({
-        databaseId: this.dbId,
-        tableId: TABLES.syncBatches,
-        rowId: batchRowId,
-        data: { status: "pending" },
-      });
+      if (isNotFound(err)) return null;
+      throw err;
     }
+  }
 
-    // 2. 数据库侧原子递增个人日额度（带 max 上限约束）
+  async reserveSyncBatchAtomically(input: ReserveQuotaInput): Promise<ReserveQuotaResult> {
+    const rowId = batchRowId(input.batchId);
     const usageRowId = await this.ensureDailyUsageRow(input.userId, input.dateKey);
     const column = input.kind === "full_backup" ? "fullCount" : "progressCount";
     try {
-      const updated = (await this.tablesDb.incrementRowColumn({
-        databaseId: this.dbId,
-        tableId: TABLES.userDailyUsage,
-        rowId: usageRowId,
-        column,
-        value: 1,
-        max: input.limit ?? undefined,
-      })) as unknown as Record<string, unknown>;
-      return {
-        outcome: "reserved",
-        usedAfter: Number(updated[column] ?? 1),
-      };
-    } catch (err) {
-      if (isLimitReached(err)) {
-        await this.tablesDb.updateRow({
+      const result = await this.inTransaction(async (transactionId): Promise<ReserveQuotaResult> => {
+        const existing = await this.getSyncBatch(input.batchId, transactionId);
+        if (existing) {
+          const duplicate = matchSyncBatch(existing, input);
+          if (duplicate) return duplicate;
+        }
+        const batch = {
           databaseId: this.dbId,
           tableId: TABLES.syncBatches,
-          rowId: batchRowId,
-          data: { status: "aborted" },
+          rowId,
+          transactionId,
+          data: {
+            batchId: input.batchId,
+            userId: input.userId,
+            schoolId: input.schoolId,
+            kind: input.kind,
+            contentSha256: input.contentSha256,
+            status: "pending",
+            stagingFileId: null,
+            receiptJson: null,
+            createdAt: new Date().toISOString(),
+          },
+        };
+        if (existing) await this.tablesDb.updateRow(batch);
+        else await this.tablesDb.createRow(batch);
+        await this.tablesDb.incrementRowColumn({
+          databaseId: this.dbId,
+          tableId: TABLES.userDailyUsage,
+          rowId: usageRowId,
+          column,
+          value: 1,
+          max: input.limit ?? undefined,
+          transactionId,
         });
-        return { outcome: "quota_exceeded" };
+        return { outcome: "reserved" };
+      });
+      if (result.outcome !== "reserved") return result;
+      // 事务内 incrementRowColumn 的返回只含本次增量，不回传累加后的总数，提交后读回真实值。
+      const usage = await this.getUserDailyUsage(input.userId, input.dateKey);
+      return { outcome: "reserved", usedAfter: usage[column] };
+    } catch (err) {
+      const existing = await this.getSyncBatch(input.batchId);
+      if (existing) {
+        const duplicate = matchSyncBatch(existing, input);
+        if (duplicate) return duplicate;
+      }
+      if (input.limit !== null) {
+        const usage = await this.getUserDailyUsage(input.userId, input.dateKey);
+        if (usage[column] >= input.limit) return { outcome: "quota_exceeded" };
       }
       throw err;
     }
@@ -617,32 +699,97 @@ export class AppwriteCloudStore implements CloudStore {
     head: SyncHeadRecord;
     receiptJson: string;
   }): Promise<void> {
-    await this.tablesDb.upsertRow({
-      databaseId: this.dbId,
-      tableId: TABLES.syncHeads,
-      rowId: safeRowId(input.userId),
-      data: {
+    await this.inTransaction(async (transactionId) => {
+      const pending = await this.getSyncBatch(input.batchId, transactionId);
+      if (!pending || pending.batchId !== input.batchId || pending.status !== "pending" ||
+          pending.userId !== input.userId || pending.schoolId !== input.schoolId) {
+        throw new Error("INVALID_SYNC_BATCH");
+      }
+      const target = {
+        databaseId: this.dbId,
+        tableId: TABLES.syncHeads,
+        rowId: safeRowId(input.userId),
+        transactionId,
+      };
+      const data = {
         userId: input.head.userId,
         schoolId: input.head.schoolId,
-        headVersion: input.head.headVersion,
         manifestFileId: input.head.manifestFileId,
         contentSha256: input.head.contentSha256,
         mcpSnapshotFileId: input.head.mcpSnapshotFileId,
         backupRefsJson: JSON.stringify(input.head.backupRefs),
         totalStorageBytes: input.head.totalStorageBytes,
         updatedAt: input.head.updatedAt,
-      },
-      permissions: [Permission.read(Role.user(input.userId))],
+      };
+      // 用唯一首行或带版本上界的原子递增防止两个设备覆盖同一基线。
+      if (input.head.headVersion === 1) {
+        await this.tablesDb.createRow({
+          ...target,
+          data: { ...data, headVersion: 1 },
+          permissions: [Permission.read(Role.user(input.userId))],
+        });
+      } else {
+        await this.tablesDb.incrementRowColumn({
+          ...target,
+          column: "headVersion",
+          value: 1,
+          max: input.head.headVersion,
+        });
+        await this.tablesDb.updateRow({ ...target, data });
+      }
+      await this.tablesDb.updateRow({
+        databaseId: this.dbId,
+        tableId: TABLES.syncBatches,
+        rowId: batchRowId(input.batchId),
+        transactionId,
+        data: { status: "committed", receiptJson: input.receiptJson },
+      });
     });
+  }
+
+  async setSyncBatchStagingFile(
+    batchId: string,
+    userId: string,
+    fileId: string
+  ): Promise<void> {
+    const batch = await this.getSyncBatch(batchId);
+    if (!batch || batch.userId !== userId || batch.status !== "pending") {
+      throw new Error("INVALID_SYNC_BATCH");
+    }
     await this.tablesDb.updateRow({
       databaseId: this.dbId,
       tableId: TABLES.syncBatches,
-      rowId: safeRowId(input.batchId),
-      data: {
-        status: "committed",
-        receiptJson: input.receiptJson,
-      },
+      rowId: batchRowId(batchId),
+      data: { stagingFileId: fileId },
     });
+  }
+
+  async listSyncBatchesForUser(
+    userId: string,
+    schoolId: string
+  ): Promise<SyncBatchRecord[]> {
+    const result: SyncBatchRecord[] = [];
+    const pageSize = 100;
+    for (let offset = 0; ; offset += pageSize) {
+      const res = await this.tablesDb.listRows({
+        databaseId: this.dbId,
+        tableId: TABLES.syncBatches,
+        queries: [
+          Query.equal("userId", userId),
+          Query.equal("schoolId", schoolId),
+          Query.orderAsc("createdAt"),
+          Query.limit(pageSize),
+          Query.offset(offset),
+        ],
+      });
+      result.push(
+        ...res.rows.map((row) =>
+          this.mapSyncBatch(row as unknown as Record<string, unknown>)
+        )
+      );
+      if (res.rows.length < pageSize) break;
+    }
+    return result;
   }
 
   async abortSyncBatchAndReleaseQuota(
@@ -651,22 +798,26 @@ export class AppwriteCloudStore implements CloudStore {
     kind: "full_backup" | "progress_events",
     dateKey: string
   ): Promise<void> {
-    const batchRowId = safeRowId(batchId);
-    const usageRowId = this.usageRowId(userId, dateKey);
-    const column = kind === "full_backup" ? "fullCount" : "progressCount";
-    await this.tablesDb.updateRow({
-      databaseId: this.dbId,
-      tableId: TABLES.syncBatches,
-      rowId: batchRowId,
-      data: { status: "aborted" },
-    });
-    await this.tablesDb.decrementRowColumn({
-      databaseId: this.dbId,
-      tableId: TABLES.userDailyUsage,
-      rowId: usageRowId,
-      column,
-      value: 1,
-      min: 0,
+    await this.inTransaction(async (transactionId) => {
+      const pending = await this.getSyncBatch(batchId, transactionId);
+      if (!pending || pending.batchId !== batchId || pending.status !== "pending" ||
+          pending.userId !== userId || pending.kind !== kind) return;
+      await this.tablesDb.updateRow({
+        databaseId: this.dbId,
+        tableId: TABLES.syncBatches,
+        rowId: batchRowId(batchId),
+        transactionId,
+        data: { status: "aborted" },
+      });
+      await this.tablesDb.decrementRowColumn({
+        databaseId: this.dbId,
+        tableId: TABLES.userDailyUsage,
+        rowId: this.usageRowId(userId, dateKey),
+        column: kind === "full_backup" ? "fullCount" : "progressCount",
+        value: 1,
+        min: 0,
+        transactionId,
+      });
     });
   }
 
@@ -726,40 +877,58 @@ export class AppwriteCloudStore implements CloudStore {
   }
 
   async putPrivateBlob(fileId: string, bytes: Uint8Array, ownerUserId: string): Promise<void> {
-    const safeId = safeRowId(fileId);
-    const permissions =
-      ownerUserId === "official"
-        ? [Permission.read(Role.users())]
-        : [Permission.read(Role.user(ownerUserId))];
-    // 覆盖已有文件前先静默删除（内容寻址下几乎不发生碰撞）
+    // 只兼容旧文件的截断读取。新文件不可截断，也不能在写入失败时损坏已有恢复点。
+    if (safeRowId(fileId) !== fileId) throw new Error("INVALID_BLOB_ID");
+    const extension = bytes[0] === 0x1f && bytes[1] === 0x8b ? "gz" : "json";
     try {
-      await this.storage.deleteFile({ bucketId: this.bucketId, fileId: safeId });
-    } catch {
-      // ignore if absent
+      await this.storage.createFile({
+        bucketId: this.bucketId,
+        fileId,
+        file: InputFile.fromBuffer(Buffer.from(bytes), `${fileId}.${extension}`),
+        permissions: ownerUserId === "official" ? [] : [Permission.read(Role.user(ownerUserId))],
+      });
+    } catch (err) {
+      if (!isAlreadyExists(err)) throw err;
+      const existing = await this.getPrivateBlob(fileId);
+      if (existing?.ownerUserId !== ownerUserId || !Buffer.from(bytes).equals(existing.bytes)) throw err;
     }
-    await this.storage.createFile({
-      bucketId: this.bucketId,
-      fileId: safeId,
-      file: InputFile.fromBuffer(Buffer.from(bytes), `${safeId}.bin`),
-      permissions,
-    });
   }
 
   async getPrivateBlob(fileId: string): Promise<{ bytes: Uint8Array; ownerUserId: string } | null> {
     const safeId = safeRowId(fileId);
     try {
       const meta = await this.storage.getFile({ bucketId: this.bucketId, fileId: safeId });
-      const buf = await this.storage.getFileDownload({ bucketId: this.bucketId, fileId: safeId });
+      const buf = await this.downloadPrivateBlobBytes(safeId);
+      if (!buf) return null;
       const ownerPerm = (meta.$permissions ?? []).find((p) => p.includes('user:'));
       const match = ownerPerm?.match(/user:([^")]+)/);
       return {
-        bytes: new Uint8Array(buf),
+        bytes: buf,
         ownerUserId: match ? match[1] : "official",
       };
     } catch (err) {
       if (isNotFound(err)) return null;
       throw err;
     }
+  }
+
+  /**
+   * node-appwrite 的 getFileDownload 在响应为 application/json 时会走 JSON 解析分支而不是返回
+   * ArrayBuffer，`.json` 的 MCP 摘要因此会被读成空字节。这里直接走 REST 下载拿到原始字节。
+   */
+  private async downloadPrivateBlobBytes(fileId: string): Promise<Uint8Array | null> {
+    const res = await fetch(
+      `${this.endpoint}/storage/buckets/${encodeURIComponent(this.bucketId)}/files/${encodeURIComponent(fileId)}/download`,
+      {
+        headers: {
+          "X-Appwrite-Project": this.projectId,
+          "X-Appwrite-Key": this.apiKey,
+        },
+      }
+    );
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`STORAGE_DOWNLOAD_FAILED_${res.status}`);
+    return new Uint8Array(await res.arrayBuffer());
   }
 
   async deletePrivateBlob(fileId: string): Promise<void> {
@@ -780,7 +949,11 @@ export class AppwriteCloudStore implements CloudStore {
         Query.limit(50),
       ],
     });
-    return res.rows.map((r) => ({
+    return res.rows.map((r) => this.mapSyncBatch(r));
+  }
+
+  private mapSyncBatch(r: Record<string, unknown>): SyncBatchRecord {
+    return {
       batchId: String(r.batchId),
       userId: String(r.userId),
       schoolId: String(r.schoolId),
@@ -790,7 +963,7 @@ export class AppwriteCloudStore implements CloudStore {
       stagingFileId: r.stagingFileId ? String(r.stagingFileId) : null,
       receiptJson: r.receiptJson ? String(r.receiptJson) : null,
       createdAt: String(r.createdAt),
-    }));
+    };
   }
 
   async getMcpGrant(userId: string): Promise<McpGrantRecord | null> {
@@ -833,12 +1006,18 @@ export class AppwriteCloudStore implements CloudStore {
   ): Promise<CatalogItemRecord[]> {
     const queries = [Query.equal("schoolId", schoolId), Query.limit(100)];
     if (kind) queries.push(Query.equal("kind", kind));
-    const res = await this.tablesDb.listRows({
-      databaseId: this.dbId,
-      tableId: TABLES.officialCatalog,
-      queries,
-    });
-    return res.rows.map((r) => ({
+    const rows: Record<string, unknown>[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.tablesDb.listRows({
+        databaseId: this.dbId,
+        tableId: TABLES.officialCatalog,
+        queries: cursor ? [...queries, Query.cursorAfter(cursor)] : queries,
+      });
+      rows.push(...page.rows);
+      cursor = page.rows.length === 100 ? page.rows[99].$id : undefined;
+    } while (cursor);
+    return rows.map((r) => ({
       itemId: String(r.itemId),
       schoolId: String(r.schoolId),
       kind: r.kind as CatalogItemRecord["kind"],
@@ -861,8 +1040,37 @@ export class AppwriteCloudStore implements CloudStore {
       tableId: TABLES.officialCatalog,
       rowId: safeRowId(item.itemId),
       data: { ...item },
-      permissions: [Permission.read(Role.users())],
+      // 公告与题库由 Core API 按学校、发布时间及启用状态返回。
+      permissions: [],
     });
+  }
+
+  async getCatalogItem(itemId: string): Promise<CatalogItemRecord | null> {
+    try {
+      const r = (await this.tablesDb.getRow({
+        databaseId: this.dbId,
+        tableId: TABLES.officialCatalog,
+        rowId: safeRowId(itemId),
+      })) as unknown as Record<string, unknown>;
+      return {
+        itemId: String(r.itemId),
+        schoolId: String(r.schoolId),
+        kind: r.kind as CatalogItemRecord["kind"],
+        version: Number(r.version ?? 1),
+        title: String(r.title),
+        summary: String(r.summary ?? ""),
+        active: Boolean(r.active),
+        startsAt: r.startsAt ? String(r.startsAt) : null,
+        endsAt: r.endsAt ? String(r.endsAt) : null,
+        fileId: r.fileId ? String(r.fileId) : null,
+        contentSha256: r.contentSha256 ? String(r.contentSha256) : null,
+        updatedBy: String(r.updatedBy ?? ""),
+        updatedAt: String(r.updatedAt ?? ""),
+      };
+    } catch (err) {
+      if (isNotFound(err)) return null;
+      throw err;
+    }
   }
 
   async deleteCatalogItem(itemId: string): Promise<boolean> {
@@ -903,5 +1111,93 @@ export class AppwriteCloudStore implements CloudStore {
       afterJson: r.afterJson ? String(r.afterJson) : null,
       createdAt: String(r.createdAt),
     }));
+  }
+
+  async cleanupOperationalRecords(input: {
+    batchBeforeIso: string;
+    usageBeforeDate: string;
+    auditBeforeIso: string;
+    limit?: number;
+  }): Promise<OperationalCleanupResult> {
+    const limit = Math.max(1, Math.min(input.limit ?? 500, 1000));
+    let batches = 0;
+    let userDailyUsage = 0;
+    let auditLogs = 0;
+
+    const batchRows = await this.tablesDb.listRows({
+      databaseId: this.dbId,
+      tableId: TABLES.syncBatches,
+      queries: [
+        Query.lessThan("createdAt", input.batchBeforeIso),
+        Query.orderAsc("createdAt"),
+        Query.limit(limit),
+      ],
+    });
+    for (const row of batchRows.rows) {
+      if (String(row.status) === "pending" ||
+          (row.status === "committed" && row.kind === "progress_events")) continue;
+      try {
+        await this.tablesDb.deleteRow({
+          databaseId: this.dbId,
+          tableId: TABLES.syncBatches,
+          rowId: String(row.$id),
+        });
+        batches += 1;
+      } catch (err) {
+        if (!isNotFound(err)) {
+          // 清理失败不阻断主流程，下一次维护继续重试。
+        }
+      }
+    }
+
+    const usageRows = await this.tablesDb.listRows({
+      databaseId: this.dbId,
+      tableId: TABLES.userDailyUsage,
+      queries: [
+        Query.lessThan("date", input.usageBeforeDate),
+        Query.orderAsc("date"),
+        Query.limit(limit),
+      ],
+    });
+    for (const row of usageRows.rows) {
+      try {
+        await this.tablesDb.deleteRow({
+          databaseId: this.dbId,
+          tableId: TABLES.userDailyUsage,
+          rowId: String(row.$id),
+        });
+        userDailyUsage += 1;
+      } catch (err) {
+        if (!isNotFound(err)) {
+          // 同上，留待下一次小时维护重试。
+        }
+      }
+    }
+
+    const auditRows = await this.tablesDb.listRows({
+      databaseId: this.dbId,
+      tableId: TABLES.adminAuditLogs,
+      queries: [
+        Query.lessThan("createdAt", input.auditBeforeIso),
+        Query.orderAsc("createdAt"),
+        Query.limit(limit),
+      ],
+    });
+    for (const row of auditRows.rows) {
+      try {
+        await this.tablesDb.deleteRow({
+          databaseId: this.dbId,
+          tableId: TABLES.adminAuditLogs,
+          rowId: String(row.$id),
+        });
+        auditLogs += 1;
+      } catch (err) {
+        if (!isNotFound(err)) {
+          // 清理失败不阻断主流程。
+        }
+      }
+    }
+
+    return { batches, userDailyUsage, auditLogs };
   }
 }

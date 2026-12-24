@@ -22,17 +22,30 @@ export default async function main(context: AppwriteFunctionContext) {
     context.req.headers["X-Appwrite-Key"] ||
     process.env.APPWRITE_API_KEY ||
     "";
-  const resourceOrigin =
+  const configuredResource =
     process.env.MCP_RESOURCE_ORIGIN ||
     `https://${context.req.headers.host || "mcp.superwzbc.local"}`;
+  const resourceOrigin = configuredResource.endsWith("/mcp")
+    ? configuredResource.slice(0, -4)
+    : configuredResource;
+  const resourceAudience = `${resourceOrigin.replace(/\/$/, "")}/mcp`;
+  const appwriteOrigin = endpoint.replace(/\/v1\/?$/, "");
   const authServerOrigin =
-    process.env.OAUTH_AUTH_SERVER_ORIGIN || `${endpoint.replace(/\/v1\/?$/, "")}/v1/oauth2`;
-  const jwksUrl = process.env.OAUTH_JWKS_URL || `${authServerOrigin}/jwks`;
+    process.env.OAUTH_AUTH_SERVER_ORIGIN ||
+    `${appwriteOrigin}/v1/oauth2/${projectId}`;
+  const expectedIssuer = process.env.OAUTH_ISSUER || authServerOrigin;
+  const jwksUrl =
+    process.env.OAUTH_JWKS_URL ||
+    `${authServerOrigin.replace(/\/$/, "")}/.well-known/jwks.json`;
 
   const store = new AppwriteCloudStore({ endpoint, projectId, apiKey });
   const app = createMcpServerApp({
     store,
-    verifyBearerToken: createJwksTokenVerifier(jwksUrl, process.env.OAUTH_ISSUER),
+    verifyBearerToken: createJwksTokenVerifier(
+      jwksUrl,
+      expectedIssuer,
+      resourceAudience
+    ),
     resourceOrigin,
     authorizationServerOrigin: authServerOrigin,
   });

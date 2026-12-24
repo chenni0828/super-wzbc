@@ -196,9 +196,28 @@ pub fn merge_term(
         return Err("课表账号或学期不匹配".into());
     }
     let space = active_owner_space_id(tx)?;
-    let old = existing(tx, &space, y, t)?;
     let new = rows(p.courses, p.unscheduled_courses);
     let empty = new.is_empty();
+    // 身份、学期和内容均已确认后才在同一事务内替换该学期的云端副本。
+    // 保留学期时间轴、自建课以及此次查询没有返回的另一类课程。
+    for (table, present) in [
+        ("schedule_courses", new.iter().any(|c| c.get("weekday").is_some())),
+        ("schedule_unscheduled_courses", new.iter().any(|c| c.get("weekday").is_none())),
+    ] {
+        if present {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE owner_space_id=?1 AND academic_year=?2
+                          AND term_code=?3 AND origin='cloud_replica'"),
+                params![&space, y, t],
+            )
+            .map_err(sql)?;
+        }
+    }
+    let old = existing(tx, &space, y, t)?;
+    if empty && !old.is_empty() {
+        attempt(tx, y, t, "kept")?;
+        return Ok(0);
+    }
     let diff = compare(old.clone(), new);
     let count = diff.added.len();
     append(tx, &space, y, t, &old, diff.added)?;
@@ -272,10 +291,10 @@ pub fn merge_term(
          ON CONFLICT(owner_space_id, academic_year, term_code) DO UPDATE SET
              origin = 'live',
              semester_label = excluded.semester_label,
-             last_synced_at = CASE WHEN ?6 THEN schedule_terms.last_synced_at ELSE excluded.last_synced_at END,
+             last_synced_at = excluded.last_synced_at,
              revision = schedule_terms.revision + 1,
              updated_at = excluded.updated_at",
-        params![&space, y, t, p.semester_label, &now, empty && !old.is_empty()],
+        params![&space, y, t, p.semester_label, &now],
     )
     .map_err(sql)?;
     Ok(count)

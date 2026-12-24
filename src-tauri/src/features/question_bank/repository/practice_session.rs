@@ -19,10 +19,12 @@ pub async fn start_or_resume_practice_session(
         let day = now.date_naive().to_string();
         let mode = input.mode;
         let bank_id = input.bank_id;
+        let space = active_owner_space_id(tx)?;
         let (bank_name, target_exam_date, default_shuffle): (String, Option<String>, bool) = tx
             .query_row(
-                "SELECT name, target_exam_date, shuffle_options_default FROM qb_banks WHERE id = ?1",
-                [&bank_id],
+                "SELECT name, target_exam_date, shuffle_options_default FROM qb_banks
+                 WHERE id = ?1 AND owner_space_id = ?2 AND deleted_at IS NULL",
+                params![&bank_id, &space],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|e| format!("读取题库失败：{e}"))?;
@@ -45,9 +47,13 @@ pub async fn start_or_resume_practice_session(
                              WHEN ?3 THEN 1
                              ELSE filter_json = ?6
                            END
-                       AND EXISTS (SELECT 1 FROM qb_practice_slots WHERE session_id = p.id)
+                       AND p.owner_space_id = ?7
+                       AND EXISTS (
+                           SELECT 1 FROM qb_practice_slots s JOIN qb_questions q ON q.id = s.question_id
+                           WHERE s.session_id = p.id AND q.owner_space_id = p.owner_space_id AND q.deleted_at IS NULL
+                       )
                      ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                    params![bank_id, mode.as_db_str(), daily, day, requested, filter_json],
+                    params![bank_id, mode.as_db_str(), daily, day, requested, filter_json, &space],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()
@@ -88,11 +94,10 @@ pub async fn start_or_resume_practice_session(
             tx.execute(
                 "UPDATE qb_practice_sessions SET status = 'completed'
                  WHERE bank_id = ?1 AND mode = ?2 AND status = 'active'
-                   AND (?3 OR filter_json = ?4)",
-                params![bank_id, mode.as_db_str(), daily || dynamic, filter_json],
+                   AND (?3 OR filter_json = ?4) AND owner_space_id = ?5",
+                params![bank_id, mode.as_db_str(), daily || dynamic, filter_json, &space],
             )
             .map_err(|e| format!("归档上轮练习失败：{e}"))?;
-            let space = active_owner_space_id(tx)?;
             tx.execute(
                 "INSERT INTO qb_practice_sessions
                  (id, owner_space_id, bank_id, mode, filter_json, question_ids_json, effective_shuffle_options,
@@ -278,7 +283,7 @@ fn sync_extra_queue(
                 "SELECT q.id
                  FROM qb_questions q
                  JOIN qb_question_states s ON s.question_id = q.id
-                 WHERE q.bank_id = ?1 AND s.srs_due_at IS NOT NULL AND s.srs_due_at < ?2
+                 WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND s.srs_due_at IS NOT NULL AND s.srs_due_at < ?2
                  ORDER BY s.srs_due_at ASC, q.order_in_bank ASC, q.id ASC",
             )
             .map_err(|e| format!("查询待复习题目失败：{e}"))?;
@@ -294,7 +299,7 @@ fn sync_extra_queue(
                 "SELECT q.id
                  FROM qb_questions q
                  LEFT JOIN qb_question_states s ON s.question_id = q.id
-                 WHERE q.bank_id = ?1 AND COALESCE(s.attempts_count, 0) = 0
+                 WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND COALESCE(s.attempts_count, 0) = 0
                  ORDER BY q.order_in_bank ASC, q.id ASC",
             )
             .map_err(|e| format!("查询未学新题失败：{e}"))?;

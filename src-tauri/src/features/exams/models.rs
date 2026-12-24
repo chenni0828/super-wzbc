@@ -11,10 +11,10 @@ pub struct ExamItem {
     pub course_name: String,
     /// 考试名称（ksmc，如 期末集中考试 / 信工-分散）
     pub exam_name: String,
-    /// 开始时间 ISO 8601 +08:00（由 kssj 解析）
-    pub starts_at: String,
-    /// 结束时间 ISO 8601 +08:00（由 kssj 解析）
-    pub ends_at: String,
+    /// 开始时间 ISO 8601 +08:00；教务尚未公布考试时间时为 None。
+    pub starts_at: Option<String>,
+    /// 结束时间 ISO 8601 +08:00；教务尚未公布考试时间时为 None。
+    pub ends_at: Option<String>,
     /// 考试地点（cdmc）
     pub location: Option<String>,
     /// 校区（cdxqmc / xqmc）

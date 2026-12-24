@@ -285,6 +285,7 @@ pub async fn commit_import(
     match repository::commit_import_questions(
         &state.db,
         input.bank_id,
+        input.official_bank_id,
         input.new_bank_name,
         input.description,
         input.target_exam_date,

@@ -1,13 +1,12 @@
 use crate::features::cloud::models::{
-    CloudLoginInput, CloudRecoveryResetInput, CloudRegisterInput, CloudRegisterResult,
+    AutoCloudSyncReport, CloudLoginInput, CloudRegisterInput, CloudRegisterResult,
     CloudRuntimeConfig, CloudStatusOverview, CloudSyncNowInput, CloudSyncResult,
-    ExecuteRestoreInput, ExecuteRestoreResult, McpGrantView, ResolveConflictInput, RestorePreview,
+    ExecuteRestoreInput, ExecuteRestoreResult, McpGrantView, OfficialBankDownload, ResolveConflictInput, RestorePreview,
     SensitiveScanFinding, SyncConflictView, UpdateMcpGrantInput,
 };
 use crate::features::cloud::service;
 use crate::shared::storage::AppState;
 use crate::shared::ApiResponse;
-use serde_json::Value;
 use tauri::State;
 
 #[tauri::command]
@@ -23,6 +22,7 @@ pub async fn cloud_save_runtime_config(
     state: State<'_, AppState>,
     config: CloudRuntimeConfig,
 ) -> Result<ApiResponse<CloudStatusOverview>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::save_runtime_config(&state, config).await)
 }
 
@@ -39,21 +39,15 @@ pub async fn cloud_login(
     state: State<'_, AppState>,
     input: CloudLoginInput,
 ) -> Result<ApiResponse<CloudStatusOverview>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::login(&state, input).await)
-}
-
-#[tauri::command]
-pub async fn cloud_recover_password(
-    state: State<'_, AppState>,
-    input: CloudRecoveryResetInput,
-) -> Result<ApiResponse<Value>, String> {
-    Ok(service::recover_password(&state, input).await)
 }
 
 #[tauri::command]
 pub async fn cloud_logout(
     state: State<'_, AppState>,
 ) -> Result<ApiResponse<CloudStatusOverview>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::logout(&state).await)
 }
 
@@ -61,6 +55,7 @@ pub async fn cloud_logout(
 pub async fn cloud_claim_local_data(
     state: State<'_, AppState>,
 ) -> Result<ApiResponse<CloudStatusOverview>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::claim_local_data(&state).await)
 }
 
@@ -76,6 +71,7 @@ pub async fn cloud_sync_now(
     state: State<'_, AppState>,
     input: CloudSyncNowInput,
 ) -> Result<ApiResponse<CloudSyncResult>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::sync_now(&state, input).await)
 }
 
@@ -91,6 +87,7 @@ pub async fn cloud_resolve_conflict(
     state: State<'_, AppState>,
     input: ResolveConflictInput,
 ) -> Result<ApiResponse<Vec<SyncConflictView>>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::resolve_conflict(&state, input).await)
 }
 
@@ -107,6 +104,7 @@ pub async fn cloud_execute_restore(
     state: State<'_, AppState>,
     input: ExecuteRestoreInput,
 ) -> Result<ApiResponse<ExecuteRestoreResult>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::execute_restore(&state, input).await)
 }
 
@@ -115,6 +113,7 @@ pub async fn cloud_clear_campus_category(
     state: State<'_, AppState>,
     category: String,
 ) -> Result<ApiResponse<CloudSyncResult>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::clear_campus_cloud_category(&state, category).await)
 }
 
@@ -130,6 +129,7 @@ pub async fn cloud_update_mcp_grants(
     state: State<'_, AppState>,
     input: UpdateMcpGrantInput,
 ) -> Result<ApiResponse<McpGrantView>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::update_mcp_grants(&state, input).await)
 }
 
@@ -137,5 +137,23 @@ pub async fn cloud_update_mcp_grants(
 pub async fn cloud_delete_account(
     state: State<'_, AppState>,
 ) -> Result<ApiResponse<CloudStatusOverview>, String> {
+    let _operation = state.cloud_operation.lock().await;
     Ok(service::delete_cloud_account(&state).await)
+}
+
+#[tauri::command]
+pub async fn cloud_run_due_syncs(
+    state: State<'_, AppState>,
+) -> Result<ApiResponse<AutoCloudSyncReport>, String> {
+    let _operation = state.cloud_operation.lock().await;
+    Ok(service::run_due_cloud_syncs(&state).await)
+}
+
+#[tauri::command]
+pub async fn cloud_download_official_bank(
+    state: State<'_, AppState>,
+    item_id: String,
+    file_id: String,
+) -> Result<ApiResponse<OfficialBankDownload>, String> {
+    Ok(service::download_official_bank(&state, item_id, file_id).await)
 }

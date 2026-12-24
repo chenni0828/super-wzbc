@@ -39,7 +39,9 @@ pub fn load_scope_on_conn(
                     teaching_class, college, note, exam_number
              FROM exam_items
              WHERE owner_space_id = ?1 AND academic_year = ?2 AND term_code = ?3 AND exam_type_id = ?4
-             ORDER BY sort_order ASC, starts_at ASC, exam_id ASC",
+             ORDER BY sort_order ASC,
+                      CASE WHEN starts_at IS NULL THEN 1 ELSE 0 END,
+                      starts_at ASC, exam_id ASC",
         )
         .map_err(|e| format!("准备查询考试列表语句失败：{}", e))?;
 
@@ -277,7 +279,9 @@ impl BankLinkIdentity {
         exams: &'a [ExamItem],
         can_match_rescheduled: bool,
     ) -> Option<&'a ExamItem> {
-        let mut exact_matches = exams.iter().filter(|exam| exam.id == self.exam_id);
+        let mut exact_matches = exams.iter().filter(|exam| {
+            exam.id == self.exam_id && exam.starts_at.is_some() && exam.ends_at.is_some()
+        });
         if let Some(exam) = exact_matches.next() {
             if exact_matches.next().is_some() {
                 return None;
@@ -294,13 +298,21 @@ impl BankLinkIdentity {
         let Some(number) = self.exam_number.as_deref() else {
             let mut candidates = exams
                 .iter()
-                .filter(|exam| self.matches_course_and_kind(exam));
+                .filter(|exam| {
+                    exam.starts_at.is_some()
+                        && exam.ends_at.is_some()
+                        && self.matches_course_and_kind(exam)
+                });
             let candidate = candidates.next()?;
             return candidates.next().is_none().then_some(candidate);
         };
         let mut same_numbers = exams
             .iter()
-            .filter(|exam| exam.exam_number.as_deref() == Some(number));
+            .filter(|exam| {
+                exam.starts_at.is_some()
+                    && exam.ends_at.is_some()
+                    && exam.exam_number.as_deref() == Some(number)
+            });
         let exam = same_numbers.next()?;
         (same_numbers.next().is_none() && self.matches_course_and_kind(exam)).then_some(exam)
     }
@@ -352,7 +364,10 @@ fn refresh_bank_exam_links(
             .map_err(|e| format!("更新题库考试关联状态失败：{}", e))?;
             continue;
         };
-        let date = DateTime::parse_from_rfc3339(&exam.starts_at)
+        let Some(starts_at) = exam.starts_at.as_deref() else {
+            continue;
+        };
+        let date = DateTime::parse_from_rfc3339(starts_at)
             .map_err(|e| format!("解析关联考试时间失败：{}", e))?
             .date_naive()
             .to_string();

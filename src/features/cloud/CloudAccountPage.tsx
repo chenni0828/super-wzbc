@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
   Cloud,
-  Copy,
+  Eye,
+  EyeOff,
   KeyRound,
   LogOut,
   RefreshCw,
@@ -14,54 +15,120 @@ import {
 } from "lucide-react";
 import type { AccountSubPageId } from "../../app/navigation";
 import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
+import { useViewportMode } from "../../platform/viewport";
+import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
 import {
+  readMemorySnapshot,
+  writeMemorySnapshot,
+} from "../../shared/snapshotCache";
+import {
   claimLocalDataToCloud,
   deleteCloudAccount,
+  downloadOfficialBank,
   getCloudStatus,
   loginCloudAccount,
   logoutCloudAccount,
-  recoverCloudPassword,
   registerCloudAccount,
   saveCloudRuntimeConfig,
   syncCloudNow,
   type CloudRuntimeConfig,
   type CloudStatusOverview,
+  type OfficialBankView,
   type SensitiveScanFinding,
 } from "./api";
+import { commitBankImport, listQuestionBanks } from "../question-bank/api";
+import { checkOfficialBank } from "../../../cloud/shared/officialBank";
 import "./cloud.css";
 
 interface CloudAccountPageProps {
+  onOpenBank?: (bankId: string) => void;
   onBack: () => void;
   onOpenSubPage: (page: AccountSubPageId) => void;
   onDataChanged?: () => void;
 }
 
-type AuthTabId = "login" | "register" | "recover";
+type AuthTabId = "login" | "register";
+
+const CLOUD_STATUS_SNAPSHOT_KEY = "cloud-account-status";
+
+function CloudPasswordInput({
+  id,
+  value,
+  onChange,
+  placeholder,
+  autoComplete,
+}: {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  autoComplete: string;
+}) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="cloud-password-control">
+      <input
+        id={id}
+        type={visible ? "text" : "password"}
+        required
+        minLength={8}
+        autoComplete={autoComplete}
+        className="cloud-input cloud-password-control__input"
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      <button
+        type="button"
+        className="cloud-password-control__toggle"
+        aria-label={visible ? "隐藏密码" : "显示密码"}
+        title={visible ? "隐藏密码" : "显示密码"}
+        onClick={() => setVisible((prev) => !prev)}
+      >
+        {visible ? (
+          <EyeOff size={16} strokeWidth={1.9} aria-hidden="true" />
+        ) : (
+          <Eye size={16} strokeWidth={1.9} aria-hidden="true" />
+        )}
+      </button>
+    </div>
+  );
+}
 
 export function CloudAccountPage({
+  onOpenBank,
   onBack,
   onOpenSubPage,
   onDataChanged,
 }: CloudAccountPageProps) {
-  const [status, setStatus] = useState<CloudStatusOverview | null>(null);
+  const viewport = useViewportMode();
+  const [status, setStatus] = useState<CloudStatusOverview | null>(() =>
+    readMemorySnapshot<CloudStatusOverview>(CLOUD_STATUS_SNAPSHOT_KEY)
+  );
+  const [statusLoading, setStatusLoading] = useState(
+    () => readMemorySnapshot<CloudStatusOverview>(CLOUD_STATUS_SNAPSHOT_KEY) === null
+  );
+  const [refreshing, setRefreshing] = useState(false);
   const [authTab, setAuthTab] = useState<AuthTabId>("login");
   const [busy, setBusy] = useState(false);
+  const [catalogError, setCatalogError] = useState(false);
   const [notice, setNotice] = useState<{ message: string; tone: FloatingNoticeTone } | null>(
     null
   );
 
   // 表单字段
   const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [registerPassword, setRegisterPassword] = useState("");
+  const [confirmRegisterPassword, setConfirmRegisterPassword] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [displayName, setDisplayName] = useState("");
-  const [recoveryCode, setRecoveryCode] = useState("");
-  const [newPassword, setNewPassword] = useState("");
 
   // 弹窗态
   const [configModalOpen, setConfigModalOpen] = useState(false);
+  const [forgotPasswordOpen, setForgotPasswordOpen] = useState(false);
   const [cfgDraft, setCfgDraft] = useState<CloudRuntimeConfig>({
     appwriteEndpoint: SCHOOL_MANIFEST.cloud.appwriteEndpoint || "https://sgp.cloud.appwrite.io/v1",
     appwriteProjectId: SCHOOL_MANIFEST.cloud.appwriteProjectId || "",
@@ -69,22 +136,39 @@ export function CloudAccountPage({
     mcpUrl: SCHOOL_MANIFEST.cloud.mcpUrl || "",
     webAppUrl: SCHOOL_MANIFEST.cloud.webAppUrl || "",
   });
-  const [issuedRecoveryCode, setIssuedRecoveryCode] = useState<string | null>(null);
   const [sensitiveFindings, setSensitiveFindings] = useState<SensitiveScanFinding[] | null>(
     null
   );
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const statusRequestSeqRef = useRef(0);
+
+  const applyStatus = useCallback((next: CloudStatusOverview) => {
+    writeMemorySnapshot(CLOUD_STATUS_SNAPSHOT_KEY, next);
+    setStatus(next);
+  }, []);
 
   const loadStatus = useCallback(async (refreshRemote = true) => {
-    const res = await getCloudStatus(refreshRemote);
-    if (res.ok && res.data) {
-      setStatus(res.data);
-      setCfgDraft(res.data.runtimeConfig);
-    } else if (!res.ok) {
-      setNotice({ message: res.message, tone: "error" });
+    const requestSeq = statusRequestSeqRef.current + 1;
+    statusRequestSeqRef.current = requestSeq;
+    setRefreshing(true);
+    try {
+      const res = await getCloudStatus(refreshRemote);
+      if (requestSeq !== statusRequestSeqRef.current) return;
+      setCatalogError(!res.ok);
+      if (res.ok && res.data) {
+        applyStatus(res.data);
+        setCfgDraft(res.data.runtimeConfig);
+      } else if (!res.ok) {
+        setNotice({ message: res.message, tone: "error" });
+      }
+    } finally {
+      if (requestSeq === statusRequestSeqRef.current) {
+        setRefreshing(false);
+        setStatusLoading(false);
+      }
     }
-  }, []);
+  }, [applyStatus]);
 
   useEffect(() => {
     void loadStatus(true);
@@ -95,7 +179,7 @@ export function CloudAccountPage({
     try {
       const res = await saveCloudRuntimeConfig(cfgDraft);
       if (res.ok && res.data) {
-        setStatus(res.data);
+        applyStatus(res.data);
         setConfigModalOpen(false);
         setNotice({ message: "云服务节点配置已保存", tone: "info" });
       } else {
@@ -108,18 +192,23 @@ export function CloudAccountPage({
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (registerPassword !== confirmRegisterPassword) {
+      setNotice({ message: "两次输入的密码不一致", tone: "error" });
+      return;
+    }
     setBusy(true);
     try {
       const res = await registerCloudAccount({
         inviteCode: inviteCode.trim(),
         email: email.trim(),
-        password,
+        password: registerPassword,
         displayName: displayName.trim() || undefined,
       });
       if (res.ok && res.data) {
-        setIssuedRecoveryCode(res.data.recoveryCode);
+        setRegisterPassword("");
+        setConfirmRegisterPassword("");
         setAuthTab("login");
-        setNotice({ message: "注册成功，请务必先复制保存一次性恢复码", tone: "info" });
+        setNotice({ message: "注册成功，请登录云账号", tone: "info" });
       } else {
         setNotice({ message: res.message, tone: "error" });
       }
@@ -132,36 +221,11 @@ export function CloudAccountPage({
     e.preventDefault();
     setBusy(true);
     try {
-      const res = await loginCloudAccount({ email: email.trim(), password });
+      const res = await loginCloudAccount({ email: email.trim(), password: loginPassword });
       if (res.ok && res.data) {
-        setStatus(res.data);
-        setPassword("");
+        applyStatus(res.data);
+        setLoginPassword("");
         onDataChanged?.();
-        setNotice({ message: res.message, tone: "info" });
-      } else {
-        setNotice({ message: res.message, tone: "error" });
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRecover = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const res = await recoverCloudPassword({
-        email: email.trim(),
-        recoveryCode: recoveryCode.trim(),
-        newPassword,
-      });
-      if (res.ok) {
-        if (res.data?.nextRecoveryCode) {
-          setIssuedRecoveryCode(res.data.nextRecoveryCode);
-        }
-        setRecoveryCode("");
-        setNewPassword("");
-        setAuthTab("login");
         setNotice({ message: res.message, tone: "info" });
       } else {
         setNotice({ message: res.message, tone: "error" });
@@ -176,7 +240,7 @@ export function CloudAccountPage({
     try {
       const res = await logoutCloudAccount();
       if (res.ok && res.data) {
-        setStatus(res.data);
+        applyStatus(res.data);
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
       } else {
@@ -192,12 +256,83 @@ export function CloudAccountPage({
     try {
       const res = await claimLocalDataToCloud();
       if (res.ok && res.data) {
-        setStatus(res.data);
+        applyStatus(res.data);
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
       } else {
         setNotice({ message: res.message, tone: "error" });
       }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportOfficialBank = async (bank: OfficialBankView) => {
+    if (!bank.fileId) {
+      setNotice({ message: "官方题库尚未绑定可下载文件", tone: "error" });
+      return;
+    }
+    setBusy(true);
+    try {
+      const banks = await listQuestionBanks();
+      if (!banks.ok || !banks.data) {
+        setNotice({ message: banks.message, tone: "error" });
+        return;
+      }
+      const origin = [SCHOOL_MANIFEST.schoolId, bank.itemId].join("/");
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(origin));
+      const prefix = "official_" + Array.from(new Uint8Array(hash).slice(0, 12), b => b.toString(16).padStart(2, "0")).join("") + "_";
+      const existing = banks.data.find(b => b.id.startsWith(prefix));
+      const target = existing?.id ?? prefix + crypto.randomUUID();
+      const storageKey = "bank-version:" + target;
+      if (existing && bank.contentSha256 && localStorage.getItem(storageKey) === bank.contentSha256) {
+        onOpenBank?.(existing.id);
+        return;
+      }
+      const download = await downloadOfficialBank(bank.itemId, bank.fileId);
+      if (!download.ok || !download.data) {
+        setNotice({ message: download.message, tone: "error" });
+        return;
+      }
+      if (
+        !bank.contentSha256 ||
+        !download.data.contentSha256 ||
+        bank.contentSha256 !== download.data.contentSha256
+      ) {
+        setNotice({
+          message: "官方题库内容校验失败（SHA-256 与目录不一致），已取消导入",
+          tone: "error",
+        });
+        return;
+      }
+      const check = checkOfficialBank(download.data.content);
+      if (check.error) {
+        setNotice({ message: check.error, tone: "error" });
+        return;
+      }
+      if (existing && !window.confirm("将更新原库「" + existing.name + "」，新版共 " + check.count + " 题。同题选项、答案及解析将更新，笔记和学习进度保留。继续吗？")) return;
+      const imported = await commitBankImport({
+        bankId: existing?.id,
+        officialBankId: target,
+        newBankName: bank.title,
+        description: bank.summary || undefined,
+        rawText: check.importText ?? download.data.content,
+        formatHint: "auto",
+        duplicateStrategy: "official_update",
+      });
+      if (imported.ok && imported.data) {
+        try { localStorage.setItem(storageKey, bank.contentSha256); } catch { /* 版本缓存不可用 */ }
+        setNotice({
+          message: `官方题库已导入：新增 ${imported.data.insertedCount} 题，更新 ${imported.data.updatedCount} 题`,
+          tone: "info",
+        });
+        onDataChanged?.();
+        onOpenBank?.(imported.data.bankId);
+      } else {
+        setNotice({ message: imported.message, tone: "error" });
+      }
+    } catch (error) {
+      setNotice({ message: error instanceof Error ? error.message : "导入失败，请重试", tone: "error" });
     } finally {
       setBusy(false);
     }
@@ -235,7 +370,7 @@ export function CloudAccountPage({
     try {
       const res = await deleteCloudAccount();
       if (res.ok && res.data) {
-        setStatus(res.data);
+        applyStatus(res.data);
         setDeleteConfirmOpen(false);
         setDeleteConfirmText("");
         onDataChanged?.();
@@ -248,17 +383,14 @@ export function CloudAccountPage({
     }
   };
 
-  const copyText = async (text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setNotice({ message: `已复制${label}`, tone: "info" });
-    } catch {
-      setNotice({ message: `请手动选中并复制${label}`, tone: "info" });
-    }
-  };
-
   const session = status?.session ?? null;
   const quota = status?.quota ?? null;
+  const paused = quota?.writePaused || quota?.globalLevel === "block";
+  const fullDisabled = paused || quota?.globalLevel === "throttle" || (quota?.fullLimit != null && quota.fullUsed >= quota.fullLimit);
+  const progressDisabled = paused || (quota?.progressLimit != null && quota.progressUsed >= quota.progressLimit);
+  const accountDisplayName = session?.displayName?.trim() ?? "";
+  const hasDistinctDisplayName =
+    accountDisplayName.length > 0 && accountDisplayName !== session?.email;
 
   const fullPct =
     quota && quota.fullLimit
@@ -292,10 +424,11 @@ export function CloudAccountPage({
       <FloatingNotice
         message={notice?.message ?? null}
         tone={notice?.tone ?? "info"}
+        autoDismissMs={3600}
         onClose={() => setNotice(null)}
       />
 
-      {!status?.configured && (
+      {!statusLoading && !status?.configured && (
         <div className="cloud-warning-strip">
           <strong>尚未配置云端 Core API 地址：</strong>
           当前已绑定 Appwrite 项目{" "}
@@ -304,7 +437,16 @@ export function CloudAccountPage({
         </div>
       )}
 
-      {!session ? (
+      {statusLoading ? (
+        <section className="cloud-card" aria-label="云服务加载状态">
+          <EmptyStateCard
+            busy
+            icon={<Cloud size={17} strokeWidth={1.8} />}
+            title="正在读取云服务状态"
+            description="正在核对云账号、额度与同步状态"
+          />
+        </section>
+      ) : !session ? (
         <section className="cloud-card" aria-label="云账号认证">
           <div className="cloud-segmented" role="tablist" aria-label="账号操作方式">
             <button
@@ -323,16 +465,7 @@ export function CloudAccountPage({
               className={`cloud-segmented__item${authTab === "register" ? " is-active" : ""}`}
               onClick={() => setAuthTab("register")}
             >
-              邀请码注册
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={authTab === "recover"}
-              className={`cloud-segmented__item${authTab === "recover" ? " is-active" : ""}`}
-              onClick={() => setAuthTab("recover")}
-            >
-              恢复码重置
+              注册
             </button>
           </div>
 
@@ -356,15 +489,12 @@ export function CloudAccountPage({
                 <label className="cloud-field__label" htmlFor="cloud-login-password">
                   密码
                 </label>
-                <input
+                <CloudPasswordInput
                   id="cloud-login-password"
-                  type="password"
-                  required
-                  minLength={8}
-                  className="cloud-input"
                   placeholder="至少 8 位密码"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="current-password"
+                  value={loginPassword}
+                  onChange={setLoginPassword}
                 />
               </div>
               <p className="cloud-card__subtitle">
@@ -374,25 +504,20 @@ export function CloudAccountPage({
                 <Cloud size={15} strokeWidth={2} aria-hidden="true" />
                 <span>{busy ? "登录中…" : "登录云账号"}</span>
               </button>
+              <div className="cloud-login-aux">
+                <button
+                  type="button"
+                  className="cloud-link-button"
+                  onClick={() => setForgotPasswordOpen(true)}
+                >
+                  忘记密码
+                </button>
+              </div>
             </form>
           )}
 
           {authTab === "register" && (
             <form className="cloud-form" onSubmit={(e) => void handleRegister(e)}>
-              <div className="cloud-field">
-                <label className="cloud-field__label" htmlFor="cloud-reg-invite">
-                  试点邀请码（与学校 {SCHOOL_MANIFEST.schoolId} 绑定）
-                </label>
-                <input
-                  id="cloud-reg-invite"
-                  type="text"
-                  required
-                  className="cloud-input"
-                  placeholder="例如 WZBC-XXXX-XXXX"
-                  value={inviteCode}
-                  onChange={(e) => setInviteCode(e.target.value)}
-                />
-              </div>
               <div className="cloud-field">
                 <label className="cloud-field__label" htmlFor="cloud-reg-email">
                   邮箱
@@ -425,69 +550,43 @@ export function CloudAccountPage({
                 <label className="cloud-field__label" htmlFor="cloud-reg-password">
                   密码（至少 8 位）
                 </label>
-                <input
+                <CloudPasswordInput
                   id="cloud-reg-password"
-                  type="password"
-                  required
-                  minLength={8}
-                  className="cloud-input"
                   placeholder="请勿使用校园统一认证密码"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="new-password"
+                  value={registerPassword}
+                  onChange={setRegisterPassword}
+                />
+              </div>
+              <div className="cloud-field">
+                <label className="cloud-field__label" htmlFor="cloud-reg-password-confirm">
+                  确认密码
+                </label>
+                <CloudPasswordInput
+                  id="cloud-reg-password-confirm"
+                  placeholder="请再次输入密码"
+                  autoComplete="new-password"
+                  value={confirmRegisterPassword}
+                  onChange={setConfirmRegisterPassword}
+                />
+              </div>
+              <div className="cloud-field">
+                <label className="cloud-field__label" htmlFor="cloud-reg-invite">
+                  邀请码（与学校 {SCHOOL_MANIFEST.schoolId} 绑定）
+                </label>
+                <input
+                  id="cloud-reg-invite"
+                  type="text"
+                  required
+                  className="cloud-input"
+                  placeholder="例如 WZBC-XXXX-XXXX"
+                  value={inviteCode}
+                  onChange={(e) => setInviteCode(e.target.value)}
                 />
               </div>
               <button type="submit" className="btn-primary" disabled={busy}>
                 <KeyRound size={15} strokeWidth={2} aria-hidden="true" />
-                <span>{busy ? "校验邀请码并注册…" : "使用邀请码注册"}</span>
-              </button>
-            </form>
-          )}
-
-          {authTab === "recover" && (
-            <form className="cloud-form" onSubmit={(e) => void handleRecover(e)}>
-              <div className="cloud-field">
-                <label className="cloud-field__label" htmlFor="cloud-rec-email">
-                  账号邮箱
-                </label>
-                <input
-                  id="cloud-rec-email"
-                  type="email"
-                  required
-                  className="cloud-input"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-              </div>
-              <div className="cloud-field">
-                <label className="cloud-field__label" htmlFor="cloud-rec-code">
-                  注册时保存的一次性恢复码
-                </label>
-                <input
-                  id="cloud-rec-code"
-                  type="text"
-                  required
-                  className="cloud-input"
-                  placeholder="REC-XXXX-XXXX-XXXX"
-                  value={recoveryCode}
-                  onChange={(e) => setRecoveryCode(e.target.value)}
-                />
-              </div>
-              <div className="cloud-field">
-                <label className="cloud-field__label" htmlFor="cloud-rec-pass">
-                  新密码（至少 8 位）
-                </label>
-                <input
-                  id="cloud-rec-pass"
-                  type="password"
-                  required
-                  minLength={8}
-                  className="cloud-input"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                />
-              </div>
-              <button type="submit" className="btn-primary" disabled={busy}>
-                <span>{busy ? "重置中…" : "通过恢复码重置密码"}</span>
+                <span>{busy ? "注册中…" : "注册"}</span>
               </button>
             </form>
           )}
@@ -496,25 +595,33 @@ export function CloudAccountPage({
         <>
           <section className="cloud-card" aria-label="当前云账号信息">
             <div className="cloud-card__head">
-              <div>
-                <h2 className="cloud-card__title">
-                  {session.displayName || session.email}
-                </h2>
-                <p className="cloud-card__subtitle tabular">
-                  {session.email} · 学校 {session.schoolId} ·{" "}
-                  {session.role === "admin" ? "管理员" : "试点用户"} · 本地 v
-                  {status?.localCloudVersion ?? 0} / 云端 v
-                  {status?.remoteCloudVersion ?? "—"}
-                </p>
+              <div className="cloud-account-summary">
+                <div className="cloud-account-title-row">
+                  <h2 className="cloud-card__title cloud-account-title">
+                    {hasDistinctDisplayName ? accountDisplayName : session.email}
+                  </h2>
+                  {session.role === "admin" && (
+                    <span className="cloud-account-role">管理员</span>
+                  )}
+                </div>
+                {hasDistinctDisplayName && (
+                  <p className="cloud-card__subtitle">{session.email}</p>
+                )}
               </div>
               <button
                 type="button"
-                className="btn-ghost"
-                disabled={busy}
+                className="btn-ghost cloud-refresh-btn"
+                disabled={busy || refreshing}
+                aria-busy={refreshing}
                 onClick={() => void loadStatus(true)}
               >
-                <RefreshCw size={14} strokeWidth={2} aria-hidden="true" />
-                <span>刷新</span>
+                <RefreshCw
+                  size={14}
+                  strokeWidth={2}
+                  className={refreshing ? "cloud-refresh-spin" : undefined}
+                  aria-hidden="true"
+                />
+                <span>{refreshing ? "刷新中…" : "刷新"}</span>
               </button>
             </div>
 
@@ -547,7 +654,7 @@ export function CloudAccountPage({
                   <div className="cloud-meter">
                     <div
                       className={`cloud-meter__fill${fullPct >= 100 ? " cloud-meter__fill--critical" : ""}`}
-                      style={{ width: `${fullPct}%` }}
+                      style={{ transform: `scaleX(${fullPct / 100})` }}
                     />
                   </div>
                 </div>
@@ -561,7 +668,7 @@ export function CloudAccountPage({
                   <div className="cloud-meter">
                     <div
                       className={`cloud-meter__fill${progressPct >= 100 ? " cloud-meter__fill--critical" : ""}`}
-                      style={{ width: `${progressPct}%` }}
+                      style={{ transform: `scaleX(${progressPct / 100})` }}
                     />
                   </div>
                 </div>
@@ -579,16 +686,16 @@ export function CloudAccountPage({
               <button
                 type="button"
                 className="btn-primary"
-                disabled={busy}
+                disabled={busy || fullDisabled}
                 onClick={() => void handleSync("full_backup", false)}
               >
                 <Upload size={15} strokeWidth={2} aria-hidden="true" />
-                <span>{busy ? "同步中…" : "立即综合同步"}</span>
+                <span>{fullDisabled ? "综合同步暂不可用" : "立即综合同步"}</span>
               </button>
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={busy}
+                disabled={busy || progressDisabled}
                 onClick={() => void handleSync("progress_events", true)}
               >
                 <span>仅上传学习进度</span>
@@ -596,57 +703,93 @@ export function CloudAccountPage({
             </div>
           </section>
 
+          {catalogError && <div className="cloud-warning-strip" role="status">
+            公告和题库更新失败，当前内容可能已过期。
+            <button className="btn-secondary" disabled={refreshing || busy} onClick={() => void loadStatus(true)}>重试</button>
+          </div>}
+          {(status?.announcements.length ?? 0) > 0 && (
+            <section className="cloud-card" aria-label="云端公告">
+              <div className="cloud-card__head">
+                <div>
+                  <h2 className="cloud-card__title">云端公告</h2>
+                  <p className="cloud-card__subtitle">由管理员发布的最新提示</p>
+                </div>
+              </div>
+              {status?.announcements.map((announcement) => (
+                <div key={announcement.itemId} className="cloud-list-row">
+                  <div className="cloud-list-row__body">
+                    <span className="cloud-list-row__title">{announcement.title}</span>
+                    <time className="cloud-list-row__meta" dateTime={announcement.updatedAt}>
+                      {new Date(announcement.updatedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })} 更新
+                    </time>
+                    <span className="cloud-list-row__meta" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{announcement.summary}</span>
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
+
+          {status?.officialBanks.length === 0 && !catalogError && !refreshing && <p className="cloud-card">本校暂未发布官方题库</p>}
+          {(status?.officialBanks.length ?? 0) > 0 && (
+            <section className="cloud-card cloud-card--flush" aria-label="官方题库">
+              <div className="cloud-card">
+                <h2 className="cloud-card__title">官方题库</h2>
+                <p className="cloud-card__subtitle">
+                首次下载将导入本机，后续版本在原库更新。
+                </p>
+              </div>
+              {status?.officialBanks.map((bank) => (
+                <div key={bank.itemId} className="cloud-list-row">
+                  <div className="cloud-list-row__body">
+                    <span className="cloud-list-row__title">{bank.title}</span>
+                    <span className="cloud-list-row__meta">{bank.summary}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={busy || !bank.fileId}
+                    onClick={() => void handleImportOfficialBank(bank)}
+                  >
+                    下载并导入
+                  </button>
+                </div>
+              ))}
+            </section>
+          )}
+
           <section className="cloud-card cloud-card--flush" aria-label="云服务管理入口">
             <button
               type="button"
-              className="cloud-list-row"
+              className="cloud-list-row cloud-management-row"
               onClick={() => onOpenSubPage("backup-restore")}
             >
-              <div className="cloud-list-row__body">
-                <span className="cloud-list-row__title">云端备份与历史恢复点</span>
-                <span className="cloud-list-row__meta tabular">
-                  已保留 {status?.backups.length ?? 0} 个可校验恢复点
-                </span>
-              </div>
+              <span className="cloud-management-row__title">云端备份与恢复</span>
+              <span className="cloud-management-row__status tabular">
+                {status?.backups.length ?? 0} 个恢复点
+              </span>
               <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
             </button>
             <button
               type="button"
-              className="cloud-list-row"
+              className="cloud-list-row cloud-management-row"
               onClick={() => onOpenSubPage("sync-conflicts")}
             >
-              <div className="cloud-list-row__body">
-                <span className="cloud-list-row__title">三端同步冲突处理</span>
-                <span className="cloud-list-row__meta tabular">
-                  待处理冲突 {status?.openConflictCount ?? 0} 项
-                </span>
-              </div>
+              <span className="cloud-management-row__title">同步冲突</span>
+              <span className="cloud-management-row__status tabular">
+                {status?.openConflictCount ?? 0} 项
+              </span>
               <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
             </button>
-            <button
-              type="button"
-              className="cloud-list-row"
-              onClick={() => onOpenSubPage("mcp-access")}
-            >
-              <div className="cloud-list-row__body">
-                <span className="cloud-list-row__title">AI 助手 MCP 只读授权</span>
-                <span className="cloud-list-row__meta">
-                  精细控制工具权限与一键立即撤销全部令牌
-                </span>
-              </div>
-              <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="cloud-list-row"
-              onClick={() => onOpenSubPage("sync-settings")}
-            >
-              <div className="cloud-list-row__body">
-                <span className="cloud-list-row__title">同步范围与自动获取频率</span>
-                <span className="cloud-list-row__meta">独立勾选可选校园数据项</span>
-              </div>
-              <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
-            </button>
+            {SCHOOL_MANIFEST.capabilities.mcp && (
+              <button
+                type="button"
+                className="cloud-list-row cloud-management-row"
+                onClick={() => setNotice({ message: "暂未开放", tone: "info" })}
+              >
+                <span className="cloud-management-row__title">AI MCP 授权</span>
+                <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
+              </button>
+            )}
           </section>
 
           <div className="cloud-actions">
@@ -672,11 +815,32 @@ export function CloudAccountPage({
         </>
       )}
 
+      <ModalSheet
+        open={forgotPasswordOpen}
+        onClose={() => setForgotPasswordOpen(false)}
+        variant={viewport === "mobile" ? "sheet" : "dialog"}
+        ariaLabel="忘记密码"
+      >
+        <div className="cloud-modal-inner">
+          <h2 className="cloud-modal-title">忘记密码</h2>
+          <p className="cloud-modal-desc">该功能暂未实现，请联系管理员进行找回。</p>
+          <div className="cloud-actions cloud-actions--end">
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => setForgotPasswordOpen(false)}
+            >
+              我知道了
+            </button>
+          </div>
+        </div>
+      </ModalSheet>
+
       {/* 节点配置弹窗 */}
       <ModalSheet
         open={configModalOpen}
         onClose={() => setConfigModalOpen(false)}
-        variant="dialog"
+        variant={viewport === "mobile" ? "sheet" : "dialog"}
         ariaLabel="配置云服务节点"
       >
         <div className="cloud-modal-inner">
@@ -760,46 +924,11 @@ export function CloudAccountPage({
         </div>
       </ModalSheet>
 
-      {/* 一次性恢复码展示弹窗 */}
-      <ModalSheet
-        open={issuedRecoveryCode !== null}
-        onClose={() => setIssuedRecoveryCode(null)}
-        variant="dialog"
-        ariaLabel="一次性恢复码"
-      >
-        <div className="cloud-modal-inner">
-          <h2 className="cloud-modal-title">请妥善保存一次性恢复码</h2>
-          <p className="cloud-modal-desc">
-            当前试点阶段不启用邮件发信服务。此恢复码仅展示一次，服务端仅存哈希，忘记密码时需凭它重置。
-          </p>
-          <div className="cloud-recovery-code">{issuedRecoveryCode}</div>
-          <div className="cloud-actions">
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={() => {
-                if (issuedRecoveryCode) void copyText(issuedRecoveryCode, "恢复码");
-              }}
-            >
-              <Copy size={14} strokeWidth={2} aria-hidden="true" />
-              <span>复制恢复码</span>
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => setIssuedRecoveryCode(null)}
-            >
-              我已保存
-            </button>
-          </div>
-        </div>
-      </ModalSheet>
-
       {/* 上传前自由文本敏感信息提示弹窗 */}
       <ModalSheet
         open={sensitiveFindings !== null}
         onClose={() => setSensitiveFindings(null)}
-        variant="dialog"
+        variant={viewport === "mobile" ? "sheet" : "dialog"}
         ariaLabel="上传前敏感文本提醒"
       >
         <div className="cloud-modal-inner">
@@ -840,7 +969,7 @@ export function CloudAccountPage({
       <ModalSheet
         open={deleteConfirmOpen}
         onClose={() => setDeleteConfirmOpen(false)}
-        variant="dialog"
+        variant={viewport === "mobile" ? "sheet" : "dialog"}
         ariaLabel="注销云账号确认"
       >
         <div className="cloud-modal-inner">

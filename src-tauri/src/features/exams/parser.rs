@@ -4,58 +4,82 @@ use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::cmp::Ordering;
 use std::sync::OnceLock;
 
-/// 解析教务考试时间 `kssj`（格式 `YYYY-MM-DD(HH:mm-HH:mm)`）为 ISO 8601 +08:00 起止时间。
-/// 格式不符返回 None，按教务文档 §4.10 跳过该条，不做猜测。
+/// 接受半角 / 全角标点及无括号的完整时间段，不猜测缺失的日期或结束时间。
 pub fn parse_exam_time_range(kssj: &str) -> Option<(String, String)> {
     static RE_KSSJ: OnceLock<Regex> = OnceLock::new();
     let re = RE_KSSJ.get_or_init(|| {
-        Regex::new(r"^(\d{4}-\d{2}-\d{2})\((\d{2}:\d{2})-(\d{2}:\d{2})\)$")
+        Regex::new(r"^([0-9]{4}-[0-9]{1,2}-[0-9]{1,2})(?:\s*(\()\s*|\s+)([0-9]{1,2}:[0-9]{2})\s*[-~至]\s*([0-9]{1,2}:[0-9]{2})\s*(\))?$")
             .expect("valid kssj regex")
     });
-    let caps = re.captures(kssj.trim())?;
-    let date = caps.get(1)?.as_str();
-    let start_hm = caps.get(2)?.as_str();
-    let end_hm = caps.get(3)?.as_str();
-    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    if NaiveTime::parse_from_str(start_hm, "%H:%M").ok()? >= NaiveTime::parse_from_str(end_hm, "%H:%M").ok()? {
+    let normalized = kssj.trim().replace('（', "(").replace('）', ")")
+        .replace('：', ":").replace(['–', '—', '－', '/'], "-").replace('～', "~");
+    let caps = re.captures(&normalized)?;
+    if caps.get(2).is_some() != caps.get(5).is_some() {
+        return None;
+    }
+    let date = NaiveDate::parse_from_str(&caps[1], "%Y-%m-%d").ok()?;
+    let start = NaiveTime::parse_from_str(&caps[3], "%H:%M").ok()?;
+    let end = NaiveTime::parse_from_str(&caps[4], "%H:%M").ok()?;
+    if start >= end {
         return None;
     }
     Some((
-        format!("{}T{}:00+08:00", date, start_hm),
-        format!("{}T{}:00+08:00", date, end_hm),
+        format!("{date}T{start}+08:00"),
+        format!("{date}T{end}+08:00"),
     ))
+}
+
+fn is_pending_exam_text(value: &str) -> bool {
+    matches!(
+        value,
+        "待定" | "未安排" | "暂未安排" | "未公布" | "未放开不可查" | "--"
+    )
 }
 
 /// 解析教务 `POST kscx_cxXsksxxIndex.html?doType=query` 返回的 JSON。
 pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListResponse, String> {
     let root: Value =
         serde_json::from_str(raw).map_err(|e| format!("解析教务考试安排 JSON 失败：{}", e))?;
+    parse_exam_rows(exam_rows(&root)?, synced_at)
+}
+
+fn exam_rows(root: &Value) -> Result<&[Value], String> {
     if let Some(unavailable) = root.get("xnxqsfkz") {
         if unavailable.as_bool() == Some(true) || unavailable.as_str() == Some("true") {
             return Err("当前学期的考试安排暂不可查".to_string());
         }
     }
-    let source_items = root
-        .get("items")
+    root.get("items")
         .and_then(Value::as_array)
-        .ok_or_else(|| "教务未返回考试安排列表".to_string())?;
+        .map(Vec::as_slice)
+        .ok_or_else(|| "教务未返回考试安排列表".to_string())
+}
 
+fn parse_exam_rows(source_items: &[Value], synced_at: String) -> Result<ExamsListResponse, String> {
     let mut items = Vec::new();
     let mut semester_label: Option<String> = None;
+    let mut unpublished = 0;
 
     for item in source_items {
         let course_name = match item.get("kcmc").and_then(val_str) {
             Some(v) => v,
             None => continue,
         };
-        let kssj = match item.get("kssj").and_then(val_str) {
-            Some(v) => v,
-            None => continue,
+        let raw_kssj = item.get("kssj").and_then(val_str);
+        let parsed_time = raw_kssj.as_deref().and_then(parse_exam_time_range);
+        let time_is_pending = match raw_kssj.as_deref() {
+            Some(value) => is_pending_exam_text(value),
+            None => true,
         };
-        let (starts_at, ends_at) = match parse_exam_time_range(&kssj) {
-            Some(pair) => pair,
+        let (starts_at, ends_at) = match parsed_time {
+            Some((start, end)) => (Some(start), Some(end)),
+            None if time_is_pending => {
+                unpublished += 1;
+                (None, None)
+            }
             None => continue,
         };
 
@@ -69,6 +93,7 @@ pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListRespons
         }
 
         let course_code = item.get("kch").and_then(val_str);
+        let teaching_class = item.get("jxbmc").and_then(val_str);
         let exam_name = item
             .get("ksmc")
             .and_then(val_str)
@@ -76,12 +101,23 @@ pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListRespons
         let campus = item
             .get("cdxqmc")
             .and_then(val_str)
-            .or_else(|| item.get("xqmc").and_then(val_str));
+            .filter(|value| !is_pending_exam_text(value))
+            .or_else(|| {
+                item.get("xqmc")
+                    .and_then(val_str)
+                    .filter(|value| !is_pending_exam_text(value))
+            });
         let exam_number = item.get("sjbh").and_then(val_str);
 
         let mut notes = Vec::new();
+        if starts_at.is_none() {
+            notes.push(format!(
+                "考试时间 {}",
+                raw_kssj.as_deref().unwrap_or("待公布")
+            ));
+        }
         if let Some(cdjc) = item.get("cdjc").and_then(val_str) {
-            if cdjc != "无简称" {
+            if cdjc != "无简称" && !is_pending_exam_text(&cdjc) {
                 notes.push(format!("场地简称 {}", cdjc));
             }
         }
@@ -94,11 +130,30 @@ pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListRespons
             Some(notes.join(" "))
         };
 
-        let id = format!(
-            "jwxt-exam-{}-{}",
-            course_code.as_deref().unwrap_or(&course_name),
-            kssj
-        );
+        let id = match (&starts_at, &ends_at) {
+            (Some(start), Some(end)) => format!(
+                "jwxt-exam-{}-{}({}-{})",
+                course_code.as_deref().unwrap_or(&course_name),
+                &start[..10],
+                &start[11..16],
+                &end[11..16]
+            ),
+            _ => {
+                let identity = exam_number.clone().unwrap_or_else(|| {
+                    let fields = [
+                        course_code.as_deref().unwrap_or(&course_name),
+                        exam_name.as_str(),
+                        teaching_class.as_deref().unwrap_or_default(),
+                    ];
+                    let digest = Sha256::digest(fields.join("\0"));
+                    digest[..8]
+                        .iter()
+                        .map(|byte| format!("{:02x}", byte))
+                        .collect::<String>()
+                });
+                format!("jwxt-exam-pending-{identity}")
+            }
+        };
 
         items.push(ExamItem {
             id,
@@ -106,12 +161,15 @@ pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListRespons
             exam_name,
             starts_at,
             ends_at,
-            location: item.get("cdmc").and_then(val_str),
+            location: item
+                .get("cdmc")
+                .and_then(val_str)
+                .filter(|value| !is_pending_exam_text(value)),
             campus,
             exam_method: item.get("ksfs").and_then(val_str),
             retake_flag: item.get("cxbj").and_then(val_str),
             course_code,
-            teaching_class: item.get("jxbmc").and_then(val_str),
+            teaching_class,
             college: item
                 .get("kkxy")
                 .and_then(val_str)
@@ -121,11 +179,8 @@ pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListRespons
         });
     }
 
-    if source_items.len() != items.len() {
-        return Err(format!(
-            "{} 条考试记录无法解析，已保留上次安排",
-            source_items.len() - items.len()
-        ));
+    if items.is_empty() && source_items.len() > unpublished {
+        return Err("未能识别考试时间或课程，已保留上次安排，请核对教务系统".into());
     }
     let mut id_counts = HashMap::new();
     for item in &items {
@@ -149,17 +204,23 @@ pub fn parse_exams_json(raw: &str, synced_at: String) -> Result<ExamsListRespons
             }
         }
     }
-    items.sort_by(|a, b| a.starts_at.cmp(&b.starts_at));
+    items.sort_by(|a, b| match (&a.starts_at, &b.starts_at) {
+        (Some(left), Some(right)) => left.cmp(right),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.id.cmp(&b.id),
+    });
 
     let mut ids = std::collections::HashSet::new();
     if items.iter().any(|i| !ids.insert(&i.id)) {
         return Err("考试记录重复，已保留上次安排".into());
     }
+    let complete = source_items.len() == items.len() && unpublished == 0;
     Ok(ExamsListResponse {
         semester_label,
         items,
         last_synced_at: Some(synced_at),
-        can_match_rescheduled: true,
+        can_match_rescheduled: complete,
     })
 }
 
@@ -186,14 +247,18 @@ pub(super) struct ExamPages {
 }
 
 impl ExamPages {
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
     pub(super) fn push(
         &mut self,
         raw: &str,
         synced_at: String,
     ) -> Result<Option<ExamsListResponse>, String> {
-        parse_exams_json(raw, synced_at.clone())?;
-        let root: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        let page = root["items"].as_array().ok_or("缺少考试列表")?;
+        let root: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("解析教务考试安排 JSON 失败：{}", e))?;
+        let page = exam_rows(&root)?;
         if let Some(value) = root.get("totalCount") {
             let count = val_str(value)
                 .and_then(|s| s.parse::<usize>().ok())
@@ -219,7 +284,6 @@ impl ExamPages {
         } else if page.len() >= EXAMS_PAGE_SIZE {
             return Ok(None);
         }
-        let all = serde_json::json!({"items": self.rows});
-        parse_exams_json(&all.to_string(), synced_at).map(Some)
+        parse_exam_rows(&self.rows, synced_at).map(Some)
     }
 }
