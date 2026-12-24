@@ -1768,67 +1768,68 @@ const WeekGridView = memo(function WeekGridView({
             </div>
           )}
 
-          {isEmpty && (
-            <div
-              className="schedule-empty-mist"
-              data-testid={
-                hasAnyCourses
-                  ? "schedule-empty-week-banner"
-                  : "schedule-empty-banner"
-              }
-            >
-              <div className="schedule-empty-mist__content">
-                <span className="schedule-empty-mist__icon" aria-hidden="true">
-                  {hasAnyCourses ? (
-                    <CalendarDays size={18} strokeWidth={1.8} />
-                  ) : (
-                    <KeyRound size={18} strokeWidth={1.8} />
-                  )}
-                </span>
-                <p className="schedule-empty-mist__title">
-                  {hasAnyCourses ? "本周暂无排课" : "暂无课表数据"}
-                </p>
-                <p className="schedule-empty-mist__desc">
-                  {hasAnyCourses
-                    ? "可切换周次查看，或调整非本周课程显示"
-                    : emptyHint ?? "授权智慧门户自动导入本学期排课"}
-                </p>
-                <div className="schedule-empty-mist__actions">
-                  {hasAnyCourses ? (
-                    <button
-                      type="button"
-                      className="empty-state__btn empty-state__btn--primary has-chevron"
-                      onClick={onOpenScheduleEditor}
-                    >
-                      <span>课表设置</span>
-                      <ChevronRight
-                        size={14}
-                        strokeWidth={2}
-                        className="empty-state__btn-chevron"
-                        aria-hidden="true"
-                      />
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="empty-state__btn empty-state__btn--primary has-chevron"
-                      onClick={emptyHint ? onOpenScheduleEditor : onOpenAccountCenter}
-                      data-testid="schedule-empty-login-btn"
-                    >
-                      <span>{emptyHint ? "课程管理" : "去授权"}</span>
-                      <ChevronRight
-                        size={14}
-                        strokeWidth={2}
-                        className="empty-state__btn-chevron"
-                        aria-hidden="true"
-                      />
-                    </button>
-                  )}
-                </div>
+        </div>
+
+        {isEmpty && (
+          <div
+            className="schedule-empty-mist"
+            data-testid={
+              hasAnyCourses
+                ? "schedule-empty-week-banner"
+                : "schedule-empty-banner"
+            }
+          >
+            <div className="schedule-empty-mist__content">
+              <span className="schedule-empty-mist__icon" aria-hidden="true">
+                {hasAnyCourses ? (
+                  <CalendarDays size={18} strokeWidth={1.8} />
+                ) : (
+                  <KeyRound size={18} strokeWidth={1.8} />
+                )}
+              </span>
+              <p className="schedule-empty-mist__title">
+                {hasAnyCourses ? "本周暂无排课" : "暂无课表数据"}
+              </p>
+              <p className="schedule-empty-mist__desc">
+                {hasAnyCourses
+                  ? "可切换周次查看，或调整非本周课程显示"
+                  : emptyHint ?? "授权智慧门户自动导入本学期排课"}
+              </p>
+              <div className="schedule-empty-mist__actions">
+                {hasAnyCourses ? (
+                  <button
+                    type="button"
+                    className="empty-state__btn empty-state__btn--primary has-chevron"
+                    onClick={onOpenScheduleEditor}
+                  >
+                    <span>课表设置</span>
+                    <ChevronRight
+                      size={14}
+                      strokeWidth={2}
+                      className="empty-state__btn-chevron"
+                      aria-hidden="true"
+                    />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="empty-state__btn empty-state__btn--primary has-chevron"
+                    onClick={emptyHint ? onOpenScheduleEditor : onOpenAccountCenter}
+                    data-testid="schedule-empty-login-btn"
+                  >
+                    <span>{emptyHint ? "课程管理" : "去授权"}</span>
+                    <ChevronRight
+                      size={14}
+                      strokeWidth={2}
+                      className="empty-state__btn-chevron"
+                      aria-hidden="true"
+                    />
+                  </button>
+                )}
               </div>
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

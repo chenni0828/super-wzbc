@@ -1140,7 +1140,7 @@
   line-height: 1.5;
 }
 
-/* 周视图空态：中心径向柔雾自然羽化 + 极简引导 */
+/* 周视图空态：以整张周课表（含节次时间轴）为基准居中，中心径向柔雾自然羽化 + 极简引导 */
 .schedule-empty-mist {
   position: absolute;
   inset: 0;
