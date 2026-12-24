@@ -1,10 +1,12 @@
 use crate::features::cloud::models::{
-    AutoCloudSyncReport, CloudLoginInput, CloudRegisterInput, CloudRegisterResult,
-    CloudRuntimeConfig, CloudStatusOverview, CloudSyncNowInput, CloudSyncResult,
-    ExecuteRestoreInput, ExecuteRestoreResult, McpGrantView, OfficialBankDownload, ResolveConflictInput, RestorePreview,
-    SensitiveScanFinding, SyncConflictView, UpdateMcpGrantInput,
+    AutoCloudSyncReport, CloudLoginInput, CloudLoginReviewApplyInput, CloudLogoutInput,
+    CloudLogoutPreview, CloudRegisterInput, CloudRegisterResult, CloudRuntimeConfig,
+    CloudStatusOverview, CloudSyncNowInput, CloudSyncResult, ExecuteRestoreInput,
+    ExecuteRestoreResult, LoginReviewPreview, McpGrantView, OfficialBankDownload,
+    ResolveConflictInput, RestorePreview, SensitiveScanFinding, SyncConflictView,
+    UpdateMcpGrantInput,
 };
-use crate::features::cloud::service;
+use crate::features::cloud::{review, service};
 use crate::shared::storage::AppState;
 use crate::shared::ApiResponse;
 use tauri::State;
@@ -44,11 +46,35 @@ pub async fn cloud_login(
 }
 
 #[tauri::command]
-pub async fn cloud_logout(
+pub async fn cloud_prepare_login_review(
     state: State<'_, AppState>,
+) -> Result<ApiResponse<LoginReviewPreview>, String> {
+    Ok(review::prepare_login_review(&state).await)
+}
+
+#[tauri::command]
+pub async fn cloud_apply_login_review(
+    state: State<'_, AppState>,
+    input: CloudLoginReviewApplyInput,
 ) -> Result<ApiResponse<CloudStatusOverview>, String> {
     let _operation = state.cloud_operation.lock().await;
-    Ok(service::logout(&state).await)
+    Ok(review::apply_login_review(&state, input).await)
+}
+
+#[tauri::command]
+pub async fn cloud_prepare_logout(
+    state: State<'_, AppState>,
+) -> Result<ApiResponse<CloudLogoutPreview>, String> {
+    Ok(review::prepare_logout(&state).await)
+}
+
+#[tauri::command]
+pub async fn cloud_logout(
+    state: State<'_, AppState>,
+    input: Option<CloudLogoutInput>,
+) -> Result<ApiResponse<CloudStatusOverview>, String> {
+    let _operation = state.cloud_operation.lock().await;
+    Ok(review::logout(&state, input).await)
 }
 
 #[tauri::command]

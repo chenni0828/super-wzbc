@@ -205,6 +205,14 @@ pub fn build_full_whitelist_bundle_on_conn(
     prefs: &CloudSyncScopePreferences,
 ) -> Result<CloudSyncBundle, String> {
     let space = active_owner_space_id(conn)?;
+    build_full_whitelist_bundle_for_space_on_conn(conn, &space, prefs)
+}
+
+pub fn build_full_whitelist_bundle_for_space_on_conn(
+    conn: &Connection,
+    space: &str,
+    prefs: &CloudSyncScopePreferences,
+) -> Result<CloudSyncBundle, String> {
     let device_id = local_device_id(conn)?;
     let school_id = active_school_manifest().school_id.clone();
 

@@ -44,14 +44,20 @@ import type {
 } from "../features/question-bank/types";
 import { QUESTION_TYPE_LABELS } from "../features/question-bank/types";
 import type {
+  CloudLoginReviewApplyInput,
   CloudLoginInput,
+  CloudLogoutInput,
+  CloudLogoutPreview,
   CloudRegisterInput,
   CloudRuntimeConfig,
   CloudSessionView,
+  CloudSpaceDataSummary,
   CloudStatusOverview,
   CloudSyncNowInput,
   CloudSyncResult,
   ExecuteRestoreResult,
+  LoginReviewItem,
+  LoginReviewPreview,
   McpGrantView,
   RestorePreview,
   SensitiveScanFinding,
@@ -257,6 +263,23 @@ async function idbSetSpace(spaceId: string, value: string): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error("写入浏览器数据库失败"));
       tx.onabort = () => reject(tx.error ?? new Error("浏览器数据库写入事务已中止"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function idbDeleteSpaces(spaceIds: string[]): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
+  const db = await openWebDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const store = tx.objectStore(IDB_STORE);
+      for (const spaceId of spaceIds) store.delete(spaceId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("删除浏览器数据库缓存失败"));
+      tx.onabort = () => reject(tx.error ?? new Error("删除浏览器数据库缓存事务已中止"));
     });
   } finally {
     db.close();
@@ -903,6 +926,39 @@ function saveSpace(spaceId: string, space: WebSpaceStore): void {
         throw fallbackError instanceof Error ? fallbackError : error;
       }
     });
+}
+
+async function clearWebAccountSpaceCache(spaceId: string): Promise<void> {
+  const keys = [spaceId, `${spaceId}:pre_restore`];
+  await flushSpaceWrites();
+  let indexedDbError: unknown = null;
+  try {
+    await idbDeleteSpaces(keys);
+  } catch (error) {
+    indexedDbError = error;
+  }
+  for (const key of keys) {
+    memorySpaces.delete(key);
+    const storageKey = `${SPACE_STORAGE_PREFIX}${key}`;
+    memoryFallback.delete(storageKey);
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        if (typeof window.localStorage.removeItem === "function") {
+          window.localStorage.removeItem(storageKey);
+        }
+      }
+    } catch (error) {
+      throw new Error(
+        `清除浏览器本地缓存失败：${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+  await flushSpaceWrites();
+  if (indexedDbError) {
+    throw indexedDbError instanceof Error
+      ? indexedDbError
+      : new Error("清除浏览器数据库缓存失败");
+  }
 }
 
 function appendLog(
@@ -1947,6 +2003,200 @@ export async function verifyWebSession() {
   }
   verifiedSpace = meta.activeOwnerSpaceId;
   return true;
+}
+
+interface PreparedWebReview {
+  token: string;
+  userId: string;
+  ownerSpaceId: string;
+  items: LoginReviewItem[];
+  fingerprint: string;
+  expiresAt: number;
+}
+
+const webReviewPreviews = new Map<string, PreparedWebReview>();
+
+function webSpaceSummary(space: WebSpaceStore): CloudSpaceDataSummary {
+  const schedule = space.campusReplicas.schedule as { courses?: unknown[] } | null;
+  const exams = space.campusReplicas.exams as { items?: unknown[] } | null;
+  const tasks = space.campusReplicas.tasks as { items?: Array<{ status?: string }> } | null;
+  const taskItems = Array.isArray(tasks?.items) ? tasks.items : [];
+  return {
+    banks: space.banks.filter((bank) => !bank.deletedAt).length,
+    questions: space.questions.length,
+    countdowns: space.countdowns.length,
+    scheduleCourses: Array.isArray(schedule?.courses) ? schedule.courses.length : schedule ? 1 : 0,
+    scheduleUnscheduledCourses: 0,
+    campusExams: Array.isArray(exams?.items) ? exams.items.length : exams ? 1 : 0,
+    tasks: taskItems.length,
+    tasksPending: taskItems.filter((item) => item?.status === "pending").length,
+    tasksOverdue: taskItems.filter((item) => item?.status === "overdue").length,
+    tasksCompleted: taskItems.filter((item) => item?.status === "completed").length,
+  };
+}
+
+function webFullBackupPayload(
+  meta: WebGlobalMeta,
+  space: WebSpaceStore
+): Record<string, unknown> {
+  const prefs = space.cloudPreferences;
+  const bankIncluded = prefs.questionBank;
+  return {
+    schemaVersion: 1,
+    schoolId: meta.session?.schoolId ?? "",
+    exportedAt: nowIso(),
+    deviceId: meta.deviceId,
+    questionBankIncluded: bankIncluded,
+    banks: bankIncluded ? space.banks : [],
+    questions: bankIncluded ? space.questions : [],
+    bankExamLinks: [],
+    learningEvents: bankIncluded
+      ? space.learningEvents.map((event) => ({ ...event, syncedBatchId: null }))
+      : [],
+    questionStates: [],
+    examSessions: bankIncluded ? Object.values(space.examSessions) : [],
+    examItems: [],
+    countdowns: space.countdowns,
+    schedule: prefs.schedule ? space.campusReplicas.schedule : null,
+    exams: prefs.exams ? space.campusReplicas.exams : null,
+    tasks: prefs.tasks ? space.campusReplicas.tasks : null,
+    electricitySummary: prefs.electricitySummary
+      ? space.campusReplicas.electricitySummary
+      : null,
+    librarySeatSummary: prefs.librarySeatSummary
+      ? space.campusReplicas.librarySeatSummary
+      : null,
+    preferences: null,
+  };
+}
+
+async function webFullBackupFingerprint(
+  meta: WebGlobalMeta,
+  space: WebSpaceStore
+): Promise<string> {
+  const payload = { ...webFullBackupPayload(meta, space) };
+  delete payload.exportedAt;
+  return webHash(payload);
+}
+
+function webHasAnyData(space: WebSpaceStore): boolean {
+  return (
+    space.banks.length > 0 ||
+    space.questions.length > 0 ||
+    space.learningEvents.length > 0 ||
+    Object.keys(space.practiceSessions).length > 0 ||
+    Object.keys(space.examSessions).length > 0 ||
+    space.countdowns.length > 0 ||
+    space.campusReplicas.schedule !== null ||
+    space.campusReplicas.exams !== null ||
+    space.campusReplicas.tasks !== null ||
+    space.campusReplicas.electricitySummary !== null ||
+    space.campusReplicas.librarySeatSummary !== null
+  );
+}
+
+async function webUnsyncedCount(
+  meta: WebGlobalMeta,
+  space: WebSpaceStore
+): Promise<number> {
+  const pendingEvents = space.learningEvents.filter((event) => !event.syncedBatchId).length;
+  if (pendingEvents > 0) return pendingEvents;
+  if (!space.lastPayloadHash) return webHasAnyData(space) ? 1 : 0;
+  const currentHash = await webFullBackupFingerprint(meta, space);
+  return currentHash === space.lastPayloadHash ? 0 : 1;
+}
+
+async function webHash(value: unknown): Promise<string> {
+  return sha256Hex(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+async function webReviewFingerprint(account: WebSpaceStore, guest: WebSpaceStore): Promise<string> {
+  return webHash({ account, guest });
+}
+
+function webDiffFields(local: Record<string, unknown>, remote: Record<string, unknown> | null) {
+  if (!remote) return [];
+  const keys = new Set([...Object.keys(local), ...Object.keys(remote)]);
+  return Array.from(keys)
+    .filter((key) => JSON.stringify(local[key]) !== JSON.stringify(remote[key]))
+    .slice(0, 24)
+    .map((field) => ({ field, local: local[field] ?? null, remote: remote[field] ?? null }));
+}
+
+async function buildWebReviewItems(
+  guest: WebSpaceStore,
+  account: WebSpaceStore
+): Promise<LoginReviewItem[]> {
+  const items: LoginReviewItem[] = [];
+  const accountBanks = new Map(
+    account.banks.filter((bank) => !bank.deletedAt).map((bank) => [bank.id, bank])
+  );
+  for (const bank of guest.banks.filter((item) => !item.deletedAt)) {
+    const questions = guest.questions.filter((question) => question.bankId === bank.id);
+    const remoteBank = accountBanks.get(bank.id);
+    const remoteQuestions = remoteBank
+      ? account.questions.filter((question) => question.bankId === remoteBank.id)
+      : [];
+    const localHash = await webHash({ bank, questions });
+    const remoteHash = remoteBank
+      ? await webHash({ bank: remoteBank, questions: remoteQuestions })
+      : null;
+    if (remoteHash === localHash) continue;
+    items.push({
+      itemId: `local:bank:${bank.id}`,
+      category: "bank",
+      entityId: bank.id,
+      title: bank.name,
+      sourceSpace: "local",
+      status: remoteBank ? "different" : "local_only",
+      localUpdatedAt: bank.updatedAt,
+      remoteUpdatedAt: remoteBank?.updatedAt ?? null,
+      localHash,
+      remoteHash,
+      fields: remoteBank
+        ? webDiffFields(
+            {
+              name: bank.name,
+              description: bank.description,
+              questionCount: questions.length,
+            },
+            {
+              name: remoteBank.name,
+              description: remoteBank.description,
+              questionCount: remoteQuestions.length,
+            }
+          )
+        : [],
+      recommended: remoteBank ? "keep_both" : "keep_local",
+    });
+  }
+  const accountCountdowns = new Map(account.countdowns.map((item) => [item.id, item]));
+  for (const countdown of guest.countdowns) {
+    const remote = accountCountdowns.get(countdown.id) ?? null;
+    const localHash = await webHash(countdown);
+    const remoteHash = remote ? await webHash(remote) : null;
+    if (remoteHash === localHash) continue;
+    items.push({
+      itemId: `local:countdown:${countdown.id}`,
+      category: "countdown",
+      entityId: countdown.id,
+      title: countdown.title,
+      sourceSpace: "local",
+      status: remote ? "different" : "local_only",
+      localUpdatedAt: countdown.updatedAt ?? null,
+      remoteUpdatedAt: remote?.updatedAt ?? null,
+      localHash,
+      remoteHash,
+      fields: remote
+        ? webDiffFields(
+            countdown as unknown as Record<string, unknown>,
+            remote as unknown as Record<string, unknown>
+          )
+        : [],
+      recommended: remote ? "keep_both" : "keep_local",
+    });
+  }
+  return items;
 }
 
 /**
@@ -3242,6 +3492,118 @@ async function handleWebCommandInner<T>(
       return callCoreApiFromWeb<T>(meta.runtimeConfig, "POST", "/auth/register", false, req);
     }
 
+    case "cloud_prepare_login_review": {
+      if (!meta.session) return err("UNAUTHENTICATED", "请先登录云账号");
+      const guest = loadSpace("local");
+      const account = loadSpace(spaceId);
+      const items = await buildWebReviewItems(guest, account);
+      const now = Date.now();
+      for (const [key, value] of webReviewPreviews) {
+        if (value.expiresAt <= now) webReviewPreviews.delete(key);
+      }
+      const token = randomId("review");
+      webReviewPreviews.set(token, {
+        token,
+        userId: meta.session.userId,
+        ownerSpaceId: spaceId,
+        items,
+        fingerprint: await webReviewFingerprint(account, guest),
+        expiresAt: now + 600_000,
+      });
+      const preview: LoginReviewPreview = {
+        token,
+        userId: meta.session.userId,
+        ownerSpaceId: spaceId,
+        remoteHeadVersion: account.cloudVersion,
+        remoteFileId: null,
+        generatedAt: nowIso(),
+        localSummary: webSpaceSummary(account),
+        guestSummary: webSpaceSummary(guest),
+        items,
+      };
+      return ok(preview as T, "已生成登录数据核对预览");
+    }
+
+    case "cloud_apply_login_review": {
+      const req = input as unknown as CloudLoginReviewApplyInput;
+      const prepared = webReviewPreviews.get(req.token);
+      if (!prepared) {
+        return err("VALIDATION_ERROR", "登录核对已过期，请重新核对");
+      }
+      if (
+        !meta.session ||
+        prepared.userId !== meta.session.userId ||
+        prepared.ownerSpaceId !== spaceId
+      ) {
+        webReviewPreviews.delete(req.token);
+        return err("SESSION_EXPIRED", "账号已切换，请重新核对登录数据");
+      }
+      const guest = loadSpace("local");
+      const account = loadSpace(spaceId);
+      if ((await webReviewFingerprint(account, guest)) !== prepared.fingerprint) {
+        webReviewPreviews.delete(req.token);
+        return err("VALIDATION_ERROR", "本机数据已变化，请重新核对");
+      }
+      for (const decision of req.decisions) {
+        const item = prepared.items.find((entry) => entry.itemId === decision.itemId);
+        if (!item) continue;
+        if (decision.resolution !== "keep_local" && decision.resolution !== "keep_both") {
+          continue;
+        }
+        if (item.category === "bank") {
+          const bank = guest.banks.find((entry) => entry.id === item.entityId);
+          if (!bank) continue;
+          const questions = guest.questions.filter((entry) => entry.bankId === bank.id);
+          const conflict = account.banks.some((entry) => entry.id === bank.id);
+          const bankId = conflict ? randomId("bank") : bank.id;
+          account.banks.push({
+            ...bank,
+            id: bankId,
+            name: conflict ? `${bank.name}（副本）` : bank.name,
+          });
+          for (const question of questions) {
+            const questionConflict = account.questions.some((entry) => entry.id === question.id);
+            account.questions.push({
+              ...question,
+              id: questionConflict ? randomId("q") : question.id,
+              bankId,
+            });
+          }
+          guest.banks = guest.banks.filter((entry) => entry.id !== bank.id);
+          guest.questions = guest.questions.filter((entry) => entry.bankId !== bank.id);
+        } else if (item.category === "countdown") {
+          const countdown = guest.countdowns.find((entry) => entry.id === item.entityId);
+          if (!countdown) continue;
+          const conflict = account.countdowns.some((entry) => entry.id === countdown.id);
+          account.countdowns.push({
+            ...countdown,
+            id: conflict ? randomId("countdown") : countdown.id,
+            title: conflict ? `${countdown.title}（副本）` : countdown.title,
+          });
+          guest.countdowns = guest.countdowns.filter((entry) => entry.id !== countdown.id);
+        }
+      }
+      saveSpace("local", guest);
+      saveSpace(spaceId, account);
+      webReviewPreviews.delete(req.token);
+      return handleWebCommand<T>("cloud_get_status", { refreshRemote: false });
+    }
+
+    case "cloud_prepare_logout": {
+      if (!meta.session) return err("UNAUTHENTICATED", "请先登录云账号");
+      const accountSpaceId = meta.session.ownerSpaceId;
+      const account = loadSpace(accountSpaceId);
+      const unsyncedCount = await webUnsyncedCount(meta, account);
+      const preview: CloudLogoutPreview = {
+        userId: meta.session.userId,
+        email: meta.session.email,
+        ownerSpaceId: accountSpaceId,
+        summary: webSpaceSummary(account),
+        unsyncedCount,
+      };
+      return ok(preview as T, "已读取退出账号的数据摘要");
+    }
+
     case "cloud_login": {
       const req = input as unknown as CloudLoginInput;
       const cfg = meta.runtimeConfig;
@@ -3271,6 +3633,7 @@ async function handleWebCommandInner<T>(
       }
       const p = headRes.data.profile;
       const nextSpaceId = `user:${p.userId}`;
+      webReviewPreviews.clear();
       meta.session = {
         userId: p.userId,
         email: p.email,
@@ -3338,6 +3701,7 @@ async function handleWebCommandInner<T>(
             targetSpace.cloudVersion = remoteHead?.backupRefs?.find(ref => ref.fileId === latestFullFileId)?.version ?? 0;
             if (targetSpace.cloudVersion < remoteHeadVersion) await pullProgress(meta, targetSpace);
             targetSpace.lastFullSyncAt = nowIso();
+            targetSpace.lastPayloadHash = await webFullBackupFingerprint(meta, targetSpace);
             appendLog(
               targetSpace,
               "cloud_sync",
@@ -3376,6 +3740,32 @@ async function handleWebCommandInner<T>(
     }
 
     case "cloud_logout": {
+      const req = input as Partial<CloudLogoutInput>;
+      const choice = req.choice === "follow_account" ? "follow_account" : "keep_local";
+      if (!meta.session) return err("UNAUTHENTICATED", "请先登录云账号");
+      const accountSpaceId = meta.session.ownerSpaceId;
+      if (
+        !accountSpaceId.startsWith("user:") ||
+        meta.activeOwnerSpaceId !== accountSpaceId
+      ) {
+        return err("SESSION_EXPIRED", "账号状态已变化，请重新登录");
+      }
+      const account = loadSpace(accountSpaceId);
+      const unsyncedCount = await webUnsyncedCount(meta, account);
+      if (choice === "follow_account" && unsyncedCount > 0) {
+        return err(
+          "VALIDATION_ERROR",
+          "当前账号还有未同步数据，请先同步或选择保留在本机"
+        );
+      }
+      if (choice === "follow_account") {
+        try {
+          await clearWebAccountSpaceCache(accountSpaceId);
+        } catch {
+          return err("INTERNAL_ERROR", "清除本机缓存失败，请稍后重试");
+        }
+      }
+      webReviewPreviews.clear();
       try {
         const client = createAppwriteClient(
           meta.runtimeConfig.appwriteEndpoint,
@@ -3553,31 +3943,7 @@ async function handleWebCommandInner<T>(
               deviceId: meta.deviceId,
               events: unsyncedEvents,
             }
-          : {
-              schemaVersion: 1,
-              schoolId: meta.session.schoolId,
-              exportedAt: nowIso(),
-              deviceId: meta.deviceId,
-              questionBankIncluded: bankIncluded,
-              banks: bankIncluded ? space.banks : [],
-              questions: bankIncluded ? space.questions : [],
-              bankExamLinks: [],
-            learningEvents: bankIncluded ? space.learningEvents.map(event => ({ ...event, syncedBatchId: null })) : [],
-              questionStates: [],
-              examSessions: bankIncluded ? Object.values(space.examSessions) : [],
-              examItems: [],
-              countdowns: space.countdowns,
-              schedule: space.cloudPreferences.schedule ? space.campusReplicas.schedule : null,
-              exams: space.cloudPreferences.exams ? space.campusReplicas.exams : null,
-              tasks: space.cloudPreferences.tasks ? space.campusReplicas.tasks : null,
-              electricitySummary: space.cloudPreferences.electricitySummary
-                ? space.campusReplicas.electricitySummary
-                : null,
-              librarySeatSummary: space.cloudPreferences.librarySeatSummary
-                ? space.campusReplicas.librarySeatSummary
-                : null,
-              preferences: null,
-            };
+          : webFullBackupPayload(meta, space);
 
       const rawBytes = new TextEncoder().encode(JSON.stringify(payloadObj));
       const gz = await gzipBytes(rawBytes);

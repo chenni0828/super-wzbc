@@ -97,6 +97,90 @@ pub struct CloudStatusOverview {
     pub open_conflict_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSpaceDataSummary {
+    pub banks: usize,
+    pub questions: usize,
+    pub countdowns: usize,
+    pub schedule_courses: usize,
+    pub schedule_unscheduled_courses: usize,
+    pub campus_exams: usize,
+    pub tasks: usize,
+    pub tasks_pending: usize,
+    pub tasks_overdue: usize,
+    pub tasks_completed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginReviewField {
+    pub field: String,
+    pub local: Value,
+    pub remote: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginReviewItem {
+    pub item_id: String,
+    pub category: String,
+    pub entity_id: String,
+    pub title: String,
+    pub source_space: String,
+    pub status: String,
+    pub local_updated_at: Option<String>,
+    pub remote_updated_at: Option<String>,
+    pub local_hash: Option<String>,
+    pub remote_hash: Option<String>,
+    pub fields: Vec<LoginReviewField>,
+    pub recommended: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginReviewPreview {
+    pub token: String,
+    pub user_id: String,
+    pub owner_space_id: String,
+    pub remote_head_version: u64,
+    pub remote_file_id: Option<String>,
+    pub generated_at: String,
+    pub local_summary: CloudSpaceDataSummary,
+    pub guest_summary: CloudSpaceDataSummary,
+    pub items: Vec<LoginReviewItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginMergeDecision {
+    pub item_id: String,
+    pub resolution: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudLoginReviewApplyInput {
+    pub token: String,
+    pub decisions: Vec<LoginMergeDecision>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudLogoutPreview {
+    pub user_id: String,
+    pub email: String,
+    pub owner_space_id: String,
+    pub summary: CloudSpaceDataSummary,
+    pub unsynced_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudLogoutInput {
+    pub choice: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudRegisterInput {

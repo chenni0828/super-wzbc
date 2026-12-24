@@ -25,20 +25,26 @@ import {
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import {
-  claimLocalDataToCloud,
+  applyLoginReview,
   deleteCloudAccount,
   downloadOfficialBank,
   getCloudStatus,
   loginCloudAccount,
   logoutCloudAccount,
+  prepareLoginReview,
+  prepareLogout,
   registerCloudAccount,
   saveCloudRuntimeConfig,
   syncCloudNow,
+  type CloudLogoutPreview,
   type CloudRuntimeConfig,
   type CloudStatusOverview,
+  type LoginMergeDecision,
+  type LoginReviewPreview,
   type OfficialBankView,
   type SensitiveScanFinding,
 } from "./api";
+import { LoginReviewDialog, LogoutDialog } from "./CloudDataReview";
 import { commitBankImport, listQuestionBanks } from "../question-bank/api";
 import { checkOfficialBank } from "../../../cloud/shared/officialBank";
 import "./cloud.css";
@@ -121,6 +127,12 @@ export function CloudAccountPage({
   const [notice, setNotice] = useState<{ message: string; tone: FloatingNoticeTone } | null>(
     null
   );
+  const [reviewPreview, setReviewPreview] = useState<LoginReviewPreview | null>(null);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [logoutPreview, setLogoutPreview] = useState<CloudLogoutPreview | null>(null);
+  const [logoutBusy, setLogoutBusy] = useState(false);
+  const [logoutSyncing, setLogoutSyncing] = useState(false);
+  const reviewCheckedRef = useRef(false);
 
   // 表单字段
   const [email, setEmail] = useState("");
@@ -255,6 +267,8 @@ export function CloudAccountPage({
         setLoginPassword("");
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
+        reviewCheckedRef.current = true;
+        void openLoginReview();
       } else {
         setNotice({ message: res.message, tone: "error" });
       }
@@ -263,35 +277,90 @@ export function CloudAccountPage({
     }
   };
 
-  const handleLogout = async () => {
-    setBusy(true);
+  const openLoginReview = async () => {
+    setReviewBusy(true);
     try {
-      const res = await logoutCloudAccount();
-      if (res.ok && res.data) {
-        applyStatus(res.data);
-        onDataChanged?.();
-        setNotice({ message: res.message, tone: "info" });
-      } else {
+      const res = await prepareLoginReview();
+      if (res.ok && res.data && res.data.items.length > 0) {
+        setReviewPreview(res.data);
+      } else if (!res.ok && res.code !== "NOT_IMPLEMENTED") {
         setNotice({ message: res.message, tone: "error" });
       }
     } finally {
-      setBusy(false);
+      setReviewBusy(false);
     }
   };
 
-  const handleClaimLocal = async () => {
-    setBusy(true);
+  useEffect(() => {
+    if (webEntry || statusLoading || !status?.session || reviewCheckedRef.current) return;
+    reviewCheckedRef.current = true;
+    void openLoginReview();
+  }, [webEntry, statusLoading, status?.session]);
+
+  const handleApplyReview = async (decisions: LoginMergeDecision[]) => {
+    if (!reviewPreview) return;
+    setReviewBusy(true);
     try {
-      const res = await claimLocalDataToCloud();
+      const res = await applyLoginReview({
+        token: reviewPreview.token,
+        decisions,
+      });
       if (res.ok && res.data) {
         applyStatus(res.data);
+        setReviewPreview(null);
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
       } else {
         setNotice({ message: res.message, tone: "error" });
       }
     } finally {
-      setBusy(false);
+      setReviewBusy(false);
+    }
+  };
+
+  const openLogout = async () => {
+    setLogoutBusy(true);
+    try {
+      const res = await prepareLogout();
+      if (res.ok && res.data) {
+        setLogoutPreview(res.data);
+      } else {
+        setNotice({ message: res.message, tone: "error" });
+      }
+    } finally {
+      setLogoutBusy(false);
+    }
+  };
+
+  const chooseLogout = async (choice: "keep_local" | "follow_account") => {
+    setLogoutBusy(true);
+    try {
+      const res = await logoutCloudAccount({ choice });
+      if (res.ok && res.data) {
+        applyStatus(res.data);
+        setLogoutPreview(null);
+        setReviewPreview(null);
+        onDataChanged?.();
+        setNotice({ message: res.message, tone: "info" });
+      } else {
+        setNotice({ message: res.message, tone: "error" });
+      }
+    } finally {
+      setLogoutBusy(false);
+    }
+  };
+
+  const syncThenLogout = async () => {
+    setLogoutSyncing(true);
+    try {
+      const syncRes = await syncCloudNow({ lane: "full_backup" });
+      if (!syncRes.ok) {
+        setNotice({ message: syncRes.message, tone: "error" });
+        return;
+      }
+      await chooseLogout("follow_account");
+    } finally {
+      setLogoutSyncing(false);
     }
   };
 
@@ -684,15 +753,15 @@ export function CloudAccountPage({
             {status?.hasUnclaimedLocalData && (
               <div className="cloud-warning-strip">
                 <strong>检测到本机访客空间有未归属数据：</strong>
-                您可以将此前在访客模式导入的题库、倒计时与课表安全认领到当前云账号空间。
+                这些数据目前不会显示在当前云账号空间。点击“核对并认领”查看数量与差异后，再决定哪些迁移。
                 <div className="cloud-actions" style={{ marginTop: 10 }}>
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={busy}
-                    onClick={() => void handleClaimLocal()}
+                    disabled={busy || reviewBusy}
+                    onClick={() => void openLoginReview()}
                   >
-                    确认认领本机数据
+                    核对并认领
                   </button>
                 </div>
               </div>
@@ -853,7 +922,7 @@ export function CloudAccountPage({
               type="button"
               className="btn-secondary"
               disabled={busy}
-              onClick={() => void handleLogout()}
+              onClick={() => void openLogout()}
             >
               <LogOut size={15} strokeWidth={2} aria-hidden="true" />
               <span>退出云账号</span>
@@ -1066,6 +1135,22 @@ export function CloudAccountPage({
           </div>
         </div>
       </ModalSheet>
+      <LoginReviewDialog
+        preview={reviewPreview}
+        busy={reviewBusy}
+        onClose={() => setReviewPreview(null)}
+        onApply={(decisions) => void handleApplyReview(decisions)}
+      />
+      <LogoutDialog
+        preview={logoutPreview}
+        busy={logoutBusy}
+        syncing={logoutSyncing}
+        onClose={() => {
+          if (!logoutBusy && !logoutSyncing) setLogoutPreview(null);
+        }}
+        onChoose={(choice) => void chooseLogout(choice)}
+        onSyncThenLogout={() => void syncThenLogout()}
+      />
     </div>
   );
 }

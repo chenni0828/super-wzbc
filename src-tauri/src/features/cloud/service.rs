@@ -1299,7 +1299,7 @@ pub async fn resolve_conflict(
     resp
 }
 
-async fn download_backup_payload(
+pub(super) async fn download_backup_payload(
     state: &AppState,
     file_id: &str,
 ) -> Result<(String, Option<String>), CoreApiError> {

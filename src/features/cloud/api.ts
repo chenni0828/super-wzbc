@@ -81,6 +81,74 @@ export interface CloudStatusOverview {
   openConflictCount: number;
 }
 
+export interface CloudSpaceDataSummary {
+  banks: number;
+  questions: number;
+  countdowns: number;
+  scheduleCourses: number;
+  scheduleUnscheduledCourses: number;
+  campusExams: number;
+  tasks: number;
+  tasksPending: number;
+  tasksOverdue: number;
+  tasksCompleted: number;
+}
+
+export interface LoginReviewField {
+  field: string;
+  local: unknown;
+  remote: unknown;
+}
+
+export interface LoginReviewItem {
+  itemId: string;
+  category: string;
+  entityId: string;
+  title: string;
+  sourceSpace: "account" | "local" | string;
+  status: "local_only" | "remote_only" | "different" | string;
+  localUpdatedAt: string | null;
+  remoteUpdatedAt: string | null;
+  localHash: string | null;
+  remoteHash: string | null;
+  fields: LoginReviewField[];
+  recommended: "keep_local" | "use_remote" | "keep_both" | string;
+}
+
+export interface LoginReviewPreview {
+  token: string;
+  userId: string;
+  ownerSpaceId: string;
+  remoteHeadVersion: number;
+  remoteFileId: string | null;
+  generatedAt: string;
+  localSummary: CloudSpaceDataSummary;
+  guestSummary: CloudSpaceDataSummary;
+  items: LoginReviewItem[];
+}
+
+export interface LoginMergeDecision {
+  itemId: string;
+  resolution: "keep_local" | "use_remote" | "keep_both" | "skip" | string;
+}
+
+export interface CloudLoginReviewApplyInput {
+  token: string;
+  decisions: LoginMergeDecision[];
+}
+
+export interface CloudLogoutPreview {
+  userId: string;
+  email: string;
+  ownerSpaceId: string;
+  summary: CloudSpaceDataSummary;
+  unsyncedCount: number;
+}
+
+export interface CloudLogoutInput {
+  choice: "keep_local" | "follow_account";
+}
+
 export interface CloudRegisterInput {
   inviteCode: string;
   email: string;
@@ -239,8 +307,40 @@ export function loginCloudAccount(
   );
 }
 
-export function logoutCloudAccount(): Promise<ApiResponse<CloudStatusOverview>> {
-  return invokeBackend<CloudStatusOverview>("cloud_logout", undefined, () => NOT_AVAILABLE());
+export function prepareLoginReview(): Promise<ApiResponse<LoginReviewPreview>> {
+  return invokeBackend<LoginReviewPreview>(
+    "cloud_prepare_login_review",
+    undefined,
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function applyLoginReview(
+  input: CloudLoginReviewApplyInput
+): Promise<ApiResponse<CloudStatusOverview>> {
+  return invokeBackend<CloudStatusOverview>(
+    "cloud_apply_login_review",
+    { input },
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function prepareLogout(): Promise<ApiResponse<CloudLogoutPreview>> {
+  return invokeBackend<CloudLogoutPreview>(
+    "cloud_prepare_logout",
+    undefined,
+    () => NOT_AVAILABLE()
+  );
+}
+
+export function logoutCloudAccount(
+  input?: CloudLogoutInput
+): Promise<ApiResponse<CloudStatusOverview>> {
+  return invokeBackend<CloudStatusOverview>(
+    "cloud_logout",
+    input ? { input } : undefined,
+    () => NOT_AVAILABLE()
+  );
 }
 
 export function claimLocalDataToCloud(): Promise<ApiResponse<CloudStatusOverview>> {
