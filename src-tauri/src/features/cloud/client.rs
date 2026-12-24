@@ -37,7 +37,7 @@ pub struct CloudHttpClient {
 impl CloudHttpClient {
     pub fn new() -> Result<Self, String> {
         let http = reqwest::Client::builder()
-            .user_agent("SuperWZBC/0.3.1")
+            .user_agent("SuperWZBC/0.3.2")
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
