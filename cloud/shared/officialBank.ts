@@ -12,7 +12,7 @@ export function checkOfficialBank(text: string): { count: number; error: string 
     return { count: 0, error: "请检查 JSON 或每行一道题的格式" };
   }
   if (!Array.isArray(rows) || !rows.length) return { count: 0, error: "题库不能为空" };
-  const seen = new Set<string>();
+  const occurrences = new Map<string, number>();
   for (const [index, raw] of rows.entries()) {
     const fail = (reason: string) => ({ count: rows.length, error: `第 ${index + 1} 题${reason}` });
     const row = raw as Record<string, unknown> | null;
@@ -21,9 +21,10 @@ export function checkOfficialBank(text: string): { count: number; error: string 
     const type = String(row.t ?? row.questionType ?? "single");
     const source = String(row.sourceId ?? "").trim();
     const key = type + ":" + (source ? "id:" + source : "stem:" + stem.replace(/\s/g, "").toLowerCase());
-    if (seen.has(key)) return fail("与前面题目重复");
-    seen.add(key);
-    row.officialKey = key;
+    // 保留原题标识，同一标识的后续题目按出现顺序独立更新。
+    const occurrence = (occurrences.get(key) ?? 0) + 1;
+    occurrences.set(key, occurrence);
+    row.officialKey = occurrence === 1 ? key : `repeat:${occurrence}:${key}`;
     const answer = row.a ?? row.answer;
     if (answer == null || !String(answer).trim()) return fail("缺少答案");
     if (["single", "single_choice", "multi", "multiple", "multiple_choice"].includes(type)) {
