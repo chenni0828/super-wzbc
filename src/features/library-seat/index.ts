@@ -8,18 +8,12 @@ export {
 export {
   cancelLibrarySeat,
   createEmptyLibrarySeatSnapshot,
-  createIdleAutoAssistStatus,
-  getAutoAssistStatus,
   getLibrarySeatSnapshot,
-  LIBRARY_SEAT_AUTO_STATUS_EVENT,
   openLibrarySeatOfficialPage,
   refreshAllLibrarySeatZones,
   refreshLibrarySeatZone,
   refreshMyLibrarySeat,
   reserveLibrarySeat,
-  startAutoAssist,
-  stopAutoAssist,
-  subscribeAutoAssistStatus,
   VALID_LIBRARY_ZONE_CATALOG,
 } from "./api";
 export {
@@ -37,10 +31,6 @@ export {
   SEAT_GUIDE_VERSION,
 } from "./seatViewUtils";
 export type {
-  AutoAssistLogEntry,
-  AutoAssistPhase,
-  AutoAssistStartInput,
-  AutoAssistStatus,
   LibrarySeatSnapshot,
   MySeatSnapshot,
   OpenOfficialPageInput,

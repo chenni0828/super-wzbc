@@ -17,17 +17,12 @@ import type { AccountConnectionStatus } from "../account/types";
 import {
   cancelLibrarySeat,
   createEmptyLibrarySeatSnapshot,
-  createIdleAutoAssistStatus,
-  getAutoAssistStatus,
   getLibrarySeatSnapshot,
   openLibrarySeatOfficialPage,
   refreshAllLibrarySeatZones,
   refreshLibrarySeatZone,
   refreshMyLibrarySeat,
   reserveLibrarySeat,
-  startAutoAssist,
-  stopAutoAssist,
-  subscribeAutoAssistStatus,
   subscribeLibrarySeatSyncProgress,
   VALID_LIBRARY_ZONE_CATALOG,
 } from "./api";
@@ -38,16 +33,12 @@ import {
   type PendingSeatModalAction,
 } from "./SeatActionModal";
 import { SeatGuideModal } from "./SeatGuideModal";
-import { SeatWatchModal } from "./SeatWatchModal";
-import { SeatWatchStatusBar } from "./SeatWatchStatusBar";
 import {
   computeShanghaiServiceWindow,
   hasReadSeatGuide,
   markSeatGuideRead,
 } from "./seatViewUtils";
 import type {
-  AutoAssistStartInput,
-  AutoAssistStatus,
   LibrarySeatSnapshot,
   LibrarySeatSyncProgress,
   SeatItem,
@@ -81,8 +72,6 @@ interface LibrarySeatDetailPageProps {
   onOpenAccountCenter: () => void;
   /** 可选外部注入快照，便于确定性冒烟测试 */
   snapshotOverride?: LibrarySeatSnapshot | null;
-  /** 可选外部注入空位提醒状态，便于确定性冒烟测试 */
-  autoStatusOverride?: AutoAssistStatus | null;
 }
 
 export function LibrarySeatDetailPage({
@@ -90,7 +79,6 @@ export function LibrarySeatDetailPage({
   onBack,
   onOpenAccountCenter,
   snapshotOverride,
-  autoStatusOverride,
 }: LibrarySeatDetailPageProps) {
   const [fetchedSnapshot, setFetchedSnapshot] =
     useState<LibrarySeatSnapshot | null>(() =>
@@ -109,13 +97,9 @@ export function LibrarySeatDetailPage({
       snapshotOverride?.mySeat.zone ??
       VALID_LIBRARY_ZONE_CATALOG[0].zone
   );
-  const [autoStatus, setAutoStatus] = useState<AutoAssistStatus>(
-    () => autoStatusOverride ?? createIdleAutoAssistStatus()
-  );
   const [guideOpen, setGuideOpen] = useState<boolean>(
     () => snapshotOverride === undefined && !hasReadSeatGuide()
   );
-  const [watchModalOpen, setWatchModalOpen] = useState(false);
   const [pendingModal, setPendingModal] =
     useState<PendingSeatModalAction | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -130,14 +114,6 @@ export function LibrarySeatDetailPage({
     Record<string, ZoneSummary>
   >({});
   const autoRefreshedKeyRef = useRef<number | null>(null);
-  const selectedZoneRef = useRef(selectedZone);
-  selectedZoneRef.current = selectedZone;
-
-  const lastAssistEventRef = useRef<{
-    phase: AutoAssistStatus["phase"] | null;
-    zone: string | null;
-    avail: number | null;
-  }>({ phase: null, zone: null, avail: null });
 
   const liveNowMs = useLiveClock({
     intervalMs: 30_000,
@@ -150,8 +126,6 @@ export function LibrarySeatDetailPage({
       | "refresh-zone"
       | "refresh-all"
       | "open-official"
-      | "assist-start"
-      | "assist-stop"
       | "seat-mutation"
     >();
   const busy = busyMode !== null;
@@ -240,75 +214,6 @@ export function LibrarySeatDetailPage({
       }
     };
   }, [snapshotOverride]);
-
-  useEffect(() => {
-    if (autoStatusOverride !== undefined) return;
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-
-    void getAutoAssistStatus().then((res) => {
-      if (!cancelled && res.ok && res.data) {
-        setAutoStatus(res.data);
-      }
-    });
-
-    void subscribeAutoAssistStatus((payload) => {
-      if (cancelled) return;
-      setAutoStatus(payload);
-
-      const prev = lastAssistEventRef.current;
-      const phaseChanged = prev.phase !== payload.phase;
-      const zoneChanged = prev.zone !== payload.targetZone;
-      const availChanged =
-        payload.lastZoneAvailableCount != null &&
-        prev.avail !== payload.lastZoneAvailableCount;
-      lastAssistEventRef.current = {
-        phase: payload.phase,
-        zone: payload.targetZone,
-        avail: payload.lastZoneAvailableCount,
-      };
-
-      const shouldReloadSnapshot =
-        payload.phase === "candidateFound" ||
-        (phaseChanged &&
-          (payload.phase === "polling" || payload.phase === "stopped")) ||
-        zoneChanged ||
-        availChanged;
-
-      if (shouldReloadSnapshot) {
-        const reloadZone =
-          payload.candidates[0]?.zone ??
-          payload.targetZone ??
-          selectedZoneRef.current;
-        void getLibrarySeatSnapshot(reloadZone).then((res) => {
-          if (!cancelled && res.ok && res.data) {
-            setFetchedSnapshot(res.data);
-            writeMemorySnapshot(
-              LIBRARY_SEAT_SNAPSHOT_CACHE_KEY,
-              res.data,
-              refreshKey
-            );
-          }
-        });
-      }
-      if (payload.phase === "sessionExpired") {
-        setSessionStatus("expired");
-      }
-    }).then((dispose) => {
-      if (cancelled) {
-        dispose();
-      } else {
-        unlisten = dispose;
-      }
-    });
-
-    return () => {
-      cancelled = true;
-      if (unlisten) {
-        unlisten();
-      }
-    };
-  }, [autoStatusOverride, refreshKey]);
 
   const applySnapshotResult = (
     res: {
@@ -462,34 +367,6 @@ export function LibrarySeatDetailPage({
       setFeedback(res.message);
     });
 
-  const handleStartAssist = (input: AutoAssistStartInput) =>
-    runAction("assist-start", async () => {
-      const res = await startAutoAssist(input);
-      if (!mountedRef.current) return;
-      if (res.data) {
-        setAutoStatus(res.data);
-      }
-      if (res.ok) {
-        setWatchModalOpen(false);
-      }
-      if (res.code === "SESSION_EXPIRED") {
-        setSessionStatus("expired");
-      }
-      setFeedbackTone(res.ok ? "info" : "error");
-      setFeedback(res.message);
-    });
-
-  const handleStopAssist = () =>
-    runAction("assist-stop", async () => {
-      const res = await stopAutoAssist();
-      if (!mountedRef.current) return;
-      if (res.data) {
-        setAutoStatus(res.data);
-      }
-      setFeedbackTone(res.ok ? "info" : "error");
-      setFeedback(res.message);
-    });
-
   const handleClickSeat = (seat: SeatItem) => {
     if (seat.status === "available") {
       setPendingModal({ kind: "reserve", seat });
@@ -545,10 +422,6 @@ export function LibrarySeatDetailPage({
     snapshotOverride !== undefined
       ? effectiveSnapshot.openWindow
       : computeShanghaiServiceWindow(liveNowMs);
-  const effectiveAutoStatus =
-    autoStatusOverride !== undefined
-      ? autoStatusOverride ?? createIdleAutoAssistStatus()
-      : autoStatus;
 
   const liveZones = useMemo(() => {
     if (Object.keys(liveZoneOverrides).length === 0) {
@@ -643,31 +516,16 @@ export function LibrarySeatDetailPage({
         onOpenAccountCenter={onOpenAccountCenter}
       />
 
-      {!effectiveSnapshot.mySeat.hasSeat && (
-        <SeatWatchStatusBar
-          status={effectiveAutoStatus}
-          hasMySeat={effectiveSnapshot.mySeat.hasSeat}
-          busy={busy}
-          onStop={handleStopAssist}
-          onSelectCandidate={(seat) =>
-            setPendingModal({ kind: "reserve", seat })
-          }
-          onOpenAccountCenter={onOpenAccountCenter}
-        />
-      )}
-
       <ZoneSeatExplorer
         zones={liveZones}
         selectedZoneName={selectedZone}
         activeZone={effectiveSnapshot.activeZone}
         hasMySeat={effectiveSnapshot.mySeat.hasSeat}
-        isWatchRunning={effectiveAutoStatus.running}
         busy={busy}
         refreshingZone={busyMode === "refresh-zone"}
         syncProgress={effectiveSyncProgress}
         onSelectZone={handleSelectZone}
         onRefreshZone={handleRefreshZone}
-        onOpenWatchModal={() => setWatchModalOpen(true)}
         onClickSeat={handleClickSeat}
       />
 
@@ -688,17 +546,6 @@ export function LibrarySeatDetailPage({
       </div>
 
       <SeatGuideModal open={guideOpen} onClose={handleCloseGuide} />
-
-      <SeatWatchModal
-        open={watchModalOpen}
-        zones={liveZones}
-        activeZone={effectiveSnapshot.activeZone}
-        defaultZone={selectedZone}
-        isWindowOpen={effectiveOpenWindow.isOpen}
-        submitting={busyMode === "assist-start"}
-        onSubmit={handleStartAssist}
-        onClose={() => setWatchModalOpen(false)}
-      />
 
       <SeatActionModal
         action={pendingModal}

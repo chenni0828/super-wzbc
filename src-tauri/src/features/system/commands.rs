@@ -1,6 +1,3 @@
-use crate::features::library_seat::auto_engine::{
-    AutoSeatManager, LIBRARY_SEAT_AUTO_STATUS_EVENT,
-};
 use crate::features::system::models::{
     ClearLocalDataInput, ClearLocalDataResult, ExportLogsInput, ExportLogsResult, FriendLinkItem,
     OpenFriendLinkInput,
@@ -10,8 +7,7 @@ use crate::features::updater::commands::PendingUpdateState;
 use crate::shared::logger::{log_info, log_warn};
 use crate::shared::storage::AppState;
 use crate::shared::ApiResponse;
-use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 #[cfg(target_os = "android")]
@@ -50,7 +46,6 @@ fn runtime_platform_label() -> &'static str {
 pub async fn system_clear_local_data(
     app: AppHandle,
     state: State<'_, AppState>,
-    auto_manager: State<'_, AutoSeatManager>,
     pending_update: State<'_, PendingUpdateState>,
     input: Option<ClearLocalDataInput>,
 ) -> Result<ApiResponse<ClearLocalDataResult>, String> {
@@ -58,18 +53,10 @@ pub async fn system_clear_local_data(
     let include_logs = req.include_logs.unwrap_or(true);
     let include_question_banks = req.include_question_banks.unwrap_or(false);
 
-    // 1. 停止后台图书馆半自动监控并同步广播停止事件
-    let app_for_emit = app.clone();
-    let emitter: Arc<dyn Fn(&crate::features::library_seat::models::AutoAssistStatus) + Send + Sync> =
-        Arc::new(move |status| {
-            let _ = app_for_emit.emit(LIBRARY_SEAT_AUTO_STATUS_EVENT, status);
-        });
-    auto_manager.stop("本地数据已清除，半自动辅助监控已自动停止", Some(emitter));
-
-    // 2. 清空待安装更新句柄
+    // 1. 清空待安装更新句柄
     pending_update.clear().await;
 
-    // 3. 关闭桌面端已打开的副窗口（授权窗 / 任务窗 / 图书馆官方页），释放 WebView2 目录占用
+    // 2. 关闭桌面端已打开的副窗口（授权窗 / 任务窗 / 图书馆官方页），释放 WebView2 目录占用
     #[cfg(desktop)]
     {
         for (label, win) in app.webview_windows() {
@@ -79,7 +66,7 @@ pub async fn system_clear_local_data(
         }
     }
 
-    // 4. Android 端立即清理系统 WebView CookieManager 与 WebStorage
+    // 3. Android 端立即清理系统 WebView CookieManager 与 WebStorage
     #[cfg(target_os = "android")]
     let android_webview_cleared = match app.android_auth().clear_web_view_data().await {
         Ok(()) => Some(true),

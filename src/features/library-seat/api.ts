@@ -2,15 +2,12 @@ import { listen } from "@tauri-apps/api/event";
 import type { ApiResponse } from "../../platform/contracts";
 import { invokeBackend, isTauriRuntime } from "../../platform/tauriBridge";
 import type {
-  AutoAssistStartInput,
-  AutoAssistStatus,
   LibrarySeatSnapshot,
   LibrarySeatSyncProgress,
   OpenOfficialPageInput,
   SeatActionInput,
 } from "./types";
 
-export const LIBRARY_SEAT_AUTO_STATUS_EVENT = "library-seat://auto-status";
 export const LIBRARY_SEAT_SYNC_PROGRESS_EVENT = "library-seat://sync-progress";
 
 export const VALID_LIBRARY_ZONE_CATALOG: readonly {
@@ -60,26 +57,6 @@ export function createEmptyLibrarySeatSnapshot(): LibrarySeatSnapshot {
       hint: "每日 07:00 ~ 21:00 开放预约与现场扫码考勤",
     },
     lastSyncedAt: null,
-  };
-}
-
-export function createIdleAutoAssistStatus(): AutoAssistStatus {
-  return {
-    running: false,
-    phase: "idle",
-    watchAllZones: false,
-    targetZone: null,
-    pollIntervalSecs: 10,
-    scheduledAtIso: null,
-    serverOffsetMs: null,
-    serverOffsetRttMs: null,
-    pollCount: 0,
-    lastZoneAvailableCount: null,
-    lastCheckedAt: null,
-    lastSessionVerifiedAt: null,
-    candidates: [],
-    summary: "空位提醒未启动",
-    logs: [],
   };
 }
 
@@ -173,47 +150,6 @@ export function cancelLibrarySeat(
   );
 }
 
-export function getAutoAssistStatus(): Promise<ApiResponse<AutoAssistStatus>> {
-  return invokeBackend<AutoAssistStatus>(
-    "library_seat_auto_get_status",
-    undefined,
-    () => ({
-      ok: true,
-      code: "OK",
-      message: "空位提醒未启动",
-      data: createIdleAutoAssistStatus(),
-    })
-  );
-}
-
-export function startAutoAssist(
-  input: AutoAssistStartInput
-): Promise<ApiResponse<AutoAssistStatus>> {
-  return invokeBackend<AutoAssistStatus>(
-    "library_seat_auto_start",
-    { input },
-    () => ({
-      ok: false,
-      code: "NOT_IMPLEMENTED",
-      message: "纯浏览器预览环境暂不支持开启空位提醒",
-      data: null,
-    })
-  );
-}
-
-export function stopAutoAssist(): Promise<ApiResponse<AutoAssistStatus>> {
-  return invokeBackend<AutoAssistStatus>(
-    "library_seat_auto_stop",
-    undefined,
-    () => ({
-      ok: true,
-      code: "OK",
-      message: "空位提醒已停止",
-      data: createIdleAutoAssistStatus(),
-    })
-  );
-}
-
 export function openLibrarySeatOfficialPage(
   input?: OpenOfficialPageInput
 ): Promise<ApiResponse<null>> {
@@ -227,25 +163,6 @@ export function openLibrarySeatOfficialPage(
       data: null,
     })
   );
-}
-
-export async function subscribeAutoAssistStatus(
-  handler: (payload: AutoAssistStatus) => void
-): Promise<() => void> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
-
-  try {
-    return await listen<AutoAssistStatus>(
-      LIBRARY_SEAT_AUTO_STATUS_EVENT,
-      (event) => {
-        handler(event.payload);
-      }
-    );
-  } catch {
-    return () => {};
-  }
 }
 
 export async function subscribeLibrarySeatSyncProgress(

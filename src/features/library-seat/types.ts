@@ -90,45 +90,6 @@ export interface LibrarySeatSyncProgress {
   latestZone: ZoneSummary | null;
 }
 
-export type AutoAssistPhase =
-  | "idle"
-  | "waitingSchedule"
-  | "polling"
-  | "candidateFound"
-  | "sessionExpired"
-  | "stopped"
-  | "error";
-
-export interface AutoAssistStartInput {
-  watchAllZones: boolean;
-  targetZone: string;
-  preferredSubareas: string[];
-  scheduledAtIso?: string | null;
-}
-
-export interface AutoAssistLogEntry {
-  timestamp: string;
-  message: string;
-}
-
-export interface AutoAssistStatus {
-  running: boolean;
-  phase: AutoAssistPhase;
-  watchAllZones: boolean;
-  targetZone: string | null;
-  pollIntervalSecs: number;
-  scheduledAtIso: string | null;
-  serverOffsetMs: number | null;
-  serverOffsetRttMs: number | null;
-  pollCount: number;
-  lastZoneAvailableCount: number | null;
-  lastCheckedAt: string | null;
-  lastSessionVerifiedAt: string | null;
-  candidates: SeatItem[];
-  summary: string;
-  logs: AutoAssistLogEntry[];
-}
-
 export interface SeatActionInput {
   seatId: string;
   zone?: string | null;

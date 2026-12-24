@@ -1,9 +1,5 @@
-use crate::features::library_seat::auto_engine::{
-    AutoSeatManager, LIBRARY_SEAT_AUTO_STATUS_EVENT,
-};
 use crate::features::library_seat::models::{
-    AutoAssistStartInput, AutoAssistStatus, LibrarySeatSnapshot, OpenOfficialPageInput,
-    RefreshZoneInput, SeatActionInput,
+    LibrarySeatSnapshot, OpenOfficialPageInput, RefreshZoneInput, SeatActionInput,
 };
 use crate::features::library_seat::service;
 use crate::shared::storage::AppState;
@@ -58,26 +54,13 @@ pub async fn library_seat_refresh_all_zones(
     Ok(service::refresh_all_zones_with_progress(&state, zone.as_deref(), on_progress).await)
 }
 
-/// 预约指定座位（开放时段硬拦截、进程内互斥 + 5s 去重、单次无重试 POST；成功后自动停止运行中的监控）。
+/// 预约指定座位（开放时段硬拦截、进程内互斥 + 5s 去重、单次无重试 POST）。
 #[tauri::command]
 pub async fn library_seat_reserve(
-    app: AppHandle,
     state: State<'_, AppState>,
-    auto_manager: State<'_, AutoSeatManager>,
     input: SeatActionInput,
 ) -> Result<ApiResponse<LibrarySeatSnapshot>, String> {
-    let res = service::reserve_seat(&state, &input.seat_id, input.zone.as_deref()).await;
-    if res.ok {
-        let app_clone = app.clone();
-        let emitter: Arc<dyn Fn(&AutoAssistStatus) + Send + Sync> = Arc::new(move |status| {
-            let _ = app_clone.emit(LIBRARY_SEAT_AUTO_STATUS_EVENT, status);
-        });
-        auto_manager.stop(
-            "已成功预约固定座位，空位提醒已自动停止",
-            Some(emitter),
-        );
-    }
-    Ok(res)
+    Ok(service::reserve_seat(&state, &input.seat_id, input.zone.as_deref()).await)
 }
 
 /// 取消当前固定座位预约（单次无重试 POST，须经前端二次确认后显式触发）。
@@ -87,48 +70,6 @@ pub async fn library_seat_cancel(
     input: SeatActionInput,
 ) -> Result<ApiResponse<LibrarySeatSnapshot>, String> {
     Ok(service::cancel_seat(&state, &input.seat_id, input.zone.as_deref()).await)
-}
-
-/// 获取空位提醒实时状态。
-#[tauri::command]
-pub async fn library_seat_auto_get_status(
-    auto_manager: State<'_, AutoSeatManager>,
-) -> Result<ApiResponse<AutoAssistStatus>, String> {
-    Ok(ApiResponse::ok(
-        auto_manager.get_status(),
-        "已读取空位提醒状态",
-    ))
-}
-
-/// 启动空位提醒任务（只读监控与可选定时开查，绝不自动代提交预约）。
-#[tauri::command]
-pub async fn library_seat_auto_start(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    auto_manager: State<'_, AutoSeatManager>,
-    input: AutoAssistStartInput,
-) -> Result<ApiResponse<AutoAssistStatus>, String> {
-    let app_clone = app.clone();
-    let emitter: Arc<dyn Fn(&AutoAssistStatus) + Send + Sync> = Arc::new(move |status| {
-        let _ = app_clone.emit(LIBRARY_SEAT_AUTO_STATUS_EVENT, status);
-    });
-    Ok(auto_manager
-        .start(state.inner().clone(), input, emitter)
-        .await)
-}
-
-/// 停止当前运行中的空位提醒任务。
-#[tauri::command]
-pub async fn library_seat_auto_stop(
-    app: AppHandle,
-    auto_manager: State<'_, AutoSeatManager>,
-) -> Result<ApiResponse<AutoAssistStatus>, String> {
-    let app_clone = app.clone();
-    let emitter: Arc<dyn Fn(&AutoAssistStatus) + Send + Sync> = Arc::new(move |status| {
-        let _ = app_clone.emit(LIBRARY_SEAT_AUTO_STATUS_EVENT, status);
-    });
-    let snap = auto_manager.stop("已手动停止空位提醒", Some(emitter));
-    Ok(ApiResponse::ok(snap, "已停止空位提醒"))
 }
 
 /// 在应用内 WebView 免登打开官方图书馆座位预约页（复用智慧门户会话，Windows / Android 双端适配）。

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Armchair, BellRing, RefreshCw, Search, X } from "lucide-react";
+import { Armchair, RefreshCw, Search, X } from "lucide-react";
 import {
   EmptyStateCard,
   type EmptyStateAction,
@@ -18,13 +18,11 @@ interface ZoneSeatExplorerProps {
   selectedZoneName: string;
   activeZone: ZoneSeatsSnapshot | null;
   hasMySeat: boolean;
-  isWatchRunning: boolean;
   busy: boolean;
   refreshingZone: boolean;
   syncProgress?: LibrarySeatSyncProgress | null;
   onSelectZone: (zoneName: string) => void;
   onRefreshZone: (zoneName: string) => void;
-  onOpenWatchModal: () => void;
   onClickSeat: (seat: SeatItem) => void;
 }
 
@@ -45,13 +43,11 @@ export function ZoneSeatExplorer({
   selectedZoneName,
   activeZone,
   hasMySeat,
-  isWatchRunning,
   busy,
   refreshingZone,
   syncProgress = null,
   onSelectZone,
   onRefreshZone,
-  onOpenWatchModal,
   onClickSeat,
 }: ZoneSeatExplorerProps) {
   const [onlyAvailable, setOnlyAvailable] = useState(false);
@@ -123,18 +119,6 @@ export function ZoneSeatExplorer({
           </span>
         </div>
 
-        {!hasMySeat && (
-          <button
-            type="button"
-            className={`btn-secondary seat-compact-btn${isWatchRunning ? " is-active" : ""}`}
-            disabled={busy || isWatchRunning}
-            onClick={onOpenWatchModal}
-            data-testid="library-open-watch-btn"
-          >
-            <BellRing size={14} strokeWidth={1.9} aria-hidden="true" />
-            <span>{isWatchRunning ? "提醒中" : "空位提醒"}</span>
-          </button>
-        )}
       </div>
 
       {syncProgress && syncProgress.phase === "running" && (
@@ -332,14 +316,6 @@ export function ZoneSeatExplorer({
                   setSelectedSubarea("ALL");
                   setKeyword("");
                 },
-              });
-            }
-            if (onlyAvailable && !hasMySeat && !isWatchRunning) {
-              actions.push({
-                label: "开启空位提醒",
-                variant: "primary",
-                disabled: busy,
-                onClick: onOpenWatchModal,
               });
             }
             return (
