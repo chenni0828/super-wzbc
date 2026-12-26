@@ -244,6 +244,7 @@ export const PublishCatalogItemSchema = z
     endsAt: z.string().datetime({ offset: true }).nullable().optional(),
     payloadGzipBase64: z.string().optional(),
     contentSha256: z.string().optional(),
+    externalUrl: z.string().trim().max(500).nullable().optional(),
   })
   .strict();
 
@@ -252,3 +253,24 @@ export const ToggleCatalogActiveSchema = z
     active: z.boolean(),
   })
   .strict();
+
+export interface PublicOfficialBankItem {
+  itemId: string;
+  schoolId: string;
+  version: number;
+  title: string;
+  summary: string;
+  fileId: string | null;
+  contentSha256: string | null;
+  questionCount: number | null;
+  byteLength: number | null;
+  externalUrl: string | null;
+  updatedAt: string;
+}
+
+export interface PublicOfficialBankFeed {
+  schoolId: string;
+  revision: number;
+  updatedAt: string;
+  items: PublicOfficialBankItem[];
+}

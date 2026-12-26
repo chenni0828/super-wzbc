@@ -28,6 +28,7 @@ import {
   abandonPracticeSession,
   getMockExamDetail,
   getQuestionBankDetail,
+  listOfficialBanks,
   listQuestionBanks,
   searchQuestions,
   startMockExam,
@@ -39,6 +40,16 @@ import { BankWorkspaceView } from "./BankWorkspaceView";
 import { BankLearningAnalysisView } from "./BankLearningAnalysisView";
 import { ExamSessionView } from "./ExamSessionView";
 import { ImportBankModal, type ImportModalTab } from "./ImportBankModal";
+import { OfficialBankTab } from "./OfficialBankTab";
+import {
+  computeLegacyOfficialBankPrefix,
+  downloadAndApplyOfficialBank,
+  formatOfficialBytes,
+  matchLocalOfficialBank,
+  QB_OFFICIAL_CATALOG_CACHE_KEY,
+  resolveOfficialBankInstallState,
+  syncOfficialBankMetadataOnly,
+} from "./officialBankFlow";
 import { PracticeSessionView } from "./PracticeSessionView";
 import { discardScratchpads } from "./scratchpad/useScratchpadBook";
 import { QuestionEditModal } from "./QuestionEditModal";
@@ -50,13 +61,16 @@ import {
   type BankDetailResponse,
   type ExamConfigInput,
   type ExamSessionDetail,
+  type OfficialBankCatalogResponse,
   type PracticeFilter,
   type PracticeMode,
   type PracticeSessionDetail,
+  type PublicOfficialBankItem,
   type QuestionBankSummary,
   type QuestionItem,
   type QuestionType,
 } from "./types";
+import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import {
   invalidateQuestionBankSnapshots,
   QB_BANKS_CACHE_KEY,
@@ -69,7 +83,13 @@ interface QuestionBankPageProps {
   onBack: () => void;
 }
 
-type OverviewTab = "banks" | "search";
+type OverviewTab = "banks" | "cloud" | "search";
+
+interface PendingOfficialUpdate {
+  item: PublicOfficialBankItem;
+  localBank: QuestionBankSummary;
+  mode: "content" | "meta";
+}
 
 type ActiveScreen =
   | { kind: "overview" }
@@ -105,6 +125,29 @@ export function QuestionBankPage({
   );
   const [loadingBanks, setLoadingBanks] = useState(() => banks.length === 0);
   const [banksError, setBanksError] = useState<string | null>(null);
+
+  // 云题库公开目录（仅在用户切入云题库分段或手动刷新时拉取，避免常规本地刷题消耗额度）
+  const [officialCatalog, setOfficialCatalog] =
+    useState<OfficialBankCatalogResponse | null>(() =>
+      readMemorySnapshot<OfficialBankCatalogResponse>(
+        QB_OFFICIAL_CATALOG_CACHE_KEY
+      )
+    );
+  const [loadingOfficial, setLoadingOfficial] = useState(false);
+  const [officialError, setOfficialError] = useState<string | null>(null);
+  const [officialBusyItemId, setOfficialBusyItemId] = useState<string | null>(
+    null
+  );
+  const [officialBusyLabel, setOfficialBusyLabel] = useState<string | null>(
+    null
+  );
+  const [legacyOfficialPrefixes, setLegacyOfficialPrefixes] = useState<
+    Record<string, string>
+  >({});
+  const [pendingOfficialUpdate, setPendingOfficialUpdate] =
+    useState<PendingOfficialUpdate | null>(null);
+  const [removeObsoleteOfficial, setRemoveObsoleteOfficial] = useState(true);
+  const officialCatalogSeqRef = useRef(0);
 
   // 工作台详情
   const [workspaceDetail, setWorkspaceDetail] =
@@ -188,6 +231,168 @@ export function QuestionBankPage({
   useEffect(() => {
     void loadBanks();
   }, [loadBanks]);
+
+  const loadOfficialCatalog = useCallback(
+    async (forceRefresh = false) => {
+      const seq = ++officialCatalogSeqRef.current;
+      setLoadingOfficial(true);
+      setOfficialError(null);
+      const res = await listOfficialBanks(forceRefresh);
+      if (!mountedRef.current || seq !== officialCatalogSeqRef.current) return;
+      setLoadingOfficial(false);
+      if (!res.ok || !res.data) {
+        const msg = res.message || "获取云题库列表失败";
+        setOfficialError(msg);
+        if (readMemorySnapshot(QB_OFFICIAL_CATALOG_CACHE_KEY)) {
+          showNotice(msg, "error");
+        }
+        return;
+      }
+      setOfficialCatalog(res.data);
+      writeMemorySnapshot(QB_OFFICIAL_CATALOG_CACHE_KEY, res.data);
+      if (forceRefresh) {
+        showNotice(res.message || "已刷新云题库列表", "info");
+      }
+    },
+    [showNotice]
+  );
+
+  useEffect(() => {
+    if (overviewTab !== "cloud" || screen.kind !== "overview") return;
+    // 进入分段时由本地服务检查 15 分钟缓存，避免内存快照永久遮住新版目录。
+    void loadOfficialCatalog(false);
+  }, [overviewTab, screen.kind, loadOfficialCatalog]);
+
+  useEffect(() => {
+    const items = officialCatalog?.items ?? [];
+    if (items.length === 0) return;
+    let active = true;
+    void Promise.all(
+      items.map(async (item) => [
+        item.itemId,
+        await computeLegacyOfficialBankPrefix(
+          SCHOOL_MANIFEST.schoolId,
+          item.itemId
+        ),
+      ] as const)
+    ).then((entries) => {
+      if (!active) return;
+      setLegacyOfficialPrefixes(Object.fromEntries(entries));
+    });
+    return () => {
+      active = false;
+    };
+  }, [officialCatalog]);
+
+  const updatableByBankId = useMemo(() => {
+    const map = new Map<string, PendingOfficialUpdate>();
+    const items = officialCatalog?.items ?? [];
+    for (const item of items) {
+      const localBank = matchLocalOfficialBank(
+        item,
+        banks,
+        legacyOfficialPrefixes[item.itemId]
+      );
+      if (!localBank) continue;
+      const state = resolveOfficialBankInstallState(item, localBank);
+      if (state.kind === "content_update" || state.kind === "meta_update") {
+        map.set(localBank.id, {
+          item,
+          localBank,
+          mode: state.kind === "meta_update" ? "meta" : "content",
+        });
+      }
+    }
+    return map;
+  }, [officialCatalog, banks, legacyOfficialPrefixes]);
+
+  const handleInstallOfficialBank = useCallback(
+    async (item: PublicOfficialBankItem) => {
+      if (officialBusyItemId) return;
+      setOfficialBusyItemId(item.itemId);
+      setOfficialBusyLabel(`正在下载并导入「${item.title}」…`);
+      try {
+        const result = await downloadAndApplyOfficialBank({
+          item,
+          localBank: null,
+          removeObsoleteOfficial: false,
+        });
+        if (!mountedRef.current) return;
+        if (result.ok) {
+          invalidateQuestionBankSnapshots();
+          await loadBanks();
+          showNotice(result.message, "info");
+        } else {
+          showNotice(result.message, "error");
+        }
+      } finally {
+        if (mountedRef.current) {
+          setOfficialBusyItemId(null);
+          setOfficialBusyLabel(null);
+        }
+      }
+    },
+    [officialBusyItemId, loadBanks, showNotice]
+  );
+
+  const handleRequestOfficialUpdate = useCallback(
+    (
+      item: PublicOfficialBankItem,
+      localBank: QuestionBankSummary,
+      mode: "content" | "meta"
+    ) => {
+      if (officialBusyItemId) return;
+      setRemoveObsoleteOfficial(true);
+      setPendingOfficialUpdate({ item, localBank, mode });
+    },
+    [officialBusyItemId]
+  );
+
+  const handleConfirmOfficialUpdate = useCallback(async () => {
+    if (!pendingOfficialUpdate || officialBusyItemId) return;
+    const { item, localBank, mode } = pendingOfficialUpdate;
+    setOfficialBusyItemId(item.itemId);
+    setOfficialBusyLabel(
+      mode === "meta"
+        ? `正在同步「${localBank.name}」元信息…`
+        : `正在下载并更新「${localBank.name}」…`
+    );
+    try {
+      const result =
+        mode === "meta"
+          ? await syncOfficialBankMetadataOnly(item, localBank)
+          : await downloadAndApplyOfficialBank({
+              item,
+              localBank,
+              removeObsoleteOfficial,
+            });
+      if (!mountedRef.current) return;
+      setPendingOfficialUpdate(null);
+      if (result.ok) {
+        invalidateQuestionBankSnapshots();
+        await loadBanks();
+        if (screen.kind === "workspace" && screen.bankId === localBank.id) {
+          await loadWorkspace(localBank.id);
+        }
+        showNotice(result.message, "info");
+      } else {
+        showNotice(result.message, "error");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setOfficialBusyItemId(null);
+        setOfficialBusyLabel(null);
+      }
+    }
+  }, [
+    pendingOfficialUpdate,
+    officialBusyItemId,
+    removeObsoleteOfficial,
+    loadBanks,
+    loadWorkspace,
+    screen,
+    showNotice,
+  ]);
 
   // 首页指标卡直达主推题库工作台
   useEffect(() => {
@@ -521,6 +726,28 @@ export function QuestionBankPage({
           detail={workspaceDetail}
           loading={loadingWorkspace}
           loadError={workspaceError}
+          officialUpdate={
+            updatableByBankId.get(screen.bankId)
+              ? {
+                  version: updatableByBankId.get(screen.bankId)!.item.version,
+                  questionCount:
+                    updatableByBankId.get(screen.bankId)!.item.questionCount,
+                  busy:
+                    officialBusyItemId ===
+                    updatableByBankId.get(screen.bankId)!.item.itemId,
+                }
+              : null
+          }
+          onRequestOfficialUpdate={() => {
+            const target = updatableByBankId.get(screen.bankId);
+            if (target) {
+              handleRequestOfficialUpdate(
+                target.item,
+                target.localBank,
+                target.mode
+              );
+            }
+          }}
           onReload={() => void loadWorkspace(screen.bankId)}
           onBack={() => {
             setScreen({ kind: "overview" });
@@ -613,7 +840,23 @@ export function QuestionBankPage({
                   onClick={() => setOverviewTab("banks")}
                   data-testid="qb-tab-banks"
                 >
-                  题库列表
+                  我的题库
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={overviewTab === "cloud"}
+                  className={`qb-segmented__btn${overviewTab === "cloud" ? " is-active" : ""}`}
+                  onClick={() => setOverviewTab("cloud")}
+                  data-testid="qb-tab-cloud"
+                >
+                  云题库
+                  {updatableByBankId.size > 0 && (
+                    <span
+                      className="qb-segmented__dot"
+                      aria-label={`有 ${updatableByBankId.size} 套题库可更新`}
+                    />
+                  )}
                 </button>
                 <button
                   type="button"
@@ -668,11 +911,17 @@ export function QuestionBankPage({
                   icon={<BookOpen size={17} strokeWidth={1.8} />}
                   testId="qb-empty-state"
                   title="还没有本地题库"
-                  description="支持直接导入规范题库或文件，也可在导入中选择 AI 提示词整理任意资料"
+                  description="可直接从本校云题库免登录一键导入，或用 AI 提示词整理个人复习资料"
                   actions={[
                     {
-                      label: "导入题库",
+                      label: "浏览云题库",
                       variant: "primary",
+                      onClick: () => setOverviewTab("cloud"),
+                      testId: "qb-empty-cloud-btn",
+                    },
+                    {
+                      label: "本地 / AI 导入",
+                      variant: "ghost",
                       onClick: () => openImportModal("import", null),
                       testId: "qb-empty-import-btn",
                     },
@@ -693,6 +942,11 @@ export function QuestionBankPage({
                           <span className="qb-bank-row__title">
                             {bank.name}
                           </span>
+                          {updatableByBankId.has(bank.id) && (
+                            <span className="qb-pill qb-pill--notice">
+                              有更新
+                            </span>
+                          )}
                           {bank.daysUntilExam !== null &&
                             bank.daysUntilExam >= 0 && (
                               <span className="qb-pill tabular">
@@ -734,6 +988,25 @@ export function QuestionBankPage({
                 </div>
               )}
             </div>
+          ) : overviewTab === "cloud" ? (
+            <OfficialBankTab
+              banks={banks}
+              checkingBanks={loadingBanks}
+              banksError={banksError}
+              catalog={officialCatalog}
+              loading={loadingOfficial}
+              error={officialError}
+              busyItemId={officialBusyItemId}
+              busyLabel={officialBusyLabel}
+              legacyPrefixes={legacyOfficialPrefixes}
+              onRefresh={() => {
+                if (banksError) void loadBanks();
+                void loadOfficialCatalog(true);
+              }}
+              onInstall={(item) => void handleInstallOfficialBank(item)}
+              onRequestUpdate={handleRequestOfficialUpdate}
+              onOpenBank={handleOpenWorkspace}
+            />
           ) : (
             <div key="search" className="qb-pane" data-testid="qb-search-pane">
               <div className="qb-search-bar">
@@ -1098,6 +1371,103 @@ export function QuestionBankPage({
                   <span>进入题库</span>
                 </button>
               </div>
+            </div>
+          </>
+        )}
+      </ModalSheet>
+
+      {/* 云题库更新确认弹窗（先确认再下载，取消不消耗下载流量） */}
+      <ModalSheet
+        open={Boolean(pendingOfficialUpdate)}
+        onClose={() => {
+          if (!officialBusyItemId) setPendingOfficialUpdate(null);
+        }}
+        disableDismiss={Boolean(officialBusyItemId)}
+        labelledBy="qb-official-update-title"
+        panelTestId="qb-official-update-modal"
+        variant={viewport === "mobile" ? "sheet" : "dialog"}
+      >
+        {pendingOfficialUpdate && (
+          <>
+            <div className="shared-modal__head">
+              <div className="shared-modal__head-text">
+                <h2 id="qb-official-update-title" className="shared-modal__title">
+                  更新官方题库？
+                </h2>
+                <p className="shared-modal__subtitle tabular">
+                  本地题库「{pendingOfficialUpdate.localBank.name}」
+                  {pendingOfficialUpdate.localBank.officialVersion
+                    ? ` · v${pendingOfficialUpdate.localBank.officialVersion} → v${pendingOfficialUpdate.item.version}`
+                    : ` → v${pendingOfficialUpdate.item.version}`}
+                  {pendingOfficialUpdate.item.questionCount != null
+                    ? ` · 共 ${pendingOfficialUpdate.item.questionCount} 题`
+                    : ""}
+                  {pendingOfficialUpdate.mode === "content" &&
+                  formatOfficialBytes(pendingOfficialUpdate.item.byteLength)
+                    ? ` · 约 ${formatOfficialBytes(pendingOfficialUpdate.item.byteLength)}`
+                    : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="shared-modal__close"
+                disabled={Boolean(officialBusyItemId)}
+                onClick={() => setPendingOfficialUpdate(null)}
+                aria-label="关闭更新确认弹窗"
+              >
+                <X size={18} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="shared-modal__scroll">
+              <div className="qb-update-modal-body">
+                {pendingOfficialUpdate.mode === "meta" ? (
+                  <p className="qb-update-modal-note">
+                    新版仅调整了题库信息，题目正文未变化；确认后将直接同步版本号与简介，不消耗下载流量。
+                  </p>
+                ) : (
+                  <>
+                    <ul className="qb-update-modal-list">
+                      <li>同步更新官方题目的题干、选项、答案、题型标签、解析、章节与顺序。</li>
+                      <li>匹配到的原题会保留学习进度、收藏和笔记。自建题目和备考计划不受影响。</li>
+                    </ul>
+                    <label className="qb-update-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={removeObsoleteOfficial}
+                        disabled={Boolean(officialBusyItemId)}
+                        onChange={(e) => setRemoveObsoleteOfficial(e.target.checked)}
+                        data-testid="qb-official-remove-obsolete-checkbox"
+                      />
+                      <span className="qb-update-checkbox__text">
+                        <strong>同步移除官方已下线的旧题</strong>
+                        <span>未匹配的旧题及其笔记将不再显示，涉及这些题的练习断点会结束。取消勾选可保留旧题。</span>
+                      </span>
+                    </label>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="qb-inspect-footer">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={Boolean(officialBusyItemId)}
+                onClick={() => setPendingOfficialUpdate(null)}
+                data-testid="qb-official-update-cancel-btn"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={Boolean(officialBusyItemId)}
+                onClick={() => void handleConfirmOfficialUpdate()}
+                data-testid="qb-official-update-confirm-btn"
+              >
+                {officialBusyItemId ? "正在更新…" : "确认更新"}
+              </button>
             </div>
           </>
         )}

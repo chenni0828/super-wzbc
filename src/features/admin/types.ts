@@ -75,6 +75,9 @@ export interface CatalogItemView {
   endsAt?: string | null;
   fileId?: string | null;
   contentSha256?: string | null;
+  questionCount?: number | null;
+  byteLength?: number | null;
+  externalUrl?: string | null;
   updatedBy: string;
   updatedAt: string;
 }
@@ -95,6 +98,7 @@ export interface PublishBankInput {
   title: string;
   summary: string;
   content: string;
+  externalUrl?: string | null;
 }
 
 export interface QuotaPolicyPatch {

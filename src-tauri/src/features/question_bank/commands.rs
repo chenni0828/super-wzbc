@@ -1,17 +1,18 @@
 use crate::features::question_bank::models::{
-    AiPromptTemplate, BankDetailResponse, BankIdInput, BankMemoryAnalytics, ExamConfigInput,
-    ExamIdInput, ExamSessionDetail, ExamSessionSummary, ExportBankInput, ExportBankResult,
-    ExportFormat, GradeExamSubjectiveInput, ImportCommitInput, ImportCommitResult,
-    ImportPreviewInput, ImportPreviewResult, MarkPracticeUnknownInput, MemoryAnalyticsInput,
-    PracticeMutationResult,
-    PracticeSessionDetail, PracticeSessionSlot, QuestionBankOverviewSummary,
-    QuestionBankSummary, QuestionIdInput, QuestionItem, QuestionStateView, RateMemoryInput,
-    RateMemoryResult, ResetBankProgressInput, SaveExamAnswerInput, SavePracticeSlotInput, SearchQuestionsInput,
-    SearchQuestionsResult, SessionIdInput, StartPracticeInput, SubmitAnswerInput,
-    SubmitAnswerResult, SubmitExamInput, ToggleFavoriteInput, UpdateBankInput, UpdateNoteInput,
-    UndoPracticeAnswerInput, UpdateSessionCursorInput, UpsertQuestionInput,
+    AiPromptTemplate, BankDetailResponse, BankIdInput, BankMemoryAnalytics,
+    DownloadOfficialBankInput, ExamConfigInput, ExamIdInput, ExamSessionDetail, ExamSessionSummary,
+    ExportBankInput, ExportBankResult, ExportFormat, GradeExamSubjectiveInput, ImportCommitInput,
+    ImportCommitResult, ImportPreviewInput, ImportPreviewResult, MarkPracticeUnknownInput,
+    MemoryAnalyticsInput, OfficialBankCatalogInput, OfficialBankCatalogResponse,
+    OfficialBankDownloadPayload, PracticeMutationResult, PracticeSessionDetail,
+    PracticeSessionSlot, QuestionBankOverviewSummary, QuestionBankSummary, QuestionIdInput,
+    QuestionItem, QuestionStateView, RateMemoryInput, RateMemoryResult, ResetBankProgressInput,
+    SaveExamAnswerInput, SavePracticeSlotInput, SearchQuestionsInput, SearchQuestionsResult,
+    SessionIdInput, StartPracticeInput, SubmitAnswerInput, SubmitAnswerResult, SubmitExamInput,
+    ToggleFavoriteInput, UndoPracticeAnswerInput, UpdateBankInput, UpdateNoteInput,
+    UpdateSessionCursorInput, UpsertQuestionInput,
 };
-use crate::features::question_bank::service;
+use crate::features::question_bank::{official_banks, service};
 use crate::shared::logger::log_info;
 #[cfg(target_os = "android")]
 use crate::shared::logger::log_warn;
@@ -46,6 +47,23 @@ pub async fn qb_list_banks(
     state: State<'_, AppState>,
 ) -> Result<ApiResponse<Vec<QuestionBankSummary>>, String> {
     Ok(service::list_banks(&state).await)
+}
+
+#[tauri::command]
+pub async fn qb_list_official_banks(
+    state: State<'_, AppState>,
+    input: Option<OfficialBankCatalogInput>,
+) -> Result<ApiResponse<OfficialBankCatalogResponse>, String> {
+    let force_refresh = input.and_then(|v| v.force_refresh).unwrap_or(false);
+    Ok(official_banks::list_official_banks(&state, force_refresh).await)
+}
+
+#[tauri::command]
+pub async fn qb_download_official_bank(
+    state: State<'_, AppState>,
+    input: DownloadOfficialBankInput,
+) -> Result<ApiResponse<OfficialBankDownloadPayload>, String> {
+    Ok(official_banks::download_official_bank(&state, input).await)
 }
 
 #[tauri::command]

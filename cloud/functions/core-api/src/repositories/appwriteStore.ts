@@ -11,6 +11,7 @@ import {
 import { InputFile } from "node-appwrite/file";
 import { sha256Hex } from "../../../../shared/crypto.ts";
 import {
+  APPWRITE_FREE_LIMITS,
   BUCKET_ID,
   DATABASE_ID,
   TABLES,
@@ -29,6 +30,8 @@ import {
   type InviteCodeRecord,
   type InviteRedemption,
   type McpGrantRecord,
+  type OfficialBankFeedDoc,
+  type OfficialBankFeedEntry,
   type OperationalCleanupResult,
   type QuotaPolicyRecord,
   type ReserveQuotaInput,
@@ -39,6 +42,7 @@ import {
   type UserProfileRecord,
 } from "./store.ts";
 import { AppwriteAnnouncementRepository } from "../features/announcements/appwriteRepository.ts";
+import { nextOfficialBankFeed } from "../officialBankFeed.ts";
 
 export interface AppwriteStoreConfig {
   endpoint: string;
@@ -566,6 +570,22 @@ export class AppwriteCloudStore implements CloudStore {
     return computeAggregatedGlobalUsage(period, shards, budgetRatio);
   }
 
+  /** 仅查询当前账期最多 8 个分片行的月度带宽比例，避免匿名下载全表扫描历史账期。 */
+  async getPeriodBandwidthRatio(period: string, budgetRatio: number): Promise<number> {
+    const budget = Math.floor(APPWRITE_FREE_LIMITS.bandwidthBytesMonthly * budgetRatio);
+    if (budget <= 0) return 1;
+    const res = await this.tablesDb.listRows({
+      databaseId: this.dbId,
+      tableId: TABLES.globalUsageShards,
+      queries: [Query.equal("period", period), Query.limit(16)],
+    });
+    let total = 0;
+    for (const row of res.rows) {
+      total += Number((row as unknown as Record<string, unknown>).bandwidthBytes ?? 0);
+    }
+    return total / budget;
+  }
+
   private usageRowId(userId: string, dateKey: string): string {
     return safeRowId(`${userId.slice(0, 24)}_${dateKey.replace(/-/g, "")}`);
   }
@@ -1035,7 +1055,8 @@ export class AppwriteCloudStore implements CloudStore {
 
   async listCatalog(
     schoolId: string,
-    kind?: "official_bank"
+    kind?: "official_bank",
+    transactionId?: string
   ): Promise<CatalogItemRecord[]> {
     const queries = [Query.equal("schoolId", schoolId), Query.limit(100)];
     if (kind) queries.push(Query.equal("kind", kind));
@@ -1045,6 +1066,7 @@ export class AppwriteCloudStore implements CloudStore {
       const page = await this.tablesDb.listRows({
         databaseId: this.dbId,
         tableId: TABLES.officialCatalog,
+        transactionId,
         queries: cursor ? [...queries, Query.cursorAfter(cursor)] : queries,
       });
       rows.push(...page.rows);
@@ -1062,17 +1084,39 @@ export class AppwriteCloudStore implements CloudStore {
       endsAt: r.endsAt ? String(r.endsAt) : null,
       fileId: r.fileId ? String(r.fileId) : null,
       contentSha256: r.contentSha256 ? String(r.contentSha256) : null,
+      questionCount: r.questionCount == null ? null : Number(r.questionCount),
+      byteLength: r.byteLength == null ? null : Number(r.byteLength),
+      externalUrl: r.externalUrl ? String(r.externalUrl) : null,
       updatedBy: String(r.updatedBy ?? ""),
       updatedAt: String(r.updatedAt ?? ""),
     }));
   }
 
-  async upsertCatalogItem(item: CatalogItemRecord): Promise<void> {
+  async upsertCatalogItem(item: CatalogItemRecord, transactionId?: string): Promise<void> {
+    const data: Record<string, unknown> = {
+      itemId: item.itemId,
+      schoolId: item.schoolId,
+      kind: item.kind,
+      version: item.version,
+      title: item.title,
+      summary: item.summary,
+      active: item.active,
+      startsAt: item.startsAt ?? null,
+      endsAt: item.endsAt ?? null,
+      fileId: item.fileId ?? null,
+      contentSha256: item.contentSha256 ?? null,
+      updatedBy: item.updatedBy,
+      updatedAt: item.updatedAt,
+    };
+    if (item.questionCount !== undefined) data.questionCount = item.questionCount;
+    if (item.byteLength !== undefined) data.byteLength = item.byteLength;
+    if (item.externalUrl !== undefined) data.externalUrl = item.externalUrl;
     await this.tablesDb.upsertRow({
       databaseId: this.dbId,
       tableId: TABLES.officialCatalog,
       rowId: safeRowId(item.itemId),
-      data: { ...item },
+      transactionId,
+      data,
       // 官方题库由 Core API 按学校、发布时间及启用状态返回。
       permissions: [],
     });
@@ -1097,6 +1141,9 @@ export class AppwriteCloudStore implements CloudStore {
         endsAt: r.endsAt ? String(r.endsAt) : null,
         fileId: r.fileId ? String(r.fileId) : null,
         contentSha256: r.contentSha256 ? String(r.contentSha256) : null,
+        questionCount: r.questionCount == null ? null : Number(r.questionCount),
+        byteLength: r.byteLength == null ? null : Number(r.byteLength),
+        externalUrl: r.externalUrl ? String(r.externalUrl) : null,
         updatedBy: String(r.updatedBy ?? ""),
         updatedAt: String(r.updatedAt ?? ""),
       };
@@ -1120,10 +1167,74 @@ export class AppwriteCloudStore implements CloudStore {
     }
   }
 
-  async appendAuditLog(entry: AdminAuditLogRecord): Promise<void> {
+  private officialBankFeedRowId(schoolId: string): string {
+    return `obfeed_${sha256Hex(schoolId).slice(0, 24)}`;
+  }
+
+  async getOfficialBankFeed(schoolId: string, transactionId?: string): Promise<OfficialBankFeedDoc | null> {
+    try {
+      const row = (await this.tablesDb.getRow({
+        databaseId: this.dbId,
+        tableId: TABLES.officialBankFeeds,
+        rowId: this.officialBankFeedRowId(schoolId),
+        transactionId,
+      })) as unknown as Record<string, unknown>;
+      const rawJson = typeof row.entriesJson === "string" ? row.entriesJson : "[]";
+      const parsed = JSON.parse(rawJson);
+      const entries: OfficialBankFeedEntry[] = Array.isArray(parsed)
+        ? (parsed as OfficialBankFeedEntry[])
+        : [];
+      return {
+        schoolId: String(row.schoolId ?? schoolId),
+        revision: Number(row.revision ?? 0),
+        entries,
+        updatedAt: String(row.updatedAt ?? ""),
+      };
+    } catch (err) {
+      if (isNotFound(err)) return null;
+      throw err;
+    }
+  }
+
+  private officialBankFeedRow(doc: OfficialBankFeedDoc) {
+    return {
+      databaseId: this.dbId,
+      tableId: TABLES.officialBankFeeds,
+      rowId: this.officialBankFeedRowId(doc.schoolId),
+      data: {
+        schoolId: doc.schoolId,
+        revision: doc.revision,
+        entriesJson: JSON.stringify(doc.entries),
+        updatedAt: doc.updatedAt,
+      },
+      permissions: [],
+    };
+  }
+
+  async createOfficialBankFeed(doc: OfficialBankFeedDoc): Promise<void> {
+    await this.tablesDb.createRow(this.officialBankFeedRow(doc));
+  }
+
+  async commitOfficialBankChange(
+    previous: CatalogItemRecord | null,
+    item: CatalogItemRecord,
+    audit: AdminAuditLogRecord
+  ): Promise<void> {
+    await this.inTransaction(async (transactionId) => {
+      const existing = await this.getOfficialBankFeed(item.schoolId, transactionId);
+      const catalog = await this.listCatalog(item.schoolId, "official_bank", transactionId);
+      const feed = nextOfficialBankFeed(previous, item, catalog, existing);
+      await this.upsertCatalogItem(item, transactionId);
+      await this.tablesDb.upsertRow({ ...this.officialBankFeedRow(feed), transactionId });
+      await this.appendAuditLog(audit, transactionId);
+    });
+  }
+
+  async appendAuditLog(entry: AdminAuditLogRecord, transactionId?: string): Promise<void> {
     await this.tablesDb.createRow({
       databaseId: this.dbId,
       tableId: TABLES.adminAuditLogs,
+      transactionId,
       rowId: safeRowId(entry.logId),
       data: { ...entry },
     });

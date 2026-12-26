@@ -28,6 +28,9 @@ export const BUDGET_THRESHOLDS = {
   block: 1.0,
 } as const;
 
+/** 公开匿名云题库下载熔断阈值：月度带宽预算达 95% 时优先暂停公开下载，保全核心云同步与公告服务。 */
+export const PUBLIC_OFFICIAL_BANK_BANDWIDTH_THROTTLE_RATIO = 0.95;
+
 export const GLOBAL_USAGE_SHARD_COUNT = 8;
 
 /** Function 1 域名直传单块压缩包上限（2 MB，保障 512MB RAM / 60s 超时安全） */
@@ -55,6 +58,7 @@ export const TABLES = {
   syncBatches: "sync_batches",
   mcpGrants: "mcp_grants",
   officialCatalog: "official_catalog",
+  officialBankFeeds: "official_bank_feeds",
   announcements: "announcements",
   announcementFeeds: "announcement_feeds",
   adminAuditLogs: "admin_audit_logs",

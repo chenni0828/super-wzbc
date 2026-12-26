@@ -8,12 +8,13 @@ import {
   formatShanghaiDateTime,
   inspectOfficialBankContent,
   MAX_OFFICIAL_BANK_BYTES,
+  validateSafeExternalBankUrl,
 } from "./adminFormat";
 import type { AdminActionOutcome, CatalogItemView, PublishBankInput } from "./types";
 
 const SAMPLE_BANK_CONTENT = [
-  '{"t":"single","c":"第1章 概论","s":"基础概念","q":"CPU 直接执行的语言是（ ）。","o":["高级语言","汇编语言","机器语言","流程图"],"a":"C","e":"硬件仅直接译码机器语言指令。"}',
-  '{"t":"judge","c":"第1章 概论","s":"基础概念","q":"1 KB 等于 1024 字节。","a":true,"e":"存储容量按 2 的幂次换算。"}',
+  '{"sourceId":"cs-001","t":"single","c":"第1章 概论","s":"基础概念","q":"CPU 直接执行的语言是（ ）。","o":["高级语言","汇编语言","机器语言","流程图"],"a":"C","e":"硬件仅直接译码机器语言指令。"}',
+  '{"sourceId":"cs-002","t":"judge","c":"第1章 概论","s":"基础概念","q":"1 KB 等于 1024 字节。","a":true,"e":"存储容量按 2 的幂次换算。"}',
 ].join("\n");
 
 interface AdminBankPanelProps {
@@ -39,6 +40,7 @@ export function AdminBankPanel({
   const [title, setTitle] = useState("");
   const [summary, setSummary] = useState("");
   const [content, setContent] = useState("");
+  const [externalUrl, setExternalUrl] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [offlineTarget, setOfflineTarget] = useState<CatalogItemView | null>(null);
   const [offlineError, setOfflineError] = useState<string | null>(null);
@@ -64,6 +66,7 @@ export function AdminBankPanel({
     setTitle("");
     setSummary("");
     setContent("");
+    setExternalUrl("");
     setFormError(null);
     setOpen(true);
   };
@@ -73,6 +76,7 @@ export function AdminBankPanel({
     setTitle(bank.title);
     setSummary(bank.summary ?? "");
     setContent("");
+    setExternalUrl(bank.externalUrl ?? "");
     setFormError(null);
     setOpen(true);
   };
@@ -82,6 +86,12 @@ export function AdminBankPanel({
     if (busy) return;
     if (!title.trim()) {
       setFormError("请填写题库名称");
+      return;
+    }
+    const cleanExternalUrl = externalUrl.trim();
+    const externalUrlErr = validateSafeExternalBankUrl(cleanExternalUrl || null);
+    if (externalUrlErr) {
+      setFormError(externalUrlErr);
       return;
     }
     let payloadContent = "";
@@ -99,6 +109,7 @@ export function AdminBankPanel({
         title: title.trim(),
         summary: summary.trim(),
         content: payloadContent,
+        externalUrl: cleanExternalUrl || null,
       },
       editing?.itemId
     );
@@ -108,6 +119,7 @@ export function AdminBankPanel({
       setTitle("");
       setSummary("");
       setContent("");
+      setExternalUrl("");
     } else {
       setFormError(outcome.message);
     }
@@ -135,7 +147,7 @@ export function AdminBankPanel({
         <div className="admin-section-head__text">
           <h2 className="admin-section-head__title">官方题库</h2>
           <p className="admin-section-head__desc">
-            发布后，本校同学可在「云账号」页一键导入。
+            发布后，题库将公开下载。客户端可免登录导入，网页版需先登录。
           </p>
         </div>
         <button
@@ -162,7 +174,7 @@ export function AdminBankPanel({
         <EmptyStateCard
           icon={<BookOpen size={17} strokeWidth={1.8} />}
           title="还没有发布题库"
-          description="点「发布题库」发布第一份，同学就能在云账号页一键导入。"
+          description="点「发布题库」发布第一份，本校同学即可在「题库 → 云题库」免登录导入。"
         />
       ) : (
         <div className="admin-list">
@@ -175,7 +187,12 @@ export function AdminBankPanel({
               <div className="admin-list__main">
                 <span className="admin-list__title">{bank.title}</span>
                 <span className="admin-list__meta tabular">
-                  v{bank.version} · {formatShanghaiDateTime(bank.updatedAt)} 更新
+                  v{bank.version}
+                  {bank.questionCount != null ? ` · ${bank.questionCount} 题` : ""}
+                  {bank.byteLength != null ? ` · ${formatBytes(bank.byteLength)}` : ""}
+                  {" · "}
+                  {formatShanghaiDateTime(bank.updatedAt)} 更新
+                  {bank.externalUrl ? " · 外部镜像" : ""}
                   {bank.summary ? ` · ${bank.summary}` : ""}
                   {!bank.fileId ? " · 未绑定文件" : ""}
                 </span>
@@ -336,6 +353,23 @@ export function AdminBankPanel({
                 {byteLength > MAX_OFFICIAL_BANK_BYTES ? "（超过 4 MB 上限）" : ""}
               </span>
             </div>
+            <div className="cloud-field">
+              <label className="cloud-field__label" htmlFor="ob-external-url">
+                外部加速下载直链（选填，HTTPS）
+              </label>
+              <input
+                id="ob-external-url"
+                type="url"
+                maxLength={500}
+                className="cloud-input"
+                placeholder="留空默认走 Appwrite 托管；高峰期可填静态 .gz 镜像链接"
+                value={externalUrl}
+                onChange={(event) => setExternalUrl(event.target.value)}
+              />
+              <span className="admin-field-hint">
+                配置后客户端优先从该 HTTPS 链接下载原始 .gz 并强制校验 SHA-256，失败自动回退 Appwrite 通道。
+              </span>
+            </div>
           </div>
           <div className="admin-modal-actions">
             <button
@@ -368,7 +402,7 @@ export function AdminBankPanel({
                   下架这套题库？
                 </h2>
                 <p className="shared-modal__subtitle">
-                  下架后同学将无法再导入，已经导入到本机的题库不受影响。
+                  下架后，云题库目录将不再展示此题库。已导入的题库不受影响，外部镜像需单独下架。
                 </p>
               </div>
               <button

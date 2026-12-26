@@ -23,7 +23,6 @@ import { CloudSyncPanel } from "./CloudSyncPanel";
 import {
   applyLoginReview,
   deleteCloudAccount,
-  downloadOfficialBank,
   executeCloudRestore,
   getCloudStatus,
   loginCloudAccount,
@@ -38,12 +37,9 @@ import {
   type CloudStatusOverview,
   type LoginMergeDecision,
   type LoginReviewPreview,
-  type OfficialBankView,
   type SensitiveScanFinding,
 } from "./api";
 import { LoginReviewDialog, LogoutDialog } from "./CloudDataReview";
-import { commitBankImport, listQuestionBanks } from "../question-bank/api";
-import { checkOfficialBank } from "../../../cloud/shared/officialBank";
 import "./cloud.css";
 import appIcon from "../../../src-tauri/icons/128x128.png";
 
@@ -114,7 +110,6 @@ function CloudPasswordInput({
 
 export function CloudAccountPage({
   webEntry,
-  onOpenBank,
   onBack,
   onOpenSubPage,
   onDataChanged,
@@ -161,16 +156,6 @@ export function CloudAccountPage({
   );
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
-  const [officialUpdateConfirm, setOfficialUpdateConfirm] = useState<{
-    bank: OfficialBankView;
-    existingId: string;
-    existingName: string;
-    targetId: string;
-    storageKey: string;
-    contentSha256: string;
-    importText: string;
-    count: number;
-  } | null>(null);
   const statusRequestSeqRef = useRef(0);
 
   const applyStatus = useCallback((next: CloudStatusOverview) => {
@@ -414,122 +399,6 @@ export function CloudAccountPage({
       await chooseLogout("keep_local");
     } finally {
       setLogoutSyncing(false);
-    }
-  };
-
-  const handleImportOfficialBank = async (bank: OfficialBankView) => {
-    if (!bank.fileId) {
-      setNotice({ message: "官方题库尚未绑定可下载文件", tone: "error" });
-      return;
-    }
-    setBusy(true);
-    try {
-      const banks = await listQuestionBanks();
-      if (!banks.ok || !banks.data) {
-        setNotice({ message: banks.message, tone: "error" });
-        return;
-      }
-      const origin = [SCHOOL_MANIFEST.schoolId, bank.itemId].join("/");
-      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(origin));
-      const prefix = "official_" + Array.from(new Uint8Array(hash).slice(0, 12), b => b.toString(16).padStart(2, "0")).join("") + "_";
-      const existing = banks.data.find(b => b.id.startsWith(prefix));
-      const target = existing?.id ?? prefix + crypto.randomUUID();
-      const storageKey = "bank-version:" + target;
-      if (existing && bank.contentSha256 && localStorage.getItem(storageKey) === bank.contentSha256) {
-        onOpenBank?.(existing.id);
-        return;
-      }
-      const download = await downloadOfficialBank(bank.itemId, bank.fileId);
-      if (!download.ok || !download.data) {
-        setNotice({ message: download.message, tone: "error" });
-        return;
-      }
-      if (
-        !bank.contentSha256 ||
-        !download.data.contentSha256 ||
-        bank.contentSha256 !== download.data.contentSha256
-      ) {
-        setNotice({
-          message: "官方题库内容校验失败（SHA-256 与目录不一致），已取消导入",
-          tone: "error",
-        });
-        return;
-      }
-      const check = checkOfficialBank(download.data.content);
-      if (check.error) {
-        setNotice({ message: check.error, tone: "error" });
-        return;
-      }
-      const importText = check.importText ?? download.data.content;
-      if (existing) {
-        setOfficialUpdateConfirm({
-          bank,
-          existingId: existing.id,
-          existingName: existing.name,
-          targetId: target,
-          storageKey,
-          contentSha256: bank.contentSha256,
-          importText,
-          count: check.count,
-        });
-        return;
-      }
-      await finalizeOfficialBankImport({
-        bank,
-        targetId: target,
-        storageKey,
-        contentSha256: bank.contentSha256,
-        importText,
-      });
-    } catch (error) {
-      setNotice({ message: error instanceof Error ? error.message : "导入失败，请重试", tone: "error" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const finalizeOfficialBankImport = async (params: {
-    bank: OfficialBankView;
-    existingId?: string;
-    targetId: string;
-    storageKey: string;
-    contentSha256: string;
-    importText: string;
-  }) => {
-    const imported = await commitBankImport({
-      bankId: params.existingId,
-      officialBankId: params.targetId,
-      newBankName: params.bank.title,
-      description: params.bank.summary || undefined,
-      rawText: params.importText,
-      formatHint: "auto",
-      duplicateStrategy: "official_update",
-    });
-    if (imported.ok && imported.data) {
-      try { localStorage.setItem(params.storageKey, params.contentSha256); } catch { /* 版本缓存不可用 */ }
-      setNotice({
-        message: `官方题库已导入：新增 ${imported.data.insertedCount} 题，更新 ${imported.data.updatedCount} 题`,
-        tone: "info",
-      });
-      onDataChanged?.();
-      if (!onOpenBank) await loadStatus();
-      onOpenBank?.(imported.data.bankId);
-    } else {
-      setNotice({ message: imported.message, tone: "error" });
-    }
-  };
-
-  const handleConfirmOfficialBankUpdate = async () => {
-    if (!officialUpdateConfirm) return;
-    const target = officialUpdateConfirm;
-    setBusy(true);
-    try {
-      await finalizeOfficialBankImport(target);
-      setOfficialUpdateConfirm(null);
-    } catch (error) {
-      setNotice({ message: error instanceof Error ? error.message : "更新失败，请重试", tone: "error" });
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -844,33 +713,6 @@ export function CloudAccountPage({
             {SCHOOL_MANIFEST.capabilities.mcp && <CloudLink title="AI MCP 授权" detail="暂未开放" />}
           </fieldset>
 
-          {(status?.officialBanks.length ?? 0) > 0 && (
-            <section className="cloud-card cloud-card--flush" aria-label="官方题库">
-              <div className="cloud-card">
-                <h2 className="cloud-card__title">官方题库</h2>
-                <p className="cloud-card__subtitle">
-                首次下载将导入本机，后续版本在原库更新。
-                </p>
-              </div>
-              {status?.officialBanks.map((bank) => (
-                <div key={bank.itemId} className="cloud-list-row">
-                  <div className="cloud-list-row__body">
-                    <span className="cloud-list-row__title">{bank.title}</span>
-                    <span className="cloud-list-row__meta">{bank.summary}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={working || refreshing || !bank.fileId}
-                    onClick={() => void handleImportOfficialBank(bank)}
-                  >
-                    下载并导入
-                  </button>
-                </div>
-              ))}
-            </section>
-          )}
-
           <section className="cloud-card cloud-account-session-actions" aria-label="退出云账号">
             <div className="cloud-card__head">
               <div>
@@ -1075,43 +917,6 @@ export function CloudAccountPage({
             </button>
           </div>
         </div>
-      </ModalSheet>
-
-      {/* 官方题库更新确认 */}
-      <ModalSheet
-        open={officialUpdateConfirm !== null}
-        onClose={() => { if (!busy) setOfficialUpdateConfirm(null); }}
-        disableDismiss={busy}
-        variant={viewport === "mobile" ? "sheet" : "dialog"}
-        ariaLabel="更新官方题库确认"
-      >
-        {officialUpdateConfirm && (
-          <div className="cloud-modal-inner">
-            <h2 className="cloud-modal-title">更新原官方题库？</h2>
-            <p className="cloud-modal-desc tabular">
-              将更新原库「{officialUpdateConfirm.existingName}」，新版共 {officialUpdateConfirm.count} 题。
-              同题选项、答案及解析会更新，已有笔记和学习进度将保留。
-            </p>
-            <div className="cloud-actions cloud-actions--end">
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy}
-                onClick={() => setOfficialUpdateConfirm(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={busy}
-                onClick={() => void handleConfirmOfficialBankUpdate()}
-              >
-                {busy ? "正在更新…" : "确认更新"}
-              </button>
-            </div>
-          </div>
-        )}
       </ModalSheet>
 
       {/* 注销账号二次确认 */}

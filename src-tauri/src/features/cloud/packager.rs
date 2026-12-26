@@ -233,13 +233,14 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
             .prepare(
                 "SELECT id, name, description, target_exam_date, shuffle_options_default,
                         wrong_auto_resolve_streak, daily_new_limit, daily_plan_mode,
-                        exam_finish_buffer_days, created_at, updated_at, revision, deleted_at
+                        exam_finish_buffer_days, created_at, updated_at, revision, deleted_at,
+                        official_item_id, official_version, official_content_sha256
                  FROM qb_banks WHERE owner_space_id = ?1 ORDER BY id ASC",
             )
             .map_err(|e| format!("打包题库失败：{}", e))?;
         let rows = stmt
             .query_map([&space], |r| {
-                Ok(json!({
+                let mut obj = json!({
                     "id": r.get::<_, String>(0)?,
                     "name": r.get::<_, String>(1)?,
                     "description": r.get::<_, Option<String>>(2)?,
@@ -253,7 +254,20 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
                     "updatedAt": r.get::<_, String>(10)?,
                     "revision": r.get::<_, i64>(11)?,
                     "deletedAt": r.get::<_, Option<String>>(12)?,
-                }))
+                });
+                let official_item_id = r.get::<_, Option<String>>(13)?;
+                let official_version = r.get::<_, Option<i64>>(14)?;
+                let official_sha = r.get::<_, Option<String>>(15)?;
+                if let (Some(map), Some(item_id)) = (obj.as_object_mut(), official_item_id) {
+                    map.insert("officialItemId".to_string(), json!(item_id));
+                    if let Some(ver) = official_version {
+                        map.insert("officialVersion".to_string(), json!(ver));
+                    }
+                    if let Some(sha) = official_sha {
+                        map.insert("officialContentSha256".to_string(), json!(sha));
+                    }
+                }
+                Ok(obj)
             })
             .map_err(|e| format!("读取题库打包行失败：{}", e))?;
         for r in rows {

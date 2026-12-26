@@ -1,6 +1,6 @@
 import { Account, Client, Teams } from "node-appwrite";
 import { ADMINS_TEAM_ID } from "../../../shared/constants.ts";
-import { createCoreApiApp, runScheduledMaintenance } from "./app.ts";
+import { createCoreApiApp, runScheduledMaintenance, type PublicDownloadGuardCache } from "./app.ts";
 import { AppwriteCloudStore } from "./repositories/appwriteStore.ts";
 import type { AuthenticatedActor } from "./repositories/store.ts";
 
@@ -15,6 +15,8 @@ interface AppwriteFunctionContext {
   };
   res: {
     send: (body: string | Buffer, statusCode?: number, headers?: Record<string, string>) => unknown;
+    binary?: (bytes: Buffer, statusCode?: number, headers?: Record<string, string>) => unknown;
+    empty?: () => unknown;
   };
   log: (msg: string) => void;
   error: (msg: string) => void;
@@ -68,6 +70,9 @@ function createActorResolver(endpoint: string, projectId: string, apiKey: string
   };
 }
 
+// 同一部署的热实例只复用公开下载策略，不缓存请求凭据或用户会话。
+const publicGuardCache: PublicDownloadGuardCache = {};
+
 export default async function main(context: AppwriteFunctionContext) {
   const endpoint = process.env.APPWRITE_FUNCTION_API_ENDPOINT || "https://sgp.cloud.appwrite.io/v1";
   const projectId = process.env.APPWRITE_FUNCTION_PROJECT_ID || "";
@@ -91,6 +96,8 @@ export default async function main(context: AppwriteFunctionContext) {
     store,
     announcementsRepo: store.createAnnouncementRepository(),
     resolveActor: createActorResolver(endpoint, projectId, apiKey),
+    publicCacheTtlMs: 30_000,
+    publicGuardCache,
   });
 
   const path = context.req.path || "/";
@@ -109,10 +116,23 @@ export default async function main(context: AppwriteFunctionContext) {
   });
 
   const webRes = await app.fetch(webReq);
-  const text = await webRes.text();
   const outHeaders: Record<string, string> = {};
   webRes.headers.forEach((v, k) => {
     outHeaders[k] = v;
   });
+  if (webRes.status === 204 || webRes.status === 304) {
+    return context.res.send("", webRes.status, outHeaders);
+  }
+  const contentType = (webRes.headers.get("content-type") ?? "").toLowerCase();
+  if (
+    contentType.startsWith("application/gzip") ||
+    contentType.startsWith("application/octet-stream")
+  ) {
+    const buf = Buffer.from(await webRes.arrayBuffer());
+    return typeof context.res.binary === "function"
+      ? context.res.binary(buf, webRes.status, outHeaders)
+      : context.res.send(buf, webRes.status, outHeaders);
+  }
+  const text = await webRes.text();
   return context.res.send(text, webRes.status, outHeaders);
 }

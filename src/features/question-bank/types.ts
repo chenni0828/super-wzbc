@@ -136,8 +136,47 @@ export interface QuestionBankSummary {
   todayNewRemaining: number;
   wrongCount: number;
   favoriteCount: number;
+  officialItemId?: string | null;
+  officialVersion?: number | null;
+  officialContentSha256?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PublicOfficialBankItem {
+  itemId: string;
+  schoolId: string;
+  version: number;
+  title: string;
+  summary: string;
+  fileId: string | null;
+  contentSha256: string | null;
+  questionCount: number | null;
+  byteLength: number | null;
+  externalUrl: string | null;
+  updatedAt: string;
+}
+
+export interface OfficialBankCatalogResponse {
+  schoolId: string;
+  revision: number;
+  updatedAt: string;
+  fetchedAt: string;
+  fromCache: boolean;
+  items: PublicOfficialBankItem[];
+}
+
+export interface DownloadOfficialBankInput {
+  itemId: string;
+  fileId: string;
+  expectedSha256?: string | null;
+  externalUrl?: string | null;
+}
+
+export interface OfficialBankDownloadPayload {
+  itemId: string;
+  contentSha256: string;
+  content: string;
 }
 
 export interface QuestionBankOverviewSummary {
@@ -270,6 +309,9 @@ export interface UpdateBankInput {
   examFinishBufferDays?: number;
   shuffleOptionsDefault?: boolean;
   wrongAutoResolveStreak?: number;
+  officialItemId?: string;
+  officialVersion?: number;
+  officialContentSha256?: string;
 }
 
 export interface AiPromptTemplate {
@@ -333,6 +375,11 @@ export interface ImportCommitInput {
   examAccountKey?: string;
   bankId?: string;
   officialBankId?: string;
+  officialItemId?: string;
+  officialVersion?: number;
+  officialContentSha256?: string;
+  removeObsoleteOfficial?: boolean;
+  expectedQuestionCount?: number;
   newBankName?: string;
   description?: string;
   targetExamDate?: string;
@@ -347,6 +394,7 @@ export interface ImportCommitResult {
   insertedCount: number;
   updatedCount: number;
   skippedCount: number;
+  removedCount?: number;
   truncatedTailIgnored: boolean;
   warningCount: number;
 }

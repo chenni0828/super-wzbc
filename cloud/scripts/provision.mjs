@@ -240,10 +240,27 @@ async function run() {
         ["string", "endsAt", 40, false],
         ["string", "fileId", 64, false],
         ["string", "contentSha256", 64, false],
+        ["integer", "questionCount", false],
+        ["integer", "byteLength", false],
+        ["string", "externalUrl", 512, false],
         ["string", "updatedBy", 64, true],
         ["string", "updatedAt", 40, true],
       ],
       indexes: [["idx_school_kind", IndexType.Key, ["schoolId", "kind"]]],
+    },
+    {
+      id: "official_bank_feeds",
+      name: "Official Bank Feeds",
+      // 每校一行公开云题库汇总；仅服务端 API Key 可读，公开访问统一经 Core API GET /official-banks
+      permissions: [],
+      rowSecurity: true,
+      columns: [
+        ["string", "schoolId", 32, true],
+        ["integer", "revision", true],
+        ["mediumtext", "entriesJson", true],
+        ["string", "updatedAt", 40, true],
+      ],
+      indexes: [],
     },
     {
       id: "announcements",

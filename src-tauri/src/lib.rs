@@ -126,6 +126,8 @@ pub fn run() {
             features::question_bank::commands::qb_get_overview_summary,
             features::question_bank::commands::qb_import_exam_candidates,
             features::question_bank::commands::qb_list_banks,
+            features::question_bank::commands::qb_list_official_banks,
+            features::question_bank::commands::qb_download_official_bank,
             features::question_bank::commands::qb_get_bank_detail,
             features::question_bank::commands::qb_get_bank_memory_analytics,
             features::question_bank::commands::qb_update_bank,

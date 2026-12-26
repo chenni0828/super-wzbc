@@ -374,6 +374,7 @@ export function AdminPortalPage() {
         title: input.title,
         summary: input.summary,
         active: existing ? existing.active : true,
+        externalUrl: input.externalUrl ?? null,
       };
       if (itemId) body.itemId = itemId;
       if (input.content) {

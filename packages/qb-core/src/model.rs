@@ -236,6 +236,12 @@ pub struct QuestionBankSummary {
     pub today_new_remaining: u32,
     pub wrong_count: u32,
     pub favorite_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_content_sha256: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -2749,11 +2749,167 @@
   }
 }
 
+/* =====================================================================
+   公开云题库分段与更新确认弹窗（严守 tokens.css 墨白语义与 360px 窄屏底线）
+   ===================================================================== */
+
+.qb-segmented__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--ink-primary);
+  flex-shrink: 0;
+}
+
+.qb-official-row {
+  width: 100%;
+  min-height: 68px;
+  padding: 14px var(--space-4);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.qb-official-row:last-child {
+  border-bottom: none;
+}
+
+.qb-official-summary {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.qb-official-row__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.qb-official-open-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 6px;
+  border-radius: var(--radius-chip);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  transition: color var(--transition-fast);
+}
+
+.qb-official-open-link:hover:not(:disabled) {
+  color: var(--ink-primary);
+}
+
+.qb-light-btn--strong {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.qb-official-footnote {
+  margin: 0;
+  padding: 0 var(--space-1);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--ink-muted);
+}
+
+.qb-update-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.qb-update-modal-note {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+.qb-update-modal-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.qb-update-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  cursor: pointer;
+}
+
+.qb-update-checkbox input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+  accent-color: var(--ink-primary);
+}
+
+.qb-update-checkbox__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.qb-update-checkbox__text strong {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.qb-update-checkbox__text span {
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+@keyframes qbSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.qb-spin {
+  animation: qbSpin 800ms linear infinite;
+}
+
+@media (max-width: 767px) {
+  .qb-official-row {
+    padding: 13px 14px;
+    gap: var(--space-2);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .qb-pane,
   .qb-dock-btn__fill,
   .qb-field-switch__chevron,
-  .qb-stage-bar__seg {
+  .qb-stage-bar__seg,
+  .qb-spin {
     animation: none;
     transition: none;
   }

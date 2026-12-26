@@ -205,7 +205,10 @@ fn load_banks_on_conn(
                 (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.is_favorite = 1) AS fav_q,
                 b.daily_new_limit,
                 b.daily_plan_mode,
-                b.exam_finish_buffer_days
+                b.exam_finish_buffer_days,
+                b.official_item_id,
+                b.official_version,
+                b.official_content_sha256
              FROM qb_banks b
              WHERE b.owner_space_id = ?2 AND b.deleted_at IS NULL
              ORDER BY b.updated_at DESC, b.created_at DESC",
@@ -222,6 +225,9 @@ fn load_banks_on_conn(
             } else {
                 "auto".to_string()
             };
+            let official_version = row
+                .get::<_, Option<i64>>(18)?
+                .and_then(|v| if v > 0 { Some(v as u32) } else { None });
             Ok(QuestionBankSummary {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -242,6 +248,9 @@ fn load_banks_on_conn(
                 today_new_remaining: 0,
                 wrong_count: row.get::<_, i64>(12)?.max(0) as u32,
                 favorite_count: row.get::<_, i64>(13)?.max(0) as u32,
+                official_item_id: row.get(17)?,
+                official_version,
+                official_content_sha256: row.get(19)?,
             })
         })
         .map_err(|e| format!("遍历题库列表失败：{}", e))?;
@@ -835,11 +844,67 @@ pub async fn preview_duplicates(
     .await
 }
 
-/// 单事务批量导入题目（新建题库或增量追加至已有题库，支持指纹去重或覆盖更新解析/章节）。
+/// 为旧版未归一化的官方题库指纹生成等价题型别名候选（例如 `official:single:...` ↔ `official:single_choice:...`），
+/// 确保存量已导入题库在新版规范化更新时不会产生重复题并完整保留刷题进度。
+fn legacy_official_fingerprint_aliases(fp: &str) -> Vec<String> {
+    let Some(rest) = fp.strip_prefix("official:") else {
+        return Vec::new();
+    };
+    let (prefix, body) = if let Some(after_repeat) = rest.strip_prefix("repeat:") {
+        let Some((occ, tail)) = after_repeat.split_once(':') else {
+            return Vec::new();
+        };
+        (format!("official:repeat:{occ}:"), tail)
+    } else {
+        ("official:".to_string(), rest)
+    };
+    let Some((raw_type, suffix)) = body.split_once(':') else {
+        return Vec::new();
+    };
+    let group: &[&str] = match raw_type {
+        "single" | "single_choice" => &["single", "single_choice"],
+        "multi" | "multiple" | "multiple_choice" => &["multi", "multiple", "multiple_choice"],
+        "judge" | "true_false" => &["judge", "true_false"],
+        "blank" | "fill_blank" => &["blank", "fill_blank"],
+        "open" | "open_ended" | "short_answer" => &["open", "open_ended", "short_answer"],
+        _ => return Vec::new(),
+    };
+    group
+        .iter()
+        .filter(|&&alias| alias != raw_type)
+        .map(|alias| format!("{prefix}{alias}:{suffix}"))
+        .collect()
+}
+
+fn check_official_target(
+    tx: &Transaction<'_>,
+    bank_id: &str,
+    item_id: &str,
+    version: Option<u32>,
+) -> Result<(), String> {
+    let valid: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM qb_banks WHERE id = ?1 AND deleted_at IS NULL
+         AND (official_item_id IS NULL OR official_item_id = ?2)
+         AND COALESCE(official_version, 0) <= ?3)",
+        params![bank_id, item_id, version.unwrap_or(0)],
+        |row| row.get(0),
+    ).map_err(|e| format!("检查本地题库版本失败：{e}"))?;
+    if !valid {
+        return Err("本地题库已变更，请刷新后重试".into());
+    }
+    Ok(())
+}
+
+/// 单事务批量导入题目（新建题库、增量追加或官方云题库无损更新，支持指纹去重与已下线官方题安全清理）。
+#[allow(clippy::too_many_arguments)]
 pub async fn commit_import_questions(
     db: &Database,
     bank_id: Option<String>,
     official_bank_id: Option<String>,
+    official_item_id: Option<String>,
+    official_version: Option<u32>,
+    official_content_sha256: Option<String>,
+    remove_obsolete_official: bool,
     new_bank_name: Option<String>,
     description: Option<String>,
     target_exam_date: Option<String>,
@@ -853,6 +918,24 @@ pub async fn commit_import_questions(
     let now_iso = now_iso_shanghai();
     db.write_tx(move |tx| {
         let space = active_owner_space_id(tx)?;
+        let clean_official_item = official_item_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let clean_official_sha = official_content_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let clean_official_ver = official_version.map(|v| v as i64);
+
+        let is_existing_bank = bank_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+
         let (target_bank_id, target_bank_name) = if let Some(bid) = bank_id
             .as_deref()
             .map(str::trim)
@@ -867,8 +950,21 @@ pub async fn commit_import_questions(
                 .optional()
                 .map_err(|e| format!("查询目标题库失败：{}", e))?
                 .ok_or_else(|| "目标题库不存在，可能已被删除".to_string())?;
+            if let Some(item_id) = &clean_official_item {
+                check_official_target(tx, bid, item_id, official_version)?;
+            }
             (bid.to_string(), name)
         } else {
+            if let Some(item_id) = &clean_official_item {
+                let installed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM qb_banks
+                     WHERE owner_space_id = ?1 AND official_item_id = ?2 AND deleted_at IS NULL)",
+                    params![&space, item_id], |row| row.get(0),
+                ).map_err(|e| format!("检查云题库是否已导入失败：{e}"))?;
+                if installed {
+                    return Err("题库已导入，请刷新后重试".into());
+                }
+            }
             let clean_name = new_bank_name
                 .as_deref()
                 .map(str::trim)
@@ -891,9 +987,21 @@ pub async fn commit_import_questions(
             tx.execute(
                 "INSERT INTO qb_banks (
                     id, owner_space_id, name, description, target_exam_date,
-                    shuffle_options_default, wrong_auto_resolve_streak, created_at, updated_at, revision
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 2, ?6, ?6, 1)",
-                params![bid, &space, clean_name, clean_desc, clean_date, now_iso],
+                    shuffle_options_default, wrong_auto_resolve_streak,
+                    official_item_id, official_version, official_content_sha256,
+                    created_at, updated_at, revision
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 2, ?6, ?7, ?8, ?9, ?9, 1)",
+                params![
+                    bid,
+                    &space,
+                    clean_name,
+                    clean_desc,
+                    clean_date,
+                    clean_official_item,
+                    clean_official_ver,
+                    clean_official_sha,
+                    now_iso
+                ],
             )
             .map_err(|e| format!("创建题库失败：{}", e))?;
             if let Some(exam) = linked_exam {
@@ -915,12 +1023,16 @@ pub async fn commit_import_questions(
             )
             .unwrap_or(0);
 
+        let is_official_update = duplicate_strategy == DuplicateStrategy::OfficialUpdate;
+        let incoming_len = questions.len() as i64;
         let mut inserted_count = 0usize;
         let mut updated_count = 0usize;
         let mut skipped_count = 0usize;
+        let mut removed_count = 0usize;
+        let mut seen_official_qids: HashSet<String> = HashSet::new();
 
-        for q in questions {
-            let existing_id: Option<String> = tx
+        for (idx, q) in questions.into_iter().enumerate() {
+            let mut existing_id: Option<String> = tx
                 .query_row(
                     "SELECT id FROM qb_questions
                      WHERE owner_space_id = ?1 AND bank_id = ?2 AND fingerprint = ?3 AND deleted_at IS NULL",
@@ -929,6 +1041,24 @@ pub async fn commit_import_questions(
                 )
                 .optional()
                 .map_err(|e| format!("检查重复题失败：{}", e))?;
+
+            if existing_id.is_none() && is_official_update {
+                for alias in legacy_official_fingerprint_aliases(&q.fingerprint) {
+                    if let Some(found) = tx
+                        .query_row(
+                            "SELECT id FROM qb_questions
+                             WHERE owner_space_id = ?1 AND bank_id = ?2 AND fingerprint = ?3 AND deleted_at IS NULL",
+                            params![&space, &target_bank_id, &alias],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| format!("检查兼容指纹失败：{}", e))?
+                    {
+                        existing_id = Some(found);
+                        break;
+                    }
+                }
+            }
 
             let options_json = if q.options.is_empty() {
                 None
@@ -940,6 +1070,8 @@ pub async fn commit_import_questions(
             };
             let answer_json = serde_json::to_string(&q.answer)
                 .map_err(|e| format!("序列化答案失败：{}", e))?;
+            let resolved_label = resolve_type_label(q.question_type, Some(&q.type_label));
+            let target_order = (idx + 1) as i64;
 
             if let Some(qid) = existing_id {
                 match duplicate_strategy {
@@ -949,11 +1081,27 @@ pub async fn commit_import_questions(
                     DuplicateStrategy::OfficialUpdate => {
                         tx.execute(
                             "UPDATE qb_questions SET options_json=?1, answer_json=?2, explanation=?3,
-                             chapter=?4, section=?5, updated_at=?6, revision=revision+1, stem=?10
-                             WHERE id=?7 AND owner_space_id=?8 AND bank_id=?9",
-                            params![options_json, answer_json, q.explanation, q.chapter, q.section,
-                                    now_iso, qid, &space, &target_bank_id, q.stem],
-                        ).map_err(|e| format!("更新官方题目失败：{e}"))?;
+                             chapter=?4, section=?5, type_label=?6, order_in_bank=?7, fingerprint=?8,
+                             updated_at=?9, revision=revision+1, stem=?10
+                             WHERE id=?11 AND owner_space_id=?12 AND bank_id=?13",
+                            params![
+                                options_json,
+                                answer_json,
+                                q.explanation,
+                                q.chapter,
+                                q.section,
+                                resolved_label,
+                                target_order,
+                                q.fingerprint,
+                                now_iso,
+                                q.stem,
+                                qid,
+                                &space,
+                                &target_bank_id
+                            ],
+                        )
+                        .map_err(|e| format!("更新官方题目失败：{e}"))?;
+                        seen_official_qids.insert(qid);
                         updated_count += 1;
                     }
                     DuplicateStrategy::OverwriteMeta => {
@@ -971,9 +1119,13 @@ pub async fn commit_import_questions(
                     }
                 }
             } else {
-                next_order += 1;
+                let order_val = if is_official_update {
+                    target_order
+                } else {
+                    next_order += 1;
+                    next_order
+                };
                 let qid = generate_id("q");
-                let resolved_label = resolve_type_label(q.question_type, Some(&q.type_label));
                 tx.execute(
                     "INSERT INTO qb_questions (
                         id, owner_space_id, bank_id, question_type, type_label, chapter, section, order_in_bank,
@@ -988,7 +1140,7 @@ pub async fn commit_import_questions(
                         resolved_label,
                         q.chapter,
                         q.section,
-                        next_order,
+                        order_val,
                         q.stem,
                         options_json,
                         answer_json,
@@ -998,15 +1150,113 @@ pub async fn commit_import_questions(
                     ],
                 )
                 .map_err(|e| format!("写入题目失败：{}", e))?;
+                if is_official_update {
+                    seen_official_qids.insert(qid);
+                }
                 inserted_count += 1;
             }
         }
 
-        tx.execute(
-            "UPDATE qb_banks SET updated_at = ?1, revision = revision + 1 WHERE id = ?2",
-            params![now_iso, target_bank_id],
-        )
-        .map_err(|e| format!("更新题库时间戳失败：{}", e))?;
+        // 保留的旧题和自建题接在新版题目后面，避免它们占用同一题号。
+        if is_official_update && is_existing_bank {
+            let mut retained_stmt = tx
+                .prepare(
+                    "SELECT id FROM qb_questions
+                     WHERE owner_space_id = ?1 AND bank_id = ?2
+                       AND deleted_at IS NULL AND (?3 = 0 OR fingerprint NOT LIKE 'official:%')
+                     ORDER BY order_in_bank ASC, created_at ASC, id ASC",
+                )
+                .map_err(|e| format!("查询保留题目顺序失败：{e}"))?;
+            let retained = retained_stmt
+                .query_map(params![&space, &target_bank_id, remove_obsolete_official], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("遍历保留题目失败：{e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取保留题目失败：{e}"))?;
+            drop(retained_stmt);
+            for (offset, qid) in retained.into_iter().filter(|id| !seen_official_qids.contains(id)).enumerate() {
+                let desired_order = incoming_len + (offset as i64) + 1;
+                tx.execute(
+                    "UPDATE qb_questions SET order_in_bank = ?1 WHERE id = ?2 AND order_in_bank <> ?1",
+                    params![desired_order, qid],
+                )
+                .map_err(|e| format!("调整保留题目顺序失败：{e}"))?;
+            }
+        }
+
+        // 若启用「移除官方已下线旧题」，仅软删除 official:* 前缀且新版不再包含的旧题，绝不触碰用户自建题与历史学习事件。
+        if is_official_update && is_existing_bank && remove_obsolete_official {
+            let mut obsolete_stmt = tx
+                .prepare(
+                    "SELECT id FROM qb_questions
+                     WHERE owner_space_id = ?1 AND bank_id = ?2
+                       AND deleted_at IS NULL AND fingerprint LIKE 'official:%'",
+                )
+                .map_err(|e| format!("扫描已下线官方题目失败：{}", e))?;
+            let mut obsolete_ids = obsolete_stmt
+                .query_map(params![&space, &target_bank_id], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("读取已下线官方题目失败：{}", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取已下线官方题目失败：{e}"))?;
+            obsolete_ids.retain(|qid| !seen_official_qids.contains(qid));
+            drop(obsolete_stmt);
+
+            for obsolete_qid in &obsolete_ids {
+                tx.execute(
+                    "UPDATE qb_questions
+                     SET deleted_at = ?1, updated_at = ?1, revision = revision + 1
+                     WHERE id = ?2 AND owner_space_id = ?3 AND bank_id = ?4 AND deleted_at IS NULL",
+                    params![&now_iso, obsolete_qid, &space, &target_bank_id],
+                )
+                .map_err(|e| format!("软删除已下线官方题目失败：{}", e))?;
+                removed_count += 1;
+            }
+
+            // 清理引用到已软删题目的活跃练习断点，避免恢复断点时因缺题报错。
+            if !obsolete_ids.is_empty() {
+                tx.execute(
+                    "UPDATE qb_practice_sessions
+                     SET status = 'completed', updated_at = ?1
+                     WHERE owner_space_id = ?2 AND bank_id = ?3 AND status = 'active'
+                       AND EXISTS (
+                           SELECT 1 FROM qb_practice_slots s
+                           JOIN qb_questions q ON q.id = s.question_id
+                           WHERE s.session_id = qb_practice_sessions.id
+                             AND q.deleted_at IS NOT NULL
+                       )",
+                    params![&now_iso, &space, &target_bank_id],
+                )
+                .map_err(|e| format!("清理失效练习断点失败：{}", e))?;
+            }
+        }
+
+        if is_existing_bank && (clean_official_item.is_some() || clean_official_ver.is_some() || clean_official_sha.is_some()) {
+            let clean_desc = description.as_deref().map(str::trim);
+            tx.execute(
+                "UPDATE qb_banks SET
+                    official_item_id = COALESCE(?1, official_item_id),
+                    official_version = COALESCE(?2, official_version),
+                    official_content_sha256 = COALESCE(?3, official_content_sha256),
+                    description = CASE WHEN ?4 IS NULL THEN description ELSE NULLIF(?4, '') END,
+                    updated_at = ?5,
+                    revision = revision + 1
+                 WHERE id = ?6",
+                params![
+                    clean_official_item,
+                    clean_official_ver,
+                    clean_official_sha,
+                    clean_desc,
+                    now_iso,
+                    target_bank_id
+                ],
+            )
+            .map_err(|e| format!("更新官方题库元数据失败：{}", e))?;
+        } else {
+            tx.execute(
+                "UPDATE qb_banks SET updated_at = ?1, revision = revision + 1 WHERE id = ?2",
+                params![now_iso, target_bank_id],
+            )
+            .map_err(|e| format!("更新题库时间戳失败：{}", e))?;
+        }
 
         Ok(ImportCommitResult {
             bank_id: target_bank_id,
@@ -1014,6 +1264,7 @@ pub async fn commit_import_questions(
             inserted_count,
             updated_count,
             skipped_count,
+            removed_count,
             truncated_tail_ignored,
             warning_count,
         })
@@ -1042,6 +1293,9 @@ pub async fn update_bank(
     db.write_tx(move |tx| {
         if !is_active_bank(tx, &bank_id)? {
             return Ok(None);
+        }
+        if let Some(item_id) = input.official_item_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            check_official_target(tx, &bank_id, item_id, input.official_version)?;
         }
 
         if let Some(name) = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1110,6 +1364,37 @@ pub async fn update_bank(
                 params![clamped, &bank_id],
             )
             .map_err(|e| format!("更新错题自动移出阈值失败：{}", e))?;
+        }
+        if let Some(item_id) = input
+            .official_item_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tx.execute(
+                "UPDATE qb_banks SET official_item_id = ?1 WHERE id = ?2",
+                params![item_id, &bank_id],
+            )
+            .map_err(|e| format!("更新官方题库关联标识失败：{}", e))?;
+        }
+        if let Some(ver) = input.official_version {
+            tx.execute(
+                "UPDATE qb_banks SET official_version = ?1 WHERE id = ?2",
+                params![ver as i64, &bank_id],
+            )
+            .map_err(|e| format!("更新官方题库版本号失败：{}", e))?;
+        }
+        if let Some(sha) = input
+            .official_content_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tx.execute(
+                "UPDATE qb_banks SET official_content_sha256 = ?1 WHERE id = ?2",
+                params![sha, &bank_id],
+            )
+            .map_err(|e| format!("更新官方题库内容摘要失败：{}", e))?;
         }
 
         tx.execute(

@@ -30,9 +30,6 @@ use chrono::Timelike;
 use reqwest::Method;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use base64::Engine;
-use flate2::read::GzDecoder;
-use std::io::Read;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -1732,49 +1729,26 @@ pub async fn download_official_bank(
     item_id: String,
     file_id: String,
 ) -> ApiResponse<OfficialBankDownload> {
-    if !file_id.starts_with("official_") || file_id.len() > 36 {
-        return ApiResponse::validation_error("官方题库文件标识无效");
-    }
-    let (encoded, expected_sha) = match download_backup_payload(state, &file_id).await {
-        Ok(value) => value,
-        Err(err) => return ApiResponse::err(err.code, err.message),
-    };
-    let raw = match base64::engine::general_purpose::STANDARD.decode(encoded.trim()) {
-        Ok(bytes) => bytes,
-        Err(err) => return ApiResponse::backup_invalid(format!("官方题库 Base64 解码失败：{err}")),
-    };
-    let actual_sha = super::packager::hex_sha256(&raw);
-    if expected_sha.as_deref() != Some(actual_sha.as_str()) {
-        return ApiResponse::backup_invalid("官方题库校验失败，请重新下载");
-    }
-    let plain = if raw.starts_with(&[0x1f, 0x8b]) {
-        let mut decoder = GzDecoder::new(raw.as_slice());
-        let mut out = Vec::new();
-        if let Err(err) = decoder.by_ref().take(4 * 1024 * 1024 + 1).read_to_end(&mut out) {
-            return ApiResponse::backup_invalid(format!("官方题库解压失败：{err}"));
-        }
-        if out.len() > 4 * 1024 * 1024 {
-            return ApiResponse::backup_invalid("官方题库解压后超过 4 MB 安全上限");
-        }
-        out
-    } else {
-        raw
-    };
-    if plain.len() > 4 * 1024 * 1024 {
-        return ApiResponse::backup_invalid("官方题库内容超过 4 MB 安全上限");
-    }
-    let content = match String::from_utf8(plain) {
-        Ok(value) => value,
-        Err(_) => return ApiResponse::backup_invalid("官方题库不是有效 UTF-8 文本"),
-    };
-    ApiResponse::ok(
-        OfficialBankDownload {
+    let res = crate::features::question_bank::official_banks::download_official_bank(
+        state,
+        crate::features::question_bank::models::DownloadOfficialBankInput {
             item_id,
-            content_sha256: expected_sha.unwrap_or_default(),
-            content,
+            file_id,
+            expected_sha256: None,
+            external_url: None,
         },
-        "官方题库已下载，可确认导入本地题库",
     )
+    .await;
+    ApiResponse {
+        ok: res.ok,
+        code: res.code,
+        message: res.message,
+        data: res.data.map(|payload| OfficialBankDownload {
+            item_id: payload.item_id,
+            content_sha256: payload.content_sha256,
+            content: payload.content,
+        }),
+    }
 }
 
 pub async fn execute_restore(

@@ -423,8 +423,10 @@ pub fn apply_restore_bundle_on_tx(
             "INSERT INTO qb_banks (
                  id, owner_space_id, name, description, target_exam_date,
                  shuffle_options_default, wrong_auto_resolve_streak, daily_new_limit,
-                 daily_plan_mode, exam_finish_buffer_days, created_at, updated_at, revision, deleted_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 daily_plan_mode, exam_finish_buffer_days,
+                 official_item_id, official_version, official_content_sha256,
+                 created_at, updated_at, revision, deleted_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 &target_id,
                 &space,
@@ -436,6 +438,9 @@ pub fn apply_restore_bundle_on_tx(
                 b["dailyNewLimit"].as_i64().unwrap_or(20),
                 b["dailyPlanMode"].as_str().unwrap_or("auto"),
                 b["examFinishBufferDays"].as_i64().unwrap_or(1),
+                b["officialItemId"].as_str(),
+                b["officialVersion"].as_i64(),
+                b["officialContentSha256"].as_str(),
                 b["createdAt"].as_str().unwrap_or(&now_iso),
                 b["updatedAt"].as_str().unwrap_or(&now_iso),
                 b["revision"].as_i64().unwrap_or(1),

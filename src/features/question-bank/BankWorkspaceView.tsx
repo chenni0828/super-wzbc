@@ -10,6 +10,7 @@ import {
   ClipboardList,
   Eye,
   Plus,
+  RefreshCw,
   Settings,
   SlidersHorizontal,
   Star,
@@ -35,6 +36,12 @@ interface BankWorkspaceViewProps {
   detail: BankDetailResponse | null;
   loading: boolean;
   loadError: string | null;
+  officialUpdate?: {
+    version: number;
+    questionCount: number | null;
+    busy: boolean;
+  } | null;
+  onRequestOfficialUpdate?: () => void;
   onReload: () => void;
   onBack: () => void;
   onOpenImportAppend: () => void;
@@ -56,6 +63,8 @@ export function BankWorkspaceView({
   detail,
   loading,
   loadError,
+  officialUpdate = null,
+  onRequestOfficialUpdate,
   onReload,
   onBack,
   onOpenImportAppend,
@@ -306,6 +315,38 @@ export function BankWorkspaceView({
             </div>
           ) : (
             <div key="study" className="qb-pane">
+              {officialUpdate && onRequestOfficialUpdate && (
+                <div className="qb-resume-bar" data-testid="qb-workspace-official-update-bar">
+                  <div className="qb-resume-bar__text">
+                    <span className="qb-resume-bar__title tabular">
+                      云题库有新版本 v{officialUpdate.version}
+                    </span>
+                    <span className="qb-resume-bar__meta tabular">
+                      {officialUpdate.questionCount != null
+                        ? `新版共 ${officialUpdate.questionCount} 题 · 更新保留进度与笔记`
+                        : "更新将保留个人进度与笔记"}
+                    </span>
+                  </div>
+                  <div className="qb-resume-bar__actions">
+                    <button
+                      type="button"
+                      className="qb-light-btn qb-light-btn--strong"
+                      disabled={officialUpdate.busy}
+                      onClick={onRequestOfficialUpdate}
+                      data-testid="qb-workspace-official-update-btn"
+                    >
+                      <RefreshCw
+                        size={13}
+                        strokeWidth={2}
+                        className={officialUpdate.busy ? "qb-spin" : undefined}
+                        aria-hidden="true"
+                      />
+                      <span>{officialUpdate.busy ? "更新中…" : "更新题库"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* 条件轻续做条：优先未完模拟考，其次可精确续接的练习断点 */}
               {inProgressExam ? (
                 <div className="qb-resume-bar" data-testid="qb-resume-exam-bar">

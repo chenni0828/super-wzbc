@@ -282,10 +282,24 @@ pub async fn commit_import(
 
     let strategy = input.duplicate_strategy.unwrap_or(DuplicateStrategy::Skip);
     let warning_count = parsed.warnings.len();
+    let remove_obsolete_official = input.remove_obsolete_official.unwrap_or(false);
+    if strategy == DuplicateStrategy::OfficialUpdate
+        && (warning_count > 0
+            || parsed.truncated_tail_ignored
+            || parsed.duplicate_in_payload > 0
+            || input.expected_question_count.is_some_and(|count| count != parsed.questions.len())
+            || parsed.questions.iter().any(|q| !q.fingerprint.starts_with("official:")))
+    {
+        return ApiResponse::validation_error("云题库解析不完整，已取消导入，本地数据未更改");
+    }
     match repository::commit_import_questions(
         &state.db,
         input.bank_id,
         input.official_bank_id,
+        input.official_item_id,
+        input.official_version,
+        input.official_content_sha256,
+        remove_obsolete_official,
         input.new_bank_name,
         input.description,
         input.target_exam_date,
@@ -302,17 +316,21 @@ pub async fn commit_import(
             log_info(
                 "question_bank",
                 format!(
-                    "导入题库完成（bankId={}, inserted={}, updated={}, skipped={}, truncatedTail={}）",
+                    "导入题库完成（bankId={}, inserted={}, updated={}, skipped={}, removed={}, truncatedTail={}）",
                     res.bank_id,
                     res.inserted_count,
                     res.updated_count,
                     res.skipped_count,
+                    res.removed_count,
                     res.truncated_tail_ignored
                 ),
             );
             let mut msg = format!("已导入 {} 道新题", res.inserted_count);
             if res.updated_count > 0 {
-                msg.push_str(&format!("，更新 {} 道重复题", res.updated_count));
+                msg.push_str(&format!("，更新 {} 道题目", res.updated_count));
+            }
+            if res.removed_count > 0 {
+                msg.push_str(&format!("，移除 {} 道已下线旧题", res.removed_count));
             }
             if res.skipped_count > 0 {
                 msg.push_str(&format!("，跳过 {} 道重复题", res.skipped_count));

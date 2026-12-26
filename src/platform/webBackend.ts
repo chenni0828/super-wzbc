@@ -1,4 +1,5 @@
 import { canonical, diffRecords, hasChanges, keys, type Bundle, type RecordIndex } from "../../packages/sync-core/records";
+import { validateSafeExternalBankUrl } from "../../cloud/shared/officialBank";
 import { browserAccount, signIn } from "../features/cloud/webAuth";
 import { Account } from "appwrite";
 import { createAppwriteClient } from "../lib/appwrite";
@@ -9,6 +10,7 @@ import type {
   BankDetailResponse,
   BankMemoryAnalytics,
   ChapterStats,
+  DownloadOfficialBankInput,
   ExamConfigInput,
   ExamSessionDetail,
   ExamSessionSummary,
@@ -20,8 +22,11 @@ import type {
   ImportCommitResult,
   ImportPreviewInput,
   ImportPreviewResult,
+  OfficialBankCatalogResponse,
+  OfficialBankDownloadPayload,
   PracticeSessionDetail,
   PracticeSessionSlot,
+  PublicOfficialBankItem,
   QuestionAnswer,
   QuestionBankOverviewSummary,
   QuestionBankSummary,
@@ -109,6 +114,9 @@ interface StoredBank {
   dailyNewLimit: number;
   dailyPlanMode: "auto" | "custom";
   examFinishBufferDays: number;
+  officialItemId?: string;
+  officialVersion?: number;
+  officialContentSha256?: string;
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
@@ -117,6 +125,7 @@ interface StoredBank {
 interface StoredQuestion {
   id: string;
   bankId: string;
+  gradingRevision?: number;
   questionType: QuestionType;
   typeLabel: string;
   chapter: string;
@@ -1123,7 +1132,7 @@ function restoreWebBundle(
         else throw new Error(`备份题库 ID 与其他数据空间冲突：${targetId}`);
       }
       bankMap.set(originalId, targetId);
-      space.banks.push({
+      const restoredBank: StoredBank = {
         id: targetId,
         name:
           targetId === originalId
@@ -1139,7 +1148,17 @@ function restoreWebBundle(
         createdAt: String(raw.createdAt ?? nowIso()),
         updatedAt: String(raw.updatedAt ?? nowIso()),
         deletedAt: typeof raw.deletedAt === "string" ? raw.deletedAt : null,
-      });
+      };
+      if (typeof raw.officialItemId === "string" && raw.officialItemId.trim()) {
+        restoredBank.officialItemId = raw.officialItemId.trim();
+      }
+      if (typeof raw.officialVersion === "number" && Number.isFinite(raw.officialVersion) && raw.officialVersion > 0) {
+        restoredBank.officialVersion = Math.trunc(raw.officialVersion);
+      }
+      if (typeof raw.officialContentSha256 === "string" && raw.officialContentSha256.trim()) {
+        restoredBank.officialContentSha256 = raw.officialContentSha256.trim();
+      }
+      space.banks.push(restoredBank);
     }
   }
 
@@ -1440,9 +1459,51 @@ function computeBankSummary(bank: StoredBank, allQuestions: StoredQuestion[]): Q
     todayNewRemaining: Math.min(bank.dailyNewLimit, unseenCount),
     wrongCount,
     favoriteCount,
+    ...(bank.officialItemId
+      ? {
+          officialItemId: bank.officialItemId,
+          officialVersion: bank.officialVersion ?? null,
+          officialContentSha256: bank.officialContentSha256 ?? null,
+        }
+      : {}),
     createdAt: bank.createdAt,
     updatedAt: bank.updatedAt,
   };
+}
+
+function legacyOfficialFingerprintAliases(fp: string): string[] {
+  if (!fp.startsWith("official:")) return [];
+  const rest = fp.slice("official:".length);
+  let prefix = "official:";
+  let body = rest;
+  if (rest.startsWith("repeat:")) {
+    const afterRepeat = rest.slice("repeat:".length);
+    const sep = afterRepeat.indexOf(":");
+    if (sep <= 0) return [];
+    prefix = `official:repeat:${afterRepeat.slice(0, sep)}:`;
+    body = afterRepeat.slice(sep + 1);
+  }
+  const typeSep = body.indexOf(":");
+  if (typeSep <= 0) return [];
+  const rawType = body.slice(0, typeSep);
+  const suffix = body.slice(typeSep + 1);
+  const groups: Record<string, readonly string[]> = {
+    single: ["single", "single_choice"],
+    single_choice: ["single", "single_choice"],
+    multi: ["multi", "multiple", "multiple_choice"],
+    multiple: ["multi", "multiple", "multiple_choice"],
+    multiple_choice: ["multi", "multiple", "multiple_choice"],
+    judge: ["judge", "true_false"],
+    true_false: ["judge", "true_false"],
+    blank: ["blank", "fill_blank"],
+    fill_blank: ["blank", "fill_blank"],
+    open: ["open", "open_ended", "short_answer"],
+    open_ended: ["open", "open_ended", "short_answer"],
+    short_answer: ["open", "open_ended", "short_answer"],
+  };
+  const group = groups[rawType];
+  if (!group) return [];
+  return group.filter((alias) => alias !== rawType).map((alias) => `${prefix}${alias}:${suffix}`);
 }
 
 function normalizeFingerprint(stem: string, questionType: QuestionType): string {
@@ -1748,7 +1809,7 @@ async function gzipBytes(raw: Uint8Array): Promise<Uint8Array> {
   return raw;
 }
 
-async function gunzipBytes(gz: Uint8Array): Promise<Uint8Array> {
+async function gunzipBytes(gz: Uint8Array, maxOutputBytes?: number): Promise<Uint8Array> {
   if (typeof DecompressionStream !== "undefined" && gz.length >= 2 && gz[0] === 0x1f && gz[1] === 0x8b) {
     const ds = new DecompressionStream("gzip");
     const writer = ds.writable.getWriter();
@@ -1756,10 +1817,391 @@ async function gunzipBytes(gz: Uint8Array): Promise<Uint8Array> {
     new Uint8Array(buf).set(gz);
     void writer.write(new Uint8Array(buf));
     void writer.close();
-    const out = await new Response(ds.readable).arrayBuffer();
-    return new Uint8Array(out);
+    if (!maxOutputBytes) {
+      const out = await new Response(ds.readable).arrayBuffer();
+      return new Uint8Array(out);
+    }
+    const reader = ds.readable.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxOutputBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error("OFFICIAL_BANK_TOO_LARGE");
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+  if (maxOutputBytes && gz.byteLength > maxOutputBytes) {
+    throw new Error("OFFICIAL_BANK_TOO_LARGE");
   }
   return gz;
+}
+
+async function readCappedResponseBytes(resp: Response, maxBytes: number): Promise<Uint8Array> {
+  const contentLengthHeader = resp.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error("OFFICIAL_BANK_TOO_LARGE");
+    }
+  }
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error("OFFICIAL_BANK_TOO_LARGE");
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+  const arr = new Uint8Array(await resp.arrayBuffer());
+  if (arr.byteLength > maxBytes) {
+    throw new Error("OFFICIAL_BANK_TOO_LARGE");
+  }
+  return arr;
+}
+
+const WEB_OFFICIAL_CATALOG_CACHE_KEY = "superwzbc_v3_official_catalog_cache";
+const WEB_OFFICIAL_CATALOG_TTL_MS = 15 * 60 * 1000;
+const WEB_MAX_OFFICIAL_BANK_BYTES = 4 * 1024 * 1024;
+
+interface CachedWebOfficialCatalog {
+  schoolId: string;
+  coreApiUrl: string;
+  etag: string | null;
+  revision: number;
+  updatedAt: string;
+  fetchedAt: string;
+  fetchedAtMs: number;
+  items: PublicOfficialBankItem[];
+}
+
+function readWebOfficialCatalogCache(): CachedWebOfficialCatalog | null {
+  try {
+    const raw = readStorage(WEB_OFFICIAL_CATALOG_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedWebOfficialCatalog>;
+    if (
+      !parsed ||
+      typeof parsed.schoolId !== "string" ||
+      typeof parsed.coreApiUrl !== "string" ||
+      !Array.isArray(parsed.items)
+    ) {
+      return null;
+    }
+    return {
+      schoolId: parsed.schoolId,
+      coreApiUrl: parsed.coreApiUrl,
+      etag: typeof parsed.etag === "string" ? parsed.etag : null,
+      revision: Number(parsed.revision ?? 0),
+      updatedAt: String(parsed.updatedAt ?? ""),
+      fetchedAt: String(parsed.fetchedAt ?? ""),
+      fetchedAtMs: Number(parsed.fetchedAtMs ?? 0),
+      items: parsed.items as PublicOfficialBankItem[],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeWebOfficialCatalogCache(doc: CachedWebOfficialCatalog): void {
+  try {
+    writeStorage(WEB_OFFICIAL_CATALOG_CACHE_KEY, JSON.stringify(doc));
+  } catch {
+    // 浏览器配额不足时跳过缓存写入，不影响当次展示
+  }
+}
+
+async function fetchPublicOfficialBanksFromWeb(
+  cfg: CloudRuntimeConfig,
+  forceRefresh = false
+): Promise<ApiResponse<OfficialBankCatalogResponse>> {
+  const base = cfg.coreApiUrl.trim().replace(/\/+$/, "");
+  if (!base) {
+    return err("VALIDATION_ERROR", "尚未配置云服务节点地址，暂无法获取云题库");
+  }
+  const schoolId = SCHOOL_MANIFEST.schoolId;
+  const nowMs = Date.now();
+  const cached = readWebOfficialCatalogCache();
+  const matchedCache =
+    cached && cached.schoolId === schoolId && cached.coreApiUrl === base ? cached : null;
+
+  if (!forceRefresh && matchedCache && nowMs - matchedCache.fetchedAtMs < WEB_OFFICIAL_CATALOG_TTL_MS) {
+    return ok(
+      {
+        schoolId: matchedCache.schoolId,
+        revision: matchedCache.revision,
+        updatedAt: matchedCache.updatedAt,
+        fetchedAt: matchedCache.fetchedAt,
+        fromCache: true,
+        items: matchedCache.items,
+      },
+      "已加载云题库列表"
+    );
+  }
+
+  try {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (matchedCache?.etag) {
+      headers["If-None-Match"] = matchedCache.etag;
+    }
+    const resp = await fetch(
+      `${base}/official-banks?schoolId=${encodeURIComponent(schoolId)}`,
+      {
+        method: "GET",
+        headers,
+        credentials: "omit",
+        cache: "no-store",
+      }
+    );
+    const respEtag = resp.headers.get("etag")?.trim() || null;
+    if (resp.status === 304 && matchedCache) {
+      const refreshed: CachedWebOfficialCatalog = {
+        ...matchedCache,
+        etag: respEtag ?? matchedCache.etag,
+        fetchedAt: nowIso(),
+        fetchedAtMs: nowMs,
+      };
+      writeWebOfficialCatalogCache(refreshed);
+      return ok(
+        {
+          schoolId: refreshed.schoolId,
+          revision: refreshed.revision,
+          updatedAt: refreshed.updatedAt,
+          fetchedAt: refreshed.fetchedAt,
+          fromCache: true,
+          items: refreshed.items,
+        },
+        "云题库已是最新列表"
+      );
+    }
+
+    const json = (await resp.json().catch(() => null)) as ApiResponse<{
+      schoolId?: unknown;
+      revision?: unknown;
+      updatedAt?: unknown;
+      items?: unknown;
+    }> | null;
+    if (!json || typeof json.ok !== "boolean") {
+      return err("INTERNAL_ERROR", `云题库服务返回异常（HTTP ${resp.status}）`);
+    }
+    if (!json.ok || resp.status < 200 || resp.status >= 300) {
+      const safeCode: ApiCode =
+        json.code === "UPLOAD_PAUSED" || resp.status === 503 || resp.status === 429
+          ? "UPLOAD_PAUSED"
+          : json.code === "VALIDATION_ERROR" || resp.status === 400
+            ? "VALIDATION_ERROR"
+            : "INTERNAL_ERROR";
+      return err(safeCode, json.message || "获取云题库列表失败");
+    }
+    const data = json.data;
+    if (!data || data.schoolId !== schoolId || !Array.isArray(data.items)) {
+      return err("INTERNAL_ERROR", "云题库目录格式异常");
+    }
+    const items: PublicOfficialBankItem[] = data.items
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+      .map((entry) => {
+        if (typeof entry.itemId !== "string" || typeof entry.title !== "string") return null;
+        return {
+          itemId: entry.itemId,
+          schoolId: typeof entry.schoolId === "string" ? entry.schoolId : schoolId,
+          version: Math.max(1, Number(entry.version ?? 1)),
+          title: entry.title,
+          summary: typeof entry.summary === "string" ? entry.summary : "",
+          fileId: typeof entry.fileId === "string" ? entry.fileId : null,
+          contentSha256: typeof entry.contentSha256 === "string" ? entry.contentSha256 : null,
+          questionCount:
+            typeof entry.questionCount === "number" && Number.isFinite(entry.questionCount)
+              ? entry.questionCount
+              : null,
+          byteLength:
+            typeof entry.byteLength === "number" && Number.isFinite(entry.byteLength)
+              ? entry.byteLength
+              : null,
+          externalUrl:
+            typeof entry.externalUrl === "string" && entry.externalUrl.trim()
+              ? entry.externalUrl.trim()
+              : null,
+          updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt : "",
+        };
+      })
+      .filter((item): item is PublicOfficialBankItem => item !== null);
+
+    const fetchedAt = nowIso();
+    const doc: CachedWebOfficialCatalog = {
+      schoolId,
+      coreApiUrl: base,
+      etag: respEtag,
+      revision: Number(data.revision ?? 0),
+      updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : "",
+      fetchedAt,
+      fetchedAtMs: nowMs,
+      items,
+    };
+    writeWebOfficialCatalogCache(doc);
+    return ok(
+      {
+        schoolId,
+        revision: doc.revision,
+        updatedAt: doc.updatedAt,
+        fetchedAt,
+        fromCache: false,
+        items,
+      },
+      items.length ? "已刷新云题库列表" : "本校暂未发布云题库"
+    );
+  } catch {
+    return err("INTERNAL_ERROR", "连接云题库服务失败，请检查网络后重试");
+  }
+}
+
+async function decodeAndVerifyWebOfficialBytes(
+  raw: Uint8Array,
+  expectedSha256?: string | null,
+  headerSha256?: string | null
+): Promise<{ contentSha256: string; content: string }> {
+  if (raw.byteLength === 0) throw new Error("官方题库文件内容为空");
+  const actualSha = await sha256Hex(raw);
+  if (expectedSha256 && expectedSha256.toLowerCase() !== actualSha.toLowerCase()) {
+    throw new Error("官方题库内容校验失败（SHA-256 与目录不一致），已取消导入");
+  }
+  if (headerSha256 && headerSha256.toLowerCase() !== actualSha.toLowerCase()) {
+    throw new Error("官方题库内容校验失败（响应摘要不一致），请重试");
+  }
+  let plain: Uint8Array;
+  try {
+    plain = await gunzipBytes(raw, WEB_MAX_OFFICIAL_BANK_BYTES);
+  } catch (error) {
+    if (error instanceof Error && error.message === "OFFICIAL_BANK_TOO_LARGE") {
+      throw new Error("官方题库解压后超过 4 MB 安全上限");
+    }
+    throw new Error("官方题库解压失败");
+  }
+  return {
+    contentSha256: actualSha,
+    content: new TextDecoder("utf-8", { fatal: true }).decode(plain),
+  };
+}
+
+async function downloadPublicOfficialBankFromWeb(
+  cfg: CloudRuntimeConfig,
+  input: DownloadOfficialBankInput
+): Promise<ApiResponse<OfficialBankDownloadPayload>> {
+  const schoolId = SCHOOL_MANIFEST.schoolId;
+  const itemId = String(input.itemId ?? "").trim();
+  const fileId = String(input.fileId ?? "").trim();
+  const expectedSha = input.expectedSha256?.trim().toLowerCase() || null;
+  if (!itemId || !fileId) {
+    return err("VALIDATION_ERROR", "官方题库参数无效");
+  }
+  const schoolHash = await sha256Hex(new TextEncoder().encode(schoolId));
+  if (!fileId.startsWith(`official_${schoolHash.slice(0, 8)}_`) || fileId.length > 36) {
+    return err("SCHOOL_MISMATCH", "官方题库文件归属与当前学校不匹配");
+  }
+  if (expectedSha && !/^[a-f0-9]{64}$/.test(expectedSha)) {
+    return err("VALIDATION_ERROR", "官方题库校验摘要格式无效");
+  }
+
+  // 1. 若配置了合法 HTTPS 外部静态直链，优先零 Appwrite 带宽下载并强校验 SHA-256，失败自动回退 Core API。
+  const extUrl = input.externalUrl?.trim() || null;
+  if (extUrl && expectedSha && validateSafeExternalBankUrl(extUrl) === null) {
+    try {
+      const extResp = await fetch(extUrl, { method: "GET", credentials: "omit" });
+      if (extResp.ok) {
+        const raw = await readCappedResponseBytes(extResp, WEB_MAX_OFFICIAL_BANK_BYTES);
+        const verified = await decodeAndVerifyWebOfficialBytes(raw, expectedSha, null);
+        return ok({ itemId, ...verified }, "官方题库已下载");
+      }
+    } catch {
+      // 外部镜像失败时回退到 Core API 公开通道
+    }
+  }
+
+  const base = cfg.coreApiUrl.trim().replace(/\/+$/, "");
+  if (!base) {
+    return err("VALIDATION_ERROR", "尚未配置云服务节点地址，暂无法下载云题库");
+  }
+
+  try {
+    const resp = await fetch(
+      `${base}/official-banks/${encodeURIComponent(itemId)}/download?schoolId=${encodeURIComponent(
+        schoolId
+      )}&fileId=${encodeURIComponent(fileId)}`,
+      {
+        method: "GET",
+        headers: { Accept: "application/gzip, application/json" },
+        credentials: "omit",
+        cache: "no-store",
+      }
+    );
+    if (!resp.ok) {
+      const errJson = (await resp.json().catch(() => null)) as ApiResponse<null> | null;
+      const safeCode: ApiCode =
+        errJson?.code === "UPLOAD_PAUSED" || resp.status === 503 || resp.status === 429
+          ? "UPLOAD_PAUSED"
+          : errJson?.code === "BACKUP_INVALID" || resp.status === 404
+            ? "BACKUP_INVALID"
+            : errJson?.code === "SCHOOL_MISMATCH"
+              ? "SCHOOL_MISMATCH"
+              : "INTERNAL_ERROR";
+      return err(safeCode, errJson?.message || `下载官方题库失败（HTTP ${resp.status}）`);
+    }
+    const headerSha = resp.headers.get("x-content-sha256")?.trim() || null;
+    let raw: Uint8Array;
+    try {
+      raw = await readCappedResponseBytes(resp, WEB_MAX_OFFICIAL_BANK_BYTES);
+    } catch (error) {
+      return err(
+        "BACKUP_INVALID",
+        error instanceof Error && error.message === "OFFICIAL_BANK_TOO_LARGE"
+          ? "官方题库压缩包超过 4 MB 安全上限"
+          : "下载官方题库失败"
+      );
+    }
+    const verified = await decodeAndVerifyWebOfficialBytes(raw, expectedSha, headerSha);
+    return ok({ itemId, ...verified }, "官方题库已下载");
+  } catch (error) {
+    return err(
+      "BACKUP_INVALID",
+      error instanceof Error ? error.message : "下载官方题库失败，请检查网络后重试"
+    );
+  }
 }
 
 interface WebHead {
@@ -2617,6 +3059,23 @@ export async function handleWebCommand<T>(
       requestedSchoolId
     )) as ApiResponse<T>;
   }
+  if (command === "qb_list_official_banks") {
+    const input = (args?.input as Record<string, unknown> | undefined) ?? {};
+    const forceRefresh = Boolean(input.forceRefresh ?? args?.forceRefresh);
+    return (await fetchPublicOfficialBanksFromWeb(
+      meta.runtimeConfig,
+      forceRefresh
+    )) as ApiResponse<T>;
+  }
+  if (command === "qb_download_official_bank") {
+    const input = ((args?.input as Record<string, unknown> | undefined) ??
+      args ??
+      {}) as unknown as DownloadOfficialBankInput;
+    return (await downloadPublicOfficialBankFromWeb(
+      meta.runtimeConfig,
+      input
+    )) as ApiResponse<T>;
+  }
   const publicCommand = ["cloud_get_status", "cloud_login", "cloud_logout", "cloud_register_with_invite", "cloud_save_runtime_config"].includes(command);
   const authorized = () => !!verifiedSpace && verifiedSpace === meta.activeOwnerSpaceId &&
     loadMeta().session?.ownerSpaceId === verifiedSpace;
@@ -2870,11 +3329,28 @@ async function handleWebCommandInner<T>(
       if (parsed.items.length === 0) {
         return err("VALIDATION_ERROR", "未解析到可导入的合法题目");
       }
+      const isOfficialUpdate = req.duplicateStrategy === "official_update";
+      if (isOfficialUpdate && (
+        parsed.warnings.length || parsed.truncatedTailIgnored ||
+        (req.expectedQuestionCount != null && req.expectedQuestionCount !== parsed.items.length) ||
+        parsed.items.some(q => !q.fingerprint.startsWith("official:")) ||
+        new Set(parsed.items.map(q => q.fingerprint)).size !== parsed.items.length
+      )) {
+        return err("VALIDATION_ERROR", "云题库解析不完整，已取消导入，本地数据未更改");
+      }
       const now = nowIso();
+      const isExistingBank = Boolean(req.bankId);
       let bank = req.bankId
         ? space.banks.find((b) => b.id === req.bankId && !b.deletedAt)
         : undefined;
       if (req.bankId && !bank) return err("VALIDATION_ERROR", "原题库已删除，请刷新后重试");
+      if (bank && req.officialItemId && (
+        (bank.officialItemId && req.officialItemId !== bank.officialItemId) ||
+        (req.officialVersion ?? 0) < (bank.officialVersion ?? 0)
+      )) return err("VALIDATION_ERROR", "本地题库已变更，请刷新后重试");
+      if (!bank && req.officialItemId && space.banks.some(b => !b.deletedAt && b.officialItemId === req.officialItemId)) {
+        return err("VALIDATION_ERROR", "题库已导入，请刷新后重试");
+      }
       if (req.officialBankId && !bank && space.banks.some(b => b.id === req.officialBankId)) {
         return err("VALIDATION_ERROR", "题库已存在，请刷新");
       }
@@ -2889,6 +3365,15 @@ async function handleWebCommandInner<T>(
           dailyNewLimit: 20,
           dailyPlanMode: "auto",
           examFinishBufferDays: 1,
+          ...(req.officialItemId?.trim()
+            ? {
+                officialItemId: req.officialItemId.trim(),
+                ...(req.officialVersion != null ? { officialVersion: req.officialVersion } : {}),
+                ...(req.officialContentSha256?.trim()
+                  ? { officialContentSha256: req.officialContentSha256.trim() }
+                  : {}),
+              }
+            : {}),
           createdAt: now,
           updatedAt: now,
           deletedAt: null,
@@ -2904,13 +3389,44 @@ async function handleWebCommandInner<T>(
       let insertedCount = 0;
       let updatedCount = 0;
       let skippedCount = 0;
+      let removedCount = 0;
+      const seenOfficialIds = new Set<string>();
 
-      for (const item of parsed.items) {
-        const dup = existingByFp.get(item.fingerprint);
+      for (const [idx, item] of parsed.items.entries()) {
+        let dup = existingByFp.get(item.fingerprint);
+        if (!dup && isOfficialUpdate) {
+          for (const alias of legacyOfficialFingerprintAliases(item.fingerprint)) {
+            const candidate = existingByFp.get(alias);
+            if (candidate) {
+              dup = candidate;
+              existingByFp.delete(alias);
+              existingByFp.set(item.fingerprint, candidate);
+              break;
+            }
+          }
+        }
+        const targetOrder = idx + 1;
         if (dup) {
-          if (req.duplicateStrategy === "official_update") {
-            Object.assign(dup, { stem: item.stem, answer: item.answer, options: item.options, explanation: item.explanation,
-              chapter: item.chapter, section: item.section, updatedAt: now });
+          if (isOfficialUpdate) {
+            const gradingChanged =
+              dup.questionType !== item.questionType ||
+              dup.stem !== item.stem ||
+              JSON.stringify(dup.options) !== JSON.stringify(item.options) ||
+              JSON.stringify(dup.answer) !== JSON.stringify(item.answer);
+            Object.assign(dup, {
+              stem: item.stem,
+              answer: item.answer,
+              options: item.options,
+              explanation: item.explanation,
+              chapter: item.chapter,
+              section: item.section,
+              typeLabel: item.typeLabel || dup.typeLabel,
+              orderInBank: targetOrder,
+              fingerprint: item.fingerprint,
+              updatedAt: now,
+              ...(gradingChanged ? { gradingRevision: (dup.gradingRevision ?? 1) + 1 } : {}),
+            });
+            seenOfficialIds.add(dup.id);
             updatedCount++;
           } else if (req.duplicateStrategy === "overwrite_meta") {
             dup.chapter = item.chapter || dup.chapter;
@@ -2926,11 +3442,12 @@ async function handleWebCommandInner<T>(
         const sq: StoredQuestion = {
           id: randomId("q"),
           bankId: bank.id,
+          gradingRevision: 1,
           questionType: item.questionType,
           typeLabel: item.typeLabel,
           chapter: item.chapter,
           section: item.section,
-          orderInBank: ++order,
+          orderInBank: isOfficialUpdate ? targetOrder : ++order,
           stem: item.stem,
           options: item.options,
           answer: item.answer,
@@ -2944,7 +3461,57 @@ async function handleWebCommandInner<T>(
         };
         space.questions.push(sq);
         existingByFp.set(sq.fingerprint, sq);
+        if (isOfficialUpdate) seenOfficialIds.add(sq.id);
         insertedCount++;
+      }
+
+      if (isOfficialUpdate && isExistingBank) {
+        // 保留的旧题和自建题接在新版题目后面，避免它们占用同一题号。
+        const retained = space.questions
+          .filter(q => q.bankId === bank!.id && !q.deletedAt && !seenOfficialIds.has(q.id) &&
+            (!req.removeObsoleteOfficial || !q.fingerprint.startsWith("official:")))
+          .sort((a, b) => a.orderInBank - b.orderInBank || a.createdAt.localeCompare(b.createdAt) ||
+            a.id.localeCompare(b.id));
+        for (const [offset, question] of retained.entries()) {
+          question.orderInBank = parsed.items.length + offset + 1;
+        }
+
+        if (req.removeObsoleteOfficial) {
+          const removedIds = new Set<string>();
+          for (const q of space.questions) {
+            if (
+              q.bankId === bank.id &&
+              !q.deletedAt &&
+              q.fingerprint.startsWith("official:") &&
+              !seenOfficialIds.has(q.id)
+            ) {
+              q.deletedAt = now;
+              q.updatedAt = now;
+              removedIds.add(q.id);
+              removedCount++;
+            }
+          }
+          if (removedIds.size > 0) {
+            for (const session of Object.values(space.practiceSessions)) {
+              if (
+                session.bankId === bank.id &&
+                session.status === "active" &&
+                session.slots.some((slot) => removedIds.has(slot.questionId))
+              ) {
+                session.status = "completed";
+              }
+            }
+          }
+        }
+      }
+
+      if (isExistingBank) {
+        if (req.officialItemId?.trim()) bank.officialItemId = req.officialItemId.trim();
+        if (req.officialVersion != null) bank.officialVersion = req.officialVersion;
+        if (req.officialContentSha256?.trim()) {
+          bank.officialContentSha256 = req.officialContentSha256.trim();
+        }
+        if (isOfficialUpdate && req.description !== undefined) bank.description = req.description.trim() || null;
       }
       bank.updatedAt = now;
       saveSpace(spaceId, space);
@@ -2954,16 +3521,25 @@ async function handleWebCommandInner<T>(
         insertedCount,
         updatedCount,
         skippedCount,
+        removedCount,
         truncatedTailIgnored: parsed.truncatedTailIgnored,
         warningCount: parsed.warnings.length,
       };
-      return ok(res as T, `成功导入 ${insertedCount} 道题目`);
+      const parts = [`已导入 ${insertedCount} 道新题`];
+      if (updatedCount > 0) parts.push(`更新 ${updatedCount} 道题目`);
+      if (removedCount > 0) parts.push(`移除 ${removedCount} 道已下线旧题`);
+      if (skippedCount > 0) parts.push(`跳过 ${skippedCount} 道重复题`);
+      return ok(res as T, parts.join("，"));
     }
 
     case "qb_update_bank": {
       const req = input as unknown as UpdateBankInput;
       const bank = space.banks.find((b) => b.id === req.bankId && !b.deletedAt);
       if (!bank) return err("VALIDATION_ERROR", "题库不存在");
+      if (req.officialItemId && (
+        (bank.officialItemId && req.officialItemId !== bank.officialItemId) ||
+        (req.officialVersion ?? 0) < (bank.officialVersion ?? 0)
+      )) return err("VALIDATION_ERROR", "本地题库已变更，请刷新后重试");
       if (req.name !== undefined) bank.name = req.name.trim() || bank.name;
       if (req.description !== undefined) bank.description = req.description;
       if (req.targetExamDate !== undefined) bank.targetExamDate = req.targetExamDate || null;
@@ -2972,6 +3548,9 @@ async function handleWebCommandInner<T>(
       if (req.examFinishBufferDays !== undefined) bank.examFinishBufferDays = req.examFinishBufferDays;
       if (req.shuffleOptionsDefault !== undefined) bank.shuffleOptionsDefault = req.shuffleOptionsDefault;
       if (req.wrongAutoResolveStreak !== undefined) bank.wrongAutoResolveStreak = req.wrongAutoResolveStreak;
+      if (req.officialItemId?.trim()) bank.officialItemId = req.officialItemId.trim();
+      if (req.officialVersion != null) bank.officialVersion = req.officialVersion;
+      if (req.officialContentSha256?.trim()) bank.officialContentSha256 = req.officialContentSha256.trim();
       bank.updatedAt = nowIso();
       saveSpace(spaceId, space);
       return ok(computeBankSummary(bank, space.questions) as T, "已保存题库设置");
@@ -4498,39 +5077,10 @@ async function handleWebCommandInner<T>(
     case "cloud_download_official_bank": {
       const itemId = String(args?.itemId ?? input.itemId ?? "");
       const fileId = String(args?.fileId ?? input.fileId ?? "");
-      const schoolHash = await sha256Hex(new TextEncoder().encode(SCHOOL_MANIFEST.schoolId));
-      if (!fileId.startsWith("official_" + schoolHash.slice(0, 8) + "_")) {
-        return err("SCHOOL_MISMATCH", "官方题库文件归属与当前学校不匹配");
-      }
-      const download = await callCoreApiFromWeb<{
-        payloadGzipBase64: string;
-        contentSha256?: string;
-      }>(
-        meta.runtimeConfig,
-        "GET",
-        `/sync/download/${encodeURIComponent(fileId)}?schoolId=${SCHOOL_MANIFEST.schoolId}`,
-        true
-      );
-      if (!download.ok || !download.data?.payloadGzipBase64) {
-        return download as ApiResponse<T>;
-      }
-      const bytes = base64ToBytes(download.data.payloadGzipBase64);
-      const actualSha = await sha256Hex(bytes);
-      if (download.data.contentSha256 && download.data.contentSha256 !== actualSha) {
-        return err("BACKUP_INVALID", "官方题库内容 SHA-256 校验失败");
-      }
-      const plain = await gunzipBytes(bytes);
-      if (plain.byteLength > 4 * 1024 * 1024) {
-        return err("BACKUP_INVALID", "官方题库内容超过 4 MB 安全上限");
-      }
-      return ok(
-        {
-          itemId,
-          contentSha256: download.data.contentSha256 ?? actualSha,
-          content: new TextDecoder().decode(plain),
-        } as T,
-        "官方题库已下载"
-      );
+      return (await downloadPublicOfficialBankFromWeb(meta.runtimeConfig, {
+        itemId,
+        fileId,
+      })) as ApiResponse<T>;
     }
 
     // 网页端安全护栏：永不接管校园账号登录与教务直连

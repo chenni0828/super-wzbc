@@ -117,6 +117,57 @@ pub struct BankDetailResponse {
     pub daily_study_plan: BankDailyStudyPlan,
 }
 
+/// 公开云题库目录单条记录（匿名只读，不依赖云账号登录）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicOfficialBankItem {
+    pub item_id: String,
+    pub school_id: String,
+    pub version: u32,
+    pub title: String,
+    pub summary: String,
+    pub file_id: Option<String>,
+    pub content_sha256: Option<String>,
+    pub question_count: Option<u32>,
+    pub byte_length: Option<u64>,
+    pub external_url: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialBankCatalogResponse {
+    pub school_id: String,
+    pub revision: u64,
+    pub updated_at: String,
+    pub fetched_at: String,
+    pub from_cache: bool,
+    pub items: Vec<PublicOfficialBankItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialBankCatalogInput {
+    pub force_refresh: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadOfficialBankInput {
+    pub item_id: String,
+    pub file_id: String,
+    pub expected_sha256: Option<String>,
+    pub external_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialBankDownloadPayload {
+    pub item_id: String,
+    pub content_sha256: String,
+    pub content: String,
+}
+
 /// 题库元数据更新输入。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -132,6 +183,9 @@ pub struct UpdateBankInput {
     pub exam_finish_buffer_days: Option<u32>,
     pub shuffle_options_default: Option<bool>,
     pub wrong_auto_resolve_streak: Option<u32>,
+    pub official_item_id: Option<String>,
+    pub official_version: Option<u32>,
+    pub official_content_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -212,6 +266,11 @@ pub struct ImportCommitInput {
     pub exam_account_key: Option<String>,
     pub bank_id: Option<String>,
     pub official_bank_id: Option<String>,
+    pub official_item_id: Option<String>,
+    pub official_version: Option<u32>,
+    pub official_content_sha256: Option<String>,
+    pub remove_obsolete_official: Option<bool>,
+    pub expected_question_count: Option<usize>,
     pub new_bank_name: Option<String>,
     pub description: Option<String>,
     pub target_exam_date: Option<String>,
@@ -228,6 +287,8 @@ pub struct ImportCommitResult {
     pub inserted_count: usize,
     pub updated_count: usize,
     pub skipped_count: usize,
+    #[serde(default)]
+    pub removed_count: usize,
     pub truncated_tail_ignored: bool,
     pub warning_count: usize,
 }

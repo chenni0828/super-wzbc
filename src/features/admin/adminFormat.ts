@@ -181,26 +181,32 @@ export function validateInviteInput(
   return null;
 }
 
-import { checkOfficialBank } from "../../../cloud/shared/officialBank";
+import {
+  checkOfficialBank,
+  validateSafeExternalBankUrl,
+} from "../../../cloud/shared/officialBank";
+export { validateSafeExternalBankUrl };
 export const MAX_OFFICIAL_BANK_BYTES = 4 * 1024 * 1024;
 
 export function inspectOfficialBankContent(content: string): {
   byteLength: number;
   lineCount: number;
+  missingSourceIdCount: number;
   error: string | null;
 } {
   const trimmed = content.trim();
   if (!trimmed) {
-    return { byteLength: 0, lineCount: 0, error: "请填写题库内容" };
+    return { byteLength: 0, lineCount: 0, missingSourceIdCount: 0, error: "请填写题库内容" };
   }
   const byteLength = new TextEncoder().encode(trimmed).byteLength;
   if (byteLength > MAX_OFFICIAL_BANK_BYTES) {
     return {
       byteLength,
       lineCount: 0,
+      missingSourceIdCount: 0,
       error: "题库内容超过 4 MB 上限，同学导入时会失败，请精简后再发布",
     };
   }
-  const { count, error } = checkOfficialBank(trimmed);
-  return { byteLength, lineCount: count, error };
+  const { count, error, missingSourceIdCount } = checkOfficialBank(trimmed);
+  return { byteLength, lineCount: count, missingSourceIdCount, error };
 }

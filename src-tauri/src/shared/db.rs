@@ -12,7 +12,7 @@ use crate::shared::time::now_iso_shanghai;
 pub const DB_FILENAME: &str = "superwzbc_v3.db";
 
 /// 仅用于 superwzbc_v3.db，独立于旧版 superwzbc.db 的版本序列。
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// 默认访客数据空间标识。
@@ -498,7 +498,8 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), String> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("无法启动数据库初始化：{e}"))?;
     let version = query_user_version(&tx)?;
-    if version == 1 {
+    let mut effective_version = version;
+    if effective_version == 1 {
         // v1 的跳转链接没有账号归属。仅迁移能唯一匹配本机实时任务的记录，
         // 同一编号出现在多个空间时等待下次刷新重建，避免串用其他账号的链接。
         tx.execute_batch(
@@ -519,17 +520,30 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), String> {
              DROP TABLE task_local_actions_v1;",
         )
         .map_err(|e| format!("迁移本机任务链接失败：{e}"))?;
-    } else if version == 0 && tx
-        .query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
-            [],
-            |r| r.get::<_, bool>(0),
+        effective_version = 2;
+    }
+    if effective_version == 2 {
+        // v3 为 qb_banks 增加可空官方题库来源元数据列，支持跨设备/跨空间精确判断云题库版本与更新。
+        tx.execute_batch(
+            "ALTER TABLE qb_banks ADD COLUMN official_item_id TEXT;
+             ALTER TABLE qb_banks ADD COLUMN official_version INTEGER;
+             ALTER TABLE qb_banks ADD COLUMN official_content_sha256 TEXT;",
         )
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("迁移官方题库元数据列失败：{e}"))?;
+        effective_version = 3;
+    }
+    if effective_version == 0
+        && tx
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?
     {
         tx.execute_batch(SCHEMA)
             .map_err(|e| format!("初始化 v0.3.3 数据库失败：{e}"))?;
-    } else if version != CURRENT_SCHEMA_VERSION {
+    } else if effective_version != CURRENT_SCHEMA_VERSION {
         return Err(format!(
             "当前 v0.3.3 数据目录包含不兼容的数据库版本 v{version}，原文件已保留"
         ));

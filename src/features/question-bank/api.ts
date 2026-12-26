@@ -4,6 +4,7 @@ import type {
   AiPromptTemplate,
   BankDetailResponse,
   BankMemoryAnalytics,
+  DownloadOfficialBankInput,
   ExamConfigInput,
   ExamSessionDetail,
   ExamSessionSummary,
@@ -14,6 +15,8 @@ import type {
   ImportCommitResult,
   ImportPreviewInput,
   ImportPreviewResult,
+  OfficialBankCatalogResponse,
+  OfficialBankDownloadPayload,
   PracticeAnswerChangeResult,
   PracticeSessionDetail,
   PracticeSessionSlot,
@@ -159,6 +162,26 @@ export function listQuestionBanks(): Promise<
     message: "还没有本地题库",
     data: [],
   }));
+}
+
+export function listOfficialBanks(
+  forceRefresh = false
+): Promise<ApiResponse<OfficialBankCatalogResponse>> {
+  return invokeBackend<OfficialBankCatalogResponse>(
+    "qb_list_official_banks",
+    { input: { forceRefresh } },
+    () => previewUnavailable("获取云题库列表")
+  );
+}
+
+export function downloadOfficialBankPublic(
+  input: DownloadOfficialBankInput
+): Promise<ApiResponse<OfficialBankDownloadPayload>> {
+  return invokeBackend<OfficialBankDownloadPayload>(
+    "qb_download_official_bank",
+    { input },
+    () => previewUnavailable("下载云题库")
+  );
 }
 
 export function getQuestionBankDetail(

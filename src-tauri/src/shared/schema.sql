@@ -530,7 +530,7 @@ CREATE TABLE countdown_items (
     deleted_at        TEXT
 );
 
--- 题库主表（已删除历史冗余列 course_name，引入软删除与版本字段）
+-- 题库主表（已删除历史冗余列 course_name，引入软删除、版本与官方题库来源元数据字段）
 CREATE TABLE qb_banks (
     id                        TEXT PRIMARY KEY,
     owner_space_id            TEXT NOT NULL DEFAULT 'local',
@@ -542,6 +542,9 @@ CREATE TABLE qb_banks (
     daily_new_limit           INTEGER NOT NULL DEFAULT 20,
     daily_plan_mode           TEXT NOT NULL DEFAULT 'auto' CHECK (daily_plan_mode IN ('auto', 'custom')),
     exam_finish_buffer_days   INTEGER NOT NULL DEFAULT 1,
+    official_item_id          TEXT,
+    official_version          INTEGER,
+    official_content_sha256   TEXT,
     created_at                TEXT NOT NULL,
     updated_at                TEXT NOT NULL,
     revision                  INTEGER NOT NULL DEFAULT 1,

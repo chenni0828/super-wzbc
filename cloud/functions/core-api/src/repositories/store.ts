@@ -7,6 +7,7 @@ import {
   billingCycleKey,
   shardIndexForUser,
 } from "../../../../shared/constants.ts";
+import { nextOfficialBankFeed } from "../officialBankFeed.ts";
 
 export interface InviteCodeRecord {
   codeHash: string;
@@ -131,7 +132,34 @@ export interface CatalogItemRecord {
   endsAt?: string | null;
   fileId?: string | null;
   contentSha256?: string | null;
+  questionCount?: number | null;
+  byteLength?: number | null;
+  externalUrl?: string | null;
   updatedBy: string;
+  updatedAt: string;
+}
+
+export interface OfficialBankFeedEntry {
+  itemId: string;
+  schoolId: string;
+  version: number;
+  title: string;
+  summary: string;
+  active: boolean;
+  startsAt: string | null;
+  endsAt: string | null;
+  fileId: string | null;
+  contentSha256: string | null;
+  questionCount: number | null;
+  byteLength: number | null;
+  externalUrl: string | null;
+  updatedAt: string;
+}
+
+export interface OfficialBankFeedDoc {
+  schoolId: string;
+  revision: number;
+  entries: OfficialBankFeedEntry[];
   updatedAt: string;
 }
 
@@ -256,6 +284,7 @@ export interface CloudStore {
     delta: Partial<Omit<GlobalUsageShard, "shardKey" | "period" | "shardIndex">>
   ): Promise<void>;
   getAggregatedGlobalUsage(period: string, budgetRatio: number): Promise<AggregatedGlobalUsage>;
+  getPeriodBandwidthRatio(period: string, budgetRatio: number): Promise<number>;
 
   // Personal Daily Quota & Batch Idempotency (Atomic Transaction)
   getUserDailyUsage(userId: string, dateKey: string): Promise<UserDailyUsageRecord>;
@@ -306,6 +335,13 @@ export interface CloudStore {
   getCatalogItem(itemId: string): Promise<CatalogItemRecord | null>;
   upsertCatalogItem(item: CatalogItemRecord): Promise<void>;
   deleteCatalogItem(itemId: string): Promise<boolean>;
+  getOfficialBankFeed(schoolId: string): Promise<OfficialBankFeedDoc | null>;
+  createOfficialBankFeed(doc: OfficialBankFeedDoc): Promise<void>;
+  commitOfficialBankChange(
+    previous: CatalogItemRecord | null,
+    item: CatalogItemRecord,
+    audit: AdminAuditLogRecord
+  ): Promise<void>;
   appendAuditLog(entry: AdminAuditLogRecord): Promise<void>;
   listAuditLogs(limit?: number): Promise<AdminAuditLogRecord[]>;
   cleanupOperationalRecords(input: {
@@ -416,6 +452,7 @@ export class InMemoryCloudStore implements CloudStore {
   public blobs = new Map<string, { bytes: Uint8Array; ownerUserId: string }>();
   public mcpGrants = new Map<string, McpGrantRecord>();
   public catalog = new Map<string, CatalogItemRecord>();
+  public officialBankFeeds = new Map<string, OfficialBankFeedDoc>();
   public auditLogs: AdminAuditLogRecord[] = [];
   public sessionsInvalidatedCount = new Map<string, number>();
 
@@ -564,6 +601,16 @@ export class InMemoryCloudStore implements CloudStore {
       [...this.shards.values()].map((shard) => ({ ...shard })),
       budgetRatio
     );
+  }
+
+  async getPeriodBandwidthRatio(period: string, budgetRatio: number): Promise<number> {
+    const budget = Math.floor(APPWRITE_FREE_LIMITS.bandwidthBytesMonthly * budgetRatio);
+    if (budget <= 0) return 1;
+    let total = 0;
+    for (const shard of this.shards.values()) {
+      if (shard.period === period) total += shard.bandwidthBytes;
+    }
+    return total / budget;
   }
 
   async getUserDailyUsage(userId: string, dateKey: string): Promise<UserDailyUsageRecord> {
@@ -778,6 +825,32 @@ export class InMemoryCloudStore implements CloudStore {
 
   async deleteCatalogItem(itemId: string): Promise<boolean> {
     return this.catalog.delete(itemId);
+  }
+
+  async getOfficialBankFeed(schoolId: string): Promise<OfficialBankFeedDoc | null> {
+    const doc = this.officialBankFeeds.get(schoolId);
+    return doc
+      ? {
+          ...doc,
+          entries: doc.entries.map((entry) => ({ ...entry })),
+        }
+      : null;
+  }
+
+  async createOfficialBankFeed(doc: OfficialBankFeedDoc): Promise<void> {
+    if (!this.officialBankFeeds.has(doc.schoolId)) this.officialBankFeeds.set(doc.schoolId, doc);
+  }
+
+  async commitOfficialBankChange(
+    previous: CatalogItemRecord | null,
+    item: CatalogItemRecord,
+    audit: AdminAuditLogRecord
+  ): Promise<void> {
+    const catalog = [...this.catalog.values()].filter((row) => row.schoolId === item.schoolId);
+    const feed = nextOfficialBankFeed(previous, item, catalog, this.officialBankFeeds.get(item.schoolId) ?? null);
+    this.catalog.set(item.itemId, { ...item });
+    this.officialBankFeeds.set(item.schoolId, feed);
+    this.auditLogs.unshift({ ...audit });
   }
 
   async appendAuditLog(entry: AdminAuditLogRecord): Promise<void> {

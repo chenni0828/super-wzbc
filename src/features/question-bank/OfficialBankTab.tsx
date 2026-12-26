@@ -1,0 +1,255 @@
+import {
+  AlertCircle,
+  ChevronRight,
+  Cloud,
+  CloudDownload,
+  RefreshCw,
+} from "lucide-react";
+import { EmptyStateCard } from "../../shared/EmptyStateCard";
+import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
+import {
+  formatOfficialBytes,
+  formatOfficialDate,
+  formatOfficialDateTime,
+  matchLocalOfficialBank,
+  resolveOfficialBankInstallState,
+} from "./officialBankFlow";
+import type {
+  OfficialBankCatalogResponse,
+  PublicOfficialBankItem,
+  QuestionBankSummary,
+} from "./types";
+
+interface OfficialBankTabProps {
+  banks: readonly QuestionBankSummary[];
+  checkingBanks: boolean;
+  banksError: string | null;
+  catalog: OfficialBankCatalogResponse | null;
+  loading: boolean;
+  error: string | null;
+  busyItemId: string | null;
+  busyLabel: string | null;
+  legacyPrefixes: Readonly<Record<string, string>>;
+  onRefresh: () => void;
+  onInstall: (item: PublicOfficialBankItem) => void;
+  onRequestUpdate: (
+    item: PublicOfficialBankItem,
+    localBank: QuestionBankSummary,
+    mode: "content" | "meta"
+  ) => void;
+  onOpenBank: (bankId: string) => void;
+}
+
+export function OfficialBankTab({
+  banks,
+  checkingBanks,
+  banksError,
+  catalog,
+  loading,
+  error,
+  busyItemId,
+  busyLabel,
+  legacyPrefixes,
+  onRefresh,
+  onInstall,
+  onRequestUpdate,
+  onOpenBank,
+}: OfficialBankTabProps) {
+  const items = catalog?.items ?? [];
+  const checkedTime = formatOfficialDateTime(catalog?.fetchedAt);
+  const anyBusy = busyItemId !== null;
+
+  return (
+    <div key="cloud" className="qb-pane" data-testid="qb-official-pane">
+      <div className="qb-section-head">
+        <span className="qb-section-title tabular">
+          {catalog
+            ? items.length > 0
+              ? `共 ${items.length} 套云题库${checkedTime ? ` · 检查于 ${checkedTime}` : ""}`
+              : `本校公开云题库${checkedTime ? ` · 检查于 ${checkedTime}` : ""}`
+            : "本校公开云题库"}
+        </span>
+        <button
+          type="button"
+          className="qb-light-btn"
+          disabled={loading || anyBusy}
+          onClick={onRefresh}
+          data-testid="qb-official-refresh-btn"
+        >
+          <RefreshCw
+            size={13}
+            strokeWidth={2}
+            className={loading ? "qb-spin" : undefined}
+            aria-hidden="true"
+          />
+          <span>{loading ? "刷新中" : "刷新"}</span>
+        </button>
+      </div>
+
+      {anyBusy && (
+        <InlineSyncProgress
+          message={busyLabel || "正在下载并导入云题库…"}
+          testId="qb-official-progress"
+        />
+      )}
+
+      {banksError ? (
+        <EmptyStateCard
+          tone="error"
+          role="alert"
+          icon={<AlertCircle size={17} strokeWidth={1.9} />}
+          title="无法核对已导入的题库"
+          description={banksError}
+          actions={[{ label: "重试", onClick: onRefresh, showChevron: false }]}
+        />
+      ) : loading && !catalog ? (
+        <EmptyStateCard
+          busy
+          icon={<Cloud size={17} strokeWidth={1.8} />}
+          title="正在获取云题库"
+          description="正在拉取本校公开题库目录，无需登录云账号"
+        />
+      ) : error && !catalog ? (
+        <EmptyStateCard
+          tone="error"
+          role="alert"
+          icon={<AlertCircle size={17} strokeWidth={1.9} />}
+          title="云题库目录读取失败"
+          description={error}
+          actions={[
+            {
+              label: "重试",
+              onClick: onRefresh,
+              showChevron: false,
+            },
+          ]}
+        />
+      ) : items.length === 0 ? (
+        <EmptyStateCard
+          icon={<Cloud size={17} strokeWidth={1.8} />}
+          testId="qb-official-empty"
+          title="本校暂未发布云题库"
+          description="管理员发布官方题库后将在此展示，您也可以通过右上角「导入」添加个人题库"
+          actions={[
+            {
+              label: "刷新目录",
+              onClick: onRefresh,
+              showChevron: false,
+            },
+          ]}
+        />
+      ) : (
+        <div className="qb-list-surface" data-testid="qb-official-list">
+          {items.map((item) => {
+            const localBank = matchLocalOfficialBank(
+              item,
+              banks,
+              legacyPrefixes[item.itemId]
+            );
+            const state = resolveOfficialBankInstallState(item, localBank);
+            const sizeLabel = formatOfficialBytes(item.byteLength);
+            const dateLabel = formatOfficialDate(item.updatedAt);
+            const isItemBusy = busyItemId === item.itemId;
+            const hasFile = Boolean(item.fileId && item.contentSha256);
+            const matchingLegacy = !legacyPrefixes[item.itemId] &&
+              banks.some(bank => !bank.officialItemId && bank.id.startsWith("official_"));
+
+            return (
+              <div
+                key={item.itemId}
+                className="qb-official-row"
+                data-testid={`qb-official-row-${item.itemId}`}
+              >
+                <div className="qb-bank-row__main">
+                  <div className="qb-bank-row__title-line">
+                    <span className="qb-bank-row__title">{item.title}</span>
+                    {state.kind === "content_update" || state.kind === "meta_update" ? (
+                      <span className="qb-pill qb-pill--notice tabular">
+                        有更新
+                      </span>
+                    ) : state.kind === "up_to_date" ? (
+                      <span className="qb-pill">已导入</span>
+                    ) : null}
+                  </div>
+                  {item.summary && (
+                    <p className="qb-official-summary">{item.summary}</p>
+                  )}
+                  <div className="qb-bank-row__meta tabular">
+                    <span>v{item.version}</span>
+                    {item.questionCount != null && (
+                      <span>· {item.questionCount} 题</span>
+                    )}
+                    {sizeLabel && <span>· {sizeLabel}</span>}
+                    {dateLabel && <span>· {dateLabel} 更新</span>}
+                  </div>
+                </div>
+
+                <div className="qb-bank-row__right">
+                  {state.kind === "not_installed" ? (
+                    <button
+                      type="button"
+                      className="qb-light-btn"
+                      disabled={anyBusy || loading || checkingBanks || matchingLegacy || !hasFile}
+                      onClick={() => onInstall(item)}
+                      data-testid={`qb-official-download-${item.itemId}`}
+                    >
+                      <CloudDownload size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>{isItemBusy ? "导入中…" : "下载导入"}</span>
+                    </button>
+                  ) : state.kind === "up_to_date" ? (
+                    <button
+                      type="button"
+                      className="qb-light-btn"
+                      disabled={anyBusy}
+                      onClick={() => onOpenBank(state.localBank.id)}
+                      data-testid={`qb-official-open-${item.itemId}`}
+                    >
+                      <span>去刷题</span>
+                      <ChevronRight size={13} strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <div className="qb-official-row__actions">
+                      <button
+                        type="button"
+                        className="qb-light-btn qb-light-btn--strong"
+                        disabled={anyBusy || loading || checkingBanks || !hasFile}
+                        onClick={() =>
+                          onRequestUpdate(
+                            item,
+                            state.localBank,
+                            state.kind === "meta_update" ? "meta" : "content"
+                          )
+                        }
+                        data-testid={`qb-official-update-${item.itemId}`}
+                      >
+                        <RefreshCw
+                          size={13}
+                          strokeWidth={2}
+                          className={isItemBusy ? "qb-spin" : undefined}
+                          aria-hidden="true"
+                        />
+                        <span>{isItemBusy ? "更新中…" : "更新"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="qb-official-open-link"
+                        disabled={anyBusy}
+                        onClick={() => onOpenBank(state.localBank.id)}
+                      >
+                        打开
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <p className="qb-official-footnote">
+        本校公开云题库，无需登录云账号即可下载导入；更新时保留个人笔记与刷题进度。
+      </p>
+    </div>
+  );
+}
