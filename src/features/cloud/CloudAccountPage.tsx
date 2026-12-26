@@ -18,6 +18,7 @@ import { useViewportMode } from "../../platform/viewport";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
+import { AnnouncementBellButton } from "../announcements/AnnouncementBellButton";
 import { CloudSyncPanel } from "./CloudSyncPanel";
 import {
   applyLoginReview,
@@ -49,7 +50,6 @@ import appIcon from "../../../src-tauri/icons/128x128.png";
 type CloudAccountPageProps = {
   onOpenBank?: (bankId: string) => void;
   onDataChanged?: () => void;
-  onAnnouncements?: (status: CloudStatusOverview, manual?: boolean) => void;
   onOpenSync?: (tab: "cloud" | "logs") => void;
 } & (
   | { webEntry: true; onBack?: never; onOpenSubPage?: never }
@@ -118,7 +118,6 @@ export function CloudAccountPage({
   onBack,
   onOpenSubPage,
   onDataChanged,
-  onAnnouncements,
   onOpenSync,
 }: CloudAccountPageProps) {
   const viewport = useViewportMode();
@@ -127,7 +126,7 @@ export function CloudAccountPage({
   const [refreshing, setRefreshing] = useState(false);
   const [authTab, setAuthTab] = useState<AuthTabId>("login");
   const [busy, setBusy] = useState(false);
-  const [catalogError, setCatalogError] = useState(false);
+  const [remoteStatusError, setRemoteStatusError] = useState(false);
   const [notice, setNotice] = useState<{ message: string; tone: FloatingNoticeTone } | null>(
     null
   );
@@ -176,12 +175,12 @@ export function CloudAccountPage({
 
   const applyStatus = useCallback((next: CloudStatusOverview) => {
     setStatus(next);
-    setCatalogError(false);
+    setRemoteStatusError(false);
   }, []);
 
   const updateLocal = (next: CloudStatusOverview) => {
     setStatus(current => current?.session && current.activeOwnerSpaceId === next.activeOwnerSpaceId
-      ? { ...next, quota: current.quota, backups: current.backups, announcements: current.announcements,
+      ? { ...next, quota: current.quota, backups: current.backups,
           officialBanks: current.officialBanks, remoteCloudVersion: current.remoteCloudVersion }
       : next);
   };
@@ -202,7 +201,7 @@ export function CloudAccountPage({
           setStatus(local.data);
           setCfgDraft(local.data.runtimeConfig);
         }
-        setCatalogError(true);
+        setRemoteStatusError(true);
         setNotice({ message: res.message, tone: "error" });
       }
     } finally {
@@ -297,7 +296,6 @@ export function CloudAccountPage({
         setLoginPassword("");
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
-        onAnnouncements?.(res.data);
       } else {
         setNotice({ message: res.message, tone: "error" });
       }
@@ -395,7 +393,6 @@ export function CloudAccountPage({
         applyStatus(res.data);
         setLogoutPreview(null);
         setReviewPreview(null);
-        onAnnouncements?.(res.data);
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
       } else {
@@ -575,7 +572,6 @@ export function CloudAccountPage({
       const res = await deleteCloudAccount();
       if (res.ok && res.data) {
         applyStatus(res.data);
-        onAnnouncements?.(res.data);
         setDeleteConfirmOpen(false);
         setDeleteConfirmText("");
         onDataChanged?.();
@@ -592,10 +588,15 @@ export function CloudAccountPage({
   const working = busy || reviewBusy || logoutBusy || logoutSyncing;
   const canSyncBeforeLogout = status?.session && status.syncPreferences.cloudSyncEnabled &&
     status.localCloudVersion > 0 && status.localCloudVersion === status.remoteCloudVersion &&
-    status.openConflictCount === 0 && !catalogError;
+    status.openConflictCount === 0 && !remoteStatusError;
 
   return (
     <div className={webEntry ? "cloud-page web-auth" : "cloud-page"}>
+      {webEntry && (
+        <div className="ann-web-entry-bar">
+          <AnnouncementBellButton variant="floating" />
+        </div>
+      )}
       {!webEntry && <header className="subpage-topbar">
         <button type="button" className="subpage-topbar__back" onClick={onBack}>
           <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
@@ -819,7 +820,7 @@ export function CloudAccountPage({
             status={status}
             refreshing={refreshing}
             busy={working}
-            error={catalogError}
+            error={remoteStatusError}
             onRefresh={() => void loadStatus()}
             onSync={lane => void handleSync(lane, lane === "progress_events")}
             onRestore={() => void handleRestoreLatest()}
@@ -833,11 +834,8 @@ export function CloudAccountPage({
               detail={status.syncPreferences.cloudSyncEnabled ? "已开启" : "已关闭"}
               onClick={() => onOpenSync?.("cloud")} />
             <CloudLink title="最近记录" onClick={() => onOpenSync?.("logs")} />
-            <CloudLink title="本校公告"
-              detail={catalogError ? "读取失败" : status.announcements.length ? `${status.announcements.length} 条` : "暂无公告"}
-              onClick={status.announcements.length ? () => onAnnouncements?.(status, true) : undefined} />
             <CloudLink title="云端备份与恢复"
-              detail={catalogError ? "状态待确认" : `${status.backups.length} 个恢复点`}
+              detail={remoteStatusError ? "状态待确认" : `${status.backups.length} 个恢复点`}
               onClick={() => onOpenSubPage?.("backup-restore")} />
             {status.openConflictCount > 0 &&
               <CloudLink title="同步冲突" detail={`${status.openConflictCount} 项`}

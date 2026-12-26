@@ -36,7 +36,14 @@ import type {
   QuotaPolicyRecord,
   SyncHeadRecord,
 } from "./repositories/store.ts";
-import { defaultQuotaPolicy, matchSyncBatch } from "./repositories/store.ts";
+import {
+  InMemoryCloudStore,
+  defaultQuotaPolicy,
+  matchSyncBatch,
+} from "./repositories/store.ts";
+import { InMemoryAnnouncementRepository } from "./features/announcements/memoryRepository.ts";
+import type { AnnouncementRepository } from "./features/announcements/repository.ts";
+import { registerAnnouncementRoutes } from "./features/announcements/routes.ts";
 
 const MAX_UNCOMPRESSED_SYNC_BYTES = 64 * 1024 * 1024;
 const MAX_MCP_SNAPSHOT_BYTES = 512 * 1024;
@@ -45,6 +52,7 @@ const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
 
 export interface CoreApiDeps {
   store: CloudStore;
+  announcementsRepo?: AnnouncementRepository;
   resolveActor: (req: Request, checkAdmin?: boolean) => Promise<AuthenticatedActor | null>;
   now?: () => Date;
 }
@@ -287,37 +295,44 @@ export function createCoreApiApp(deps: CoreApiDeps) {
   }
 
   // ==========================================================================
-  // 2. 登录、启动公告和同步分别按需读取数据
+  // 2. 登录会话与同步预检分别按需读取数据（公告由独立公开路由提供）
   // ==========================================================================
   function visible(item: CatalogItemRecord, now: Date) {
     return item.active && (!item.startsAt || Date.parse(item.startsAt) <= now.getTime()) &&
       (!item.endsAt || Date.parse(item.endsAt) > now.getTime());
   }
-  function announcements(catalog: CatalogItemRecord[], now: Date) {
-    return catalog.filter(i => i.kind === "announcement" && visible(i, now))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map(({ itemId, title, summary, updatedAt }) => ({ itemId, title, summary, updatedAt }));
-  }
+
+  const announcementsRepo: AnnouncementRepository =
+    deps.announcementsRepo ??
+    ("createAnnouncementRepository" in deps.store &&
+    typeof (deps.store as { createAnnouncementRepository?: unknown }).createAnnouncementRepository === "function"
+      ? (deps.store as { createAnnouncementRepository: () => AnnouncementRepository }).createAnnouncementRepository()
+      : deps.store instanceof InMemoryCloudStore
+        ? new InMemoryAnnouncementRepository(deps.store.auditLogs)
+        : new InMemoryAnnouncementRepository());
+
+  registerAnnouncementRoutes(app, {
+    repo: announcementsRepo,
+    requireAdmin,
+    getNow,
+  });
+
   app.get("/sync/head", async (c) => {
     const schoolId = c.req.query("schoolId") || undefined;
     const view = c.req.query("view");
-    const lightweight = view === "session" || view === "startup" || view === "sync";
+    const lightweight = view === "session" || view === "sync";
     const auth = await requireActiveUser(c.req.raw, schoolId, !lightweight);
     if (!auth.ok) return jsonStatus(c, auth.response, auth.status);
     const now = getNow();
     if (lightweight) {
       const profile = { userId: auth.profile.userId, schoolId: auth.profile.schoolId };
       if (view === "session") return jsonStatus(c, apiOk({ profile }));
-      if (view === "sync") {
-        const [head, policy] = await Promise.all([deps.store.getSyncHead(profile.userId), deps.store.getActivePolicy()]);
-        if (head && head.headVersion > 0 && !head.backupRefs.length &&
-            !(await verifyProgressOnlyHead(deps.store, head))) {
-          return jsonStatus(c, apiErr("BACKUP_INVALID", "云端恢复点清单损坏，已暂停同步以保护数据"), 400);
-        }
-        return jsonStatus(c, apiOk({ profile, head, recordDeltaVersion: 1, quota: { maxChunkBytes: policy.maxChunkBytes } }));
+      const [head, policy] = await Promise.all([deps.store.getSyncHead(profile.userId), deps.store.getActivePolicy()]);
+      if (head && head.headVersion > 0 && !head.backupRefs.length &&
+          !(await verifyProgressOnlyHead(deps.store, head))) {
+        return jsonStatus(c, apiErr("BACKUP_INVALID", "云端恢复点清单损坏，已暂停同步以保护数据"), 400);
       }
-      const catalog = await deps.store.listCatalog(profile.schoolId, "announcement").catch(() => null);
-      return jsonStatus(c, apiOk({ profile, announcements: catalog && announcements(catalog, now) }));
+      return jsonStatus(c, apiOk({ profile, head, recordDeltaVersion: 1, quota: { maxChunkBytes: policy.maxChunkBytes } }));
     }
     const dateKey = beijingDateKey(now);
     const period = billingCycleKey(now);
@@ -325,7 +340,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       deps.store.getSyncHead(auth.profile.userId),
       deps.store.getUserDailyUsage(auth.profile.userId, dateKey),
       deps.store.getActivePolicy(),
-      deps.store.listCatalog(auth.profile.schoolId),
+      deps.store.listCatalog(auth.profile.schoolId, "official_bank"),
     ]);
     if (head && head.headVersion > 0 && !head.backupRefs.length &&
         !(await verifyProgressOnlyHead(deps.store, head))) {
@@ -371,7 +386,6 @@ export function createCoreApiApp(deps: CoreApiDeps) {
           maxChunkBytes: policy.maxChunkBytes,
           backupRetentionCount: policy.backupRetentionCount,
         },
-        announcements: announcements(catalog, now),
         officialBanks: catalog.filter(i => i.kind === "official_bank" && visible(i, now)),
       })
     );
@@ -1146,9 +1160,14 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       return jsonStatus(c, apiErr("FORBIDDEN", "只能查看本校的内容"), 403);
     }
     const kindRaw = c.req.query("kind");
-    const kind =
-      kindRaw === "official_bank" || kindRaw === "announcement" ? kindRaw : undefined;
-    const items = await deps.store.listCatalog(schoolId, kind);
+    if (kindRaw && kindRaw !== "official_bank") {
+      return jsonStatus(
+        c,
+        apiErr("VALIDATION_ERROR", "目录接口仅管理官方题库，公告请使用 /admin/announcements"),
+        400
+      );
+    }
+    const items = await deps.store.listCatalog(schoolId, "official_bank");
     const sorted = [...items].sort((a, b) =>
       a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0
     );
@@ -1160,7 +1179,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     if (!admin.ok) return jsonStatus(c, admin.response, admin.status);
     const parsed = PublishCatalogItemSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
-      return jsonStatus(c, apiErr("VALIDATION_ERROR", "公告或官方题库参数无效"), 400);
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "官方题库参数无效"), 400);
     }
     if (parsed.data.schoolId !== admin.profile.schoolId) {
       return jsonStatus(c, apiErr("FORBIDDEN", "只能管理本校的内容"), 403);
@@ -1174,9 +1193,6 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     if (existing && existing.kind !== parsed.data.kind) {
       return jsonStatus(c, apiErr("VALIDATION_ERROR", "该内容类型与发布类型不一致"), 400);
     }
-    if (parsed.data.kind === "announcement" && !parsed.data.summary) {
-      return jsonStatus(c, apiErr("VALIDATION_ERROR", "请填写公告内容"), 400);
-    }
     const startsAt = parsed.data.startsAt === undefined ? existing?.startsAt ?? null : parsed.data.startsAt;
     const endsAt = parsed.data.endsAt === undefined ? existing?.endsAt ?? null : parsed.data.endsAt;
     if (startsAt && endsAt && Date.parse(startsAt) >= Date.parse(endsAt)) {
@@ -1187,10 +1203,10 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     let fileId: string | null = existing?.fileId ?? null;
     let resolvedSha256: string | null =
       existing?.contentSha256 ?? parsed.data.contentSha256 ?? null;
-    if (parsed.data.kind === "official_bank" && !fileId && !parsed.data.payloadGzipBase64) {
+    if (!fileId && !parsed.data.payloadGzipBase64) {
       return jsonStatus(c, apiErr("VALIDATION_ERROR", "请提供题库文件"), 400);
     }
-    if (parsed.data.kind === "official_bank" && parsed.data.payloadGzipBase64) {
+    if (parsed.data.payloadGzipBase64) {
       const bytes = Buffer.from(parsed.data.payloadGzipBase64, "base64");
       if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
         return jsonStatus(c, apiErr("VALIDATION_ERROR", "题库文件必须使用 gzip 压缩"), 400);
@@ -1253,6 +1269,13 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     const existing = await deps.store.getCatalogItem(itemId);
     if (!existing) {
       return jsonStatus(c, apiErr("VALIDATION_ERROR", "内容不存在"), 404);
+    }
+    if (existing.kind !== "official_bank") {
+      return jsonStatus(
+        c,
+        apiErr("VALIDATION_ERROR", "目录接口仅管理官方题库，公告请使用 /admin/announcements"),
+        400
+      );
     }
     if (existing.schoolId !== admin.profile.schoolId) {
       return jsonStatus(c, apiErr("FORBIDDEN", "只能管理本校的内容"), 403);

@@ -89,6 +89,7 @@ export default async function main(context: AppwriteFunctionContext) {
 
   const app = createCoreApiApp({
     store,
+    announcementsRepo: store.createAnnouncementRepository(),
     resolveActor: createActorResolver(endpoint, projectId, apiKey),
   });
 

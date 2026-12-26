@@ -1,4 +1,5 @@
 pub mod account;
+pub mod announcements;
 pub mod cloud;
 pub mod countdown;
 pub mod electricity;

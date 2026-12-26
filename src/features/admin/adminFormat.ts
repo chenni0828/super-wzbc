@@ -135,8 +135,14 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   REVOKE_INVITE: "作废邀请码",
   UPDATE_QUOTA_POLICY: "调整额度",
   ROLLBACK_QUOTA_POLICY: "回滚额度",
-  PUBLISH_CATALOG: "发布公告或题库",
-  SET_CATALOG_ACTIVE: "上下架内容",
+  PUBLISH_CATALOG: "发布官方题库",
+  SET_CATALOG_ACTIVE: "上下架题库",
+  ANNOUNCEMENT_SAVE_DRAFT: "保存公告草稿",
+  ANNOUNCEMENT_PUBLISH_NOW: "立即发布公告",
+  ANNOUNCEMENT_PUBLISH_SCHEDULED: "定时发布公告",
+  ANNOUNCEMENT_WITHDRAW: "撤回公告",
+  ANNOUNCEMENT_DISCARD_DRAFT: "放弃公告草稿",
+  ANNOUNCEMENT_CANCEL_SCHEDULED: "取消定时公告",
 };
 
 export function describeAuditAction(action: string): string {

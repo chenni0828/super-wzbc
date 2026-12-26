@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 /**
- * SuperWZBC v0.3.0 Appwrite Cloud 幂等初始化脚本（IaC Provisioner）
+ * SuperWZBC Appwrite Cloud 幂等初始化脚本（IaC Provisioner）
+ *
+ * 包含私有表 `announcements`（recordJson 为 text）与 `announcement_feeds`（entriesJson 为 mediumtext），
+ * 权限均设为 `[]`（仅服务端 API Key 访问，不开放给 Appwrite Client SDK）。
+ * 上线顺序：获授权后先运行本脚本建表 -> 再部署 core-api -> 最后发布三端客户端。
  *
  * 环境变量：
  *   APPWRITE_ENDPOINT   默认 https://sgp.cloud.appwrite.io/v1
@@ -242,6 +246,35 @@ async function run() {
       indexes: [["idx_school_kind", IndexType.Key, ["schoolId", "kind"]]],
     },
     {
+      id: "announcements",
+      name: "Announcements",
+      // 仅服务端 API Key 可访问，禁止开放给 Appwrite Client SDK
+      permissions: [],
+      rowSecurity: true,
+      columns: [
+        ["string", "schoolId", 32, true],
+        ["integer", "revision", true],
+        ["text", "recordJson", true],
+        ["string", "lastMutationId", 64, false],
+        ["string", "updatedAt", 40, true],
+      ],
+      indexes: [["idx_school_updated", IndexType.Key, ["schoolId", "updatedAt"]]],
+    },
+    {
+      id: "announcement_feeds",
+      name: "Announcement Feeds",
+      // 每校一行公开汇总；仅服务端 API Key 可读，公开访问一律经 Core API GET /announcements 白名单输出
+      permissions: [],
+      rowSecurity: true,
+      columns: [
+        ["string", "schoolId", 32, true],
+        ["integer", "revision", true],
+        ["mediumtext", "entriesJson", true],
+        ["string", "updatedAt", 40, true],
+      ],
+      indexes: [],
+    },
+    {
       id: "admin_audit_logs",
       name: "Admin Audit Logs",
       rowSecurity: true,
@@ -264,7 +297,7 @@ async function run() {
         databaseId: DATABASE_ID,
         tableId: spec.id,
         name: spec.name,
-        permissions: [Permission.read(Role.team(ADMINS_TEAM_ID))],
+        permissions: spec.permissions ?? [Permission.read(Role.team(ADMINS_TEAM_ID))],
         rowSecurity: spec.rowSecurity,
       })
     );
@@ -279,6 +312,22 @@ async function run() {
             key,
             size: arg3,
             required: arg4,
+          });
+        }
+        if (type === "text") {
+          return tablesDb.createTextColumn({
+            databaseId: DATABASE_ID,
+            tableId: spec.id,
+            key,
+            required: arg3,
+          });
+        }
+        if (type === "mediumtext") {
+          return tablesDb.createMediumtextColumn({
+            databaseId: DATABASE_ID,
+            tableId: spec.id,
+            key,
+            required: arg3,
           });
         }
         if (type === "integer") {

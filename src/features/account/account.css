@@ -6,6 +6,7 @@
 
 .account-page .page-header {
   margin-bottom: 0;
+  align-items: center;
 }
 
 /* 首屏账号状态读取：校验中轻量态（不显示「未登录」与登录入口） */

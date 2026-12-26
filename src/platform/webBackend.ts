@@ -1767,14 +1767,79 @@ interface WebHead {
   head?: { headVersion: number; backupRefs: CloudStatusOverview["backups"] } | null;
   recordDeltaVersion?: number;
   quota?: CloudStatusOverview["quota"];
-  announcements?: CloudStatusOverview["announcements"];
   officialBanks?: CloudStatusOverview["officialBanks"];
 }
 
-let startupNews: { space: string; announcements: CloudStatusOverview["announcements"] } | null = null;
 let loginHead: WebHead | null = null;
 let previewFile: { space: string; fileId: string; sha: string; bundle: Bundle; expires: number } | null = null;
 let temporaryJwt: { key: string; expires: number; request: Promise<{ jwt: string }> } | null = null;
+
+async function fetchPublicAnnouncementsFromWeb(
+  cfg: CloudRuntimeConfig,
+  requestedSchoolId?: string
+): Promise<ApiResponse<{ schoolId: string; items: Array<{ id: string; title: string; body: string; important: boolean; publishedAt: string; endsAt: string | null }> }>> {
+  const base = cfg.coreApiUrl.trim().replace(/\/+$/, "");
+  if (!base) {
+    return err("VALIDATION_ERROR", "尚未配置公告服务地址");
+  }
+  const schoolId = (requestedSchoolId?.trim() || SCHOOL_MANIFEST.schoolId || "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{1,31}$/.test(schoolId)) {
+    return err("VALIDATION_ERROR", "学校标识无效");
+  }
+  try {
+    // 公开只读接口：绝不附带 JWT、Cookie 或 Authorization，且绝不触发 lockWeb / SESSION_EXPIRED
+    const resp = await fetch(`${base}/announcements?schoolId=${encodeURIComponent(schoolId)}`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      credentials: "omit",
+      cache: "no-store",
+    });
+    const json = (await resp.json().catch(() => null)) as ApiResponse<{
+      schoolId?: unknown;
+      items?: unknown;
+    }> | null;
+    if (!json || typeof json.ok !== "boolean") {
+      return err("INTERNAL_ERROR", `公告服务返回异常（HTTP ${resp.status}）`);
+    }
+    if (!json.ok || resp.status < 200 || resp.status >= 300) {
+      const safeCode: ApiCode =
+        resp.status === 400 || json.code === "VALIDATION_ERROR"
+          ? "VALIDATION_ERROR"
+          : "INTERNAL_ERROR";
+      return err(safeCode, json.message || "获取公告失败，请稍后重试");
+    }
+    const data = json.data;
+    if (!data || data.schoolId !== schoolId || !Array.isArray(data.items)) {
+      return err("INTERNAL_ERROR", "公告数据格式异常");
+    }
+    const items = data.items
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+      .map((entry) => {
+        if (
+          typeof entry.id !== "string" ||
+          typeof entry.title !== "string" ||
+          typeof entry.body !== "string" ||
+          typeof entry.important !== "boolean" ||
+          typeof entry.publishedAt !== "string" ||
+          (entry.endsAt !== null && typeof entry.endsAt !== "string")
+        ) {
+          return null;
+        }
+        return {
+          id: entry.id,
+          title: entry.title,
+          body: entry.body,
+          important: entry.important,
+          publishedAt: entry.publishedAt,
+          endsAt: entry.endsAt,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+    return ok({ schoolId, items }, "获取公告成功");
+  } catch {
+    return err("INTERNAL_ERROR", "连接公告服务失败，请稍后重试");
+  }
+}
 
 function webAuthorized(meta: WebGlobalMeta) {
   const current = loadMeta();
@@ -1987,7 +2052,6 @@ let verifiedSpace = "";
 function lockWeb() {
   temporaryJwt = null;
   previewFile = null;
-  startupNews = null;
   loginHead = null;
   webReviewPreviews.clear();
   verifiedSpace = "";
@@ -2008,9 +2072,8 @@ async function checkWebSession() {
     verifiedSpace = "";
     return false;
   }
-  const startup = startupNews?.space !== meta.activeOwnerSpaceId;
   const response = await callCoreApiFromWeb<WebHead>(
-    meta.runtimeConfig, "GET", `/sync/head?view=${startup ? "startup" : "session"}&schoolId=${SCHOOL_MANIFEST.schoolId}`, true
+    meta.runtimeConfig, "GET", `/sync/head?view=session&schoolId=${SCHOOL_MANIFEST.schoolId}`, true
   );
   if (!response.ok) {
     verifiedSpace = "";
@@ -2024,7 +2087,6 @@ async function checkWebSession() {
     return false;
   }
   verifiedSpace = meta.activeOwnerSpaceId;
-  if (startup) startupNews = { space: verifiedSpace, announcements: response.data?.announcements ?? [] };
   return true;
 }
 
@@ -2537,6 +2599,24 @@ export async function handleWebCommand<T>(
   args?: Record<string, unknown>
 ): Promise<ApiResponse<T> | null> {
   const meta = loadMeta();
+  if (command === "announcements_get_scope") {
+    return ok(
+      {
+        coreApiUrl: meta.runtimeConfig.coreApiUrl,
+        projectId: meta.runtimeConfig.appwriteProjectId,
+        schoolId: SCHOOL_MANIFEST.schoolId,
+      } as T,
+      "已读取公告服务范围"
+    );
+  }
+  if (command === "announcements_get_feed") {
+    const requestedSchoolId =
+      typeof args?.schoolId === "string" ? args.schoolId : undefined;
+    return (await fetchPublicAnnouncementsFromWeb(
+      meta.runtimeConfig,
+      requestedSchoolId
+    )) as ApiResponse<T>;
+  }
   const publicCommand = ["cloud_get_status", "cloud_login", "cloud_logout", "cloud_register_with_invite", "cloud_save_runtime_config"].includes(command);
   const authorized = () => !!verifiedSpace && verifiedSpace === meta.activeOwnerSpaceId &&
     loadMeta().session?.ownerSpaceId === verifiedSpace;
@@ -3761,7 +3841,6 @@ async function handleWebCommandInner<T>(
       );
     }
 
-    case "cloud_startup_announcements":
     case "cloud_get_status": {
       const cfg = meta.runtimeConfig;
       const configured = Boolean(cfg.appwriteEndpoint && cfg.appwriteProjectId && cfg.coreApiUrl);
@@ -3781,12 +3860,11 @@ async function handleWebCommandInner<T>(
         remoteCloudVersion: null,
         quota: null,
         backups: [],
-        announcements: startupNews?.space === spaceId ? startupNews.announcements : [],
         officialBanks: [],
-        pendingOutboxCount: command === "cloud_get_status" ? await webUnsyncedCount(meta, space, false) : 0,
+        pendingOutboxCount: await webUnsyncedCount(meta, space, false),
         openConflictCount: space.conflicts.filter((c) => c.status === "open").length,
       };
-      let remote = command === "cloud_get_status" ? loginHead : null;
+      let remote = loginHead;
       if (remote) loginHead = null;
       if (!remote && args?.refreshRemote && configured && meta.session) {
         const headRes = await callCoreApiFromWeb<WebHead>(cfg, "GET", `/sync/head?schoolId=${SCHOOL_MANIFEST.schoolId}`, true);
@@ -3806,7 +3884,6 @@ async function handleWebCommandInner<T>(
         overview.remoteCloudVersion = remote.head === null ? 0 : remote.head?.headVersion ?? null;
         overview.backups = remote.head?.backupRefs ?? [];
         overview.quota = remote.quota ?? null;
-        overview.announcements = remote.announcements ?? [];
         overview.officialBanks = remote.officialBanks ?? [];
       }
       return ok(overview as T, "已加载云服务状态");
@@ -3819,6 +3896,9 @@ async function handleWebCommandInner<T>(
       const nextCfg = (args?.config ?? input) as CloudRuntimeConfig;
       meta.runtimeConfig = { ...defaultRuntimeConfig(), ...nextCfg };
       saveMeta(meta);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("announcements-scope-changed"));
+      }
       if (meta.session) lockWeb();
       return handleWebCommand<T>("cloud_get_status", { refreshRemote: true });
     }
@@ -4020,7 +4100,6 @@ async function handleWebCommandInner<T>(
       saveMeta(meta);
       verifiedSpace = nextSpaceId;
       await ensureSpaceLoaded(nextSpaceId);
-      startupNews = { space: nextSpaceId, announcements: headRes.data.announcements ?? [] };
       loginHead = headRes.data;
       previewFile = null;
       window.dispatchEvent(new Event("web-login"));

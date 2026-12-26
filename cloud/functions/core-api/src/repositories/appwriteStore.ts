@@ -38,6 +38,7 @@ import {
   type UserDailyUsageRecord,
   type UserProfileRecord,
 } from "./store.ts";
+import { AppwriteAnnouncementRepository } from "../features/announcements/appwriteRepository.ts";
 
 export interface AppwriteStoreConfig {
   endpoint: string;
@@ -107,6 +108,10 @@ export class AppwriteCloudStore implements CloudStore {
     this.endpoint = config.endpoint.replace(/\/$/, "");
     this.projectId = config.projectId;
     this.apiKey = config.apiKey;
+  }
+
+  createAnnouncementRepository(): AppwriteAnnouncementRepository {
+    return new AppwriteAnnouncementRepository(this.tablesDb, this.dbId);
   }
 
   private async inTransaction<T>(run: (transactionId: string) => Promise<T>): Promise<T> {
@@ -1030,7 +1035,7 @@ export class AppwriteCloudStore implements CloudStore {
 
   async listCatalog(
     schoolId: string,
-    kind?: "announcement" | "official_bank"
+    kind?: "official_bank"
   ): Promise<CatalogItemRecord[]> {
     const queries = [Query.equal("schoolId", schoolId), Query.limit(100)];
     if (kind) queries.push(Query.equal("kind", kind));
@@ -1068,7 +1073,7 @@ export class AppwriteCloudStore implements CloudStore {
       tableId: TABLES.officialCatalog,
       rowId: safeRowId(item.itemId),
       data: { ...item },
-      // 公告与题库由 Core API 按学校、发布时间及启用状态返回。
+      // 官方题库由 Core API 按学校、发布时间及启用状态返回。
       permissions: [],
     });
   }

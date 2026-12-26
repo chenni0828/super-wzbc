@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import "./app/tokens.css";
 import { App } from "./app/App";
 import { AdminPortalPage } from "./features/admin/AdminPortalPage";
+import { AnnouncementsProvider } from "./features/announcements/AnnouncementsProvider";
 import { OAuthConsentPage } from "./features/cloud/OAuthConsentPage";
 import { installGlobalErrorLogger } from "./shared/clientLogger";
 
@@ -63,7 +64,11 @@ function RootEntry() {
   if (pathname === "/oauth/consent" || pathname.startsWith("/oauth/consent/")) {
     return <OAuthConsentPage />;
   }
-  return isTauri() ? <App /> : <WebEntry />;
+  return (
+    <AnnouncementsProvider>
+      {isTauri() ? <App /> : <WebEntry />}
+    </AnnouncementsProvider>
+  );
 }
 
 const rootEl = document.getElementById("root");

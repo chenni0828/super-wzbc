@@ -66,7 +66,7 @@ export interface AuditLogItem {
 export interface CatalogItemView {
   itemId: string;
   schoolId: string;
-  kind: "announcement" | "official_bank";
+  kind: "official_bank";
   version: number;
   title: string;
   summary: string;
@@ -95,14 +95,6 @@ export interface PublishBankInput {
   title: string;
   summary: string;
   content: string;
-}
-
-export interface PublishAnnouncementInput {
-  startsAt: string | null;
-  endsAt: string | null;
-  title: string;
-  summary: string;
-  active: boolean;
 }
 
 export interface QuotaPolicyPatch {

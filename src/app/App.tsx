@@ -10,7 +10,7 @@ import {
   McpAccessPage,
   SyncConflictsPage,
 } from "../features/cloud";
-import { AnnouncementDialog, useAnnouncements } from "../features/cloud/Announcements";
+import { useOptionalAnnouncements } from "../features/announcements/AnnouncementsProvider";
 import { useScheduleRefresh } from "../features/schedule/useScheduleRefresh";
 import { HomePage } from "../features/home";
 import { runDueLocalFetches, SyncSettingsPage, useAutoSyncScheduler } from "../features/sync-center";
@@ -82,7 +82,7 @@ export function App() {
   const { preference, setPreference } = useThemePreference();
   const updater = useUpdater();
   const accountSync = useAccountSync();
-  const news = useAnnouncements(updater.modalOpen);
+  const announcements = useOptionalAnnouncements();
   const [syncTab, setSyncTab] = useState<"cloud" | "logs" | undefined>();
   const [conflictReturnTo, setConflictReturnTo] = useState<AccountSubPageId>("cloud-account");
 
@@ -231,7 +231,6 @@ export function App() {
 
             {route.tab === "account" && route.accountSubPage === "cloud-account" && (
               <CloudAccountPage
-                onAnnouncements={news.show}
                 onOpenSync={tab => {
                   setSyncTab(tab);
                   handleOpenAccountSubPage("sync-settings");
@@ -270,9 +269,8 @@ export function App() {
 
       <SyncProgressToast viewport={viewport} controller={accountSync} />
 
-      <AnnouncementDialog reading={news.active} onClose={news.close} />
       <UpdateModal
-        open={updater.modalOpen && !news.active}
+        open={updater.modalOpen && !announcements?.modalOpen}
         updateInfo={updater.lastCheck}
         progress={updater.progress}
         updating={updater.updating}

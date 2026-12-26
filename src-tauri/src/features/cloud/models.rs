@@ -52,15 +52,6 @@ pub struct BackupPointView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CloudAnnouncementView {
-    pub item_id: String,
-    pub title: String,
-    pub summary: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct OfficialBankView {
     pub item_id: String,
     pub title: String,
@@ -93,7 +84,6 @@ pub struct CloudStatusOverview {
     pub remote_cloud_version: Option<u64>,
     pub quota: Option<CloudQuotaView>,
     pub backups: Vec<BackupPointView>,
-    pub announcements: Vec<CloudAnnouncementView>,
     pub official_banks: Vec<OfficialBankView>,
     pub pending_outbox_count: usize,
     pub open_conflict_count: usize,

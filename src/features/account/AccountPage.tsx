@@ -15,6 +15,7 @@ import {
   readMemorySnapshot,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
+import { AnnouncementBellButton } from "../announcements/AnnouncementBellButton";
 import { getCloudStatus, type CloudStatusOverview } from "../cloud";
 import {
   DataAndLogsSectionCard,
@@ -336,6 +337,7 @@ export function AccountPage({
           <h1 className="page-header__title">个人中心</h1>
           <p className="page-header__subtitle">{SCHOOL_MANIFEST.schoolName}</p>
         </div>
+        <AnnouncementBellButton variant="header" />
       </header>
 
       <FloatingNotice

@@ -236,7 +236,7 @@ export const PublishCatalogItemSchema = z
   .object({
     itemId: z.string().min(2).max(64).optional(),
     schoolId: z.string().min(2).max(32),
-    kind: z.enum(["announcement", "official_bank"]),
+    kind: z.literal("official_bank"),
     title: z.string().trim().min(1).max(120),
     summary: z.string().trim().max(500).default(""),
     active: z.boolean().default(true),

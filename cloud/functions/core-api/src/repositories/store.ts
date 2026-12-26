@@ -122,7 +122,7 @@ export interface McpGrantRecord {
 export interface CatalogItemRecord {
   itemId: string;
   schoolId: string;
-  kind: "announcement" | "official_bank";
+  kind: "official_bank";
   version: number;
   title: string;
   summary: string;
@@ -302,7 +302,7 @@ export interface CloudStore {
   revokeMcpOAuthConsents(userJwt: string): Promise<number>;
 
   // Official Catalog & Audit Logs
-  listCatalog(schoolId: string, kind?: "announcement" | "official_bank"): Promise<CatalogItemRecord[]>;
+  listCatalog(schoolId: string, kind?: "official_bank"): Promise<CatalogItemRecord[]>;
   getCatalogItem(itemId: string): Promise<CatalogItemRecord | null>;
   upsertCatalogItem(item: CatalogItemRecord): Promise<void>;
   deleteCatalogItem(itemId: string): Promise<boolean>;
@@ -760,7 +760,7 @@ export class InMemoryCloudStore implements CloudStore {
 
   async listCatalog(
     schoolId: string,
-    kind?: "announcement" | "official_bank"
+    kind?: "official_bank"
   ): Promise<CatalogItemRecord[]> {
     return Array.from(this.catalog.values()).filter(
       (item) => item.schoolId === schoolId && (!kind || item.kind === kind)

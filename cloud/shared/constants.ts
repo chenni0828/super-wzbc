@@ -55,6 +55,8 @@ export const TABLES = {
   syncBatches: "sync_batches",
   mcpGrants: "mcp_grants",
   officialCatalog: "official_catalog",
+  announcements: "announcements",
+  announcementFeeds: "announcement_feeds",
   adminAuditLogs: "admin_audit_logs",
 } as const;
 

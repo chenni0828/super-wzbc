@@ -356,8 +356,7 @@
   border-block: 1px solid var(--border-subtle);
 }
 
-.cloud-summary__action h3,
-.cloud-news__item h3 {
+.cloud-summary__action h3 {
   margin: 0;
   font-size: var(--text-md);
   font-weight: 650;
@@ -381,8 +380,7 @@
   gap: 4px var(--space-2);
 }
 
-.cloud-usage dt,
-.cloud-news__item time {
+.cloud-usage dt {
   font-size: var(--text-sm);
   color: var(--ink-secondary);
 }
@@ -517,37 +515,6 @@
 .cloud-conflict-guide strong {
   color: var(--ink-primary);
   font-weight: 600;
-}
-
-.cloud-news .shared-modal__title {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.cloud-news .shared-modal__close {
-  width: 44px;
-  height: 44px;
-}
-
-.cloud-news__item {
-  overflow-wrap: anywhere;
-}
-
-.cloud-news__item + .cloud-news__item {
-  border-top: 1px solid var(--border-default);
-  padding-top: var(--space-4);
-}
-
-.cloud-news__item p {
-  margin: var(--space-3) 0 0;
-  white-space: pre-wrap;
-  line-height: 1.7;
-}
-
-.cloud-news > .btn-primary {
-  flex-shrink: 0;
-  min-height: 44px;
 }
 
 .cloud-code-box {

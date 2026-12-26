@@ -44,13 +44,6 @@ export interface BackupPointView {
   deviceId: string;
 }
 
-export interface CloudAnnouncementView {
-  itemId: string;
-  title: string;
-  summary: string;
-  updatedAt: string;
-}
-
 export interface OfficialBankView {
   itemId: string;
   title: string;
@@ -79,7 +72,6 @@ export interface CloudStatusOverview {
   remoteCloudVersion: number | null;
   quota: CloudQuotaView | null;
   backups: BackupPointView[];
-  announcements: CloudAnnouncementView[];
   officialBanks: OfficialBankView[];
   pendingOutboxCount: number;
   openConflictCount: number;
@@ -282,14 +274,18 @@ export function getCloudStatus(refreshRemote = false): Promise<ApiResponse<Cloud
   );
 }
 
-export function saveCloudRuntimeConfig(
+export async function saveCloudRuntimeConfig(
   config: CloudRuntimeConfig
 ): Promise<ApiResponse<CloudStatusOverview>> {
-  return invokeBackend<CloudStatusOverview>(
+  const res = await invokeBackend<CloudStatusOverview>(
     "cloud_save_runtime_config",
     { config },
     () => NOT_AVAILABLE()
   );
+  if (res.ok && typeof window !== "undefined") {
+    window.dispatchEvent(new Event("announcements-scope-changed"));
+  }
+  return res;
 }
 
 export function registerCloudAccount(
@@ -312,9 +308,6 @@ export function loginCloudAccount(
   );
 }
 
-export function checkStartupAnnouncements(): Promise<ApiResponse<CloudStatusOverview>> {
-  return invokeBackend<CloudStatusOverview>("cloud_startup_announcements", undefined, () => NOT_AVAILABLE());
-}
 
 export function prepareLoginReview(guestOnly = true): Promise<ApiResponse<LoginReviewPreview>> {
   return invokeBackend<LoginReviewPreview>(

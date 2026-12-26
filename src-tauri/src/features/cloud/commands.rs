@@ -20,13 +20,6 @@ pub async fn cloud_get_status(
 }
 
 #[tauri::command]
-pub async fn cloud_startup_announcements(
-    state: State<'_, AppState>,
-) -> Result<ApiResponse<CloudStatusOverview>, String> {
-    Ok(service::startup_announcements(&state).await)
-}
-
-#[tauri::command]
 pub async fn cloud_save_runtime_config(
     state: State<'_, AppState>,
     config: CloudRuntimeConfig,

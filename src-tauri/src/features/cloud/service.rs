@@ -1,7 +1,7 @@
 use crate::features::cloud::client::{CloudHttpClient, CoreApiError};
 use super::delta;
 use crate::features::cloud::models::{
-    BackupPointView, CloudSyncBundle, CloudAnnouncementView, CloudLoginInput, CloudQuotaView,
+    BackupPointView, CloudSyncBundle, CloudLoginInput, CloudQuotaView,
     AutoCloudSyncReport, CloudRegisterInput, CloudRegisterResult, CloudRuntimeConfig,
     CloudSessionView, CloudStatusOverview, CloudSyncNowInput, CloudSyncResult, ExecuteRestoreInput,
     ExecuteRestoreResult, McpGrantView, OfficialBankView, ResolveConflictInput, RestorePreview,
@@ -195,15 +195,11 @@ fn filter_synced_progress(
     event_ids.retain(|id| allowed.contains(id));
 }
 
-pub async fn startup_announcements(state: &AppState) -> ApiResponse<CloudStatusOverview> {
-    read_overview(state, true, true).await
-}
-
 pub async fn get_status(state: &AppState, refresh_remote: bool) -> ApiResponse<CloudStatusOverview> {
-    read_overview(state, refresh_remote, false).await
+    read_overview(state, refresh_remote).await
 }
 
-async fn read_overview(state: &AppState, refresh_remote: bool, startup: bool) -> ApiResponse<CloudStatusOverview> {
+async fn read_overview(state: &AppState, refresh_remote: bool) -> ApiResponse<CloudStatusOverview> {
     let base = match state
         .db
         .read(move |conn| {
@@ -221,7 +217,7 @@ async fn read_overview(state: &AppState, refresh_remote: bool, startup: bool) ->
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let pending_outbox = if !startup && session.is_some() {
+            let pending_outbox = if session.is_some() {
                 super::review::pending_count(conn, &space, &prefs)?
             } else { 0 };
             let open_conflicts: i64 = conn
@@ -244,7 +240,6 @@ async fn read_overview(state: &AppState, refresh_remote: bool, startup: bool) ->
                 remote_cloud_version: None,
                 quota: None,
                 backups: Vec::new(),
-                announcements: Vec::new(),
                 official_banks: Vec::new(),
                 pending_outbox_count: pending_outbox,
                 open_conflict_count: open_conflicts.max(0) as usize,
@@ -264,8 +259,7 @@ async fn read_overview(state: &AppState, refresh_remote: bool, startup: bool) ->
                 Err(error) => return ApiResponse::internal_error(error),
             };
             let school_id = &active_school_manifest().school_id;
-            let view = if startup { "&view=startup" } else { "" };
-            let path = format!("/sync/head?schoolId={}{}", school_id, view);
+            let path = format!("/sync/head?schoolId={}", school_id);
             match client.call_core_api(&overview.runtime_config, Method::GET, &path, Some(&secret), None).await {
                 Ok(data) if data["profile"]["userId"].as_str() == Some(&session.user_id)
                     && data["profile"]["schoolId"].as_str() == Some(school_id) =>
@@ -358,20 +352,6 @@ fn hydrate_overview_from_head(overview: &mut CloudStatusOverview, data: &Value) 
             max_chunk_bytes: q["maxChunkBytes"].as_u64().unwrap_or(2 * 1024 * 1024),
             backup_retention_count: q["backupRetentionCount"].as_u64().unwrap_or(2) as u32,
         });
-    }
-
-    if let Some(anns) = data["announcements"].as_array() {
-        overview.announcements = anns
-            .iter()
-            .filter_map(|a| {
-                Some(CloudAnnouncementView {
-                    item_id: a["itemId"].as_str()?.to_string(),
-                    title: a["title"].as_str()?.to_string(),
-                    summary: a["summary"].as_str().unwrap_or("").to_string(),
-                    updated_at: a["updatedAt"].as_str().unwrap_or("").to_string(),
-                })
-            })
-            .collect();
     }
 
     if let Some(banks) = data["officialBanks"].as_array() {

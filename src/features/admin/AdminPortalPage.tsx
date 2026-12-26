@@ -18,7 +18,11 @@ import {
 } from "../../shared/FloatingNotice";
 import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
 import { copyTextToClipboard } from "../system/api";
-import { AdminAnnouncementPanel } from "./AdminAnnouncementPanel";
+import {
+  AdminAnnouncementsPanel,
+  type AnnouncementAdminView,
+  type AnnouncementMutationInput,
+} from "../announcements";
 import { AdminBankPanel } from "./AdminBankPanel";
 import { AdminInvitesPanel } from "./AdminInvitesPanel";
 import { AdminLoginCard } from "./AdminLoginCard";
@@ -33,7 +37,6 @@ import type {
   CreateInviteInput,
   GlobalUsageSummary,
   InviteItem,
-  PublishAnnouncementInput,
   PublishBankInput,
   QuotaPolicy,
   QuotaPolicyPatch,
@@ -66,7 +69,7 @@ export function AdminPortalPage() {
   const [tab, setTab] = useState<AdminTab>("invites");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
-  const section = tab === "banks" || tab === "announcements" ? "catalog" : tab;
+  const section = tab;
   const [loadedSection, setLoadedSection] = useState<typeof section | null>(null);
   const requestId = useRef(0);
   const pendingJwt = useRef<Promise<string> | null>(null);
@@ -82,6 +85,10 @@ export function AdminPortalPage() {
   const [globalUsage, setGlobalUsage] = useState<GlobalUsageSummary | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [catalogItems, setCatalogItems] = useState<CatalogItemView[]>([]);
+  const [announcements, setAnnouncements] = useState<AnnouncementAdminView[]>([]);
+  const [announcementsTotal, setAnnouncementsTotal] = useState(0);
+  const [announcementsNextCursor, setAnnouncementsNextCursor] = useState<string | null>(null);
+  const [loadingMoreAnnouncements, setLoadingMoreAnnouncements] = useState(false);
 
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -157,17 +164,29 @@ export function AdminPortalPage() {
       const id = ++requestId.current;
       setLoading(true);
       try {
-        const [invRes, polRes, audRes, catRes] = await Promise.all([
+        const [invRes, polRes, audRes, catRes, annRes] = await Promise.all([
           section === "invites"
             ? adminFetch<InviteItem[]>("GET", `/admin/invites?schoolId=${SCHOOL_MANIFEST.schoolId}`) : null,
           section === "policy"
             ? adminFetch<{ active: QuotaPolicy; globalUsage: GlobalUsageSummary }>("GET", "/admin/policy") : null,
           section === "policy" ? adminFetch<AuditLogItem[]>("GET", "/admin/audit-logs") : null,
-          section === "catalog"
-            ? adminFetch<CatalogItemView[]>("GET", `/admin/catalog?schoolId=${SCHOOL_MANIFEST.schoolId}`) : null,
+          section === "banks"
+            ? adminFetch<CatalogItemView[]>(
+                "GET",
+                `/admin/catalog?schoolId=${SCHOOL_MANIFEST.schoolId}&kind=official_bank`
+              )
+            : null,
+          section === "announcements"
+            ? adminFetch<{
+                schoolId: string;
+                items: AnnouncementAdminView[];
+                nextCursor: string | null;
+                total: number;
+              }>("GET", `/admin/announcements?schoolId=${SCHOOL_MANIFEST.schoolId}&limit=50`)
+            : null,
         ]);
         if (id !== requestId.current) return;
-        const results = [invRes, polRes, audRes, catRes];
+        const results = [invRes, polRes, audRes, catRes, annRes];
         const accessBlocked = results.find(
           (res) =>
             res && !res.ok &&
@@ -186,6 +205,9 @@ export function AdminPortalPage() {
           setGlobalUsage(null);
           setAuditLogs([]);
           setCatalogItems([]);
+          setAnnouncements([]);
+          setAnnouncementsTotal(0);
+          setAnnouncementsNextCursor(null);
           setLoadError(null);
           setLoadedSection(null);
           if (accessBlocked.code === "MFA_REQUIRED") {
@@ -208,6 +230,11 @@ export function AdminPortalPage() {
         }
         if (audRes?.ok && audRes.data) setAuditLogs(audRes.data);
         if (catRes?.ok && catRes.data) setCatalogItems(catRes.data);
+        if (annRes?.ok && annRes.data) {
+          setAnnouncements(annRes.data.items);
+          setAnnouncementsTotal(annRes.data.total);
+          setAnnouncementsNextCursor(annRes.data.nextCursor);
+        }
         const firstError = results.find(res => res && !res.ok)?.message ?? null;
         setLoadedSection(section);
         setLoadError(firstError);
@@ -257,6 +284,9 @@ export function AdminPortalPage() {
     setGlobalUsage(null);
     setAuditLogs([]);
     setCatalogItems([]);
+    setAnnouncements([]);
+    setAnnouncementsTotal(0);
+    setAnnouncementsNextCursor(null);
     setLoadError(null);
     setLoadedSection(null);
     setTab("invites");
@@ -373,33 +403,51 @@ export function AdminPortalPage() {
     }
   };
 
-  const handlePublishAnnouncement = async (
-    input: PublishAnnouncementInput,
-    itemId?: string
-  ): Promise<AdminActionOutcome> => {
+  const handleMutateAnnouncement = async (
+    input: AnnouncementMutationInput
+  ): Promise<ApiResponse<AnnouncementAdminView | null>> => {
     setBusy(true);
     try {
-      const body: Record<string, unknown> = {
-        schoolId: SCHOOL_MANIFEST.schoolId,
-        kind: "announcement",
-        startsAt: input.startsAt,
-        endsAt: input.endsAt,
-        title: input.title,
-        summary: input.summary,
-        active: input.active,
-      };
-      if (itemId) body.itemId = itemId;
-      const res = await adminFetch("POST", "/admin/catalog", body);
+      const res = await adminFetch<AnnouncementAdminView | null>(
+        "POST",
+        "/admin/announcements",
+        input
+      );
       if (res.ok) {
-        setNotice({ message: res.message || "公告已保存", tone: "info" });
+        setNotice({ message: res.message || "公告已更新", tone: "info" });
         await loadAdminData(false);
       }
-      return {
-        ok: res.ok,
-        message: res.message || "保存失败，请稍后重试",
-      };
+      return res;
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleLoadMoreAnnouncements = async () => {
+    if (!announcementsNextCursor || loadingMoreAnnouncements || busy) return;
+    setLoadingMoreAnnouncements(true);
+    try {
+      const res = await adminFetch<{
+        schoolId: string;
+        items: AnnouncementAdminView[];
+        nextCursor: string | null;
+        total: number;
+      }>(
+        "GET",
+        `/admin/announcements?schoolId=${SCHOOL_MANIFEST.schoolId}&limit=50&cursor=${encodeURIComponent(announcementsNextCursor)}`
+      );
+      if (res.ok && res.data) {
+        setAnnouncements((prev) => {
+          const seen = new Set(prev.map((item) => item.id));
+          return [...prev, ...res.data!.items.filter((item) => !seen.has(item.id))];
+        });
+        setAnnouncementsTotal(res.data.total);
+        setAnnouncementsNextCursor(res.data.nextCursor);
+      } else {
+        setNotice({ message: res.message || "加载更多公告失败", tone: "error" });
+      }
+    } finally {
+      setLoadingMoreAnnouncements(false);
     }
   };
 
@@ -502,8 +550,14 @@ export function AdminPortalPage() {
     }
   };
 
-  const hasData = section === "invites" ? invites.length > 0 || generatedCodes.length > 0
-    : section === "catalog" ? catalogItems.length > 0 : policy !== null;
+  const hasData =
+    section === "invites"
+      ? invites.length > 0 || generatedCodes.length > 0
+      : section === "banks"
+        ? catalogItems.length > 0
+        : section === "announcements"
+          ? announcements.length > 0
+          : policy !== null;
   const loadedOnce = loadedSection === section;
   const showInitialLoading = authenticated && !loadedOnce;
   const showLoadError = authenticated && loadedOnce && Boolean(loadError) && !hasData;
@@ -653,15 +707,16 @@ export function AdminPortalPage() {
                   />
                 )}
                 {tab === "announcements" && (
-                  <AdminAnnouncementPanel
-                    announcements={catalogItems.filter(
-                      (item) => item.kind === "announcement"
-                    )}
+                  <AdminAnnouncementsPanel
+                    announcements={announcements}
+                    total={announcementsTotal}
+                    hasMore={Boolean(announcementsNextCursor)}
+                    loadingMore={loadingMoreAnnouncements}
                     busy={busy || loading}
                     error={loadError}
                     onRetry={() => void loadAdminData()}
-                    onPublish={handlePublishAnnouncement}
-                    onToggleActive={handleToggleCatalogActive}
+                    onLoadMore={() => void handleLoadMoreAnnouncements()}
+                    onMutate={handleMutateAnnouncement}
                   />
                 )}
                 {tab === "policy" && (

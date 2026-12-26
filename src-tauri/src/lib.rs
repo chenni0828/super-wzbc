@@ -174,9 +174,11 @@ pub fn run() {
             features::sync_center::commands::sync_center_update_cloud_preferences,
             features::sync_center::commands::sync_center_run_due_local_fetches,
             features::sync_center::commands::sync_center_clear_logs,
+            // 全员公告模块接口（公开只读，无需登录）
+            features::announcements::commands::announcements_get_feed,
+            features::announcements::commands::announcements_get_scope,
             // 云账号、受控同步、冲突解决、完整备份恢复与 MCP 授权管理接口
             features::cloud::commands::cloud_get_status,
-            features::cloud::commands::cloud_startup_announcements,
             features::cloud::commands::cloud_save_runtime_config,
             features::cloud::commands::cloud_register_with_invite,
             features::cloud::commands::cloud_login,
