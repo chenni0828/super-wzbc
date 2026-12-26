@@ -40,6 +40,7 @@ import { BankLearningAnalysisView } from "./BankLearningAnalysisView";
 import { ExamSessionView } from "./ExamSessionView";
 import { ImportBankModal, type ImportModalTab } from "./ImportBankModal";
 import { PracticeSessionView } from "./PracticeSessionView";
+import { discardScratchpads } from "./scratchpad/useScratchpadBook";
 import { QuestionEditModal } from "./QuestionEditModal";
 import {
   formatQuestionAnswerText,
@@ -354,6 +355,7 @@ export function QuestionBankPage({
       const res = await abandonPracticeSession(sessionId);
       if (!mountedRef.current) return;
       if (res.ok) {
+        discardScratchpads(bankId, `practice:${sessionId}`);
         showNotice("已清除该断点进度", "info");
         void loadWorkspace(bankId);
       } else {
@@ -392,6 +394,7 @@ export function QuestionBankPage({
       const res = await abandonMockExam(examId);
       if (!mountedRef.current) return;
       if (res.ok) {
+        discardScratchpads(bankId, `exam:${examId}`);
         invalidateQuestionBankSnapshots();
         showNotice(res.message || "已放弃未完成的模拟考试", "info");
         void loadWorkspace(bankId);
@@ -492,6 +495,7 @@ export function QuestionBankPage({
         />
       ) : screen.kind === "exam" ? (
         <ExamSessionView
+          key={screen.exam.summary.id}
           initialExam={screen.exam}
           onExit={() => {
             const bid = screen.bankId;

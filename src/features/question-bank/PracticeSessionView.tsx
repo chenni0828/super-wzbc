@@ -36,6 +36,8 @@ import {
 } from "./practicePrefs";
 import { PracticePreferenceFields } from "./PracticePreferenceFields";
 import { QuestionEditModal } from "./QuestionEditModal";
+import { Scratchpad } from "./scratchpad/Scratchpad";
+import { useScratchpadBook } from "./scratchpad/useScratchpadBook";
 import {
   formatQuestionAnswerText,
   formatUserAnswerText,
@@ -176,6 +178,8 @@ export function PracticeSessionView({
 
   // 答题卡抽屉、顶栏更多菜单、就地编辑弹窗与单题笔记
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [scratchpadOpen, setScratchpadOpen] = useState(false);
+  const { book: scratchpads, pause: pauseScratchpads } = useScratchpadBook(session.bankId, `practice:${session.id}`);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [noteOpen, setNoteOpen] = useState(false);
@@ -358,9 +362,14 @@ export function PracticeSessionView({
   }, []);
 
   const replaceSlots = useCallback((next: PracticeSessionSlot[]) => {
+    // 撤销作答时可能移除复测题。再次出题即便复用同一槽位编号也应拿到空白纸。
+    if (scratchpads.size && next.length < slotsRef.current.length) {
+      const remaining = new Set(next.map((slot) => slot.id));
+      for (const id of scratchpads.keys()) if (!remaining.has(id)) scratchpads.delete(id);
+    }
     slotsRef.current = next;
     setSlots(next);
-  }, []);
+  }, [scratchpads]);
 
   const patchQuestion = useCallback(
     (questionId: string, updater: (q: QuestionItem) => QuestionItem) => {
@@ -433,6 +442,7 @@ export function PracticeSessionView({
           (!currentSlotKey || persistCursor(currentSlotKey, allAnswered))
         );
         if (!saved) return;
+        if (!allAnswered) pauseScratchpads();
       }
       onExit();
     } finally {
@@ -441,7 +451,7 @@ export function PracticeSessionView({
     }
   }, [
     clearAutoNext, summaryOpen, queueWrite, flushDrafts,
-    currentSlotKey, persistCursor, onExit,
+    currentSlotKey, persistCursor, pauseScratchpads, onExit,
   ]);
 
   const exitRef = useRef(handleExit);
@@ -719,7 +729,7 @@ export function PracticeSessionView({
 
   // 移动端左右手势滑动切题（末题左滑不直接触发结算，与键盘 → 行为一致防误触）
   const swipeHandlers = useSwipeNavigation({
-    enabled: !submitting && !summaryOpen && !sheetOpen && !editModalOpen && !moreMenuOpen,
+    enabled: !submitting && !summaryOpen && !sheetOpen && !scratchpadOpen && !editModalOpen && !moreMenuOpen,
     onPrev: () => {
       if (currentIndex > 0) handleGoIndex(currentIndex - 1);
     },
@@ -737,6 +747,7 @@ export function PracticeSessionView({
     if (
       viewport !== "desktop" ||
       sheetOpen ||
+      scratchpadOpen ||
       editModalOpen ||
       summaryOpen ||
       !currentQuestion ||
@@ -853,6 +864,7 @@ export function PracticeSessionView({
   }, [
     viewport,
     sheetOpen,
+    scratchpadOpen,
     editModalOpen,
     summaryOpen,
     currentQuestion,
@@ -1244,13 +1256,27 @@ export function PracticeSessionView({
                 {currentQuestion.section && (
                   <span className="qb-pill">{currentQuestion.section}</span>
                 )}
-              </div>
-              {undoButton}
-              {currentQuestion.state.isWrong && (
+                {currentQuestion.state.isWrong && (
                   <span className="qb-pill">
                     {currentQuestion.state.wrongReason === "unknown" ? "不会" : "错题本"}
                   </span>
-              )}
+                )}
+              </div>
+              <div className="qb-question-tools">
+                {undoButton}
+                <Scratchpad
+                  book={scratchpads}
+                  pageId={currentSlotKey}
+                  open={scratchpadOpen}
+                  disabled={submitting}
+                  onOpen={() => {
+                    clearAutoNext();
+                    setMoreMenuOpen(false);
+                    setScratchpadOpen(true);
+                  }}
+                  onClose={() => setScratchpadOpen(false)}
+                />
+              </div>
             </div>
 
             <p ref={questionStemRef} tabIndex={-1} className="qb-question-stem" data-testid="qb-question-stem">

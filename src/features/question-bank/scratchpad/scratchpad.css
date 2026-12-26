@@ -1,0 +1,207 @@
+.qb-question-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+  gap: var(--space-2);
+}
+
+.qb-scratchpad-trigger {
+  position: relative;
+}
+
+.qb-scratchpad-trigger.has-ink::after {
+  content: "";
+  position: absolute;
+  top: var(--space-1);
+  right: var(--space-1);
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--ink-primary);
+}
+
+/* 去掉普通弹窗为桌面侧栏预留的空间，只让纸面半透明，笔迹和工具保持实色。 */
+.shared-modal-backdrop.qb-scratchpad-backdrop {
+  padding: 0;
+  background: transparent;
+}
+
+.qb-scratchpad {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  overscroll-behavior: none;
+}
+
+.qb-scratchpad::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--bg-canvas);
+  opacity: 0.3;
+}
+
+.qb-scratchpad__canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  color: var(--ink-primary);
+  cursor: crosshair;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+
+.qb-scratchpad__canvas.is-eraser {
+  cursor: cell;
+}
+
+.qb-scratchpad__canvas.is-move {
+  cursor: grab;
+}
+
+.qb-scratchpad__canvas.is-move:active {
+  cursor: grabbing;
+}
+
+.qb-scratchpad__bounds {
+  position: absolute;
+  inset: calc(var(--safe-top) + var(--space-2)) calc(var(--safe-right) + var(--space-2))
+    calc(var(--safe-bottom) + var(--space-2)) calc(var(--safe-left) + var(--space-2));
+  pointer-events: none;
+}
+
+.qb-scratchpad__tools {
+  position: absolute;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: max-content;
+  max-width: 100%;
+  flex-wrap: wrap;
+  padding: var(--space-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-floating-notice);
+}
+
+.qb-scratchpad__tools button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-chip);
+  color: var(--ink-primary);
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.qb-scratchpad__tools button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .qb-scratchpad__tools button:hover:not(:disabled, [aria-pressed="true"]) {
+    background: var(--bg-surface-hover);
+  }
+}
+
+.qb-scratchpad__tools button[aria-pressed="true"] {
+  background: var(--bg-selected);
+  color: var(--ink-on-selected);
+}
+
+.qb-scratchpad__tools .qb-scratchpad__grip {
+  width: 32px;
+  color: var(--ink-secondary);
+  cursor: grab;
+  touch-action: none;
+}
+
+.qb-scratchpad__tools .qb-scratchpad__grip:active {
+  cursor: grabbing;
+}
+
+.qb-scratchpad__separator {
+  width: 1px;
+  height: 20px;
+  margin: 0 2px;
+  background: var(--border-subtle);
+}
+
+.qb-scratchpad__tools .qb-scratchpad__exit {
+  width: auto;
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-default);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.qb-scratchpad__zoom {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.qb-scratchpad__tools .qb-scratchpad__scale {
+  width: 48px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+@media (max-width: 767px) {
+  .qb-question-tools .qb-exam-flag {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    justify-content: center;
+    border-radius: var(--radius-control);
+  }
+
+  .qb-exam-flag span {
+    display: none;
+  }
+
+  .qb-exam-flag.is-active svg {
+    fill: currentColor;
+  }
+
+  .qb-scratchpad__tools {
+    width: min(332px, 100%);
+  }
+
+  /* 窄屏默认只留一行，选择手形工具或双指缩放后展开缩放操作。 */
+  .qb-scratchpad__zoom {
+    display: none;
+    order: 1;
+    flex-basis: 100%;
+    justify-content: center;
+    gap: var(--space-2);
+    padding-top: 2px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .qb-scratchpad__tools.is-adjusting .qb-scratchpad__zoom {
+    display: flex;
+  }
+
+  .qb-scratchpad__zoom .qb-scratchpad__separator {
+    display: none;
+  }
+
+  .qb-scratchpad__exit svg {
+    display: none;
+  }
+}

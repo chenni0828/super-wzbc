@@ -12,6 +12,8 @@ import {
 import { useViewportMode } from "../../platform/viewport";
 import { registerBackLayer } from "../../shared/backStack";
 import { ModalSheet } from "../../shared/ModalSheet";
+import { Scratchpad } from "./scratchpad/Scratchpad";
+import { useScratchpadBook } from "./scratchpad/useScratchpadBook";
 import {
   gradeMockExamSubjective,
   saveMockExamAnswer,
@@ -80,6 +82,10 @@ export function ExamSessionView({
     initialExam.summary.elapsedSeconds
   );
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [scratchpadOpen, setScratchpadOpen] = useState(false);
+  const { book: scratchpads, pause: pauseScratchpads } = useScratchpadBook(
+    exam.summary.bankId, `exam:${exam.summary.id}`
+  );
   const [confirmSubmitOpen, setConfirmSubmitOpen] = useState(false);
   const [timeUpOpen, setTimeUpOpen] = useState(false);
   const [overtimeAllowed, setOvertimeAllowed] = useState(false);
@@ -151,6 +157,7 @@ export function ExamSessionView({
       setElapsedSeconds((prev) => {
         const next = prev + 1;
         if (!overtimeAllowed && next >= totalLimitSeconds) {
+          setScratchpadOpen(false);
           setTimeUpOpen(true);
         }
         return next;
@@ -200,12 +207,13 @@ export function ExamSessionView({
           noticeRef.current("暂存失败，请重试或直接交卷，当前答案仍保留在页面中", "error");
           return;
         }
+        pauseScratchpads();
       }
       onExitRef.current();
     } finally {
       exiting.current = false;
     }
-  }, [enqueueSave, persistElapsedIfNeeded, submitting]);
+  }, [enqueueSave, persistElapsedIfNeeded, pauseScratchpads, submitting]);
 
   useEffect(() => {
     const layer = registerBackLayer(() => { void handleExitWithSave(); });
@@ -226,6 +234,7 @@ export function ExamSessionView({
     enabled:
       status === "in_progress" &&
       !sheetOpen &&
+      !scratchpadOpen &&
       !confirmSubmitOpen &&
       !timeUpOpen,
     onPrev: () => setCurrentIndex((i) => Math.max(0, i - 1)),
@@ -288,6 +297,7 @@ export function ExamSessionView({
       viewport !== "desktop" ||
       status !== "in_progress" ||
       sheetOpen ||
+      scratchpadOpen ||
       confirmSubmitOpen ||
       timeUpOpen ||
       !currentItem
@@ -357,6 +367,7 @@ export function ExamSessionView({
     viewport,
     status,
     sheetOpen,
+    scratchpadOpen,
     confirmSubmitOpen,
     timeUpOpen,
     currentItem,
@@ -769,14 +780,27 @@ export function ExamSessionView({
             </span>
             <span className="qb-pill tabular">{currentItem.maxScore} 分</span>
           </div>
-          <button
-            type="button"
-            className={`qb-chip-btn${currentItem.isFlagged ? " is-active" : ""}`}
-            onClick={handleToggleFlag}
-          >
-            <Flag size={13} strokeWidth={1.9} aria-hidden="true" />
-            <span>{currentItem.isFlagged ? "已标疑难" : "标记疑难"}</span>
-          </button>
+          <div className="qb-question-tools">
+            <button
+              type="button"
+              className={`qb-chip-btn qb-exam-flag${currentItem.isFlagged ? " is-active" : ""}`}
+              aria-pressed={currentItem.isFlagged}
+              aria-label={currentItem.isFlagged ? "已标疑难" : "标记疑难"}
+              title={currentItem.isFlagged ? "取消疑难标记" : "标记疑难"}
+              onClick={handleToggleFlag}
+            >
+              <Flag size={14} strokeWidth={1.9} aria-hidden="true" />
+              <span>{currentItem.isFlagged ? "已标疑难" : "标记疑难"}</span>
+            </button>
+            <Scratchpad
+              book={scratchpads}
+              pageId={`${currentItem.itemOrder}:${q.id}`}
+              open={scratchpadOpen}
+              disabled={submitting}
+              onOpen={() => setScratchpadOpen(true)}
+              onClose={() => setScratchpadOpen(false)}
+            />
+          </div>
         </div>
 
         <p className="qb-question-stem">{q.stem}</p>

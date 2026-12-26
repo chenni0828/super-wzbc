@@ -6,6 +6,7 @@ import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
 import { getShanghaiParts } from "../../shared/time";
 import { BankExamField, examKey, syncBankExams } from "./BankExamField";
+import { discardScratchpads } from "./scratchpad/useScratchpadBook";
 import { copyTextToClipboard } from "../system/api";
 import {
   deleteQuestionBank,
@@ -234,6 +235,7 @@ export function BankSettingsModal({
     try {
       const res = await resetQuestionBankProgress(bank.id, "all");
       if (res.ok) {
+        discardScratchpads(bank.id);
         setConfirmReset(false);
         onUpdated(res.message || "已重置该题库进度");
         onClose();
@@ -250,6 +252,7 @@ export function BankSettingsModal({
     try {
       const res = await deleteQuestionBank(bank.id);
       if (res.ok) {
+        discardScratchpads(bank.id);
         onDeleted(res.message || "已删除题库");
         onClose();
       } else {
