@@ -635,8 +635,11 @@ export class AppwriteCloudStore implements CloudStore {
 
   async reserveSyncBatchAtomically(input: ReserveQuotaInput): Promise<ReserveQuotaResult> {
     const rowId = batchRowId(input.batchId);
-    const usageRowId = await this.ensureDailyUsageRow(input.userId, input.dateKey);
-    const column = input.kind === "full_backup" ? "fullCount" : "progressCount";
+    // 只有尚未建立恢复点的账号可提交 full_backup。免额也要保存批次，便于安全重试。
+    const usageRowId = input.kind === "full_backup"
+      ? null
+      : await this.ensureDailyUsageRow(input.userId, input.dateKey);
+    const column = input.kind === "progress_events" ? "progressCount" : "fullCount";
     try {
       const result = await this.inTransaction(async (transactionId): Promise<ReserveQuotaResult> => {
         const existing = await this.getSyncBatch(input.batchId, transactionId);
@@ -663,7 +666,7 @@ export class AppwriteCloudStore implements CloudStore {
         };
         if (existing) await this.tablesDb.updateRow(batch);
         else await this.tablesDb.createRow(batch);
-        await this.tablesDb.incrementRowColumn({
+        if (usageRowId) await this.tablesDb.incrementRowColumn({
           databaseId: this.dbId,
           tableId: TABLES.userDailyUsage,
           rowId: usageRowId,
@@ -674,17 +677,18 @@ export class AppwriteCloudStore implements CloudStore {
         });
         return { outcome: "reserved" };
       });
-      if (result.outcome !== "reserved") return result;
+      if (result.outcome !== "reserved" || !usageRowId) return result;
       // 事务内 incrementRowColumn 的返回只含本次增量，不回传累加后的总数，提交后读回真实值。
-      const usage = await this.getUserDailyUsage(input.userId, input.dateKey);
-      return { outcome: "reserved", usedAfter: usage[column] };
+      // 计数已在事务中预留，读数失败不能让已成功的批次卡在 pending。
+      const usage = await this.getUserDailyUsage(input.userId, input.dateKey).catch(() => null);
+      return { outcome: "reserved", usedAfter: usage?.[column] };
     } catch (err) {
       const existing = await this.getSyncBatch(input.batchId);
       if (existing) {
         const duplicate = matchSyncBatch(existing, input);
         if (duplicate) return duplicate;
       }
-      if (input.limit !== null) {
+      if (usageRowId && input.limit !== null) {
         const usage = await this.getUserDailyUsage(input.userId, input.dateKey);
         if (usage[column] >= input.limit) return { outcome: "quota_exceeded" };
       }
@@ -766,28 +770,40 @@ export class AppwriteCloudStore implements CloudStore {
 
   async listSyncBatchesForUser(
     userId: string,
-    schoolId: string
+    schoolId: string,
+    progress?: { after: number; through: number }
   ): Promise<SyncBatchRecord[]> {
     const result: SyncBatchRecord[] = [];
-    const pageSize = 100;
-    for (let offset = 0; ; offset += pageSize) {
+    const versions = new Set<number>();
+    const expected = progress ? progress.through - progress.after : 0;
+    if (progress && expected <= 0) return [];
+    for (let offset = 0; ;) {
+      const pageSize = !offset && progress ? Math.min(100, expected) : 100;
       const res = await this.tablesDb.listRows({
         databaseId: this.dbId,
         tableId: TABLES.syncBatches,
         queries: [
           Query.equal("userId", userId),
           Query.equal("schoolId", schoolId),
-          Query.orderAsc("createdAt"),
+          ...(progress ? [Query.equal("kind", "progress_events"), Query.equal("status", "committed")] : []),
+          Query.orderDesc("createdAt"),
           Query.limit(pageSize),
           Query.offset(offset),
         ],
       });
-      result.push(
-        ...res.rows.map((row) =>
-          this.mapSyncBatch(row as unknown as Record<string, unknown>)
-        )
-      );
-      if (res.rows.length < pageSize) break;
+      for (const row of res.rows) {
+        const batch = this.mapSyncBatch(row as unknown as Record<string, unknown>);
+        if (progress) {
+          let version: number;
+          try { version = JSON.parse(batch.receiptJson ?? "{}").headVersion; }
+          catch { continue; }
+          if (!Number.isSafeInteger(version) || version <= progress.after || version > progress.through) continue;
+          versions.add(version);
+        }
+        result.push(batch);
+      }
+      if (res.rows.length < pageSize || (progress && versions.size === expected)) break;
+      offset += res.rows.length;
     }
     return result;
   }
@@ -795,7 +811,7 @@ export class AppwriteCloudStore implements CloudStore {
   async abortSyncBatchAndReleaseQuota(
     batchId: string,
     userId: string,
-    kind: "full_backup" | "progress_events",
+    kind: SyncBatchRecord["kind"],
     dateKey: string
   ): Promise<void> {
     await this.inTransaction(async (transactionId) => {
@@ -809,11 +825,12 @@ export class AppwriteCloudStore implements CloudStore {
         transactionId,
         data: { status: "aborted" },
       });
+      if (kind === "full_backup") return;
       await this.tablesDb.decrementRowColumn({
         databaseId: this.dbId,
         tableId: TABLES.userDailyUsage,
         rowId: this.usageRowId(userId, dateKey),
-        column: kind === "full_backup" ? "fullCount" : "progressCount",
+        column: kind === "record_delta" ? "fullCount" : "progressCount",
         value: 1,
         min: 0,
         transactionId,
@@ -853,16 +870,17 @@ export class AppwriteCloudStore implements CloudStore {
         tableId: TABLES.syncHeads,
         rowId: safeRowId(userId),
       })) as unknown as Record<string, unknown>;
-      let backupRefs: BackupRef[] = [];
-      try {
-        backupRefs = JSON.parse(String(r.backupRefsJson ?? "[]")) as BackupRef[];
-      } catch {
-        backupRefs = [];
+      const headVersion = Number(r.headVersion ?? 0);
+      const backupRefs = JSON.parse(String(r.backupRefsJson ?? "[]")) as BackupRef[];
+      if (!Number.isSafeInteger(headVersion) || headVersion < 0 || !Array.isArray(backupRefs) ||
+          (headVersion === 0 && (Boolean(r.manifestFileId) || backupRefs.length > 0)) ||
+          backupRefs.some(b => !b?.fileId || !b.contentSha256 || !Number.isSafeInteger(b.version))) {
+        throw new Error("INVALID_BACKUP_MANIFEST");
       }
       return {
         userId: String(r.userId),
         schoolId: String(r.schoolId),
-        headVersion: Number(r.headVersion ?? 0),
+        headVersion,
         manifestFileId: r.manifestFileId ? String(r.manifestFileId) : null,
         contentSha256: r.contentSha256 ? String(r.contentSha256) : null,
         mcpSnapshotFileId: r.mcpSnapshotFileId ? String(r.mcpSnapshotFileId) : null,
@@ -891,6 +909,16 @@ export class AppwriteCloudStore implements CloudStore {
       if (!isAlreadyExists(err)) throw err;
       const existing = await this.getPrivateBlob(fileId);
       if (existing?.ownerUserId !== ownerUserId || !Buffer.from(bytes).equals(existing.bytes)) throw err;
+    }
+  }
+
+  async privateBlobSize(fileId: string): Promise<number> {
+    try {
+      const file = await this.storage.getFile({ bucketId: this.bucketId, fileId: safeRowId(fileId) });
+      return file.sizeOriginal;
+    } catch (err) {
+      if (isNotFound(err)) return 0;
+      throw err;
     }
   }
 

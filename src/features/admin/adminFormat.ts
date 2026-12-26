@@ -116,7 +116,7 @@ export function describeUsageLevelHint(level: string): string {
     case "warn":
       return "有一项用量已超过安全预算的 80%，请留意。";
     case "throttle":
-      return "已超过 95%，完整备份会自动延后，建议尽快处理。";
+      return "已超过 95%，普通上传将暂停，建议尽快处理。";
     case "block":
       return "已用满安全预算，所有上传已自动暂停。";
     default:

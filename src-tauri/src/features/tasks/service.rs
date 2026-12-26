@@ -663,20 +663,12 @@ pub async fn update_ignore_rules(
     }
 }
 
-/// 校验指定 Cookie 是否仍可访问学习通课程列表。
-pub async fn probe_chaoxing_cookies(
-    state: &AppState,
-    cookies: &[StoredCookie],
-) -> Result<ChaoxingProbeStatus, String> {
-    if cookies.is_empty() {
-        return Ok(ChaoxingProbeStatus::Unauthenticated);
-    }
-    let normalized = normalize_chaoxing_cookies(cookies);
-    let fid = find_cookie_value(&normalized, "fid")
+fn course_list_form(cookies: &[StoredCookie]) -> [(&'static str, &str); 10] {
+    let fid = find_cookie_value(cookies, "fid")
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("-1");
-    let form = [
+    [
         ("courseType", "1"),
         ("courseFolderId", "0"),
         ("query", ""),
@@ -687,7 +679,22 @@ pub async fn probe_chaoxing_cookies(
         ("courseLevelLabelId", "0"),
         ("fid", fid),
         ("from", ""),
-    ];
+    ]
+}
+
+/// 校验指定 Cookie 是否仍可访问学习通课程列表。
+pub async fn probe_chaoxing_cookies(
+    state: &AppState,
+    cookies: &[StoredCookie],
+) -> Result<ChaoxingProbeStatus, String> {
+    if cookies.is_empty() {
+        return Ok(ChaoxingProbeStatus::Unauthenticated);
+    }
+    let normalized = normalize_chaoxing_cookies(cookies);
+    if check_rate_limit_cooldown().is_some() {
+        return Err("学习通请求频繁，稍后再验证".to_string());
+    }
+    let form = course_list_form(&normalized);
     let resp = state
         .http
         .post_form(CHAOXING_COURSE_LIST_URL, &normalized, &form, None)
@@ -696,13 +703,13 @@ pub async fn probe_chaoxing_cookies(
         return Ok(ChaoxingProbeStatus::Expired);
     }
     if is_chaoxing_rate_limited(resp.status, &resp.body) {
+        mark_rate_limited();
         return Err("学习通请求过于频繁，请稍后再试".to_string());
     }
     if resp.status != 200 {
         return Err(format!("学习通返回异常状态码 HTTP {}", resp.status));
     }
-    let _ = parse_course_list_html(&resp.body);
-    Ok(ChaoxingProbeStatus::Authenticated)
+    Ok(ChaoxingProbeStatus::Authenticated(parse_course_list_html(&resp.body)))
 }
 
 /// 供账号会话校验复用的学习通课程列表探测。
@@ -713,7 +720,7 @@ pub async fn probe_chaoxing_session(state: &AppState) -> Result<ChaoxingProbeSta
 
 pub enum ChaoxingProbeStatus {
     Unauthenticated,
-    Authenticated,
+    Authenticated(Vec<CourseCardRef>),
     Expired,
 }
 
@@ -734,7 +741,13 @@ pub async fn refresh_tasks_with_endpoints(
     endpoints: &ChaoxingEndpoints,
     on_progress: Arc<dyn Fn(Option<u32>, Option<u32>, String) + Send + Sync>,
 ) -> ApiResponse<TasksListResponse> {
-    let version = state.sessions.lock().await.chaoxing;
+    let (version, verified) = {
+        let mut session = state.sessions.lock().await;
+        let courses = session.verified_courses.take().filter(|(at, _)| {
+            endpoints.course_list_url == CHAOXING_COURSE_LIST_URL && at.elapsed() < Duration::from_secs(60)
+        }).map(|(_, courses)| courses);
+        (session.chaoxing, courses)
+    };
     let raw_cookies = match state.vault.load_cookies("chaoxing") {
         Ok(c) if !c.is_empty() => c,
         Ok(_) => return ApiResponse::unauthenticated("尚未授权登录学习通，请先在个人中心扫码登录"),
@@ -751,11 +764,12 @@ pub async fn refresh_tasks_with_endpoints(
     }
 
     let ignore_rules = load_ignore_rules(state).await.unwrap_or_default();
-    let result = run_full_course_sync_with_endpoints_and_ignore(
+    let result = sync_courses(
         &state.http,
         &cookies,
         endpoints,
         &ignore_rules,
+        verified,
         Arc::clone(&on_progress),
     )
     .await;
@@ -763,7 +777,6 @@ pub async fn refresh_tasks_with_endpoints(
     if session.chaoxing != version {
         return ApiResponse::internal_error("账号已切换，已丢弃旧会话的结果");
     }
-    drop(session);
     let sync_res = match result {
         Ok(res) => res,
         Err(ChaoxingSyncError::SessionExpired(detail)) => {
@@ -1025,37 +1038,32 @@ pub async fn run_full_course_sync_with_endpoints_and_ignore(
     ignore_rules: &TaskIgnoreRules,
     on_progress: Arc<dyn Fn(Option<u32>, Option<u32>, String) + Send + Sync>,
 ) -> Result<FullSyncResult, ChaoxingSyncError> {
+    sync_courses(http, cookies, endpoints, ignore_rules, None, on_progress).await
+}
+
+async fn sync_courses(
+    http: &HttpClient,
+    cookies: &[StoredCookie],
+    endpoints: &ChaoxingEndpoints,
+    ignore_rules: &TaskIgnoreRules,
+    verified: Option<Vec<CourseCardRef>>,
+    on_progress: Arc<dyn Fn(Option<u32>, Option<u32>, String) + Send + Sync>,
+) -> Result<FullSyncResult, ChaoxingSyncError> {
     on_progress(None, None, "正在获取学习通在修课程列表…".to_string());
 
-    // v1.1 §12.3-4：fid 缺失时回退 "-1"，避免传空值触发权限异常
-    let fid = find_cookie_value(cookies, "fid")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("-1");
-    let form = [
-        ("courseType", "1"),
-        ("courseFolderId", "0"),
-        ("query", ""),
-        ("pageHeader", "-1"),
-        ("single", "0"),
-        ("superstarClass", "0"),
-        ("isFirefly", "0"),
-        ("courseLevelLabelId", "0"),
-        ("fid", fid),
-        ("from", ""),
-    ];
-
-    let list_resp = fetch_chaoxing_page_post(
-        http,
-        &endpoints.course_list_url,
-        cookies,
-        &form,
-        None,
-        endpoints.login_retry_delay_ms,
-    )
-    .await?;
-
-    let all_courses = parse_course_list_html(&list_resp.body);
+    let all_courses = if let Some(courses) = verified {
+        courses
+    } else {
+        let list_resp = fetch_chaoxing_page_post(
+            http,
+            &endpoints.course_list_url,
+            cookies,
+            &course_list_form(cookies),
+            None,
+            endpoints.login_retry_delay_ms,
+        ).await?;
+        parse_course_list_html(&list_resp.body)
+    };
     let total_courses = all_courses.len();
     let course_name_to_id = build_unique_course_name_map(
         all_courses
@@ -1259,6 +1267,11 @@ pub async fn run_full_course_sync_with_endpoints_and_ignore(
     })
 }
 
+fn course_cache_key(cookies: &[StoredCookie], course: &CourseCardRef) -> String {
+    let uid = find_cookie_value(cookies, "_uid").or_else(|| find_cookie_value(cookies, "UID")).unwrap_or("");
+    format!("{}:{}:{}:{}", uid, course.course_id, course.clazz_id, course.cpi)
+}
+
 async fn load_or_fetch_course_tokens(
     http: &HttpClient,
     cookies: &[StoredCookie],
@@ -1266,7 +1279,7 @@ async fn load_or_fetch_course_tokens(
     endpoints: &ChaoxingEndpoints,
     force_refresh: bool,
 ) -> Result<(CourseDetailTokens, String, bool), ChaoxingSyncError> {
-    let cache_key = format!("{}:{}:{}", course.course_id, course.clazz_id, course.cpi);
+    let cache_key = course_cache_key(cookies, course);
     if endpoints.use_token_cache && !force_refresh {
         if let Some((tokens, final_url)) = get_cached_course_tokens(&cache_key) {
             return Ok((tokens, final_url, true));
@@ -1301,7 +1314,7 @@ pub async fn fetch_single_course_tasks_with_endpoints(
     course: &CourseCardRef,
     endpoints: &ChaoxingEndpoints,
 ) -> Result<Vec<TaskItem>, ChaoxingSyncError> {
-    let cache_key = format!("{}:{}:{}", course.course_id, course.clazz_id, course.cpi);
+    let cache_key = course_cache_key(cookies, course);
     let (mut tokens, mut detail_final_url, mut from_cache) =
         load_or_fetch_course_tokens(http, cookies, course, endpoints, false).await?;
 

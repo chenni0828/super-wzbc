@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { isTauriRuntime } from "../../platform/tauriBridge";
 import { runDueCloudSyncs } from "../cloud/api";
 import { runDueLocalFetches } from "./api";
 
@@ -15,17 +16,18 @@ export function useAutoSyncScheduler(onChange: () => void) {
       if (runningRef.current) return;
       runningRef.current = true;
       try {
-        const local = await runDueLocalFetches(trigger);
-        if (local.data?.executedModules.length) changed.current();
+        if (isTauriRuntime()) {
+          const local = await runDueLocalFetches(trigger);
+          if (local.data?.executedModules.length || local.data?.failedModules.length) changed.current();
+        }
         if (Date.now() < nextCloudCheck.current) return;
         nextCloudCheck.current = Date.now() + SCHEDULER_INTERVAL_MS;
         const cloud = await runDueCloudSyncs();
         if (cloud.data?.fullExecuted || cloud.data?.progressExecuted) changed.current();
-        else if (!cloud.ok || cloud.data?.skippedReasons.some(reason => /限额|额度|暂停|失败|重试/.test(reason))) {
-          nextCloudCheck.current = Date.now() + 10 * SCHEDULER_INTERVAL_MS;
-        }
+        const retry = cloud.ok ? cloud.data?.retryAfterSeconds ?? 0 : 600;
+        if (retry > 0) nextCloudCheck.current = Date.now() + retry * 1000;
       } catch {
-        // UI 操作会展示具体错误；自动调度保持静默并在下个周期重试
+        nextCloudCheck.current = Date.now() + 10 * SCHEDULER_INTERVAL_MS;
       } finally {
         runningRef.current = false;
       }

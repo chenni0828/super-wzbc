@@ -2,7 +2,8 @@ use crate::features::cloud::models::CloudRuntimeConfig;
 use crate::shared::ApiCode;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub struct CoreApiError {
@@ -29,9 +30,15 @@ pub struct AppwriteLoginSession {
     pub session_secret: String,
 }
 
-#[derive(Debug, Clone)]
+struct ShortLivedToken {
+    scope: String,
+    value: HeaderValue,
+    created_at: Instant,
+}
+
 pub struct CloudHttpClient {
     http: reqwest::Client,
+    token: Mutex<Option<ShortLivedToken>>,
 }
 
 impl CloudHttpClient {
@@ -42,7 +49,7 @@ impl CloudHttpClient {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("初始化云服务 HTTP 客户端失败：{}", e))?;
-        Ok(Self { http })
+        Ok(Self { http, token: Mutex::new(None) })
     }
 
     /// 通过 Appwrite REST API 执行邮箱密码登录（零 SMTP 依赖，返回加密落盘所需会话凭据）。
@@ -189,7 +196,30 @@ impl CloudHttpClient {
     }
 
     /// 使用会话凭据换取短期 JWT（用于调用 Core API），若不可用则直接回退传 `X-Appwrite-Session`。
-    pub async fn create_appwrite_jwt(
+    // 客户端只在一次同步或恢复操作中复用。换账号、切换节点和超时都需要重新验证。
+    async fn authorization(
+        &self,
+        cfg: &CloudRuntimeConfig,
+        secret: &str,
+    ) -> Result<HeaderValue, CoreApiError> {
+        let scope = super::packager::hex_sha256(json!([
+            cfg.appwrite_endpoint, cfg.appwrite_project_id, cfg.core_api_url, secret
+        ]).to_string().as_bytes());
+        let mut cached = self.token.lock().await;
+        if let Some(token) = cached.as_ref() {
+            if token.scope == scope && token.created_at.elapsed() < Duration::from_secs(60) {
+                return Ok(token.value.clone());
+            }
+        }
+        let jwt = self.create_appwrite_jwt(cfg, secret).await?;
+        let mut value = HeaderValue::from_str(&format!("Bearer {jwt}"))
+            .map_err(|_| CoreApiError::internal("云端访问令牌无效"))?;
+        value.set_sensitive(true);
+        *cached = Some(ShortLivedToken { scope, value: value.clone(), created_at: Instant::now() });
+        Ok(value)
+    }
+
+    async fn create_appwrite_jwt(
         &self,
         cfg: &CloudRuntimeConfig,
         session_secret: &str,
@@ -214,6 +244,11 @@ impl CloudHttpClient {
             .map_err(|e| CoreApiError::internal(format!("换取云端访问令牌失败：{}", e)))?;
 
         if !resp.status().is_success() {
+            if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+                return Err(CoreApiError::internal(format!(
+                    "暂时无法验证登录（HTTP {}），请稍后重试", resp.status().as_u16()
+                )));
+            }
             return Err(CoreApiError {
                 code: ApiCode::SessionExpired,
                 message: "云账号登录态已失效，请重新登录".to_string(),
@@ -276,19 +311,7 @@ impl CloudHttpClient {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
         if let Some(secret) = auth_session_secret {
-            // 优先换取短期 JWT；若 Appwrite endpoint 未配或失败，透传 X-Appwrite-Session
-            match self.create_appwrite_jwt(cfg, secret).await {
-                Ok(jwt) => {
-                    if let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", jwt)) {
-                        headers.insert(AUTHORIZATION, val);
-                    }
-                }
-                Err(_) => {
-                    if let Ok(val) = HeaderValue::from_str(secret) {
-                        headers.insert("x-appwrite-session", val);
-                    }
-                }
-            }
+            headers.insert(AUTHORIZATION, self.authorization(cfg, secret).await?);
         }
 
         let url = format!("{}{}", base, path);

@@ -90,7 +90,7 @@ pub enum PortalWebViewOutcome {
 
 #[derive(Debug)]
 pub enum ChaoxingWebViewOutcome {
-    Verified(Vec<StoredCookie>),
+    Verified(Vec<StoredCookie>, Vec<crate::features::tasks::parser::CourseCardRef>),
     Cancelled,
     Timeout,
 }
@@ -951,11 +951,11 @@ pub async fn run_chaoxing_webview_login(
                 COOKIE_REPROBE_COOLDOWN,
             ) {
                 cx_probe.mark_probed(fp, &current_url, poll_now);
-                if let Ok(ChaoxingProbeStatus::Authenticated) =
+                if let Ok(ChaoxingProbeStatus::Authenticated(courses)) =
                     tasks_service::probe_chaoxing_cookies(state, &cookies).await
                 {
                     session.close().await;
-                    return Ok(ChaoxingWebViewOutcome::Verified(cookies));
+                    return Ok(ChaoxingWebViewOutcome::Verified(cookies, courses));
                 }
             }
         }

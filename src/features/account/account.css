@@ -735,6 +735,14 @@
   color: var(--ink-primary);
 }
 
+.account-grid--entries {
+  align-items: stretch;
+}
+
+.account-grid--entries > :only-child {
+  grid-column: 1 / -1;
+}
+
 .account-entry-card {
   width: 100%;
   display: flex;
@@ -774,6 +782,8 @@
 }
 
 .account-entry-card__body {
+  display: grid;
+  overflow-wrap: anywhere;
   min-width: 0;
   flex: 1;
 }

@@ -1,4 +1,4 @@
-use crate::features::account::models::{AccountConnectionStatus, AccountState};
+use crate::features::account::models::AccountConnectionStatus;
 use crate::features::account::service as account_service;
 use crate::features::electricity::service as electricity_service;
 use crate::features::exams::service as exams_service;
@@ -24,129 +24,6 @@ const ALLOWED_FREQUENCIES: &[&str] = &[
 ];
 
 const ALLOWED_INTERVAL_MINUTES: &[u32] = &[30, 60, 120, 360];
-
-enum AccountSessionCheckResult {
-    Healthy(String),
-    Attention(String),
-    Failed(String),
-}
-
-fn short_sub_session_label(service_id: &str, label: &str) -> String {
-    match service_id {
-        "jwxt" => "教务".to_string(),
-        "electricity" => "电费/座位".to_string(),
-        _ => label.trim_end_matches("会话").to_string(),
-    }
-}
-
-fn summarize_account_session_check(
-    provider_label: &str,
-    res: ApiResponse<AccountState>,
-) -> AccountSessionCheckResult {
-    if !res.ok {
-        return AccountSessionCheckResult::Failed(format!(
-            "{provider_label}检查失败：{}",
-            res.message
-        ));
-    }
-    let Some(state) = res.data else {
-        return AccountSessionCheckResult::Failed(format!(
-            "{provider_label}检查失败：{}",
-            res.message
-        ));
-    };
-
-    let mut issues: Vec<String> = Vec::new();
-    for sub in &state.sub_sessions {
-        match sub.status {
-            AccountConnectionStatus::Expired => issues.push(format!(
-                "{}会话已失效",
-                short_sub_session_label(&sub.service_id, &sub.label)
-            )),
-            AccountConnectionStatus::Error => issues.push(format!(
-                "{}会话检测异常",
-                short_sub_session_label(&sub.service_id, &sub.label)
-            )),
-            _ => {}
-        }
-    }
-
-    if issues.is_empty() {
-        return match state.status {
-            AccountConnectionStatus::Authenticated | AccountConnectionStatus::Checking => {
-                AccountSessionCheckResult::Healthy(format!("{provider_label}会话有效"))
-            }
-            AccountConnectionStatus::Expired => {
-                AccountSessionCheckResult::Attention(format!("{provider_label}会话已失效"))
-            }
-            AccountConnectionStatus::Unauthenticated => {
-                AccountSessionCheckResult::Attention(format!("{provider_label}未登录"))
-            }
-            AccountConnectionStatus::Error => {
-                AccountSessionCheckResult::Attention(format!("{provider_label}会话检测异常"))
-            }
-        };
-    }
-
-    AccountSessionCheckResult::Attention(format!("{provider_label}：{}", issues.join("、")))
-}
-
-async fn run_account_session_check(
-    state: &AppState,
-    check_portal: bool,
-    check_chaoxing: bool,
-) -> AccountSessionCheckResult {
-    let mut parts: Vec<String> = Vec::new();
-    let mut has_attention = false;
-    let mut has_failure = false;
-
-    if check_portal {
-        match summarize_account_session_check(
-            "智慧门户",
-            account_service::check_session(state, "portal").await,
-        ) {
-            AccountSessionCheckResult::Healthy(msg) => parts.push(msg),
-            AccountSessionCheckResult::Attention(msg) => {
-                has_attention = true;
-                parts.push(msg);
-            }
-            AccountSessionCheckResult::Failed(msg) => {
-                has_failure = true;
-                parts.push(msg);
-            }
-        }
-    }
-
-    if check_chaoxing {
-        match summarize_account_session_check(
-            "学习通",
-            account_service::check_session(state, "chaoxing").await,
-        ) {
-            AccountSessionCheckResult::Healthy(msg) => parts.push(msg),
-            AccountSessionCheckResult::Attention(msg) => {
-                has_attention = true;
-                parts.push(msg);
-            }
-            AccountSessionCheckResult::Failed(msg) => {
-                has_failure = true;
-                parts.push(msg);
-            }
-        }
-    }
-
-    if parts.is_empty() {
-        return AccountSessionCheckResult::Failed("未检测到已登录的校园账号".to_string());
-    }
-
-    let message = format!("账号会话检查：{}", parts.join("；"));
-    if has_failure {
-        AccountSessionCheckResult::Failed(message)
-    } else if has_attention {
-        AccountSessionCheckResult::Attention(message)
-    } else {
-        AccountSessionCheckResult::Healthy(message)
-    }
-}
 
 pub async fn get_snapshot(state: &AppState) -> ApiResponse<SyncCenterSnapshot> {
     match state.db.read(repo::load_snapshot_on_conn).await {
@@ -207,15 +84,16 @@ pub async fn run_due_local_fetches(
     state: &AppState,
     trigger: &str,
 ) -> ApiResponse<DueCatchupReport> {
-    let policies = match state.db.read(repo::load_policies_on_conn).await {
+    // 登录返回、窗口恢复与定时器可能同时到达。串行后重新读策略，不重复抓取。
+    let _operation = state.local_fetch_operation.lock().await;
+    let mut policies = match state.db.read(repo::load_policies_on_conn).await {
         Ok(list) => list,
         Err(err) => return ApiResponse::internal_error(err),
     };
     let now = now_shanghai();
-    let has_jwxt = state.vault.has_cookies("jwxt");
-    let has_elec = state.vault.has_cookies("electricity");
-    let has_chaoxing = state.vault.has_cookies("chaoxing");
-
+    // 获取待办本身已校验课程列表，账号验证排在最后复用本轮结果。
+    policies.sort_by_key(|p| p.module_id == "account_session_check");
+    let mut tasks_checked = None;
     let mut report = DueCatchupReport {
         trigger: trigger.to_string(),
         ..Default::default()
@@ -227,31 +105,24 @@ pub async fn run_due_local_fetches(
             continue;
         }
 
-        let has_session = match policy.module_id.as_str() {
-            "schedule" | "exams" => has_jwxt,
-            "electricity" | "library_seat" => has_elec,
-            "tasks_full" => has_chaoxing,
-            "account_session_check" => has_jwxt || has_elec || has_chaoxing,
-            _ => false,
+        let key = policy.module_id.as_str();
+        let service = match key {
+            "schedule" | "exams" => "jwxt",
+            "electricity" | "library_seat" => "electricity",
+            "tasks_full" | "account_session_check" => "chaoxing",
+            _ => continue,
         };
-        if !has_session {
-            // 定时器每分钟触发，未登录时不重复写入相同的跳过记录。
-            if trigger == "timer" {
-                report.skipped_modules.push(policy.module_id);
-                continue;
-            }
-            let mid = policy.module_id.clone();
-            let skip_message = if policy.module_id == "account_session_check" {
-                "本机未登录校园账号，已跳过会话检查"
-            } else {
-                "本机未登录对应校园账号，已跳过自动获取"
-            };
-            let _ = state
-                .db
-                .write_tx(move |tx| {
-                    repo::append_sync_log_on_tx(tx, "local_fetch", &mid, "skipped", skip_message)
-                })
-                .await;
+        let mut available = state.vault.has_cookies(service);
+        if available && trigger != "manual" {
+            // 仅读本地会话标记。特别是教务，失效后等待用户主动重新授权。
+            let states = account_service::list_states(state).await.data.unwrap_or_default();
+            let expired = states.iter().any(|account| {
+                (account.provider_id == service && account.status == AccountConnectionStatus::Expired) ||
+                account.sub_sessions.iter().any(|sub| sub.service_id == service && sub.status == AccountConnectionStatus::Expired)
+            });
+            available = !expired;
+        }
+        if !available {
             report.skipped_modules.push(policy.module_id);
             continue;
         }
@@ -275,13 +146,22 @@ pub async fn run_due_local_fetches(
             }
             "tasks_full" => {
                 let res = tasks_service::refresh_tasks(state).await;
+                tasks_checked = Some(res.ok);
                 (if res.ok { "ok" } else { "error" }, res.ok, res.message)
             }
             "account_session_check" => {
-                match run_account_session_check(state, has_jwxt || has_elec, has_chaoxing).await {
-                    AccountSessionCheckResult::Healthy(msg) => ("ok", true, msg),
-                    AccountSessionCheckResult::Attention(msg) => ("attention", true, msg),
-                    AccountSessionCheckResult::Failed(msg) => ("error", false, msg),
+                if trigger == "chaoxing_login" || tasks_checked == Some(true) {
+                    ("ok", true, "本次登录或待办获取已验证学习通账号".to_string())
+                } else if tasks_checked.is_some() {
+                    ("error", false, "本次待办获取失败，已跳过重复请求".to_string())
+                } else {
+                    let res = account_service::check_session(state, "chaoxing").await;
+                    match res.data.map(|v| v.status) {
+                        Some(AccountConnectionStatus::Authenticated) => ("ok", true, res.message),
+                        Some(AccountConnectionStatus::Expired | AccountConnectionStatus::Unauthenticated) =>
+                            ("attention", true, res.message),
+                        _ => ("error", false, res.message),
+                    }
                 }
             }
             _ => ("error", false, "未知同步模块".to_string()),
@@ -289,10 +169,10 @@ pub async fn run_due_local_fetches(
 
         let mid = policy.module_id.clone();
         let msg_clone = message.clone();
-        let _ = state
-            .db
-            .write_tx(move |tx| repo::mark_policy_run_on_tx(tx, &mid, status, &msg_clone))
-            .await;
+        if let Err(err) = state.db
+            .write_tx(move |tx| repo::mark_policy_run_on_tx(tx, &mid, status, &msg_clone)).await {
+            return ApiResponse::internal_error(err);
+        }
 
         if report_ok {
             report.executed_modules.push(policy.module_id);

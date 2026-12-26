@@ -10,6 +10,7 @@ import {
   McpAccessPage,
   SyncConflictsPage,
 } from "../features/cloud";
+import { AnnouncementDialog, useAnnouncements } from "../features/cloud/Announcements";
 import { useScheduleRefresh } from "../features/schedule/useScheduleRefresh";
 import { HomePage } from "../features/home";
 import { runDueLocalFetches, SyncSettingsPage, useAutoSyncScheduler } from "../features/sync-center";
@@ -81,13 +82,17 @@ export function App() {
   const { preference, setPreference } = useThemePreference();
   const updater = useUpdater();
   const accountSync = useAccountSync();
+  const news = useAnnouncements(updater.modalOpen);
+  const [syncTab, setSyncTab] = useState<"cloud" | "logs" | undefined>();
+  const [conflictReturnTo, setConflictReturnTo] = useState<AccountSubPageId>("cloud-account");
 
   const [sessionRevision, setSessionRevision] = useState(0);
-  useAutoSyncScheduler(() => setSessionRevision(value => value + 1));
+  const [refreshRevision, setRefreshRevision] = useState(0);
+  useAutoSyncScheduler(() => setRefreshRevision(value => value + 1));
   const [initialQuestionBankId, setInitialQuestionBankId] = useState<
     string | null
   >(null);
-  const dataRevision = accountSync.dataRevision + sessionRevision;
+  const dataRevision = accountSync.dataRevision + sessionRevision + refreshRevision;
   const [routeState, setRouteState] = useState<RouteViewState>({
     route: {
       tab: "home",
@@ -195,14 +200,17 @@ export function App() {
                 onChangeThemePreference={setPreference}
                 updater={updater}
                 dataRevision={dataRevision}
-                onOpenSubPage={(sub) => handleOpenAccountSubPage(sub)}
-                onSessionChange={(providerId, loggedIn) => {
+                onOpenSubPage={(sub) => {
+                  setSyncTab(undefined);
+                  handleOpenAccountSubPage(sub);
+                }}
+                onSessionChange={(providerId, loggedIn, electricityOnly) => {
                   accountSync.clearProviderSync?.(providerId);
                   setSessionRevision(value => value + 1);
                   if (loggedIn) void runDueLocalFetches(
-                    providerId === "chaoxing" ? "chaoxing_login" : "portal_login"
+                    providerId === "chaoxing" ? "chaoxing_login" : electricityOnly ? "electricity_login" : "portal_login"
                   ).then(result => {
-                    if (result.data?.executedModules.length) setSessionRevision(value => value + 1);
+                    if (result.data?.executedModules.length || result.data?.failedModules.length) setRefreshRevision(value => value + 1);
                   });
                 }}
               />
@@ -210,38 +218,51 @@ export function App() {
 
             {route.tab === "account" && route.accountSubPage === "sync-settings" && (
               <SyncSettingsPage
-                onBack={() => handleOpenAccountSubPage(null)}
-                onOpenSubPage={(sub) => handleOpenAccountSubPage(sub)}
-                dataRevision={sessionRevision}
-                onDataChanged={() => setSessionRevision((value) => value + 1)}
+                initialSegment={syncTab}
+                onBack={() => handleOpenAccountSubPage(syncTab ? "cloud-account" : null)}
+                onOpenSubPage={(sub) => {
+                  if (sub === "sync-conflicts") setConflictReturnTo("sync-settings");
+                  handleOpenAccountSubPage(sub);
+                }}
+                dataRevision={dataRevision}
+                onDataChanged={() => setRefreshRevision((value) => value + 1)}
               />
             )}
 
             {route.tab === "account" && route.accountSubPage === "cloud-account" && (
               <CloudAccountPage
-                  onOpenBank={questionBankId => handleOpenToolboxFeature("question-bank", { questionBankId })}
+                onAnnouncements={news.show}
+                onOpenSync={tab => {
+                  setSyncTab(tab);
+                  handleOpenAccountSubPage("sync-settings");
+                }}
+                onOpenBank={questionBankId => handleOpenToolboxFeature("question-bank", { questionBankId })}
                 onBack={() => handleOpenAccountSubPage(null)}
-                onOpenSubPage={(sub) => handleOpenAccountSubPage(sub)}
+                onOpenSubPage={(sub) => {
+                  if (sub === "sync-conflicts") setConflictReturnTo("cloud-account");
+                  handleOpenAccountSubPage(sub);
+                }}
                 onDataChanged={() => setSessionRevision((v) => v + 1)}
               />
             )}
 
             {route.tab === "account" && route.accountSubPage === "backup-restore" && (
               <BackupRestorePage
-                onBack={() => handleOpenAccountSubPage(null)}
+                onBack={() => handleOpenAccountSubPage("cloud-account")}
                 onRestored={() => setSessionRevision((v) => v + 1)}
               />
             )}
 
             {route.tab === "account" && route.accountSubPage === "sync-conflicts" && (
               <SyncConflictsPage
-                onBack={() => handleOpenAccountSubPage(null)}
+                backLabel={conflictReturnTo === "sync-settings" ? "自动获取与同步" : "云服务"}
+                onBack={() => handleOpenAccountSubPage(conflictReturnTo)}
                 onResolved={() => setSessionRevision((v) => v + 1)}
               />
             )}
 
             {route.tab === "account" && route.accountSubPage === "mcp-access" && (
-              <McpAccessPage onBack={() => handleOpenAccountSubPage(null)} />
+              <McpAccessPage onBack={() => handleOpenAccountSubPage("cloud-account")} />
             )}
           </div>
         </ErrorBoundary>
@@ -249,8 +270,9 @@ export function App() {
 
       <SyncProgressToast viewport={viewport} controller={accountSync} />
 
+      <AnnouncementDialog reading={news.active} onClose={news.close} />
       <UpdateModal
-        open={updater.modalOpen}
+        open={updater.modalOpen && !news.active}
         updateInfo={updater.lastCheck}
         progress={updater.progress}
         updating={updater.updating}

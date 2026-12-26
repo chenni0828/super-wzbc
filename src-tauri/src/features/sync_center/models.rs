@@ -78,6 +78,7 @@ pub struct SyncCenterSnapshot {
     pub open_conflict_count: usize,
     pub auto_sync_window_label: String,
     pub cloud_version: u64,
+    pub cloud_signed_in: bool,
     pub last_full_sync_at: Option<String>,
     pub last_progress_sync_at: Option<String>,
     pub campus_switch_paused: bool,

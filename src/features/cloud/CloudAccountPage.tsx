@@ -8,11 +8,9 @@ import {
   EyeOff,
   KeyRound,
   LogOut,
-  RefreshCw,
   Server,
   ShieldAlert,
   Trash2,
-  Upload,
 } from "lucide-react";
 import type { AccountSubPageId } from "../../app/navigation";
 import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
@@ -20,14 +18,12 @@ import { useViewportMode } from "../../platform/viewport";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
 import { ModalSheet } from "../../shared/ModalSheet";
-import {
-  readMemorySnapshot,
-  writeMemorySnapshot,
-} from "../../shared/snapshotCache";
+import { CloudSyncPanel } from "./CloudSyncPanel";
 import {
   applyLoginReview,
   deleteCloudAccount,
   downloadOfficialBank,
+  executeCloudRestore,
   getCloudStatus,
   loginCloudAccount,
   logoutCloudAccount,
@@ -53,6 +49,8 @@ import appIcon from "../../../src-tauri/icons/128x128.png";
 type CloudAccountPageProps = {
   onOpenBank?: (bankId: string) => void;
   onDataChanged?: () => void;
+  onAnnouncements?: (status: CloudStatusOverview, manual?: boolean) => void;
+  onOpenSync?: (tab: "cloud" | "logs") => void;
 } & (
   | { webEntry: true; onBack?: never; onOpenSubPage?: never }
   | { webEntry?: false; onBack: () => void; onOpenSubPage: (page: AccountSubPageId) => void }
@@ -60,7 +58,15 @@ type CloudAccountPageProps = {
 
 type AuthTabId = "login" | "register";
 
-const CLOUD_STATUS_SNAPSHOT_KEY = "cloud-account-status";
+function CloudLink({ title, detail, onClick }: { title: string; detail?: string; onClick?: () => void }) {
+  return (
+    <button type="button" className="cloud-list-row cloud-management-row" disabled={!onClick} onClick={onClick}>
+      <span className="cloud-management-row__title">{title}</span>
+      {detail && <span className="cloud-management-row__status tabular">{detail}</span>}
+      {onClick && <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />}
+    </button>
+  );
+}
 
 function CloudPasswordInput({
   id,
@@ -112,14 +118,12 @@ export function CloudAccountPage({
   onBack,
   onOpenSubPage,
   onDataChanged,
+  onAnnouncements,
+  onOpenSync,
 }: CloudAccountPageProps) {
   const viewport = useViewportMode();
-  const [status, setStatus] = useState<CloudStatusOverview | null>(() =>
-    readMemorySnapshot<CloudStatusOverview>(CLOUD_STATUS_SNAPSHOT_KEY)
-  );
-  const [statusLoading, setStatusLoading] = useState(
-    () => readMemorySnapshot<CloudStatusOverview>(CLOUD_STATUS_SNAPSHOT_KEY) === null
-  );
+  const [status, setStatus] = useState<CloudStatusOverview | null>(null);
+  const [statusLoading, setStatusLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [authTab, setAuthTab] = useState<AuthTabId>("login");
   const [busy, setBusy] = useState(false);
@@ -132,7 +136,6 @@ export function CloudAccountPage({
   const [logoutPreview, setLogoutPreview] = useState<CloudLogoutPreview | null>(null);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutSyncing, setLogoutSyncing] = useState(false);
-  const reviewCheckedRef = useRef(false);
 
   // 表单字段
   const [email, setEmail] = useState("");
@@ -159,37 +162,64 @@ export function CloudAccountPage({
   );
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [officialUpdateConfirm, setOfficialUpdateConfirm] = useState<{
+    bank: OfficialBankView;
+    existingId: string;
+    existingName: string;
+    targetId: string;
+    storageKey: string;
+    contentSha256: string;
+    importText: string;
+    count: number;
+  } | null>(null);
   const statusRequestSeqRef = useRef(0);
 
   const applyStatus = useCallback((next: CloudStatusOverview) => {
-    writeMemorySnapshot(CLOUD_STATUS_SNAPSHOT_KEY, next);
     setStatus(next);
+    setCatalogError(false);
   }, []);
 
-  const loadStatus = useCallback(async (refreshRemote = true) => {
-    const requestSeq = statusRequestSeqRef.current + 1;
-    statusRequestSeqRef.current = requestSeq;
+  const updateLocal = (next: CloudStatusOverview) => {
+    setStatus(current => current?.session && current.activeOwnerSpaceId === next.activeOwnerSpaceId
+      ? { ...next, quota: current.quota, backups: current.backups, announcements: current.announcements,
+          officialBanks: current.officialBanks, remoteCloudVersion: current.remoteCloudVersion }
+      : next);
+  };
+
+  const loadStatus = useCallback(async () => {
+    const seq = ++statusRequestSeqRef.current;
     setRefreshing(true);
     try {
-      const res = await getCloudStatus(refreshRemote);
-      if (requestSeq !== statusRequestSeqRef.current) return;
-      setCatalogError(!res.ok);
+      const res = await getCloudStatus(!webEntry);
+      if (seq !== statusRequestSeqRef.current) return;
       if (res.ok && res.data) {
         applyStatus(res.data);
         setCfgDraft(res.data.runtimeConfig);
-      } else if (!res.ok) {
+      } else {
+        const local = await getCloudStatus(false);
+        if (seq !== statusRequestSeqRef.current) return;
+        if (local.ok && local.data) {
+          setStatus(local.data);
+          setCfgDraft(local.data.runtimeConfig);
+        }
+        setCatalogError(true);
         setNotice({ message: res.message, tone: "error" });
       }
     } finally {
-      if (requestSeq === statusRequestSeqRef.current) {
+      if (seq === statusRequestSeqRef.current) {
         setRefreshing(false);
         setStatusLoading(false);
       }
     }
-  }, [applyStatus]);
+  }, [applyStatus, webEntry]);
 
   useEffect(() => {
-    void loadStatus(true);
+    let active = true;
+    queueMicrotask(() => { if (active) void loadStatus(); });
+    return () => {
+      active = false;
+      statusRequestSeqRef.current++;
+    };
   }, [loadStatus]);
 
   const handleSaveConfig = async () => {
@@ -267,8 +297,7 @@ export function CloudAccountPage({
         setLoginPassword("");
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
-        reviewCheckedRef.current = true;
-        void openLoginReview();
+        onAnnouncements?.(res.data);
       } else {
         setNotice({ message: res.message, tone: "error" });
       }
@@ -277,13 +306,14 @@ export function CloudAccountPage({
     }
   };
 
-  const openLoginReview = async () => {
+  const openLoginReview = async (guestOnly: boolean) => {
     setReviewBusy(true);
     try {
-      const res = await prepareLoginReview();
-      if (res.ok && res.data && res.data.items.length > 0) {
-        setReviewPreview(res.data);
-      } else if (!res.ok && res.code !== "NOT_IMPLEMENTED") {
+      const res = await prepareLoginReview(guestOnly);
+      if (res.ok && res.data) {
+        if (!guestOnly || res.data.items.length) setReviewPreview(res.data);
+        else setNotice({ message: "本机没有可认领的访客数据", tone: "info" });
+      } else {
         setNotice({ message: res.message, tone: "error" });
       }
     } finally {
@@ -291,11 +321,25 @@ export function CloudAccountPage({
     }
   };
 
-  useEffect(() => {
-    if (webEntry || statusLoading || !status?.session || reviewCheckedRef.current) return;
-    reviewCheckedRef.current = true;
-    void openLoginReview();
-  }, [webEntry, statusLoading, status?.session]);
+  const handleRestoreLatest = async () => {
+    const fileId = status?.backups[0]?.fileId;
+    if (!fileId || busy) return;
+    setBusy(true);
+    try {
+      const res = await executeCloudRestore(fileId, "latest");
+      if (res.ok && res.data?.verifiedOk) {
+        onDataChanged?.();
+        const local = await getCloudStatus(false);
+        if (local.ok && local.data) updateLocal(local.data);
+        else await loadStatus();
+      } else if (res.code === "VERSION_CONFLICT") {
+        await loadStatus();
+      }
+      setNotice({ message: res.message, tone: res.ok ? "info" : "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleApplyReview = async (decisions: LoginMergeDecision[]) => {
     if (!reviewPreview) return;
@@ -306,12 +350,23 @@ export function CloudAccountPage({
         decisions,
       });
       if (res.ok && res.data) {
-        applyStatus(res.data);
+        if (reviewPreview.remoteFileId && reviewPreview.remoteHeadVersion !== status?.remoteCloudVersion) {
+          await loadStatus();
+        } else {
+          updateLocal(res.data);
+        }
         setReviewPreview(null);
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
       } else {
-        setNotice({ message: res.message, tone: "error" });
+        setReviewPreview(null);
+        if (res.code === "VERSION_CONFLICT" || res.code === "SESSION_EXPIRED") {
+          await loadStatus();
+        }
+        const guidance = res.message.includes("重新核对")
+          ? res.message
+          : `${res.message}，本次核对已失效，请重新核对`;
+        setNotice({ message: guidance, tone: "error" });
       }
     } finally {
       setReviewBusy(false);
@@ -340,6 +395,7 @@ export function CloudAccountPage({
         applyStatus(res.data);
         setLogoutPreview(null);
         setReviewPreview(null);
+        onAnnouncements?.(res.data);
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
       } else {
@@ -358,7 +414,7 @@ export function CloudAccountPage({
         setNotice({ message: syncRes.message, tone: "error" });
         return;
       }
-      await chooseLogout("follow_account");
+      await chooseLogout("keep_local");
     } finally {
       setLogoutSyncing(false);
     }
@@ -407,29 +463,74 @@ export function CloudAccountPage({
         setNotice({ message: check.error, tone: "error" });
         return;
       }
-      if (existing && !window.confirm("将更新原库「" + existing.name + "」，新版共 " + check.count + " 题。同题选项、答案及解析将更新，笔记和学习进度保留。继续吗？")) return;
-      const imported = await commitBankImport({
-        bankId: existing?.id,
-        officialBankId: target,
-        newBankName: bank.title,
-        description: bank.summary || undefined,
-        rawText: check.importText ?? download.data.content,
-        formatHint: "auto",
-        duplicateStrategy: "official_update",
-      });
-      if (imported.ok && imported.data) {
-        try { localStorage.setItem(storageKey, bank.contentSha256); } catch { /* 版本缓存不可用 */ }
-        setNotice({
-          message: `官方题库已导入：新增 ${imported.data.insertedCount} 题，更新 ${imported.data.updatedCount} 题`,
-          tone: "info",
+      const importText = check.importText ?? download.data.content;
+      if (existing) {
+        setOfficialUpdateConfirm({
+          bank,
+          existingId: existing.id,
+          existingName: existing.name,
+          targetId: target,
+          storageKey,
+          contentSha256: bank.contentSha256,
+          importText,
+          count: check.count,
         });
-        onDataChanged?.();
-        onOpenBank?.(imported.data.bankId);
-      } else {
-        setNotice({ message: imported.message, tone: "error" });
+        return;
       }
+      await finalizeOfficialBankImport({
+        bank,
+        targetId: target,
+        storageKey,
+        contentSha256: bank.contentSha256,
+        importText,
+      });
     } catch (error) {
       setNotice({ message: error instanceof Error ? error.message : "导入失败，请重试", tone: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const finalizeOfficialBankImport = async (params: {
+    bank: OfficialBankView;
+    existingId?: string;
+    targetId: string;
+    storageKey: string;
+    contentSha256: string;
+    importText: string;
+  }) => {
+    const imported = await commitBankImport({
+      bankId: params.existingId,
+      officialBankId: params.targetId,
+      newBankName: params.bank.title,
+      description: params.bank.summary || undefined,
+      rawText: params.importText,
+      formatHint: "auto",
+      duplicateStrategy: "official_update",
+    });
+    if (imported.ok && imported.data) {
+      try { localStorage.setItem(params.storageKey, params.contentSha256); } catch { /* 版本缓存不可用 */ }
+      setNotice({
+        message: `官方题库已导入：新增 ${imported.data.insertedCount} 题，更新 ${imported.data.updatedCount} 题`,
+        tone: "info",
+      });
+      onDataChanged?.();
+      if (!onOpenBank) await loadStatus();
+      onOpenBank?.(imported.data.bankId);
+    } else {
+      setNotice({ message: imported.message, tone: "error" });
+    }
+  };
+
+  const handleConfirmOfficialBankUpdate = async () => {
+    if (!officialUpdateConfirm) return;
+    const target = officialUpdateConfirm;
+    setBusy(true);
+    try {
+      await finalizeOfficialBankImport(target);
+      setOfficialUpdateConfirm(null);
+    } catch (error) {
+      setNotice({ message: error instanceof Error ? error.message : "更新失败，请重试", tone: "error" });
     } finally {
       setBusy(false);
     }
@@ -445,7 +546,13 @@ export function CloudAccountPage({
       if (res.ok && res.data) {
         setSensitiveFindings(null);
         setNotice({ message: res.message, tone: "info" });
-        await loadStatus(true);
+        if (res.data.headVersion !== status?.localCloudVersion) onDataChanged?.();
+        if (!res.data.skipped || res.data.headVersion !== status?.localCloudVersion) {
+          await loadStatus();
+        } else {
+          const local = await getCloudStatus(false);
+          if (local.ok && local.data) updateLocal(local.data);
+        }
       } else if (
         !res.ok &&
         res.data?.sensitiveWarnings &&
@@ -454,7 +561,7 @@ export function CloudAccountPage({
         setSensitiveFindings(res.data.sensitiveWarnings);
       } else {
         setNotice({ message: res.message, tone: "error" });
-        await loadStatus(true);
+        if (res.code === "VERSION_CONFLICT") await loadStatus();
       }
     } finally {
       setBusy(false);
@@ -468,6 +575,7 @@ export function CloudAccountPage({
       const res = await deleteCloudAccount();
       if (res.ok && res.data) {
         applyStatus(res.data);
+        onAnnouncements?.(res.data);
         setDeleteConfirmOpen(false);
         setDeleteConfirmText("");
         onDataChanged?.();
@@ -481,22 +589,10 @@ export function CloudAccountPage({
   };
 
   const session = webEntry ? null : status?.session ?? null;
-  const quota = status?.quota ?? null;
-  const paused = quota?.writePaused || quota?.globalLevel === "block";
-  const fullDisabled = paused || quota?.globalLevel === "throttle" || (quota?.fullLimit != null && quota.fullUsed >= quota.fullLimit);
-  const progressDisabled = paused || (quota?.progressLimit != null && quota.progressUsed >= quota.progressLimit);
-  const accountDisplayName = session?.displayName?.trim() ?? "";
-  const hasDistinctDisplayName =
-    accountDisplayName.length > 0 && accountDisplayName !== session?.email;
-
-  const fullPct =
-    quota && quota.fullLimit
-      ? Math.min(100, Math.round((quota.fullUsed / quota.fullLimit) * 100))
-      : 0;
-  const progressPct =
-    quota && quota.progressLimit
-      ? Math.min(100, Math.round((quota.progressUsed / quota.progressLimit) * 100))
-      : 0;
+  const working = busy || reviewBusy || logoutBusy || logoutSyncing;
+  const canSyncBeforeLogout = status?.session && status.syncPreferences.cloudSyncEnabled &&
+    status.localCloudVersion > 0 && status.localCloudVersion === status.remoteCloudVersion &&
+    status.openConflictCount === 0 && !catalogError;
 
   return (
     <div className={webEntry ? "cloud-page web-auth" : "cloud-page"}>
@@ -510,6 +606,7 @@ export function CloudAccountPage({
           <button
             type="button"
             className="subpage-topbar__action"
+            disabled={working || refreshing}
             onClick={() => setConfigModalOpen(true)}
           >
             <Server size={14} strokeWidth={2} aria-hidden="true" />
@@ -543,7 +640,7 @@ export function CloudAccountPage({
             description="正在核对云账号、额度与同步状态"
           />
         </section>
-      ) : !session ? (
+      ) : !session || !status ? (
         <section className="cloud-card" aria-label="云账号认证">
           {webEntry ? (
             <header className="web-auth__heading">
@@ -718,143 +815,37 @@ export function CloudAccountPage({
         </section>
       ) : (
         <>
-          <section className="cloud-card" aria-label="当前云账号信息">
-            <div className="cloud-card__head">
-              <div className="cloud-account-summary">
-                <div className="cloud-account-title-row">
-                  <h2 className="cloud-card__title cloud-account-title">
-                    {hasDistinctDisplayName ? accountDisplayName : session.email}
-                  </h2>
-                  {session.role === "admin" && (
-                    <span className="cloud-account-role">管理员</span>
-                  )}
-                </div>
-                {hasDistinctDisplayName && (
-                  <p className="cloud-card__subtitle">{session.email}</p>
-                )}
-              </div>
-              <button
-                type="button"
-                className="btn-ghost cloud-refresh-btn"
-                disabled={busy || refreshing}
-                aria-busy={refreshing}
-                onClick={() => void loadStatus(true)}
-              >
-                <RefreshCw
-                  size={14}
-                  strokeWidth={2}
-                  className={refreshing ? "cloud-refresh-spin" : undefined}
-                  aria-hidden="true"
-                />
-                <span>{refreshing ? "刷新中…" : "刷新"}</span>
-              </button>
-            </div>
+          <CloudSyncPanel
+            status={status}
+            refreshing={refreshing}
+            busy={working}
+            error={catalogError}
+            onRefresh={() => void loadStatus()}
+            onSync={lane => void handleSync(lane, lane === "progress_events")}
+            onRestore={() => void handleRestoreLatest()}
+            onReview={() => void openLoginReview(false)}
+            onSettings={() => onOpenSync?.("cloud")}
+            onConflicts={() => onOpenSubPage?.("sync-conflicts")}
+          />
+          <fieldset className="cloud-card cloud-card--flush cloud-management" disabled={working || refreshing}
+            aria-label="云服务管理">
+            <CloudLink title="同步范围与自动同步"
+              detail={status.syncPreferences.cloudSyncEnabled ? "已开启" : "已关闭"}
+              onClick={() => onOpenSync?.("cloud")} />
+            <CloudLink title="最近记录" onClick={() => onOpenSync?.("logs")} />
+            <CloudLink title="本校公告"
+              detail={catalogError ? "读取失败" : status.announcements.length ? `${status.announcements.length} 条` : "暂无公告"}
+              onClick={status.announcements.length ? () => onAnnouncements?.(status, true) : undefined} />
+            <CloudLink title="云端备份与恢复"
+              detail={catalogError ? "状态待确认" : `${status.backups.length} 个恢复点`}
+              onClick={() => onOpenSubPage?.("backup-restore")} />
+            {status.openConflictCount > 0 &&
+              <CloudLink title="同步冲突" detail={`${status.openConflictCount} 项`}
+                onClick={() => onOpenSubPage?.("sync-conflicts")} />}
+            {status.hasUnclaimedLocalData && <CloudLink title="认领本机访客数据" onClick={() => void openLoginReview(true)} />}
+            {SCHOOL_MANIFEST.capabilities.mcp && <CloudLink title="AI MCP 授权" detail="暂未开放" />}
+          </fieldset>
 
-            {status?.hasUnclaimedLocalData && (
-              <div className="cloud-warning-strip">
-                <strong>检测到本机访客空间有未归属数据：</strong>
-                这些数据目前不会显示在当前云账号空间。点击“核对并认领”查看数量与差异后，再决定哪些迁移。
-                <div className="cloud-actions" style={{ marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={busy || reviewBusy}
-                    onClick={() => void openLoginReview()}
-                  >
-                    核对并认领
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {quota && (
-              <div className="cloud-quota-grid" aria-label="今日个人云同步额度">
-                <div className="cloud-quota-item">
-                  <div className="cloud-quota-item__row">
-                    <span className="cloud-quota-item__label">综合同步 / 备份</span>
-                    <span className="cloud-quota-item__value tabular">
-                      {quota.fullUsed} / {quota.fullLimit ?? "不限"}
-                    </span>
-                  </div>
-                  <div className="cloud-meter">
-                    <div
-                      className={`cloud-meter__fill${fullPct >= 100 ? " cloud-meter__fill--critical" : ""}`}
-                      style={{ transform: `scaleX(${fullPct / 100})` }}
-                    />
-                  </div>
-                </div>
-                <div className="cloud-quota-item">
-                  <div className="cloud-quota-item__row">
-                    <span className="cloud-quota-item__label">学习进度小批量</span>
-                    <span className="cloud-quota-item__value tabular">
-                      {quota.progressUsed} / {quota.progressLimit ?? "不限"}
-                    </span>
-                  </div>
-                  <div className="cloud-meter">
-                    <div
-                      className={`cloud-meter__fill${progressPct >= 100 ? " cloud-meter__fill--critical" : ""}`}
-                      style={{ transform: `scaleX(${progressPct / 100})` }}
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {quota?.writePaused && (
-              <div className="cloud-warning-strip">
-                <strong>紧急停写保护已激活：</strong>
-                云端当前暂停新增上传，所有学习记录安全保留在本地队列中，本地刷题不受影响。
-              </div>
-            )}
-
-            <div className="cloud-actions">
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={busy || fullDisabled}
-                onClick={() => void handleSync("full_backup", false)}
-              >
-                <Upload size={15} strokeWidth={2} aria-hidden="true" />
-                <span>{fullDisabled ? "综合同步暂不可用" : "立即综合同步"}</span>
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy || progressDisabled}
-                onClick={() => void handleSync("progress_events", true)}
-              >
-                <span>仅上传学习进度</span>
-              </button>
-            </div>
-          </section>
-
-          {catalogError && <div className="cloud-warning-strip" role="status">
-            公告和题库更新失败，当前内容可能已过期。
-            <button className="btn-secondary" disabled={refreshing || busy} onClick={() => void loadStatus(true)}>重试</button>
-          </div>}
-          {(status?.announcements.length ?? 0) > 0 && (
-            <section className="cloud-card" aria-label="云端公告">
-              <div className="cloud-card__head">
-                <div>
-                  <h2 className="cloud-card__title">云端公告</h2>
-                  <p className="cloud-card__subtitle">由管理员发布的最新提示</p>
-                </div>
-              </div>
-              {status?.announcements.map((announcement) => (
-                <div key={announcement.itemId} className="cloud-list-row">
-                  <div className="cloud-list-row__body">
-                    <span className="cloud-list-row__title">{announcement.title}</span>
-                    <time className="cloud-list-row__meta" dateTime={announcement.updatedAt}>
-                      {new Date(announcement.updatedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })} 更新
-                    </time>
-                    <span className="cloud-list-row__meta" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{announcement.summary}</span>
-                  </div>
-                </div>
-              ))}
-            </section>
-          )}
-
-          {status?.officialBanks.length === 0 && !catalogError && !refreshing && <p className="cloud-card">本校暂未发布官方题库</p>}
           {(status?.officialBanks.length ?? 0) > 0 && (
             <section className="cloud-card cloud-card--flush" aria-label="官方题库">
               <div className="cloud-card">
@@ -872,7 +863,7 @@ export function CloudAccountPage({
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={busy || !bank.fileId}
+                    disabled={working || refreshing || !bank.fileId}
                     onClick={() => void handleImportOfficialBank(bank)}
                   >
                     下载并导入
@@ -882,61 +873,48 @@ export function CloudAccountPage({
             </section>
           )}
 
-          <section className="cloud-card cloud-card--flush" aria-label="云服务管理入口">
-            <button
-              type="button"
-              className="cloud-list-row cloud-management-row"
-              onClick={() => onOpenSubPage?.("backup-restore")}
-            >
-              <span className="cloud-management-row__title">云端备份与恢复</span>
-              <span className="cloud-management-row__status tabular">
-                {status?.backups.length ?? 0} 个恢复点
-              </span>
-              <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="cloud-list-row cloud-management-row"
-              onClick={() => onOpenSubPage?.("sync-conflicts")}
-            >
-              <span className="cloud-management-row__title">同步冲突</span>
-              <span className="cloud-management-row__status tabular">
-                {status?.openConflictCount ?? 0} 项
-              </span>
-              <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
-            </button>
-            {SCHOOL_MANIFEST.capabilities.mcp && (
+          <section className="cloud-card cloud-account-session-actions" aria-label="退出云账号">
+            <div className="cloud-card__head">
+              <div>
+                <h2 className="cloud-card__title">退出当前云账号</h2>
+                <p className="cloud-card__subtitle">
+                  仅退出此设备的云账号登录，默认保留本机数据，不影响校园账号会话。
+                </p>
+              </div>
               <button
                 type="button"
-                className="cloud-list-row cloud-management-row"
-                onClick={() => setNotice({ message: "暂未开放", tone: "info" })}
+                className="btn-secondary cloud-action-btn"
+                disabled={working || refreshing}
+                onClick={() => void openLogout()}
               >
-                <span className="cloud-management-row__title">AI MCP 授权</span>
-                <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
+                <LogOut size={15} strokeWidth={2} aria-hidden="true" />
+                <span>退出云账号</span>
               </button>
-            )}
+            </div>
           </section>
 
-          <div className="cloud-actions">
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busy}
-              onClick={() => void openLogout()}
-            >
-              <LogOut size={15} strokeWidth={2} aria-hidden="true" />
-              <span>退出云账号</span>
-            </button>
-            <button
-              type="button"
-              className="cloud-btn-critical"
-              disabled={busy}
-              onClick={() => setDeleteConfirmOpen(true)}
-            >
-              <Trash2 size={15} strokeWidth={2} aria-hidden="true" />
-              <span>注销云账号</span>
-            </button>
-          </div>
+          <section className="cloud-card cloud-danger-zone" aria-label="永久注销云账号">
+            <div className="cloud-card__head">
+              <div>
+                <h2 className="cloud-card__title cloud-danger-zone__title">永久注销云账号</h2>
+                <p className="cloud-card__subtitle">
+                  将立即撤销所有设备会话并永久删除云端备份，操作不可恢复。本机数据与校园登录不受影响。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="cloud-btn-critical cloud-action-btn"
+                disabled={working || refreshing}
+                onClick={() => {
+                  setDeleteConfirmText("");
+                  setDeleteConfirmOpen(true);
+                }}
+              >
+                <Trash2 size={15} strokeWidth={2} aria-hidden="true" />
+                <span>注销云账号</span>
+              </button>
+            </div>
+          </section>
         </>
       )}
 
@@ -971,7 +949,8 @@ export function CloudAccountPage({
       {/* 节点配置弹窗 */}
       <ModalSheet
         open={configModalOpen}
-        onClose={() => setConfigModalOpen(false)}
+        onClose={() => { if (!busy) setConfigModalOpen(false); }}
+        disableDismiss={busy}
         variant={viewport === "mobile" ? "sheet" : "dialog"}
         ariaLabel="配置云服务节点"
       >
@@ -1036,21 +1015,22 @@ export function CloudAccountPage({
               />
             </div>
           </div>
-          <div className="cloud-actions">
+          <div className="cloud-actions cloud-actions--end">
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy}
+              onClick={() => setConfigModalOpen(false)}
+            >
+              取消
+            </button>
             <button
               type="button"
               className="btn-primary"
               disabled={busy}
               onClick={() => void handleSaveConfig()}
             >
-              保存配置
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => setConfigModalOpen(false)}
-            >
-              取消
+              {busy ? "保存中…" : "保存配置"}
             </button>
           </div>
         </div>
@@ -1059,7 +1039,8 @@ export function CloudAccountPage({
       {/* 上传前自由文本敏感信息提示弹窗 */}
       <ModalSheet
         open={sensitiveFindings !== null}
-        onClose={() => setSensitiveFindings(null)}
+        onClose={() => { if (!busy) setSensitiveFindings(null); }}
+        disableDismiss={busy}
         variant={viewport === "mobile" ? "sheet" : "dialog"}
         ariaLabel="上传前敏感文本提醒"
       >
@@ -1076,7 +1057,15 @@ export function CloudAccountPage({
               </div>
             ))}
           </div>
-          <div className="cloud-actions">
+          <div className="cloud-actions cloud-actions--end">
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy}
+              onClick={() => setSensitiveFindings(null)}
+            >
+              取消并返回修改
+            </button>
             <button
               type="button"
               className="btn-primary"
@@ -1084,53 +1073,94 @@ export function CloudAccountPage({
               onClick={() => void handleSync("full_backup", true)}
             >
               <ShieldAlert size={14} strokeWidth={2} aria-hidden="true" />
-              <span>我已知晓，继续上传</span>
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => setSensitiveFindings(null)}
-            >
-              取消并返回修改
+              <span>{busy ? "正在上传…" : "我已知晓，继续上传"}</span>
             </button>
           </div>
         </div>
       </ModalSheet>
 
+      {/* 官方题库更新确认 */}
+      <ModalSheet
+        open={officialUpdateConfirm !== null}
+        onClose={() => { if (!busy) setOfficialUpdateConfirm(null); }}
+        disableDismiss={busy}
+        variant={viewport === "mobile" ? "sheet" : "dialog"}
+        ariaLabel="更新官方题库确认"
+      >
+        {officialUpdateConfirm && (
+          <div className="cloud-modal-inner">
+            <h2 className="cloud-modal-title">更新原官方题库？</h2>
+            <p className="cloud-modal-desc tabular">
+              将更新原库「{officialUpdateConfirm.existingName}」，新版共 {officialUpdateConfirm.count} 题。
+              同题选项、答案及解析会更新，已有笔记和学习进度将保留。
+            </p>
+            <div className="cloud-actions cloud-actions--end">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy}
+                onClick={() => setOfficialUpdateConfirm(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                onClick={() => void handleConfirmOfficialBankUpdate()}
+              >
+                {busy ? "正在更新…" : "确认更新"}
+              </button>
+            </div>
+          </div>
+        )}
+      </ModalSheet>
+
       {/* 注销账号二次确认 */}
       <ModalSheet
         open={deleteConfirmOpen}
-        onClose={() => setDeleteConfirmOpen(false)}
+        onClose={() => {
+          if (!busy) {
+            setDeleteConfirmOpen(false);
+            setDeleteConfirmText("");
+          }
+        }}
+        disableDismiss={busy}
         variant={viewport === "mobile" ? "sheet" : "dialog"}
         ariaLabel="注销云账号确认"
       >
         <div className="cloud-modal-inner">
-          <h2 className="cloud-modal-title">确认注销云账号？</h2>
+          <h2 className="cloud-modal-title">确认永久注销云账号？</h2>
           <p className="cloud-modal-desc">
             注销将立即撤销所有设备会话与 AI MCP 授权，并永久删除云端私人备份文件。本机已有数据与校园登录不受影响。请输入「注销」确认：
           </p>
           <input
             type="text"
             className="cloud-input"
+            disabled={busy}
             placeholder="请输入：注销"
             value={deleteConfirmText}
             onChange={(e) => setDeleteConfirmText(e.target.value)}
           />
-          <div className="cloud-actions">
+          <div className="cloud-actions cloud-actions--end">
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy}
+              onClick={() => {
+                setDeleteConfirmOpen(false);
+                setDeleteConfirmText("");
+              }}
+            >
+              取消
+            </button>
             <button
               type="button"
               className="cloud-btn-critical"
               disabled={busy || deleteConfirmText.trim() !== "注销"}
               onClick={() => void handleDeleteAccount()}
             >
-              永久注销云账号
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => setDeleteConfirmOpen(false)}
-            >
-              取消
+              {busy ? "正在注销…" : "永久注销云账号"}
             </button>
           </div>
         </div>
@@ -1149,7 +1179,7 @@ export function CloudAccountPage({
           if (!logoutBusy && !logoutSyncing) setLogoutPreview(null);
         }}
         onChoose={(choice) => void chooseLogout(choice)}
-        onSyncThenLogout={() => void syncThenLogout()}
+        onSyncThenLogout={canSyncBeforeLogout ? () => void syncThenLogout() : undefined}
       />
     </div>
   );

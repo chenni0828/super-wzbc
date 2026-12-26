@@ -11,6 +11,8 @@ use tokio::sync::Mutex;
 pub(crate) struct SessionVersions {
     pub portal: u64,
     pub chaoxing: u64,
+    // 登录已验证的在修课程供紧随其后的一次待办获取使用，仅保留在当前会话内存中。
+    pub verified_courses: Option<(std::time::Instant, Vec<crate::features::tasks::parser::CourseCardRef>)>,
 }
 
 /// 全局应用共享状态：负责统一 SQLite 数据库引擎、加密 Cookie 保险库和复用 HTTP 客户端。
@@ -26,6 +28,7 @@ pub struct AppState {
     pub(crate) sessions: Arc<Mutex<SessionVersions>>,
     /// 串行化云端写操作与账号切换，防止跨账号套用下载结果或回执。
     pub(crate) cloud_operation: Arc<Mutex<()>>,
+    pub(crate) local_fetch_operation: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -57,6 +60,7 @@ impl AppState {
             schedule: Default::default(),
             sessions: Arc::new(Mutex::default()),
             cloud_operation: Arc::new(Mutex::new(())),
+            local_fetch_operation: Arc::new(Mutex::new(())),
         })
     }
 

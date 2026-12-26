@@ -2,6 +2,7 @@ import { AdminMfaSetup } from "./AdminMfaSetup";
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
   type KeyboardEvent,
 } from "react";
@@ -65,14 +66,11 @@ export function AdminPortalPage() {
   const [tab, setTab] = useState<AdminTab>("invites");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [loadedOnce, setLoadedOnce] = useState(false);
+  const section = tab === "banks" || tab === "announcements" ? "catalog" : tab;
+  const [loadedSection, setLoadedSection] = useState<typeof section | null>(null);
+  const requestId = useRef(0);
+  const pendingJwt = useRef<Promise<string> | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [sectionErrors, setSectionErrors] = useState<{
-    invites: string | null;
-    policy: string | null;
-    audit: string | null;
-    catalog: string | null;
-  }>({ invites: null, policy: null, audit: null, catalog: null });
   const [notice, setNotice] = useState<{
     message: string;
     tone: FloatingNoticeTone;
@@ -110,16 +108,20 @@ export function AdminPortalPage() {
         };
       }
       try {
-        const client = createAppwriteClient(
-          connection.endpoint,
-          connection.projectId
-        );
-        const jwt = await new Account(client).createJWT();
+        // 额度和审计同时加载时共享一次 JWT 请求，完成后不留存令牌。
+        if (!pendingJwt.current) {
+          const client = createAppwriteClient(connection.endpoint, connection.projectId);
+          const pending = new Account(client).createJWT().then(result => result.jwt).finally(() => {
+            if (pendingJwt.current === pending) pendingJwt.current = null;
+          });
+          pendingJwt.current = pending;
+        }
+        const jwt = await pendingJwt.current;
         const resp = await fetch(`${base}${path}`, {
           method,
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${jwt.jwt}`,
+            Authorization: `Bearer ${jwt}`,
           },
           body: body !== undefined ? JSON.stringify(body) : undefined,
         });
@@ -152,26 +154,23 @@ export function AdminPortalPage() {
 
   const loadAdminData = useCallback(
     async (notifyOnError = true) => {
+      const id = ++requestId.current;
       setLoading(true);
       try {
         const [invRes, polRes, audRes, catRes] = await Promise.all([
-          adminFetch<InviteItem[]>(
-            "GET",
-            `/admin/invites?schoolId=${SCHOOL_MANIFEST.schoolId}`
-          ),
-          adminFetch<{ active: QuotaPolicy; globalUsage: GlobalUsageSummary }>(
-            "GET",
-            "/admin/policy"
-          ),
-          adminFetch<AuditLogItem[]>("GET", "/admin/audit-logs"),
-          adminFetch<CatalogItemView[]>(
-            "GET",
-            `/admin/catalog?schoolId=${SCHOOL_MANIFEST.schoolId}`
-          ),
+          section === "invites"
+            ? adminFetch<InviteItem[]>("GET", `/admin/invites?schoolId=${SCHOOL_MANIFEST.schoolId}`) : null,
+          section === "policy"
+            ? adminFetch<{ active: QuotaPolicy; globalUsage: GlobalUsageSummary }>("GET", "/admin/policy") : null,
+          section === "policy" ? adminFetch<AuditLogItem[]>("GET", "/admin/audit-logs") : null,
+          section === "catalog"
+            ? adminFetch<CatalogItemView[]>("GET", `/admin/catalog?schoolId=${SCHOOL_MANIFEST.schoolId}`) : null,
         ]);
-        const accessBlocked = [invRes, polRes, audRes, catRes].find(
+        if (id !== requestId.current) return;
+        const results = [invRes, polRes, audRes, catRes];
+        const accessBlocked = results.find(
           (res) =>
-            !res.ok &&
+            res && !res.ok &&
             (res.code === "FORBIDDEN" ||
               res.code === "MFA_REQUIRED" ||
               res.code === "UNAUTHENTICATED" ||
@@ -188,13 +187,7 @@ export function AdminPortalPage() {
           setAuditLogs([]);
           setCatalogItems([]);
           setLoadError(null);
-          setSectionErrors({
-            invites: null,
-            policy: null,
-            audit: null,
-            catalog: null,
-          });
-          setLoadedOnce(false);
+          setLoadedSection(null);
           if (accessBlocked.code === "MFA_REQUIRED") {
             setNotice(null);
             return;
@@ -208,62 +201,44 @@ export function AdminPortalPage() {
           });
           return;
         }
-        let firstError: string | null = null;
-        if (invRes.ok && invRes.data) {
-          setInvites(invRes.data);
-        } else if (!invRes.ok) {
-          firstError = firstError ?? invRes.message;
-        }
-        if (polRes.ok && polRes.data) {
+        if (invRes?.ok && invRes.data) setInvites(invRes.data);
+        if (polRes?.ok && polRes.data) {
           setPolicy(polRes.data.active);
           setGlobalUsage(polRes.data.globalUsage);
-        } else if (!polRes.ok) {
-          firstError = firstError ?? polRes.message;
         }
-        if (audRes.ok && audRes.data) {
-          setAuditLogs(audRes.data);
-        } else if (!audRes.ok) {
-          firstError = firstError ?? audRes.message;
-        }
-        if (catRes.ok && catRes.data) {
-          setCatalogItems(catRes.data);
-        } else if (!catRes.ok) {
-          firstError = firstError ?? catRes.message;
-        }
-        setSectionErrors({
-          invites: invRes.ok ? null : invRes.message,
-          policy: polRes.ok ? null : polRes.message,
-          audit: audRes.ok ? null : audRes.message,
-          catalog: catRes.ok ? null : catRes.message,
-        });
+        if (audRes?.ok && audRes.data) setAuditLogs(audRes.data);
+        if (catRes?.ok && catRes.data) setCatalogItems(catRes.data);
+        const firstError = results.find(res => res && !res.ok)?.message ?? null;
+        setLoadedSection(section);
         setLoadError(firstError);
         if (firstError && notifyOnError) {
           setNotice({ message: firstError, tone: "error" });
         }
       } finally {
-        setLoading(false);
-        setLoadedOnce(true);
+        if (id === requestId.current) setLoading(false);
       }
     },
-    [adminFetch, adminEmail]
+    [adminFetch, adminEmail, section]
   );
 
   useEffect(() => {
-    if (authenticated) {
-      void loadAdminData();
-    }
+    if (!authenticated) return;
+    void loadAdminData();
+    return () => { requestId.current++; };
   }, [authenticated, loadAdminData]);
 
   const handleAuthenticated = (email: string) => {
     setSetupEmail("");
     setAdminEmail(email);
     setAuthenticated(true);
-    setLoadedOnce(false);
+    setLoadedSection(null);
     setLoadError(null);
     setNotice({ message: "登录成功", tone: "info" });
   };
 
   const handleSignOut = async () => {
+    requestId.current++;
+    pendingJwt.current = null;
     try {
       const client = createAppwriteClient(
         connection.endpoint,
@@ -283,8 +258,7 @@ export function AdminPortalPage() {
     setAuditLogs([]);
     setCatalogItems([]);
     setLoadError(null);
-    setSectionErrors({ invites: null, policy: null, audit: null, catalog: null });
-    setLoadedOnce(false);
+    setLoadedSection(null);
     setTab("invites");
     setNotice({ message: "已退出登录", tone: "info" });
   };
@@ -507,6 +481,7 @@ export function AdminPortalPage() {
   };
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (busy) return;
     const currentIndex = TAB_ORDER.indexOf(tab);
     let nextIndex = -1;
     if (event.key === "ArrowRight") {
@@ -527,11 +502,9 @@ export function AdminPortalPage() {
     }
   };
 
-  const hasData =
-    invites.length > 0 ||
-    policy !== null ||
-    auditLogs.length > 0 ||
-    catalogItems.length > 0;
+  const hasData = section === "invites" ? invites.length > 0 || generatedCodes.length > 0
+    : section === "catalog" ? catalogItems.length > 0 : policy !== null;
+  const loadedOnce = loadedSection === section;
   const showInitialLoading = authenticated && !loadedOnce;
   const showLoadError = authenticated && loadedOnce && Boolean(loadError) && !hasData;
 
@@ -564,6 +537,7 @@ export function AdminPortalPage() {
               <button
                 type="button"
                 className="subpage-topbar__action"
+                disabled={busy}
                 onClick={() => void handleSignOut()}
               >
                 <LogOut size={14} strokeWidth={2} aria-hidden="true" />
@@ -609,6 +583,7 @@ export function AdminPortalPage() {
                   className={`admin-tabs__item${
                     tab === item.id ? " is-active" : ""
                   }`}
+                  disabled={busy}
                   onClick={() => setTab(item.id)}
                 >
                   {item.label}
@@ -656,8 +631,8 @@ export function AdminPortalPage() {
                   <AdminInvitesPanel
                     invites={invites}
                     generatedCodes={generatedCodes}
-                    busy={busy}
-                    error={sectionErrors.invites}
+                    busy={busy || loading}
+                    error={loadError}
                     onRetry={() => void loadAdminData()}
                     onCreate={handleCreateInvites}
                     onRevoke={handleRevokeInvite}
@@ -670,8 +645,8 @@ export function AdminPortalPage() {
                 {tab === "banks" && (
                   <AdminBankPanel
                     banks={catalogItems.filter((item) => item.kind === "official_bank")}
-                    busy={busy}
-                    error={sectionErrors.catalog}
+                    busy={busy || loading}
+                    error={loadError}
                     onRetry={() => void loadAdminData()}
                     onPublish={handlePublishOfficialBank}
                     onToggleActive={handleToggleCatalogActive}
@@ -682,8 +657,8 @@ export function AdminPortalPage() {
                     announcements={catalogItems.filter(
                       (item) => item.kind === "announcement"
                     )}
-                    busy={busy}
-                    error={sectionErrors.catalog}
+                    busy={busy || loading}
+                    error={loadError}
                     onRetry={() => void loadAdminData()}
                     onPublish={handlePublishAnnouncement}
                     onToggleActive={handleToggleCatalogActive}
@@ -694,8 +669,8 @@ export function AdminPortalPage() {
                     policy={policy}
                     usage={globalUsage}
                     auditLogs={auditLogs}
-                    busy={busy}
-                    error={sectionErrors.policy}
+                    busy={busy || loading}
+                    error={loadError}
                     onRetry={() => void loadAdminData()}
                     onSavePolicy={handleSavePolicy}
                     onRollback={handleRollbackPolicy}

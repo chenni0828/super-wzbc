@@ -80,7 +80,7 @@ export function AdminPolicyPanel({
     event.preventDefault();
     if (busy) return;
     if (!Number.isInteger(draftFull) || draftFull < 0 || draftFull > 50) {
-      setQuotaError("完整备份次数需为 0–50 之间的整数");
+      setQuotaError("普通同步次数需为 0–50 之间的整数");
       return;
     }
     if (
@@ -241,9 +241,9 @@ export function AdminPolicyPanel({
           <div className="admin-kv">
             <div className="admin-kv__row">
               <div className="admin-kv__text">
-                <span className="admin-kv__label">每人每天完整备份</span>
+                <span className="admin-kv__label">每人每天普通同步</span>
                 <span className="admin-kv__desc">
-                  把题库和全部数据完整上传一次
+                  首次全量上传不占额度，之后按实际提交的增量计次
                 </span>
               </div>
               <span className="admin-kv__value tabular">
@@ -399,7 +399,7 @@ export function AdminPolicyPanel({
             )}
             <div className="cloud-field">
               <label className="cloud-field__label" htmlFor="pol-full">
-                每人每天完整备份次数
+                每人每天普通同步次数
               </label>
               <input
                 id="pol-full"
@@ -412,7 +412,7 @@ export function AdminPolicyPanel({
                 onChange={(event) => setDraftFull(Number(event.target.value))}
                 required
               />
-              <span className="admin-field-hint">0–50，0 表示不允许完整备份</span>
+              <span className="admin-field-hint">0–50，0 表示暂停首次上传后的普通同步</span>
             </div>
             <div className="cloud-field">
               <label className="cloud-field__label" htmlFor="pol-prog">

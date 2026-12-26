@@ -450,11 +450,11 @@ fn seed_default_runtime_and_policies(tx: &Transaction<'_>) -> Result<(), String>
 
     ensure_sync_state_row(tx, DEFAULT_OWNER_SPACE_ID)?;
 
-    // 默认本机自动获取策略（严格按方案 2.1 表配置）
+    // 仅补齐缺失的策略。教务短会话默认不自动访问，保留已有用户选择。
     let defaults: &[(&str, &str, Option<i64>)] = &[
         ("account_session_check", "daily_first_open", None),
-        ("schedule", "daily_first_login", None),
-        ("exams", "daily_first_login", None),
+        ("schedule", "off", None),
+        ("exams", "off", None),
         ("electricity", "daily_first_login", None),
         ("library_seat", "daily_first_login", None),
         ("tasks_full", "daily_first_open", None),
@@ -463,8 +463,8 @@ fn seed_default_runtime_and_policies(tx: &Transaction<'_>) -> Result<(), String>
         tx.execute(
             "INSERT OR IGNORE INTO local_fetch_policies (
                  module_id, frequency, interval_minutes, enabled, updated_at
-             ) VALUES (?1, ?2, ?3, 1, ?4)",
-            params![module_id, frequency, interval_minutes, &now],
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![module_id, frequency, interval_minutes, frequency != "off", &now],
         )
         .map_err(|e| format!("初始化默认同步策略 {} 失败：{}", module_id, e))?;
     }

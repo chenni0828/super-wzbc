@@ -176,6 +176,7 @@ pub fn run() {
             features::sync_center::commands::sync_center_clear_logs,
             // 云账号、受控同步、冲突解决、完整备份恢复与 MCP 授权管理接口
             features::cloud::commands::cloud_get_status,
+            features::cloud::commands::cloud_startup_announcements,
             features::cloud::commands::cloud_save_runtime_config,
             features::cloud::commands::cloud_register_with_invite,
             features::cloud::commands::cloud_login,

@@ -19,8 +19,8 @@ struct ModuleDescriptor {
 const MODULE_DESCRIPTORS: &[ModuleDescriptor] = &[
     ModuleDescriptor {
         id: "account_session_check",
-        label: "账号子会话失效检查",
-        provider_id: "account",
+        label: "学习通账号验证",
+        provider_id: "chaoxing",
     },
     ModuleDescriptor {
         id: "schedule",
@@ -58,9 +58,7 @@ pub fn is_module_supported(module_id: &str) -> bool {
         "electricity" => caps.electricity,
         "library_seat" => caps.library_seat,
         "tasks_full" => caps.tasks,
-        "account_session_check" => {
-            manifest.providers.portal.enabled || manifest.providers.chaoxing.enabled
-        }
+        "account_session_check" => manifest.providers.chaoxing.enabled,
         _ => false,
     }
 }
@@ -92,21 +90,23 @@ pub fn load_policies_on_conn(conn: &Connection) -> Result<Vec<LocalFetchPolicyVi
         let (frequency, interval_minutes, enabled, last_run_at, last_status, last_message, next_due_at) =
             row.unwrap_or_else(|| {
                 let default_freq = match desc.id {
+                    "schedule" | "exams" => ("off".to_string(), None),
                     "tasks_full" | "account_session_check" => {
                         ("daily_first_open".to_string(), None)
                     }
                     _ => ("daily_first_login".to_string(), None),
                 };
-                (default_freq.0, default_freq.1, supported, None, None, None, None)
+                let enabled = supported && default_freq.0 != "off";
+                (default_freq.0, default_freq.1, enabled, None, None, None, None)
             });
 
         out.push(LocalFetchPolicyView {
             module_id: desc.id.to_string(),
             label: desc.label.to_string(),
             provider_id: desc.provider_id.to_string(),
+            enabled: enabled && supported && frequency != "off",
             frequency,
             interval_minutes: interval_minutes.map(|v| v.clamp(0, u32::MAX as i64) as u32),
-            enabled: enabled && supported,
             supported,
             last_run_at,
             last_status,
@@ -123,7 +123,8 @@ pub fn save_policy_on_tx(
 ) -> Result<(), String> {
     let now = now_shanghai();
     let now_iso = now.format("%Y-%m-%dT%H:%M:%S+08:00").to_string();
-    let next_due = compute_next_due_iso(&input.frequency, input.interval_minutes, now);
+    let enabled = input.enabled && input.frequency != "off";
+    let next_due = if enabled { compute_next_due_iso(&input.frequency, input.interval_minutes, now) } else { None };
 
     tx.execute(
         "INSERT INTO local_fetch_policies (
@@ -139,7 +140,7 @@ pub fn save_policy_on_tx(
             input.module_id,
             input.frequency,
             input.interval_minutes.map(|v| v as i64),
-            if input.enabled { 1i64 } else { 0i64 },
+            if enabled { 1i64 } else { 0i64 },
             next_due,
             now_iso,
         ],
@@ -280,14 +281,10 @@ pub fn load_snapshot_on_conn(conn: &Connection) -> Result<SyncCenterSnapshot, St
     let cloud_preferences = load_cloud_preferences_on_conn(conn)?;
     let logs = list_sync_logs_on_conn(conn, 80)?;
 
-    let pending_outbox_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sync_outbox
-             WHERE owner_space_id = ?1 AND status IN ('pending', 'failed')",
-            [&space],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let cloud_signed_in = space != crate::shared::db::DEFAULT_OWNER_SPACE_ID;
+    let pending_outbox_count = if cloud_signed_in {
+        crate::features::cloud::review::pending_count(conn, &space, &cloud_preferences)?
+    } else { 0 };
     let open_conflict_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sync_conflicts
@@ -314,13 +311,14 @@ pub fn load_snapshot_on_conn(conn: &Connection) -> Result<SyncCenterSnapshot, St
     let clamped_min = window_min.clamp(10, 160);
     let hh = clamped_min / 60;
     let mm = clamped_min % 60;
-    let auto_sync_window_label = format!("每日 {:02}:{:02}（北京时间错峰窗口）", hh, mm);
+    let auto_sync_window_label = format!("每日 {:02}:{:02} 至 02:40（北京时间）", hh, mm);
 
     Ok(SyncCenterSnapshot {
         policies,
         cloud_preferences,
         logs,
-        pending_outbox_count: pending_outbox_count.max(0) as usize,
+        cloud_signed_in,
+        pending_outbox_count,
         open_conflict_count: open_conflict_count.max(0) as usize,
         auto_sync_window_label,
         cloud_version: cloud_version.max(0) as u64,
@@ -356,67 +354,37 @@ pub fn is_policy_due(
     trigger: &str,
     now: DateTime<FixedOffset>,
 ) -> bool {
-    if !policy.enabled || !policy.supported {
+    if !policy.enabled || !policy.supported || policy.frequency == "off" {
         return false;
     }
-    if trigger != "manual" && policy.last_status.as_deref() == Some("error") {
-        if let Some(last) = policy.last_run_at.as_deref().and_then(|ts| DateTime::parse_from_rfc3339(ts).ok()) {
-            if (now - last).num_minutes() < 10 {
-                return false;
-            }
-            if matches!(policy.frequency.as_str(), "daily_first_open" | "daily_midnight") {
-                return true;
-            }
-        }
+    if trigger == "manual" {
+        return true;
     }
-    let today_prefix = now.format("%Y-%m-%d").to_string();
-    let ran_today = policy.last_run_at.as_deref().is_some_and(|ts| {
-        ts.starts_with(&today_prefix)
-            && policy
-                .last_status
-                .as_deref()
-                .is_some_and(|status| status != "error")
-    });
-    let matches_login = match policy.provider_id.as_str() {
-        "portal" => trigger == "portal_login",
-        "chaoxing" => trigger == "chaoxing_login",
-        "account" => trigger == "portal_login" || trigger == "chaoxing_login",
-        _ => false,
+    let login = match trigger {
+        "chaoxing_login" => policy.provider_id == "chaoxing",
+        "portal_login" => policy.provider_id == "portal",
+        "electricity_login" => matches!(policy.module_id.as_str(), "electricity" | "library_seat"),
+        "app_open" | "timer" => false,
+        _ => return false,
     };
-
+    if !login && !matches!(trigger, "app_open" | "timer") {
+        return false;
+    }
+    let last = policy.last_run_at.as_deref().and_then(|ts| DateTime::parse_from_rfc3339(ts).ok());
+    let failed = policy.last_status.as_deref() == Some("error");
+    if failed && !login && last.is_some_and(|time| now - time < Duration::minutes(10)) {
+        return false;
+    }
+    let ran_today = !failed && last.is_some_and(|time| time.with_timezone(now.offset()).date_naive() == now.date_naive());
     match policy.frequency.as_str() {
-        "off" => false,
-        "manual" => trigger == "manual",
-        "every_login" => matches_login || trigger == "manual",
-        "daily_first_login" => {
-            if trigger == "manual" {
-                return true;
-            }
-            matches_login && !ran_today
-        }
-        "daily_first_open" | "daily_midnight" => {
-            if trigger == "manual" || (policy.frequency == "daily_first_open"
-                && trigger == "chaoxing_login" && policy.provider_id == "chaoxing") {
-                return true;
-            }
-            !ran_today
-        }
+        "every_login" => login,
+        "daily_first_login" => login && !ran_today,
+        "daily_first_open" => (trigger == "app_open" && !ran_today)
+            || (login && policy.provider_id == "chaoxing"),
+        "daily_midnight" => !login && !ran_today,
         "interval" => {
-            if trigger == "manual" {
-                return true;
-            }
-            if trigger == "chaoxing_login" && policy.provider_id == "chaoxing" {
-                return true;
-            }
-            let interval_mins = policy.interval_minutes.unwrap_or(60).clamp(30, 360) as i64;
-            match policy
-                .last_run_at
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            {
-                Some(last) => (now - last) >= Duration::minutes(interval_mins),
-                None => true,
-            }
+            let interval = policy.interval_minutes.unwrap_or(60).clamp(30, 360) as i64;
+            login || last.is_none_or(|time| now - time >= Duration::minutes(interval))
         }
         _ => false,
     }

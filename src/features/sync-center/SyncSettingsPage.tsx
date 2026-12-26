@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
   Cloud,
   History,
   RefreshCw,
-  ShieldCheck,
   Trash2,
 } from "lucide-react";
 import type { AccountSubPageId } from "../../app/navigation";
@@ -13,6 +12,7 @@ import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import { isTauriRuntime } from "../../platform/tauriBridge";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
+import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
 import { SelectField, type SelectFieldOption } from "../../shared/SelectField";
 import {
   clearSyncCenterLogs,
@@ -31,18 +31,39 @@ import "./syncCenter.css";
 type SyncSegmentId = "local" | "cloud" | "logs";
 
 interface SyncSettingsPageProps {
+  initialSegment?: "cloud" | "logs";
   onBack: () => void;
   onOpenSubPage: (page: AccountSubPageId) => void;
   dataRevision?: number;
   onDataChanged?: () => void;
 }
 
+const LOCAL_GROUPS = [
+  { title: "学习通", keys: ["tasks_full", "account_session_check"],
+    note: "获取待办时一并验证账号。同一轮无需重复读取课程列表。" },
+  { title: "教务系统", keys: ["schedule", "exams"],
+    note: "自动获取默认关闭。登录失效后需手动授权，不会自动续期。" },
+  { title: "智慧门户", keys: ["electricity", "library_seat"],
+    note: "电费和座位分别按所选频率获取，不会触发教务查询。" },
+];
+
+const LOG_NAMES: Record<string, string> = {
+  full_backup: "普通同步", record_delta: "同步改动", progress_events: "学习进度",
+  cloud_auth: "云账号", claim_local: "认领访客数据", conflict_resolve: "处理冲突",
+  latest: "从云端恢复", copy: "恢复为副本", overwrite: "覆盖恢复",
+};
+
+const MANUAL_OPTIONS = [
+  { value: "manual", label: "仅手动补取" },
+  { value: "off", label: "关闭" },
+];
+
 const PORTAL_FREQ_OPTIONS: readonly SelectFieldOption[] = [
   { value: "daily_first_login", label: "每日首次登录" },
   { value: "every_login", label: "每次登录" },
   { value: "daily_first_open", label: "每日首次打开" },
   { value: "daily_midnight", label: "每天零点补取" },
-  { value: "manual", label: "不自动刷新" },
+  ...MANUAL_OPTIONS,
 ];
 
 const CHAOXING_FREQ_OPTIONS: readonly SelectFieldOption[] = [
@@ -52,36 +73,32 @@ const CHAOXING_FREQ_OPTIONS: readonly SelectFieldOption[] = [
   { value: "interval:360", label: "每次登录 + 每 6 小时" },
   { value: "daily_first_open", label: "每次登录 + 每日首次打开" },
   { value: "every_login", label: "仅每次登录" },
-  { value: "manual", label: "不自动刷新" },
+  ...MANUAL_OPTIONS,
 ];
 
 const SESSION_CHECK_FREQ_OPTIONS: readonly SelectFieldOption[] = [
-  { value: "daily_first_open", label: "每日首次打开" },
+  { value: "daily_first_open", label: "每次登录 + 每日首次打开" },
   { value: "daily_first_login", label: "每日首次登录" },
   { value: "every_login", label: "每次登录" },
   { value: "daily_midnight", label: "每天零点补检" },
-  { value: "interval:30", label: "每 30 分钟" },
-  { value: "interval:60", label: "每 60 分钟" },
-  { value: "interval:120", label: "每 120 分钟" },
-  { value: "interval:360", label: "每 6 小时" },
-  { value: "manual", label: "仅手动检查" },
+  { value: "interval:30", label: "每次登录 + 每 30 分钟" },
+  { value: "interval:60", label: "每次登录 + 每 60 分钟" },
+  { value: "interval:120", label: "每次登录 + 每 120 分钟" },
+  { value: "interval:360", label: "每次登录 + 每 6 小时" },
+  ...MANUAL_OPTIONS,
 ];
 
 function policySelectValue(policy: LocalFetchPolicyView): string {
-  if (
-    (policy.providerId === "chaoxing" ||
-      policy.moduleId === "account_session_check") &&
-    policy.frequency === "interval"
-  ) {
-    return `interval:${policy.intervalMinutes ?? 60}`;
-  }
-  if (policy.frequency === "off") return "manual";
+  if (!policy.enabled || policy.frequency === "off") return "off";
+  if (policy.frequency === "interval") return `interval:${policy.intervalMinutes ?? 60}`;
   return policy.frequency;
 }
 
 function formatShortTime(iso: string | null): string {
   if (!iso) return "尚未运行";
-  return iso.replace("T", " ").slice(0, 16);
+  const time = Date.parse(iso);
+  if (!Number.isFinite(time)) return iso;
+  return new Date(time + 8 * 3600_000).toISOString().slice(0, 16).replace("T", " ");
 }
 
 function statusBadgeLabel(status: string | null): { text: string; critical: boolean } {
@@ -100,12 +117,19 @@ function statusBadgeLabel(status: string | null): { text: string; critical: bool
 }
 
 export function SyncSettingsPage({
+  initialSegment,
   onBack,
   onOpenSubPage,
   dataRevision = 0,
   onDataChanged,
 }: SyncSettingsPageProps) {
-  const [segment, setSegment] = useState<SyncSegmentId>("local");
+  const caps = SCHOOL_MANIFEST.capabilities;
+  const isWeb = !isTauriRuntime();
+  const tabs: [SyncSegmentId, string][] = [];
+  if (!isWeb) tabs.push(["local", "本机获取"]);
+  if (caps.cloudSync) tabs.push(["cloud", "云端同步"]);
+  tabs.push(["logs", "最近记录"]);
+  const [segment, setSegment] = useState<SyncSegmentId>(initialSegment ?? tabs[0][0]);
   const [snapshot, setSnapshot] = useState<SyncCenterSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
   const [runningDue, setRunningDue] = useState(false);
@@ -113,10 +137,15 @@ export function SyncSettingsPage({
     null
   );
 
-  const isWeb = !isTauriRuntime();
+  const working = busy || runningDue;
+  const [loadFailed, setLoadFailed] = useState(false);
+  const requestSeq = useRef(0);
 
   const loadSnapshot = useCallback(async () => {
+    const seq = ++requestSeq.current;
     const res = await getSyncCenterSnapshot();
+    if (seq !== requestSeq.current) return;
+    setLoadFailed(!res.ok);
     if (res.ok && res.data) {
       setSnapshot(res.data);
     } else if (!res.ok) {
@@ -138,6 +167,7 @@ export function SyncSettingsPage({
       frequency = rawVal as FetchFrequency;
     }
 
+    requestSeq.current++;
     setBusy(true);
     try {
       const res = await updateFetchPolicy({
@@ -162,8 +192,8 @@ export function SyncSettingsPage({
     try {
       const res = await runDueLocalFetches("manual");
       if (res.ok && res.data) {
-        setNotice({ message: res.data.summary, tone: "info" });
-        if (res.data.executedModules.length > 0 && onDataChanged) {
+        setNotice({ message: res.message, tone: res.data.failedModules.length ? "error" : "info" });
+        if ((res.data.executedModules.length || res.data.failedModules.length) && onDataChanged) {
           onDataChanged?.();
         } else {
           await loadSnapshot();
@@ -182,6 +212,7 @@ export function SyncSettingsPage({
       ...current,
       [key]: !current[key],
     };
+    requestSeq.current++;
     setBusy(true);
     try {
       const res = await updateCloudSyncPreferences(next);
@@ -197,6 +228,7 @@ export function SyncSettingsPage({
   };
 
   const handleClearLogs = async () => {
+    requestSeq.current++;
     setBusy(true);
     try {
       const res = await clearSyncCenterLogs();
@@ -213,14 +245,27 @@ export function SyncSettingsPage({
 
   const supportedPolicies = (snapshot?.policies ?? []).filter((p) => p.supported);
   const prefs = snapshot?.cloudPreferences ?? createDefaultCloudSyncScope();
-  const caps = SCHOOL_MANIFEST.capabilities;
+  const toggle = (key: keyof CloudSyncScopePreferences, title: string, note?: string) => (
+    <div className="sync-row">
+      <div className="sync-row__main">
+        <span className="sync-row__title">{title}</span>
+        {note && <span className="sync-row__meta">{note}</span>}
+      </div>
+      <button type="button" role="switch" aria-checked={prefs[key]} aria-label={title} className="sync-switch"
+        disabled={working || (key !== "cloudSyncEnabled" && !prefs.cloudSyncEnabled)
+          || (key === "autoProgressSync" && !prefs.questionBank)}
+        onClick={() => void handleToggleCloudPref(key)}>
+        <span className="sync-switch__thumb" />
+      </button>
+    </div>
+  );
 
   return (
     <div className="sync-center-page">
       <header className="subpage-topbar">
         <button type="button" className="subpage-topbar__back" onClick={onBack}>
           <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-          <span>个人中心</span>
+          <span>{initialSegment ? "云服务" : "个人中心"}</span>
         </button>
         <h1 className="subpage-topbar__title">自动获取与同步</h1>
         <div className="subpage-topbar__right">
@@ -228,7 +273,7 @@ export function SyncSettingsPage({
             <button
               type="button"
               className="subpage-topbar__action"
-              disabled={runningDue}
+              disabled={working || !supportedPolicies.some(p => p.enabled)}
               onClick={() => void handleRunDueNow()}
             >
               <RefreshCw size={14} strokeWidth={2} aria-hidden="true" />
@@ -239,7 +284,7 @@ export function SyncSettingsPage({
             <button
               type="button"
               className="subpage-topbar__action"
-              disabled={busy}
+              disabled={working}
               onClick={() => void handleClearLogs()}
             >
               <Trash2 size={14} strokeWidth={2} aria-hidden="true" />
@@ -255,410 +300,169 @@ export function SyncSettingsPage({
         onClose={() => setNotice(null)}
       />
 
-      <div className="sync-segmented" role="tablist" aria-label="同步设置分段">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={segment === "local"}
-          className={`sync-segmented__item${segment === "local" ? " is-active" : ""}`}
-          onClick={() => setSegment("local")}
-        >
-          本机获取
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={segment === "cloud"}
-          className={`sync-segmented__item${segment === "cloud" ? " is-active" : ""}`}
-          onClick={() => setSegment("cloud")}
-        >
-          云端同步
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={segment === "logs"}
-          className={`sync-segmented__item${segment === "logs" ? " is-active" : ""}`}
-          onClick={() => setSegment("logs")}
-        >
-          最近记录
-        </button>
+      <div className="sync-segmented" role="group" aria-label="同步设置">
+        {tabs.map(([id, title]) => (
+          <button key={id} type="button" aria-pressed={segment === id}
+            className={`sync-segmented__item${segment === id ? " is-active" : ""}`}
+            onClick={() => setSegment(id)}>
+            {title}
+          </button>
+        ))}
       </div>
 
-      {segment === "local" && (
+      {!snapshot ? (
+        <EmptyStateCard
+          busy={!loadFailed}
+          tone={loadFailed ? "error" : "surface"}
+          icon={<RefreshCw size={18} />}
+          title={loadFailed ? "无法读取设置" : "正在读取设置"}
+          description={loadFailed ? "请检查本机状态后重试" : "正在读取此设备上的频率和同步范围"}
+          actions={
+            loadFailed
+              ? [
+                  {
+                    label: "重试",
+                    onClick: () => {
+                      setLoadFailed(false);
+                      setNotice(null);
+                      void loadSnapshot();
+                    },
+                  },
+                ]
+              : undefined
+          }
+        />
+      ) : segment === "local" ? (
         <section className="sync-panel" aria-label="本机自动获取策略">
-          <div className="sync-note">
-            本机自动获取与会话检查仅与本校教务或学习通直连，<strong>零 Appwrite 云端请求、不消耗云同步额度</strong>。
-            系统休眠或离线期间错过的任务会在恢复运行后自动补取；选择「不自动刷新」或「仅手动检查」后，只会在你手动刷新或补取时执行。
-          </div>
-
-          {isWeb ? (
-            <EmptyStateCard
-              icon={<ShieldCheck size={18} strokeWidth={1.9} />}
-              title="网页端不接管校园系统登录"
-              description="为了保护校园账号与会话安全，网页版仅查看云端已授权同步的只读副本；教务与学习通自动获取请在桌面端或 Android 客户端配置。"
-            />
-          ) : supportedPolicies.length === 0 ? (
-            <EmptyStateCard
-              icon={<RefreshCw size={18} strokeWidth={1.9} />}
-              title="当前学校未开启可自动获取的校园模块"
-              description="题库练习、倒计时与云端同步仍可独立使用。"
-            />
-          ) : (
-            <div className="sync-card">
-              <div className="sync-card__header">
-                <div>
-                  <h2 className="sync-card__title">校园数据获取与检查频率</h2>
-                  <p className="sync-card__desc">
-                    已按当前学校能力清单（{SCHOOL_MANIFEST.schoolName}）自动匹配模块
-                  </p>
+          <p className="sync-note">
+            本机直接从校园系统获取数据，不消耗云端额度。立即补取只运行已登录且未关闭的项目。
+          </p>
+          {runningDue && <InlineSyncProgress message="正在按当前策略补取本机校园数据…" />}
+          {!supportedPolicies.length && (
+            <EmptyStateCard icon={<RefreshCw size={18} />} title="本校暂无可自动获取的项目"
+              description="仍可使用题库练习和倒计时。" />
+          )}
+          {LOCAL_GROUPS.map(group => {
+            const rows = group.keys.map(key => supportedPolicies.find(p => p.moduleId === key))
+              .filter((p): p is LocalFetchPolicyView => !!p);
+            if (!rows.length) return null;
+            return (
+              <section className="sync-card" key={group.title}>
+                <div className="sync-card__header">
+                  <div>
+                    <h2 className="sync-card__title">{group.title}</h2>
+                    <p className="sync-card__desc">{group.note}</p>
+                  </div>
                 </div>
-              </div>
-              <div className="sync-list">
-                {supportedPolicies.map((policy) => {
+                {rows.map(policy => {
                   const badge = statusBadgeLabel(policy.lastStatus);
-                  const options =
-                    policy.moduleId === "account_session_check"
-                      ? SESSION_CHECK_FREQ_OPTIONS
-                      : policy.providerId === "chaoxing"
-                        ? CHAOXING_FREQ_OPTIONS
-                        : PORTAL_FREQ_OPTIONS;
+                  const options = policy.moduleId === "account_session_check" ? SESSION_CHECK_FREQ_OPTIONS
+                    : policy.providerId === "chaoxing" ? CHAOXING_FREQ_OPTIONS : PORTAL_FREQ_OPTIONS;
                   return (
-                    <div key={policy.moduleId} className="sync-row">
+                    <div key={policy.moduleId} className="sync-row sync-row--policy">
                       <div className="sync-row__main">
-                        <div className="sync-row__title-line">
-                          <span className="sync-row__title">{policy.label}</span>
-                          <span
-                            className={`sync-badge${badge.critical ? " sync-badge--critical" : ""}`}
-                          >
-                            {badge.text}
-                          </span>
-                        </div>
-                        {policy.moduleId === "account_session_check" && (
-                          <span className="sync-row__meta">
-                            检查教务、电费/座位与学习通会话是否失效，异常会同步到首页提醒
-                          </span>
-                        )}
+                        <span className="sync-row__title">{policy.label}</span>
                         <span className="sync-row__meta tabular">
-                          上次运行：{formatShortTime(policy.lastRunAt)}
-                          {policy.lastMessage ? ` · ${policy.lastMessage}` : ""}
+                          {formatShortTime(policy.lastRunAt)}{policy.lastRunAt && ` · ${badge.text}`}
                         </span>
+                        {badge.critical && policy.lastMessage && <span className="sync-row__meta">{policy.lastMessage}</span>}
                       </div>
-                      <div className="sync-row__controls">
-                        <div className="sync-row__select">
-                          <SelectField
-                            value={policySelectValue(policy)}
-                            options={options}
-                            size="sm"
-                            ariaLabel={`${policy.label}获取频率`}
-                            disabled={busy}
-                            onChange={(val) => void handleChangePolicy(policy, val)}
-                          />
-                        </div>
+                      <div className="sync-row__select">
+                        <SelectField value={policySelectValue(policy)} options={options} size="sm"
+                          ariaLabel={`${policy.label}频率`} disabled={working}
+                          onChange={val => void handleChangePolicy(policy, val)} />
                       </div>
                     </div>
                   );
                 })}
+              </section>
+            );
+          })}
+        </section>
+      ) : segment === "cloud" ? (
+        <section className="sync-panel" aria-label="云端同步设置">
+          <button type="button" className="sync-quick-link" onClick={() => onOpenSubPage("cloud-account")}>
+            <Cloud size={19} aria-hidden="true" />
+            <div className="sync-row__main">
+              <div className="sync-quick-link__title">{snapshot.cloudSignedIn ? "云账号与同步" : "登录云账号"}</div>
+              <div className="sync-quick-link__desc tabular">
+                {!snapshot.cloudSignedIn ? "登录后设置此设备的同步范围"
+                  : !snapshot.cloudVersion ? "在云服务页进行首次上传或恢复"
+                  : `本机 v${snapshot.cloudVersion} · ${snapshot.pendingOutboxCount} 项待同步`}
               </div>
             </div>
+            <ChevronRight size={16} aria-hidden="true" />
+          </button>
+          {snapshot.cloudSignedIn && (
+            <>
+              <section className="sync-card">
+                {toggle("cloudSyncEnabled", "开启云端同步", "只对当前账号和设备生效。关闭后保留已有备份。")}
+                {toggle("autoNightlySync", "夜间自动同步改动",
+                  snapshot.autoSyncWindowLabel + "，有改动时每天最多自动上传一次。")}
+                {toggle("autoProgressSync", "自动同步学习进度", prefs.questionBank
+                  ? "有新答题记录时，至少间隔 10 分钟上传，使用独立额度。" : "请先开启题库与学习进度同步。")}
+              </section>
+              <section className="sync-card">
+                <div className="sync-card__header">
+                  <div>
+                    <h2 className="sync-card__title">个人数据</h2>
+                    <p className="sync-card__desc">开启云端同步后，倒计时随普通改动一起上传。</p>
+                  </div>
+                </div>
+                {toggle("questionBank", "题库与学习进度", "包括收藏、笔记、错题、复习计划和模拟考试。")}
+                {!isWeb && toggle("preferences", "应用偏好", "主题设置仅保存在本机。")}
+              </section>
+              {!isWeb && (caps.schedule || caps.exams || caps.tasks || caps.electricity || caps.librarySeat) && (
+                <section className="sync-card">
+                  <div className="sync-card__header">
+                    <div>
+                      <h2 className="sync-card__title">校园数据</h2>
+                      <p className="sync-card__desc">只上传本机已获取的内容。开启后不会触发校园登录或抓取。</p>
+                    </div>
+                  </div>
+                  {caps.schedule && toggle("schedule", "课表", "包括学期设置和手动课程。")}
+                  {caps.exams && toggle("exams", "考试安排")}
+                  {caps.tasks && toggle("tasks", "学习通待办", "不上传带登录参数的链接。")}
+                  {caps.electricity && toggle("electricitySummary", "电费摘要", "不含房间号和充值流水。")}
+                  {caps.librarySeat && toggle("librarySeatSummary", "座位状态摘要", "不含预约凭证。")}
+                </section>
+              )}
+              <p className="sync-note">
+                {isWeb ? "网页版只查看已恢复的校园数据。请在 Windows 或 Android 设置校园数据的获取和上传。" :
+                  "校园账号、密码和登录凭证不上传。关闭分类只会停止同步，已有数据可在备份与恢复中清除。"}
+              </p>
+              {snapshot.openConflictCount > 0 && <button type="button" className="btn-secondary"
+                onClick={() => onOpenSubPage("sync-conflicts")}>
+                处理 {snapshot.openConflictCount} 项同步冲突
+              </button>}
+            </>
           )}
         </section>
-      )}
-
-      {segment === "cloud" && (
-        <section className="sync-panel" aria-label="云端同步范围与隐私边界">
-          <div className="sync-quick-links">
-            <button
-              type="button"
-              className="sync-quick-link"
-              onClick={() => onOpenSubPage("cloud-account")}
-            >
-              <div>
-                <div className="sync-quick-link__title">云账号与额度</div>
-                <div className="sync-quick-link__desc tabular">
-                  本地版本 v{snapshot?.cloudVersion ?? 0} · 待传{" "}
-                  {snapshot?.pendingOutboxCount ?? 0}
-                </div>
-              </div>
-              <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="sync-quick-link"
-              onClick={() => onOpenSubPage("backup-restore")}
-            >
-              <div>
-                <div className="sync-quick-link__title">云端备份与恢复</div>
-                <div className="sync-quick-link__desc">
-                  管理历史恢复点与校园数据清理
-                </div>
-              </div>
-              <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
-            </button>
-          </div>
-
-          <div className="sync-card">
-            <div className="sync-card__header">
-              <div>
-                <h2 className="sync-card__title">同步总开关与错峰计划</h2>
-                <p className="sync-card__desc tabular">
-                  {snapshot?.autoSyncWindowLabel ?? "每日 00:30（北京时间错峰窗口）"} ·
-                  默认完整备份 1 次/天 + 学习进度 3 次/天
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={prefs.cloudSyncEnabled}
-                aria-label="开启云端同步"
-                className="sync-switch"
-                disabled={busy}
-                onClick={() => void handleToggleCloudPref("cloudSyncEnabled")}
-              >
-                <span className="sync-switch__thumb" />
-              </button>
-            </div>
-
-            <div className="sync-list">
-              <div className="sync-row">
-                <div className="sync-row__main">
-                  <span className="sync-row__title">每日错峰自动完整备份</span>
-                  <span className="sync-row__meta">
-                    应用打开或回到前台时检查，北京时间错峰窗口内每天最多自动执行一次
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={prefs.autoNightlySync}
-                  aria-label="每日错峰自动完整备份"
-                  className="sync-switch"
-                  disabled={busy || !prefs.cloudSyncEnabled}
-                  onClick={() => void handleToggleCloudPref("autoNightlySync")}
-                >
-                  <span className="sync-switch__thumb" />
-                </button>
-              </div>
-
-              <div className="sync-row">
-                <div className="sync-row__main">
-                  <span className="sync-row__title">自动同步学习进度</span>
-                  <span className="sync-row__meta">
-                    存在未同步事件时最多每 10 分钟尝试一次，仍受每日额度限制
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={prefs.autoProgressSync}
-                  aria-label="自动同步学习进度"
-                  className="sync-switch"
-                  disabled={busy || !prefs.cloudSyncEnabled}
-                  onClick={() => void handleToggleCloudPref("autoProgressSync")}
-                >
-                  <span className="sync-switch__thumb" />
-                </button>
-              </div>
-
-              <div className="sync-row">
-                <div className="sync-row__main">
-                  <span className="sync-row__title">题库、错题、收藏、笔记与复习计划</span>
-                  <span className="sync-row__meta">
-                    开启云同步后默认启用；模拟考试进度与追加式答题事件跨设备合并
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={prefs.questionBank}
-                  aria-label="同步个人题库与学习进度"
-                  className="sync-switch"
-                  disabled={busy || !prefs.cloudSyncEnabled}
-                  onClick={() => void handleToggleCloudPref("questionBank")}
-                >
-                  <span className="sync-switch__thumb" />
-                </button>
-              </div>
-
-              {caps.schedule && (
-                <div className="sync-row">
-                  <div className="sync-row__main">
-                    <span className="sync-row__title">课表、学期设置与手动课程</span>
-                    <span className="sync-row__meta">
-                      默认关闭；同步洁净脱敏副本，不含学号与教务登录态
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={prefs.schedule}
-                    aria-label="同步课表"
-                    className="sync-switch"
-                    disabled={busy || !prefs.cloudSyncEnabled}
-                    onClick={() => void handleToggleCloudPref("schedule")}
-                  >
-                    <span className="sync-switch__thumb" />
-                  </button>
-                </div>
-              )}
-
-              {caps.exams && (
-                <div className="sync-row">
-                  <div className="sync-row__main">
-                    <span className="sync-row__title">考试安排</span>
-                    <span className="sync-row__meta">默认关闭；仅同步课程、考场与时间副本</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={prefs.exams}
-                    aria-label="同步考试安排"
-                    className="sync-switch"
-                    disabled={busy || !prefs.cloudSyncEnabled}
-                    onClick={() => void handleToggleCloudPref("exams")}
-                  >
-                    <span className="sync-switch__thumb" />
-                  </button>
-                </div>
-              )}
-
-              {caps.tasks && (
-                <div className="sync-row">
-                  <div className="sync-row__main">
-                    <span className="sync-row__title">学习通待办</span>
-                    <span className="sync-row__meta">
-                      默认关闭；自动剥离含登录参数的跳转链接 action_url
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={prefs.tasks}
-                    aria-label="同步学习通待办"
-                    className="sync-switch"
-                    disabled={busy || !prefs.cloudSyncEnabled}
-                    onClick={() => void handleToggleCloudPref("tasks")}
-                  >
-                    <span className="sync-switch__thumb" />
-                  </button>
-                </div>
-              )}
-
-              {caps.electricity && (
-                <div className="sync-row">
-                  <div className="sync-row__main">
-                    <span className="sync-row__title">电费余额摘要</span>
-                    <span className="sync-row__meta">
-                      默认关闭；仅同步余电与预计天数，永久排除房间号与充值流水
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={prefs.electricitySummary}
-                    aria-label="同步电费余额摘要"
-                    className="sync-switch"
-                    disabled={busy || !prefs.cloudSyncEnabled}
-                    onClick={() => void handleToggleCloudPref("electricitySummary")}
-                  >
-                    <span className="sync-switch__thumb" />
-                  </button>
-                </div>
-              )}
-
-              {caps.librarySeat && (
-                <div className="sync-row">
-                  <div className="sync-row__main">
-                    <span className="sync-row__title">图书馆座位状态摘要</span>
-                    <span className="sync-row__meta">
-                      默认关闭；仅同步状态摘要，永久排除预约凭证与操作接口参数
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={prefs.librarySeatSummary}
-                    aria-label="同步图书馆座位状态摘要"
-                    className="sync-switch"
-                    disabled={busy || !prefs.cloudSyncEnabled}
-                    onClick={() => void handleToggleCloudPref("librarySeatSummary")}
-                  >
-                    <span className="sync-switch__thumb" />
-                  </button>
-                </div>
-              )}
-
-              <div className="sync-row">
-                <div className="sync-row__main">
-                  <span className="sync-row__title">应用偏好设置</span>
-              <span className="sync-row__meta">默认关闭，主题仅保存在本机</span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={prefs.preferences}
-                  aria-label="同步应用偏好"
-                  className="sync-switch"
-                  disabled={busy || !prefs.cloudSyncEnabled}
-                  onClick={() => void handleToggleCloudPref("preferences")}
-                >
-                  <span className="sync-switch__thumb" />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="sync-note sync-note--locked">
-            <strong>永久禁止上传（不可开启）：</strong>
-            教务/学习通登录状态、校园账号、密码、Cookie、Token、WebView 会话、验证码、原始接口响应、诊断日志及整库 SQLite 文件永远仅留存在当前设备。
-          </div>
-
-          {(snapshot?.openConflictCount ?? 0) > 0 && (
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => onOpenSubPage("sync-conflicts")}
-            >
-              <Cloud size={15} strokeWidth={2} aria-hidden="true" />
-              <span>查看并解决 {snapshot?.openConflictCount} 项同步冲突</span>
-            </button>
-          )}
-        </section>
-      )}
-
-      {segment === "logs" && (
+      ) : (
         <section className="sync-panel" aria-label="最近同步与获取记录">
-          {(snapshot?.logs.length ?? 0) === 0 ? (
-            <EmptyStateCard
-              icon={<History size={18} strokeWidth={1.9} />}
-              title="暂无同步记录"
-              description="执行本机自动获取、云端同步或恢复操作后，最近 200 条状态摘要会记录在此处。"
-            />
+          {!snapshot.logs.length ? (
+            <EmptyStateCard icon={<History size={18} />} title="暂无同步记录"
+              description="最近的获取、同步和恢复记录会显示在这里。" />
           ) : (
             <div className="sync-card">
-              <div className="sync-list">
-                {snapshot?.logs.map((log) => {
-                  const badge = statusBadgeLabel(log.status);
-                  return (
-                    <div key={log.id} className="sync-log-row">
-                      <div className="sync-row__main">
-                        <div className="sync-row__title-line">
-                          <span className="sync-row__title">{log.moduleId}</span>
-                          <span
-                            className={`sync-badge${badge.critical ? " sync-badge--critical" : ""}`}
-                          >
-                            {badge.text}
-                          </span>
-                        </div>
-                        <span className="sync-row__meta">{log.detail}</span>
+              {snapshot.logs.map(log => {
+                const badge = statusBadgeLabel(log.status);
+                return (
+                  <div key={log.id} className="sync-log-row">
+                    <div className="sync-row__main">
+                      <div className="sync-row__title-line">
+                        <span className="sync-row__title">
+                          {supportedPolicies.find(p => p.moduleId === log.moduleId)?.label ??
+                            LOG_NAMES[log.moduleId] ?? log.moduleId}
+                        </span>
+                        <span className={`sync-badge${badge.critical ? " sync-badge--critical" : ""}`}>{badge.text}</span>
                       </div>
-                      <span className="sync-log-row__time tabular">
-                        {formatShortTime(log.createdAt)}
-                      </span>
+                      <span className="sync-row__meta">{log.detail}</span>
                     </div>
-                  );
-                })}
-              </div>
+                    <time className="sync-log-row__time tabular" dateTime={log.createdAt}>{formatShortTime(log.createdAt)}</time>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>

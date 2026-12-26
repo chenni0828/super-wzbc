@@ -4,9 +4,9 @@ use super::models::{
 };
 use super::packager::{
     apply_restore_bundle_on_tx, build_full_whitelist_bundle_for_space_on_conn,
-    decode_and_verify_backup, hex_sha256, CLOUD_BUNDLE_SCHEMA_VERSION,
+    hex_sha256, CLOUD_BUNDLE_SCHEMA_VERSION,
 };
-use super::service;
+use super::{delta, service};
 use crate::features::sync_center::models::CloudSyncScopePreferences;
 use crate::shared::db::ensure_sync_state_row;
 use crate::shared::storage::AppState;
@@ -26,7 +26,7 @@ struct PreparedReview {
     owner_space_id: String,
     remote_head_version: u64,
     remote_file_id: Option<String>,
-    remote_sha: Option<String>,
+    guest_only: bool,
     local_bundle: super::models::CloudSyncBundle,
     remote_bundle: Option<super::models::CloudSyncBundle>,
     guest_bundle: super::models::CloudSyncBundle,
@@ -57,7 +57,13 @@ fn previews() -> &'static Mutex<HashMap<String, PreparedReview>> {
     PREVIEWS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn review_prefs() -> CloudSyncScopePreferences {
+pub(super) fn clear_previews() {
+    if let Ok(mut map) = previews().lock() {
+        map.clear();
+    }
+}
+
+pub(super) fn review_prefs() -> CloudSyncScopePreferences {
     CloudSyncScopePreferences {
         cloud_sync_enabled: true,
         question_bank: true,
@@ -132,7 +138,17 @@ fn collect_entities(bundle: &super::models::CloudSyncBundle) -> Vec<EntitySnapsh
             .collect();
         questions.sort_by_key(|q| string_field(q, "id"));
         let questions_hash = hash_value(&json!(questions));
-        let raw = json!({ "bank": bank, "questions": questions });
+        let related = |rows: &[Value]| rows.iter().filter(|r| r["bankId"] == id)
+            .cloned().collect::<Vec<_>>();
+        let sessions = related(&bundle.exam_sessions);
+        let exam_ids: HashSet<_> = sessions.iter().filter_map(|r| r["id"].as_str()).collect();
+        let items: Vec<_> = bundle.exam_items.iter().filter(|r| r["examId"].as_str()
+            .is_some_and(|key| exam_ids.contains(key))).collect();
+        let raw = json!({
+            "bank": bank, "questions": questions, "learningEvents": related(&bundle.learning_events),
+            "questionStates": related(&bundle.question_states), "examSessions": sessions,
+            "examItems": items, "bankExamLinks": related(&bundle.bank_exam_links),
+        });
         let updated_at = max_timestamp(
             std::iter::once(bank.get("updatedAt").and_then(Value::as_str).map(str::to_string))
                 .chain(questions.iter().map(|q| {
@@ -150,6 +166,8 @@ fn collect_entities(bundle: &super::models::CloudSyncBundle) -> Vec<EntitySnapsh
                 "description": bank.get("description").cloned().unwrap_or(Value::Null),
                 "questionCount": raw["questions"].as_array().map(Vec::len).unwrap_or(0),
                 "questionsHash": questions_hash,
+                "learningEventCount": raw["learningEvents"].as_array().map(Vec::len),
+                "examCount": raw["examSessions"].as_array().map(Vec::len),
             }),
             raw,
         });
@@ -379,9 +397,9 @@ fn compare_entities(
 
     for entity in local {
         match remote_map.get(&(entity.category, entity.entity_id.as_str())) {
-            None => push(entity, "local_only", None, "keep_local"),
+            None => push(entity, "local_only", None, if source_space == "local" { "skip" } else { "keep_local" }),
             Some(remote_entity) if remote_entity.hash == entity.hash => {}
-            Some(remote_entity) => push(entity, "different", Some(remote_entity), "keep_both"),
+            Some(remote_entity) => push(entity, "different", Some(remote_entity), "skip"),
         }
     }
 
@@ -484,6 +502,11 @@ fn mini_bundle_for_entity(
                 bundle.banks.push(bank);
             }
             bundle.questions = array(&entity.raw, "questions");
+            bundle.learning_events = array(&entity.raw, "learningEvents");
+            bundle.question_states = array(&entity.raw, "questionStates");
+            bundle.exam_sessions = array(&entity.raw, "examSessions");
+            bundle.exam_items = array(&entity.raw, "examItems");
+            bundle.bank_exam_links = array(&entity.raw, "bankExamLinks");
         }
         "countdown" => bundle.countdowns.push(entity.raw.clone()),
         "schedule_course" | "schedule_unscheduled" => {
@@ -572,6 +595,10 @@ fn delete_entity_on_tx(
 ) -> Result<(), String> {
     match category {
         "bank" => {
+            for table in ["qb_learning_events", "qb_question_states", "qb_exam_sessions", "qb_practice_sessions", "qb_review_logs"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE owner_space_id=?1 AND bank_id=?2"),
+                    params![space, entity_id]).map_err(|e| e.to_string())?;
+            }
             tx.execute(
                 "DELETE FROM qb_bank_exam_links WHERE owner_space_id = ?1 AND bank_id = ?2",
                 params![space, entity_id],
@@ -642,47 +669,6 @@ fn delete_entity_on_tx(
     Ok(())
 }
 
-fn merge_learning_events_on_tx(
-    tx: &rusqlite::Transaction<'_>,
-    space: &str,
-    events: &[Value],
-) -> Result<(), String> {
-    for event in events {
-        let Some(event_id) = event.get("eventId").and_then(Value::as_str) else {
-            continue;
-        };
-        tx.execute(
-            "INSERT OR IGNORE INTO qb_learning_events (
-                 event_id, owner_space_id, device_id, bank_id, question_id, event_type,
-                 target_event_id, source_mode, rating, result, bool_value, occurred_at, synced_batch_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                event_id,
-                space,
-                event.get("deviceId").and_then(Value::as_str).unwrap_or("cloud"),
-                event.get("bankId").and_then(Value::as_str).unwrap_or_default(),
-                event.get("questionId").and_then(Value::as_str).unwrap_or_default(),
-                event.get("eventType").and_then(Value::as_str).unwrap_or("answer"),
-                event.get("targetEventId").and_then(Value::as_str),
-                event.get("sourceMode").and_then(Value::as_str),
-                event.get("rating").and_then(Value::as_i64),
-                event.get("result").and_then(Value::as_str),
-                event
-                    .get("boolValue")
-                    .and_then(Value::as_bool)
-                    .map(|value| if value { 1i64 } else { 0i64 }),
-                event
-                    .get("occurredAt")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                event.get("syncedBatchId").and_then(Value::as_str),
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
 const OWNER_SPACE_TABLES: &[&str] = &[
     "task_local_actions",
     "qb_review_logs",
@@ -719,6 +705,12 @@ fn clear_owner_space_on_tx(
     tx: &rusqlite::Transaction<'_>,
     space: &str,
 ) -> Result<(), String> {
+    if crate::shared::db::active_owner_space_id(tx)? != space {
+        return Err("账号已切换，请重新确认".into());
+    }
+    if pending_count(tx, space, &review_prefs())? > 0 {
+        return Err("仍有未同步的数据，请先同步或选择保留在本机".into());
+    }
     for table in OWNER_SPACE_TABLES {
         tx.execute(
             &format!("DELETE FROM {table} WHERE owner_space_id = ?1"),
@@ -729,67 +721,53 @@ fn clear_owner_space_on_tx(
     Ok(())
 }
 
-fn unsynced_count_on_conn(conn: &Connection, space: &str) -> Result<usize, String> {
-    let outbox: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sync_outbox
-             WHERE owner_space_id = ?1 AND status IN ('pending', 'failed')",
-            [space],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    let events: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM qb_learning_events
-             WHERE owner_space_id = ?1 AND synced_batch_id IS NULL",
-            [space],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    Ok((outbox.max(0) + events.max(0)) as usize)
+pub(crate) fn pending_count(
+    conn: &Connection, space: &str, prefs: &CloudSyncScopePreferences,
+) -> Result<usize, String> {
+    let outstanding: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sync_outbox WHERE owner_space_id=?1
+         AND status IN ('pending','failed','sending')", [space], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    let bundle = build_full_whitelist_bundle_for_space_on_conn(conn, space, prefs)?;
+    let index = delta::load(conn, space)?.unwrap_or_default();
+    let (_, patch) = delta::changes(&json!(bundle), index, None, prefs.exams)?;
+    let mut pending = 0;
+    if let Some(patch) = patch {
+        for kind in ["upsert", "remove"] {
+            for entries in patch[kind].as_object().into_iter().flat_map(|o| o.values()) {
+                pending += entries.as_array().map_or(0, Vec::len);
+            }
+        }
+        pending += patch["values"].as_object().map_or(0, |o| o.len());
+    }
+    Ok(pending.max(outstanding.max(0) as usize))
 }
 
-pub async fn prepare_login_review(state: &AppState) -> ApiResponse<LoginReviewPreview> {
+pub async fn prepare_login_review(state: &AppState, guest_only: bool) -> ApiResponse<LoginReviewPreview> {
     let session = match current_session(state).await {
         Ok(session) => session,
         Err(message) => return ApiResponse::validation_error(message),
     };
-    let status = service::get_status(state, true).await;
-    if !status.ok {
-        return ApiResponse::err(status.code, status.message);
-    }
-    let Some(overview) = status.data else {
-        return ApiResponse::internal_error("读取云服务状态失败");
-    };
-    let latest_info = overview
-        .backups
-        .iter()
-        .max_by_key(|backup| backup.version)
-        .map(|backup| {
-            (
-                backup.file_id.clone(),
-                backup.content_sha256.clone(),
-                backup.version,
-            )
-        });
     let mut remote_bundle = None;
     let mut remote_file_id = None;
-    let mut remote_sha = None;
-    let mut latest_version = 0;
-    if let Some((file_id, content_sha, version)) = latest_info {
-        remote_file_id = Some(file_id.clone());
-        latest_version = version;
-        let (b64, sha) = match service::download_backup_payload(state, &file_id).await {
-            Ok(value) => value,
-            Err(error) => return ApiResponse::err(error.code, error.message),
+    let mut remote_head_version = 0;
+    if !guest_only {
+        let status = service::get_status(state, true).await;
+        let Some(overview) = status.data else {
+            return ApiResponse::err(status.code, status.message);
         };
-        remote_sha = sha.clone().or(Some(content_sha));
-        match decode_and_verify_backup(&file_id, &b64, remote_sha.as_deref()) {
-            Ok((bundle, _)) => remote_bundle = Some(bundle),
-            Err(error) => return ApiResponse::backup_invalid(error),
+        let Some(version) = overview.remote_cloud_version else {
+            return ApiResponse::validation_error("无法确认云端版本，已保留本机数据");
+        };
+        remote_head_version = version;
+        if let Some(backup) = overview.backups.iter().max_by_key(|b| b.version) {
+            remote_file_id = Some(backup.file_id.clone());
+            match service::verified_bundle(state, &overview, backup, version).await {
+                Ok(bundle) => remote_bundle = Some(bundle),
+                Err(error) => return ApiResponse::err(error.code, error.message),
+            }
         }
     }
-    let remote_head_version = overview.remote_cloud_version.unwrap_or(0).max(latest_version);
     let prefs = review_prefs();
     let owner_space = session.owner_space_id.clone();
     let (local_bundle, guest_bundle) = match state
@@ -810,14 +788,11 @@ pub async fn prepare_login_review(state: &AppState) -> ApiResponse<LoginReviewPr
         .as_ref()
         .map(collect_entities)
         .unwrap_or_default();
-    let guest_entities = collect_entities(&guest_bundle);
-    let mut items = compare_entities(&local_entities, &remote_entities, "account", true);
-    items.extend(compare_entities(
-        &guest_entities,
-        &remote_entities,
-        "local",
-        false,
-    ));
+    let items = if guest_only {
+        compare_entities(&collect_entities(&guest_bundle), &local_entities, "local", false)
+    } else {
+        compare_entities(&local_entities, &remote_entities, "account", true)
+    };
     let token = format!("{:032x}", rand::random::<u128>());
     let local_summary = summarize_bundle(&local_bundle);
     let guest_summary = summarize_bundle(&guest_bundle);
@@ -828,7 +803,7 @@ pub async fn prepare_login_review(state: &AppState) -> ApiResponse<LoginReviewPr
         owner_space_id: session.owner_space_id.clone(),
         remote_head_version,
         remote_file_id: remote_file_id.clone(),
-        remote_sha: remote_sha.clone(),
+        guest_only,
         local_bundle: local_bundle.clone(),
         remote_bundle: remote_bundle.clone(),
         guest_bundle: guest_bundle.clone(),
@@ -837,7 +812,7 @@ pub async fn prepare_login_review(state: &AppState) -> ApiResponse<LoginReviewPr
         expires_at: now + Duration::from_secs(PREVIEW_TTL_SECONDS),
     };
     if let Ok(mut map) = previews().lock() {
-        map.retain(|_, value| value.expires_at > now);
+        map.clear();
         map.insert(token.clone(), prepared);
     }
     ApiResponse::ok(
@@ -869,6 +844,126 @@ fn take_preview(token: &str) -> Result<PreparedReview, String> {
     Ok(prepared)
 }
 
+// 在同一事务内建立已核对版本，不能将本机独有、未选中或恢复时重命名的记录误作已上传。
+pub fn confirm_version(
+    tx: &rusqlite::Transaction<'_>,
+    space: &str,
+    remote: &super::models::CloudSyncBundle,
+    version: u64,
+    resolution: &str,
+    restored: bool,
+    restored_entities: &[(String, String)],
+) -> Result<(), String> {
+    if crate::shared::db::active_owner_space_id(tx)? != space {
+        return Err("账号已切换，请重新核对".into());
+    }
+    let mut prefs = review_prefs();
+    prefs.exams = remote.exams.is_some();
+    let local = build_full_whitelist_bundle_for_space_on_conn(tx, space, &prefs)?;
+    let (mut index, _) = delta::changes(&json!(remote), Default::default(), None, prefs.exams)?;
+    let (mut present, _) = delta::changes(&json!(local), Default::default(), None, prefs.exams)?;
+    if restored {
+        // 还原后日期、派生学习状态等以本机实际写入的格式为准。
+        // 备份之后的学习事件也会生成题目状态，应与恢复点中的题目一起确认。
+        if !remote.learning_events.is_empty() {
+            if let Some(states) = present.get("questionStates") {
+                let known = index.entry("questionStates".into()).or_default();
+                for question in &remote.questions {
+                    let id = json!([question["id"]]).to_string();
+                    if let Some(hash) = states.get(&id) {
+                        known.insert(id, hash.clone());
+                    }
+                }
+            }
+        }
+        delta::retain_present(&mut present, &index);
+        index = present;
+    } else {
+        delta::retain_present(&mut index, &present);
+        let adopt = |index: &mut delta::RecordIndex, path: &str, key: String| {
+            if let Some(hash) = present.get(path).and_then(|rows| rows.get(&key)) {
+                index.entry(path.to_owned()).or_default().insert(key, hash.clone());
+            }
+        };
+        for (category, entity_id) in restored_entities {
+            match category.as_str() {
+                "bank" => {
+                    adopt(&mut index, "banks", json!([entity_id]).to_string());
+                    adopt(&mut index, "bankExamLinks", json!([entity_id]).to_string());
+                    for q in &remote.questions {
+                        if q["bankId"].as_str() == Some(entity_id.as_str()) {
+                            if let Some(qid) = q["id"].as_str() {
+                                let key = json!([qid]).to_string();
+                                adopt(&mut index, "questions", key.clone());
+                                adopt(&mut index, "questionStates", key);
+                            }
+                        }
+                    }
+                    for ev in &remote.learning_events {
+                        if ev["bankId"].as_str() == Some(entity_id.as_str()) {
+                            if let Some(eid) = ev["eventId"].as_str() {
+                                adopt(&mut index, "learningEvents", json!([eid]).to_string());
+                            }
+                        }
+                    }
+                    let mut exam_ids = HashSet::new();
+                    for sess in &remote.exam_sessions {
+                        if sess["bankId"].as_str() == Some(entity_id.as_str()) {
+                            if let Some(sid) = sess["id"].as_str() {
+                                exam_ids.insert(sid);
+                                adopt(&mut index, "examSessions", json!([sid]).to_string());
+                            }
+                        }
+                    }
+                    for item in &remote.exam_items {
+                        if let (Some(eid), Some(qid)) = (item["examId"].as_str(), item["questionId"].as_str()) {
+                            if exam_ids.contains(eid) {
+                                adopt(&mut index, "examItems", json!([eid, qid]).to_string());
+                            }
+                        }
+                    }
+                }
+                "countdown" => adopt(&mut index, "countdowns", json!([entity_id]).to_string()),
+                "schedule_course" => {
+                    let parts: Vec<&str> = entity_id.splitn(4, '|').collect();
+                    if parts.len() == 4 {
+                        adopt(&mut index, "schedule.terms", json!([parts[0], parts[1]]).to_string());
+                        adopt(&mut index, "schedule.courses", json!(parts).to_string());
+                    }
+                }
+                "schedule_unscheduled" => {
+                    let parts: Vec<&str> = entity_id.splitn(3, '|').collect();
+                    if parts.len() == 3 {
+                        adopt(&mut index, "schedule.terms", json!([parts[0], parts[1]]).to_string());
+                        adopt(&mut index, "schedule.unscheduledCourses", json!(parts).to_string());
+                    }
+                }
+                "campus_exam" => {
+                    let parts: Vec<&str> = entity_id.splitn(4, '|').collect();
+                    if parts.len() == 4 {
+                        adopt(&mut index, "exams.terms", json!([parts[0], parts[1], parts[2]]).to_string());
+                        adopt(&mut index, "exams.items", json!(parts).to_string());
+                    }
+                }
+                "task" => adopt(&mut index, "tasks.items", json!([entity_id]).to_string()),
+                _ => {}
+            }
+        }
+    }
+    delta::save(tx, space, &index)?;
+    ensure_sync_state_row(tx, space)?;
+    let now = now_iso_shanghai();
+    tx.execute("UPDATE sync_state SET cloud_version=?1, last_payload_hash=NULL,
+                updated_at=?2 WHERE owner_space_id=?3",
+        params![version as i64, now, space]).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM sync_outbox WHERE owner_space_id=?1 AND entity_type='snapshot' AND base_revision<=?2",
+        params![space, version as i64]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE sync_conflicts SET status='resolved', resolution=?1, resolved_at=?2
+                WHERE owner_space_id=?3 AND entity_type='cloud_snapshot' AND status='open'",
+        params![resolution, now, space]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub async fn apply_login_review(
     state: &AppState,
     input: CloudLoginReviewApplyInput,
@@ -886,51 +981,33 @@ pub async fn apply_login_review(
     {
         return ApiResponse::session_expired("账号已切换，请重新核对登录数据");
     }
-    let current_status = service::get_status(state, true).await;
-    if !current_status.ok {
-        return ApiResponse::err(current_status.code, current_status.message);
+    if !prepared.guest_only {
+        let current = service::get_status(state, true).await;
+        let Some(data) = current.data else {
+            return ApiResponse::err(current.code, current.message);
+        };
+        let file_id = data.backups.iter().max_by_key(|b| b.version).map(|b| &b.file_id);
+        if data.remote_cloud_version != Some(prepared.remote_head_version)
+            || file_id != prepared.remote_file_id.as_ref() {
+            return ApiResponse::validation_error("云端数据已发生变化，请重新核对");
+        }
     }
-    let current_version = current_status
-        .data
-        .as_ref()
-        .and_then(|value| value.remote_cloud_version)
-        .unwrap_or(0);
-    let current_file_id = current_status.data.as_ref().and_then(|value| {
-        value
-            .backups
-            .iter()
-            .max_by_key(|backup| backup.version)
-            .map(|backup| backup.file_id.clone())
-    });
-    if current_version != prepared.remote_head_version
-        || current_file_id != prepared.remote_file_id
-    {
-        return ApiResponse::validation_error("云端数据已发生变化，请重新核对");
-    }
-    let prefs = review_prefs();
-    let owner_space = prepared.owner_space_id.clone();
-    let current_bundles = state
-        .db
-        .read(move |conn| {
-            let local =
-                build_full_whitelist_bundle_for_space_on_conn(conn, &owner_space, &prefs)?;
-            let guest = build_full_whitelist_bundle_for_space_on_conn(conn, "local", &prefs)?;
-            Ok((local, guest))
-        })
-        .await;
-    let (current_local, current_guest) = match current_bundles {
-        Ok(value) => value,
-        Err(error) => return ApiResponse::internal_error(error),
-    };
-    if bundle_fingerprint(&current_local, &current_guest) != prepared.local_fingerprint {
-        return ApiResponse::validation_error("本机数据已发生变化，请重新核对");
-    }
-
-    let prepared_for_tx = prepared.clone();
+    let prepared_for_tx = prepared;
     let decisions = input.decisions;
     let applied = state
         .db
         .write_tx(move |tx| {
+            let space = &prepared_for_tx.owner_space_id;
+            let prefs = review_prefs();
+            let account = build_full_whitelist_bundle_for_space_on_conn(tx, space, &prefs)?;
+            let guest = build_full_whitelist_bundle_for_space_on_conn(tx, "local", &prefs)?;
+            if crate::shared::db::active_owner_space_id(tx)? != *space ||
+                bundle_fingerprint(&account, &guest) != prepared_for_tx.local_fingerprint {
+                return Err("账号或本机数据已发生变化，请重新核对".into());
+            }
+            let mut seen = HashSet::new();
+            let mut replay = false;
+            let mut restored_entities = Vec::new();
             let account_keys: HashSet<(String, String)> = collect_entities(&prepared_for_tx.local_bundle)
                 .into_iter()
                 .map(|entity| (entity.category.to_string(), entity.entity_id))
@@ -943,6 +1020,9 @@ pub async fn apply_login_review(
                 else {
                     return Err("核对项已失效，请重新核对".to_string());
                 };
+                if !seen.insert(&decision.item_id) {
+                    return Err("请勿重复提交核对项".into());
+                }
                 let resolution = decision.resolution.as_str();
                 if item.source_space == "account" {
                     match resolution {
@@ -964,7 +1044,9 @@ pub async fn apply_login_review(
                                     &item.category,
                                     &item.entity_id,
                                 )?;
+                                restored_entities.push((item.category.clone(), item.entity_id.clone()));
                             }
+                            replay |= !mini.learning_events.is_empty();
                             apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
                         }
                         "keep_local" | "skip" => {}
@@ -977,41 +1059,77 @@ pub async fn apply_login_review(
                                 item.category.clone(),
                                 item.entity_id.clone(),
                             ));
+                            if item.category == "bank" && !conflict {
+                                // 访客题库与已登录用户共享全局主键，直接调整归属可保留练习位置和复习历史。
+                                for table in ["qb_questions", "qb_learning_events", "qb_question_states", "qb_exam_sessions",
+                                    "qb_practice_sessions", "qb_review_logs", "qb_bank_exam_links", "qb_banks"] {
+                                    let key = if table == "qb_banks" { "id" } else { "bank_id" };
+                                    tx.execute(&format!("UPDATE {table} SET owner_space_id=?1
+                                        WHERE owner_space_id='local' AND {key}=?2"), params![space, item.entity_id])
+                                        .map_err(|e| format!("认领题库失败：{e}"))?;
+                                }
+                                tx.execute("UPDATE qb_learning_events SET synced_batch_id=NULL
+                                            WHERE owner_space_id=?1 AND bank_id=?2", params![space, item.entity_id])
+                                    .map_err(|e| e.to_string())?;
+                                continue;
+                            }
+                            let existing_banks: HashSet<String> = if item.category == "bank" {
+                                let mut stmt = tx.prepare("SELECT id FROM qb_banks WHERE owner_space_id=?1")
+                                    .map_err(|e| e.to_string())?;
+                                let ids = stmt.query_map([space], |r| r.get::<_, String>(0))
+                                    .map_err(|e| e.to_string())?
+                                    .collect::<Result<HashSet<_>, _>>()
+                                    .map_err(|e| e.to_string())?;
+                                ids
+                            } else {
+                                HashSet::new()
+                            };
                             let mini = mini_bundle_for_entity(
                                 &prepared_for_tx.guest_bundle,
                                 &item.category,
                                 &item.entity_id,
                                 conflict || resolution == "keep_both",
                             )?;
-                            apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
                             delete_entity_on_tx(tx, "local", &item.category, &item.entity_id)?;
+                            apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
+                            if item.category == "bank" {
+                                let mut stmt = tx.prepare("SELECT id FROM qb_banks WHERE owner_space_id=?1")
+                                    .map_err(|e| e.to_string())?;
+                                let after_banks: Vec<String> = stmt.query_map([space], |r| r.get::<_, String>(0))
+                                    .map_err(|e| e.to_string())?
+                                    .collect::<Result<Vec<_>, _>>()
+                                    .map_err(|e| e.to_string())?;
+                                for bank_id in after_banks {
+                                    if !existing_banks.contains(&bank_id) {
+                                        tx.execute(
+                                            "UPDATE qb_learning_events SET synced_batch_id=NULL
+                                             WHERE owner_space_id=?1 AND bank_id=?2 AND synced_batch_id='restored'",
+                                            params![space, bank_id],
+                                        ).map_err(|e| e.to_string())?;
+                                    }
+                                }
+                            }
                         }
                         "use_remote" | "skip" => {}
                         _ => return Err("无效的核对决策".to_string()),
                     }
                 }
             }
-            if let Some(remote) = &prepared_for_tx.remote_bundle {
-                merge_learning_events_on_tx(
-                    tx,
-                    &prepared_for_tx.owner_space_id,
-                    &remote.learning_events,
-                )?;
+            if replay {
+                super::progress::replay_states_on_conn(tx)?;
             }
-            if prepared_for_tx.remote_head_version > 0 {
-                ensure_sync_state_row(tx, &prepared_for_tx.owner_space_id)?;
-                tx.execute(
-                    "UPDATE sync_state
-                     SET cloud_version = ?1, last_payload_hash = ?2, updated_at = ?3
-                     WHERE owner_space_id = ?4",
-                    params![
-                        prepared_for_tx.remote_head_version as i64,
-                        prepared_for_tx.remote_sha,
-                        now_iso_shanghai(),
-                        prepared_for_tx.owner_space_id,
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+            let complete = prepared_for_tx.items.iter().all(|item| decisions.iter().any(|d|
+                d.item_id == item.item_id && d.resolution != "skip"));
+            if let Some(remote) = prepared_for_tx.remote_bundle.filter(|_| complete) {
+                confirm_version(
+                    tx,
+                    space,
+                    &remote,
+                    prepared_for_tx.remote_head_version,
+                    "review",
+                    false,
+                    &restored_entities,
+                )?;
             }
             Ok(())
         })
@@ -1020,7 +1138,7 @@ pub async fn apply_login_review(
         return ApiResponse::validation_error(error);
     }
     let mut response = service::get_status(state, false).await;
-    response.message = "已应用登录数据核对结果".to_string();
+    response.message = "已应用数据核对结果".to_string();
     response
 }
 
@@ -1036,7 +1154,7 @@ pub async fn prepare_logout(state: &AppState) -> ApiResponse<CloudLogoutPreview>
         .read(move |conn| {
             let local = build_full_whitelist_bundle_for_space_on_conn(conn, &owner_space, &prefs)?;
             let summary = summarize_bundle(&local);
-            let unsynced = unsynced_count_on_conn(conn, &owner_space)?;
+            let unsynced = pending_count(conn, &owner_space, &prefs)?;
             Ok((summary, unsynced))
         })
         .await;
@@ -1069,29 +1187,13 @@ pub async fn logout(
     };
     match input.choice.trim() {
         "follow_account" => {
-            let unsynced = state
-                .db
-                .read({
-                    let owner_space = session.owner_space_id.clone();
-                    move |conn| unsynced_count_on_conn(conn, &owner_space)
-                })
-                .await;
-            let unsynced = match unsynced {
-                Ok(value) => value,
-                Err(error) => return ApiResponse::internal_error(error),
-            };
-            if unsynced > 0 {
-                return ApiResponse::validation_error(
-                    "当前账号还有未同步数据，请先同步或选择保留在本机",
-                );
-            }
             let owner_space = session.owner_space_id.clone();
             if let Err(error) = state
                 .db
                 .write_tx(move |tx| clear_owner_space_on_tx(tx, &owner_space))
                 .await
             {
-                return ApiResponse::internal_error(error);
+                return ApiResponse::validation_error(error);
             }
         }
         "keep_local" => {}

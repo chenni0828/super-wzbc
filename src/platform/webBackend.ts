@@ -1,3 +1,4 @@
+import { canonical, diffRecords, hasChanges, keys, type Bundle, type RecordIndex } from "../../packages/sync-core/records";
 import { browserAccount, signIn } from "../features/cloud/webAuth";
 import { Account } from "appwrite";
 import { createAppwriteClient } from "../lib/appwrite";
@@ -162,12 +163,22 @@ interface WebSpaceStore {
   questions: StoredQuestion[];
   learningEvents: StoredLearningEvent[];
   practiceSessions: Record<string, PracticeSessionDetail>;
-  examSessions: Record<string, ExamSessionDetail>;
+  examSessions: Record<string, ExamSessionDetail & { configJson?: string }>;
   countdowns: CountdownItem[];
   campusReplicas: WebCampusReplicas;
   cloudPreferences: CloudSyncScopePreferences;
   cloudVersion: number;
   lastPayloadHash: string | null;
+  recordIndex?: RecordIndex;
+  pendingCommit?: {
+    batchId: string;
+    version: number;
+    index: RecordIndex;
+    fingerprint: string | null;
+    includesEvents: boolean;
+  };
+  lastNightlyCheck?: string;
+  progressLimitDay?: string;
   lastFullSyncAt: string | null;
   lastProgressSyncAt: string | null;
   conflicts: SyncConflictView[];
@@ -863,54 +874,6 @@ function buildWebLibrarySeatSnapshot(space: WebSpaceStore): LibrarySeatSnapshot 
   };
 }
 
-function fitWebMcpSnapshot<T extends Record<string, unknown>>(snapshot: T): T {
-  const limit = 512 * 1024 - 64;
-  const paths: ReadonlyArray<readonly string[]> = [
-    ["study", "wrongQuestions"],
-    ["tasks", "items"],
-    ["exams", "items"],
-    ["schedule", "courses"],
-    ["study", "weakTopics"],
-    ["study", "reviewPlan"],
-    ["schedule", "unscheduledCourses"],
-    ["countdowns", "items"],
-    ["schedule", "hidden"],
-  ];
-  const bytes = () => new TextEncoder().encode(JSON.stringify(snapshot)).byteLength;
-  let truncated = false;
-  while (bytes() > limit) {
-    let changed = false;
-    for (const path of paths) {
-      let current: unknown = snapshot;
-      for (const key of path) {
-        if (!current || typeof current !== "object" || Array.isArray(current)) {
-          current = null;
-          break;
-        }
-        current = (current as Record<string, unknown>)[key];
-      }
-      if (!Array.isArray(current) || current.length === 0) continue;
-      const nextLength = current.length <= 1 ? 0 : Math.floor((current.length * 3) / 4);
-      current.splice(nextLength);
-      changed = true;
-      truncated = true;
-      if (bytes() <= limit) break;
-    }
-    if (!changed) break;
-  }
-  if (bytes() > limit) {
-    for (const key of ["tasks", "schedule", "exams", "countdowns"]) {
-      if (key in snapshot) {
-        delete snapshot[key];
-        truncated = true;
-      }
-      if (bytes() <= limit) break;
-    }
-  }
-  if (truncated) (snapshot as Record<string, unknown>).truncated = true;
-  return snapshot;
-}
-
 function saveSpace(spaceId: string, space: WebSpaceStore): void {
   const serialized = JSON.stringify(space);
   memorySpaces.set(spaceId, serialized);
@@ -980,7 +943,7 @@ function appendLog(
   if (space.logs.length > 200) space.logs.length = 200;
 }
 
-function scanWebSensitiveText(space: WebSpaceStore): SensitiveScanFinding[] {
+function scanWebSensitiveText(space: Pick<WebSpaceStore, "questions" | "countdowns">): SensitiveScanFinding[] {
   const findings: SensitiveScanFinding[] = [];
   const inspect = (
     entityType: string,
@@ -1117,14 +1080,24 @@ function restoreWebBundle(
   const questionsRaw = Array.isArray(bundle.questions) ? bundle.questions : [];
   const statesRaw = Array.isArray(bundle.questionStates) ? bundle.questionStates : [];
   const eventsRaw = Array.isArray(bundle.learningEvents) ? bundle.learningEvents : [];
+  const examSessionsRaw = Array.isArray(bundle.examSessions) ? bundle.examSessions : [];
+  const examItemsRaw = Array.isArray(bundle.examItems) ? bundle.examItems : [];
+  const bankExamLinksRaw = Array.isArray(bundle.bankExamLinks) ? bundle.bankExamLinks : [];
   const countdownsRaw = Array.isArray(bundle.countdowns) ? bundle.countdowns : [];
+  const hasStudy =
+    banksRaw.length > 0 ||
+    questionsRaw.length > 0 ||
+    statesRaw.length > 0 ||
+    eventsRaw.length > 0 ||
+    examSessionsRaw.length > 0 ||
+    examItemsRaw.length > 0 ||
+    bankExamLinksRaw.length > 0;
+  if (bundle.questionBankIncluded === false && hasStudy) {
+    throw new Error("备份的题库范围和实际内容不一致");
+  }
   const bankIncluded =
     bundle.questionBankIncluded !== false &&
-    (banksRaw.length > 0 ||
-      questionsRaw.length > 0 ||
-      statesRaw.length > 0 ||
-      eventsRaw.length > 0 ||
-      bundle.questionBankIncluded === true);
+    (hasStudy || bundle.questionBankIncluded === true);
 
   if (overwrite) {
     space.countdowns = [];
@@ -1143,7 +1116,7 @@ function restoreWebBundle(
     for (const rawValue of banksRaw) {
       const raw = rawValue as Record<string, unknown>;
       const originalId = String(raw.id ?? "");
-      if (!originalId) continue;
+      if (!originalId) throw new Error("备份题库缺少编号");
       let targetId = originalId;
       if (space.banks.some((bank) => bank.id === targetId)) {
         if (!overwrite) targetId = randomId("bank");
@@ -1205,7 +1178,7 @@ function restoreWebBundle(
       const raw = rawValue as Record<string, unknown>;
       const originalId = String(raw.id ?? "");
       const mappedBankId = bankMap.get(String(raw.bankId ?? ""));
-      if (!originalId || !mappedBankId) continue;
+      if (!originalId || !mappedBankId) throw new Error("备份题目缺少编号或对应题库");
       let targetId = originalId;
       if (space.questions.some((question) => question.id === targetId)) {
         if (!overwrite) targetId = randomId("q");
@@ -1225,7 +1198,7 @@ function restoreWebBundle(
     for (const rawValue of eventsRaw) {
       const raw = rawValue as Record<string, unknown>;
       const originalEventId = String(raw.eventId ?? "");
-      if (!originalEventId) continue;
+      if (!originalEventId || eventIdMap.has(originalEventId)) throw new Error("学习记录缺少编号或编号重复");
       let targetEventId = originalEventId;
       if (space.learningEvents.some((event) => event.eventId === targetEventId)) {
         if (!overwrite) targetEventId = randomId("ev");
@@ -1246,14 +1219,14 @@ function restoreWebBundle(
         deviceId: String(raw.deviceId ?? "cloud"),
         bankId: bankMap.get(originalBankId) ?? originalBankId,
         questionId: questionMap.get(originalQuestionId) ?? originalQuestionId,
-        eventType: String(raw.eventType ?? "answer"),
+        eventType: raw.eventType === "memory_rate" ? "answer" : String(raw.eventType ?? "answer"),
         targetEventId: rawTargetId ? (eventIdMap.get(rawTargetId) ?? rawTargetId) : null,
         sourceMode: typeof raw.sourceMode === "string" ? raw.sourceMode : null,
         rating: typeof raw.rating === "number" ? raw.rating : null,
         result: typeof raw.result === "string" ? raw.result : null,
         boolValue: typeof raw.boolValue === "boolean" ? raw.boolValue : null,
         occurredAt: String(raw.occurredAt ?? nowIso()),
-        syncedBatchId: "restored",
+        syncedBatchId: mode === "guest" ? null : "restored",
       });
       restoredEvents += 1;
     }
@@ -1263,7 +1236,8 @@ function restoreWebBundle(
   for (const rawValue of countdownsRaw) {
     const raw = rawValue as Record<string, unknown>;
     const originalId = String(raw.id ?? "");
-    if (!originalId) continue;
+    if (raw.deletedAt) continue;
+    if (!originalId) throw new Error("备份倒计时缺少编号");
     let targetId = originalId;
     if (space.countdowns.some((item) => item.id === targetId)) {
       if (!overwrite) targetId = randomId("cd");
@@ -1358,6 +1332,7 @@ function restoreWebBundle(
         elapsedSeconds: Number(raw.elapsedSeconds ?? 0),
       };
       space.examSessions[targetId] = {
+        configJson: typeof raw.configJson === "string" ? raw.configJson : rawValue.configJson ?? "{}",
         summary,
         bankName,
         objectiveEarned: items
@@ -1743,10 +1718,7 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
   }
-  // deterministic fallback for minimal test runtimes
-  let acc = 0;
-  for (const b of bytes) acc = (acc * 31 + b) >>> 0;
-  return acc.toString(16).padStart(64, "0");
+  throw new Error("当前浏览器无法校验同步数据，请使用安全连接");
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -1790,6 +1762,27 @@ async function gunzipBytes(gz: Uint8Array): Promise<Uint8Array> {
   return gz;
 }
 
+interface WebHead {
+  profile?: { userId: string; schoolId: string; email: string; isAdmin?: boolean; displayName?: string };
+  head?: { headVersion: number; backupRefs: CloudStatusOverview["backups"] } | null;
+  recordDeltaVersion?: number;
+  quota?: CloudStatusOverview["quota"];
+  announcements?: CloudStatusOverview["announcements"];
+  officialBanks?: CloudStatusOverview["officialBanks"];
+}
+
+let startupNews: { space: string; announcements: CloudStatusOverview["announcements"] } | null = null;
+let loginHead: WebHead | null = null;
+let previewFile: { space: string; fileId: string; sha: string; bundle: Bundle; expires: number } | null = null;
+let temporaryJwt: { key: string; expires: number; request: Promise<{ jwt: string }> } | null = null;
+
+function webAuthorized(meta: WebGlobalMeta) {
+  const current = loadMeta();
+  return !!meta.session && meta.activeOwnerSpaceId === verifiedSpace &&
+    current.session?.ownerSpaceId === verifiedSpace && current.session?.userId === meta.session.userId &&
+    current.session?.lastVerifiedAt === meta.session.lastVerifiedAt;
+}
+
 async function callCoreApiFromWeb<T>(
   cfg: CloudRuntimeConfig,
   method: string,
@@ -1806,14 +1799,23 @@ async function callCoreApiFromWeb<T>(
       data: null,
     };
   }
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers: Record<string, string> = body === undefined ? {} : { "Content-Type": "application/json" };
+  const started = loadMeta();
+  const sameSession = () => loadMeta().session?.userId === started.session?.userId &&
+    loadMeta().session?.lastVerifiedAt === started.session?.lastVerifiedAt;
   if (withAuth) {
     try {
-      const client = createAppwriteClient(cfg.appwriteEndpoint, cfg.appwriteProjectId);
-      const account = new Account(client);
-      const jwt = await account.createJWT();
+      const key = JSON.stringify([cfg, started.session?.userId, started.session?.lastVerifiedAt]);
+      if (temporaryJwt?.key !== key || temporaryJwt.expires <= Date.now()) {
+        const account = new Account(createAppwriteClient(cfg.appwriteEndpoint, cfg.appwriteProjectId));
+        temporaryJwt = { key, expires: Date.now() + 60_000, request: account.createJWT() };
+      }
+      const jwt = await temporaryJwt.request;
+      if (!sameSession()) return err("SESSION_EXPIRED", "云账号已切换");
       headers["Authorization"] = `Bearer ${jwt.jwt}`;
     } catch (error) {
+      temporaryJwt = null;
+      if (!sameSession()) return err("SESSION_EXPIRED", "云账号已切换");
       if ((error as {code?: number}).code !== 401) return err("INTERNAL_ERROR", "无法验证登录，请检查网络后重试");
       lockWeb();
       return {
@@ -1831,6 +1833,7 @@ async function callCoreApiFromWeb<T>(
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const json = (await resp.json().catch(() => null)) as ApiResponse<T> | null;
+    if (withAuth && !sameSession()) return err("SESSION_EXPIRED", "云账号已切换");
     if (withAuth && (resp.status === 401 || ["SESSION_EXPIRED", "INVITE_REQUIRED", "SCHOOL_MISMATCH"].includes(json?.code ?? ""))) {
       lockWeb();
       return err("SESSION_EXPIRED", "账号已失效，请重新登录");
@@ -1860,135 +1863,154 @@ function err<T>(code: ApiCode, message: string, data: T | null = null): ApiRespo
   return { ok: false, code, message, data };
 }
 
-async function pullProgress(meta: WebGlobalMeta, space: WebSpaceStore) {
-  const progressList = await callCoreApiFromWeb<{
-    headVersion?: number;
-    fullRestoreRequired?: boolean;
-    entries?: Array<{ version?: number; batchId?: string; fileId?: string; contentSha256?: string }>;
-  }>(
-    meta.runtimeConfig,
-    "GET",
-    `/sync/progress?schoolId=${SCHOOL_MANIFEST.schoolId}&afterVersion=${space.cloudVersion}`,
-    true
-  );
-  if (
-    progressList.ok &&
-    progressList.data &&
-    !progressList.data.fullRestoreRequired
-  ) {
-    let newestVersion = space.cloudVersion;
-    for (const entry of progressList.data.entries ?? []) {
-      if (!entry.fileId || entry.version !== newestVersion + 1) break;
-      const download = await callCoreApiFromWeb<{ payloadGzipBase64?: string }>(
-        meta.runtimeConfig,
-        "GET",
-        `/sync/download/${encodeURIComponent(entry.fileId)}?schoolId=${SCHOOL_MANIFEST.schoolId}`,
-        true
-      );
-      if (!download.ok || !download.data?.payloadGzipBase64) {
-        break;
-      }
-      const bytes = base64ToBytes(download.data.payloadGzipBase64);
-      if (await sha256Hex(bytes) !== entry.contentSha256) break;
-      const plain = await gunzipBytes(bytes);
-      const payload = JSON.parse(new TextDecoder().decode(plain)) as {
-        schoolId?: string;
-        events?: Array<Record<string, unknown>>;
-      };
-      if (payload.schoolId !== SCHOOL_MANIFEST.schoolId || !Array.isArray(payload.events)) {
-        break;
-      }
-      const remoteBatch = `remote:${entry.batchId ?? entry.fileId}`;
-      for (const raw of payload.events ?? []) {
-        const eventId = String(raw.eventId ?? "");
-        const questionId = String(raw.questionId ?? "");
-        const bankId = String(raw.bankId ?? "");
-        if (!eventId || space.learningEvents.some((event) => event.eventId === eventId)) {
-          continue;
-        }
-        space.learningEvents.push({
-          eventId,
-          deviceId: String(raw.deviceId ?? "cloud"),
-          bankId,
-          questionId,
-          eventType: String(raw.eventType ?? "answer"),
-          targetEventId: typeof raw.targetEventId === "string" ? raw.targetEventId : null,
-          sourceMode: typeof raw.sourceMode === "string" ? raw.sourceMode : null,
-          rating: typeof raw.rating === "number" ? raw.rating : null,
-          result: typeof raw.result === "string" ? raw.result : null,
-          boolValue: typeof raw.boolValue === "boolean" ? raw.boolValue : null,
-          occurredAt: String(raw.occurredAt ?? nowIso()),
-          syncedBatchId: remoteBatch,
-        });
-        const question = space.questions.find((item) => item.id === questionId);
-        if (question) {
-          if (raw.eventType === "answer" || raw.eventType === "attempt") {
-            const bank = space.banks.find((item) => item.id === bankId);
-            const result = String(raw.result ?? "");
-            const correct = result === "correct" || result === "partial";
-            const rating =
-              typeof raw.rating === "number"
-                ? (Math.max(1, Math.min(3, Math.floor(raw.rating))) as 1 | 2 | 3)
-                : correct
-                  ? 2
-                  : 1;
-            question.state = applySrsUpdate(
-              question.state,
-              correct,
-              rating,
-              bank?.wrongAutoResolveStreak ?? 2, String(raw.occurredAt ?? nowIso())
-            );
-          } else if (raw.eventType === "bank_progress_reset") {
-            question.state = { ...defaultQuestionState(), isFavorite: question.state.isFavorite };
-          } else if (raw.eventType === "revoke") {
-            const events = space.learningEvents.filter(e => e.questionId === questionId);
-            const revoked = new Set(events.filter(e => e.eventType === "revoke").map(e => e.targetEventId));
-            const streak = space.banks.find(b => b.id === bankId)?.wrongAutoResolveStreak ?? 2;
-            let state = { ...defaultQuestionState(), isFavorite: question.state.isFavorite };
-            for (const event of events) {
-              if (revoked.has(event.eventId)) continue;
-              if (event.eventType === "answer" || event.eventType === "attempt") {
-                const correct = event.result === "correct" || event.result === "partial";
-                const rating = Math.min(3, Math.max(1, event.rating ?? (correct ? 2 : 1))) as 1 | 2 | 3;
-                state = applySrsUpdate(state, correct, rating, streak, event.occurredAt);
-              } else if (event.eventType === "wrong_dismiss") {
-                state.isWrong = false;
-                state.wrongReason = null;
-              } else if (event.eventType === "bank_progress_reset") {
-                state = { ...defaultQuestionState(), isFavorite: state.isFavorite };
-              }
-            }
-            question.state = state;
-          } else if (raw.eventType === "favorite_set") {
-            question.state.isFavorite = Boolean(raw.boolValue);
-          } else if (raw.eventType === "wrong_dismiss") {
-            question.state.isWrong = false;
-            question.state.wrongReason = null;
-          }
-        }
-      }
-      newestVersion = Math.max(newestVersion, entry.version);
-    }
-    space.cloudVersion = newestVersion;
+async function readWebHead(meta: WebGlobalMeta): Promise<ApiResponse<WebHead>> {
+  const res = await callCoreApiFromWeb<WebHead>(meta.runtimeConfig, "GET",
+    `/sync/head?view=sync&schoolId=${SCHOOL_MANIFEST.schoolId}`, true);
+  if (!res.ok) return res;
+  const data = res.data;
+  if (!webAuthorized(meta) || !data?.profile || data.profile.userId !== meta.session?.userId ||
+      data.profile.schoolId !== SCHOOL_MANIFEST.schoolId) {
+    return err("SESSION_EXPIRED", "无法核对当前账号与学校，请重新登录");
   }
+  if (data.head !== null && (!Number.isSafeInteger(data.head?.headVersion) ||
+      !Array.isArray(data.head?.backupRefs))) {
+    return err("BACKUP_INVALID", "无法确认云端版本，已保留本机数据");
+  }
+  return res;
+}
+
+async function downloadWebFile(meta: WebGlobalMeta, fileId: string, expectedSha?: string) {
+  const download = await callCoreApiFromWeb<{ payloadGzipBase64: string; contentSha256: string }>(
+    meta.runtimeConfig, "GET",
+    `/sync/download/${encodeURIComponent(fileId)}?schoolId=${SCHOOL_MANIFEST.schoolId}`, true
+  );
+  if (!download.ok || !download.data?.payloadGzipBase64) throw new Error(download.message || "云端文件为空");
+  const gz = base64ToBytes(download.data.payloadGzipBase64);
+  const sha = await sha256Hex(gz);
+  if (sha !== download.data.contentSha256 || (expectedSha != null && sha !== expectedSha)) {
+    throw new Error("云端文件完整性校验失败");
+  }
+  const bundle = JSON.parse(new TextDecoder().decode(await gunzipBytes(gz))) as Bundle;
+  if (bundle.schoolId !== SCHOOL_MANIFEST.schoolId || bundle.schemaVersion !== 1) {
+    throw new Error("备份版本不支持或所属学校不符");
+  }
+  return { bundle, sha };
+}
+
+async function readWebEvents(meta: WebGlobalMeta, base: number, expected: number) {
+  if (expected === base) return [];
+  const listing = await callCoreApiFromWeb<{
+    headVersion: number; fullRestoreRequired: boolean;
+    entries: Array<{ version: number; batchId: string; fileId: string; contentSha256: string }>;
+  }>(meta.runtimeConfig, "GET", `/sync/progress?schoolId=${SCHOOL_MANIFEST.schoolId}&afterVersion=${base}`, true);
+  if (!listing.ok || !listing.data) throw new Error(listing.message);
+  if (listing.data.fullRestoreRequired || listing.data.headVersion !== expected ||
+      listing.data.entries?.length !== expected - base) {
+    throw new Error("云端版本已变化或学习进度不完整，请刷新后重试");
+  }
+  const incoming: StoredLearningEvent[] = [];
+  let version = base;
+  for (const entry of listing.data.entries) {
+    if (!entry.fileId || !entry.contentSha256 || entry.version !== ++version) {
+      throw new Error("云端学习进度批次不连续");
+    }
+    const { bundle } = await downloadWebFile(meta, entry.fileId, entry.contentSha256);
+    if (bundle.kind !== "progress_events" || !Array.isArray(bundle.events)) throw new Error("学习进度文件无效");
+    for (const ev of bundle.events) {
+      if (!ev?.eventId || !ev.bankId || !ev.questionId || !Number.isFinite(Date.parse(ev.occurredAt))) {
+        throw new Error("学习进度记录无效");
+      }
+      incoming.push({ ...ev, syncedBatchId: "remote:" + entry.batchId });
+    }
+  }
+  return incoming;
+}
+
+function replayWebStudy(space: WebSpaceStore) {
+  // 只重放存在事件的题目，旧版仅有题目状态的记录维持原值。
+  const ordered = space.learningEvents.slice().sort((a, b) =>
+    Date.parse(a.occurredAt) - Date.parse(b.occurredAt) || a.eventId.localeCompare(b.eventId));
+  const revoked = new Set(ordered.filter(e => e.eventType === "revoke").map(e => e.targetEventId));
+  const questions = new Map(space.questions.map(q => [q.id, q]));
+  const streaks = new Map(space.banks.map(b => [b.id, b.wrongAutoResolveStreak]));
+  const seen = new Set<string>();
+  for (const event of ordered) {
+    const question = questions.get(event.questionId);
+    if (question && !seen.has(question.id)) {
+      seen.add(question.id);
+      question.state = defaultQuestionState();
+    }
+    if (revoked.has(event.eventId) || event.eventType === "revoke") continue;
+    if (event.eventType === "bank_progress_reset") {
+      for (const q of space.questions) {
+        if (q.bankId !== event.bankId || (event.questionId !== "*" && event.questionId !== q.id)) continue;
+        if (event.boolValue) Object.assign(q.state, { isWrong: false, wrongReason: null, consecutiveCorrect: 0 });
+        else q.state = { ...defaultQuestionState(), isFavorite: q.state.isFavorite };
+      }
+    } else if (question) {
+      if (event.eventType === "favorite_set") question.state.isFavorite = !!event.boolValue;
+      else if (event.eventType === "wrong_dismiss") {
+        question.state.isWrong = false;
+        question.state.wrongReason = null;
+      } else if (["answer", "attempt", "memory_rate"].includes(event.eventType)) {
+        const correct = event.result === "correct" || event.result === "partial";
+        const rating = Math.min(3, Math.max(1, event.rating ?? (correct ? 2 : 1))) as 1 | 2 | 3;
+        question.state = applySrsUpdate(question.state, correct, rating, streaks.get(event.bankId) ?? 2, event.occurredAt);
+        if (event.result === "unknown") question.state.wrongReason = "unknown";
+      }
+    }
+  }
+}
+
+async function readWebBackup(meta: WebGlobalMeta, ref: CloudStatusOverview["backups"][number], version: number) {
+  if (!ref.fileId || !ref.version || !ref.contentSha256 || ref.version > version) {
+    throw new Error("云端恢复点信息不完整");
+  }
+  const cached = previewFile;
+  previewFile = null;
+  const source = cached && cached.space === meta.activeOwnerSpaceId && cached.fileId === ref.fileId &&
+    cached.sha === ref.contentSha256 && cached.expires > Date.now()
+    ? cached.bundle : (await downloadWebFile(meta, ref.fileId, ref.contentSha256)).bundle;
+  if (!Array.isArray(source.questions) || !Array.isArray(source.banks) || !Array.isArray(source.countdowns)) {
+    throw new Error("恢复点结构无效");
+  }
+  const events = new Map<string, StoredLearningEvent>();
+  for (const ev of Array.isArray(source.learningEvents) ? source.learningEvents : []) {
+    if (!ev?.eventId) throw new Error("备份中存在无效的学习记录");
+    events.set(ev.eventId, ev);
+  }
+  for (const ev of await readWebEvents(meta, ref.version, version)) events.set(ev.eventId, ev);
+  return { ...source, learningEvents: Array.from(events.values()) };
 }
 
 let verifiedSpace = "";
 function lockWeb() {
+  temporaryJwt = null;
+  previewFile = null;
+  startupNews = null;
+  loginHead = null;
+  webReviewPreviews.clear();
   verifiedSpace = "";
   const meta = loadMeta();
   if (meta.session) saveMeta({ ...meta, session: null, activeOwnerSpaceId: "local" });
   window.dispatchEvent(new Event("web-lock"));
 }
 
-export async function verifyWebSession() {
+let verifying: Promise<boolean> | null = null;
+export function verifyWebSession() {
+  if (!verifying) verifying = checkWebSession().finally(() => { verifying = null; });
+  return verifying;
+}
+
+async function checkWebSession() {
   const meta = loadMeta();
   if (!meta.session) {
     verifiedSpace = "";
     return false;
   }
-  const response = await callCoreApiFromWeb<{profile?:{userId:string;schoolId:string}}>(
-    meta.runtimeConfig, "GET", "/sync/head?view=session&schoolId=" + SCHOOL_MANIFEST.schoolId, true
+  const startup = startupNews?.space !== meta.activeOwnerSpaceId;
+  const response = await callCoreApiFromWeb<WebHead>(
+    meta.runtimeConfig, "GET", `/sync/head?view=${startup ? "startup" : "session"}&schoolId=${SCHOOL_MANIFEST.schoolId}`, true
   );
   if (!response.ok) {
     verifiedSpace = "";
@@ -2002,11 +2024,14 @@ export async function verifyWebSession() {
     return false;
   }
   verifiedSpace = meta.activeOwnerSpaceId;
+  if (startup) startupNews = { space: verifiedSpace, announcements: response.data?.announcements ?? [] };
   return true;
 }
 
 interface PreparedWebReview {
   token: string;
+  remote?: WebSpaceStore;
+  fileId?: string;
   userId: string;
   ownerSpaceId: string;
   items: LoginReviewItem[];
@@ -2035,39 +2060,67 @@ function webSpaceSummary(space: WebSpaceStore): CloudSpaceDataSummary {
   };
 }
 
-function webFullBackupPayload(
-  meta: WebGlobalMeta,
-  space: WebSpaceStore
-): Record<string, unknown> {
+const webSkip = new Set(Object.keys(keys).filter(path =>
+  path.includes(".") || ["bankExamLinks", "preferences", "electricitySummary", "librarySeatSummary"].includes(path)
+));
+
+function eventRecord(event: StoredLearningEvent) {
+  const { syncedBatchId: _local, ...record } = event;
+  return { ...record, eventType: ["memory_rate", "attempt"].includes(record.eventType) ? "answer" : record.eventType };
+}
+
+function questionRecord(question: StoredQuestion | QuestionItem) {
+  const { state: _state, answer, options, ...row } = question;
+  return { ...row, answerJson: JSON.stringify(answer), optionsJson: JSON.stringify(options) };
+}
+
+function webFullBackupPayload(meta: WebGlobalMeta, space: WebSpaceStore): Bundle {
   const prefs = space.cloudPreferences;
-  const bankIncluded = prefs.questionBank;
+  const questions = prefs.questionBank ? space.questions : [];
+  const exams = prefs.questionBank ? Object.values(space.examSessions) : [];
   return {
     schemaVersion: 1,
     schoolId: meta.session?.schoolId ?? "",
     exportedAt: nowIso(),
     deviceId: meta.deviceId,
-    questionBankIncluded: bankIncluded,
-    banks: bankIncluded ? space.banks : [],
-    questions: bankIncluded ? space.questions : [],
+    questionBankIncluded: prefs.questionBank,
+    banks: prefs.questionBank ? space.banks : [],
+    questions: questions.map(questionRecord),
     bankExamLinks: [],
-    learningEvents: bankIncluded
-      ? space.learningEvents.map((event) => ({ ...event, syncedBatchId: null }))
-      : [],
-    questionStates: [],
-    examSessions: bankIncluded ? Object.values(space.examSessions) : [],
-    examItems: [],
-    countdowns: space.countdowns,
+    learningEvents: prefs.questionBank ? space.learningEvents.map(eventRecord) : [],
+    questionStates: questions.map(({ id, bankId, state }) => {
+      const { isDue: _derived, ...stored } = state;
+      return { ...stored, questionId: id, bankId };
+    }),
+    examSessions: exams.map(({ summary, configJson }) => ({ ...summary, configJson: configJson ?? "{}" })),
+    examItems: exams.flatMap(({ items, summary }) => items.map(({ question, userAnswer, ...item }) => ({
+      ...questionRecord(question), ...item, examId: summary.id, questionId: question.id,
+      userAnswerJson: userAnswer == null ? null : JSON.stringify(userAnswer),
+    }))),
+    countdowns: space.countdowns.map(item => {
+      const copy = { ...item };
+      if (!prefs.exams) delete (copy as Partial<CountdownItem>).sourceExamRef;
+      return copy;
+    }),
     schedule: prefs.schedule ? space.campusReplicas.schedule : null,
     exams: prefs.exams ? space.campusReplicas.exams : null,
     tasks: prefs.tasks ? space.campusReplicas.tasks : null,
-    electricitySummary: prefs.electricitySummary
-      ? space.campusReplicas.electricitySummary
-      : null,
-    librarySeatSummary: prefs.librarySeatSummary
-      ? space.campusReplicas.librarySeatSummary
-      : null,
+    electricitySummary: prefs.electricitySummary ? space.campusReplicas.electricitySummary : null,
+    librarySeatSummary: prefs.librarySeatSummary ? space.campusReplicas.librarySeatSummary : null,
     preferences: null,
   };
+}
+
+async function webIndex(meta: WebGlobalMeta, space: WebSpaceStore, all = false) {
+  const snapshot = all ? { ...space, cloudPreferences: { ...space.cloudPreferences, questionBank: true } } : space;
+  return (await diffRecords(webFullBackupPayload(meta, snapshot), {}, webHash, [], webSkip)).index;
+}
+
+function retainWebKeys(index: RecordIndex, local: RecordIndex) {
+  for (const [path, rows] of Object.entries(index)) {
+    for (const key of Object.keys(rows)) if (!local[path]?.[key]) delete rows[key];
+  }
+  return index;
 }
 
 async function webFullBackupFingerprint(
@@ -2095,19 +2148,271 @@ function webHasAnyData(space: WebSpaceStore): boolean {
   );
 }
 
-async function webUnsyncedCount(
-  meta: WebGlobalMeta,
-  space: WebSpaceStore
-): Promise<number> {
-  const pendingEvents = space.learningEvents.filter((event) => !event.syncedBatchId).length;
-  if (pendingEvents > 0) return pendingEvents;
-  if (!space.lastPayloadHash) return webHasAnyData(space) ? 1 : 0;
-  const currentHash = await webFullBackupFingerprint(meta, space);
-  return currentHash === space.lastPayloadHash ? 0 : 1;
+async function webUnsyncedCount(meta: WebGlobalMeta, space: WebSpaceStore, all = true): Promise<number> {
+  const scope = all ? { ...space, cloudPreferences: { ...space.cloudPreferences, questionBank: true } } : space;
+  const { changes } = await diffRecords(webFullBackupPayload(meta, scope), space.recordIndex ?? {}, webHash, [], webSkip);
+  return [...Object.values(changes.upsert), ...Object.values(changes.remove)]
+    .reduce((count, rows) => count + rows.length, 0) + Object.keys(changes.values).length;
 }
 
 async function webHash(value: unknown): Promise<string> {
-  return sha256Hex(new TextEncoder().encode(JSON.stringify(value)));
+  return sha256Hex(new TextEncoder().encode(canonical(value)));
+}
+
+function webConflict(space: WebSpaceStore, lane: string, version: number, fileId?: string | null) {
+  const existing = space.conflicts.find(c => c.status === "open" && c.fieldName === "head_version");
+  const remoteJson = JSON.stringify({ serverVersion: version, manifestFileId: fileId });
+  if (existing) {
+    existing.remoteJson = remoteJson;
+    return;
+  }
+  space.conflicts.unshift({
+    conflictId: randomId("web_conf"), entityType: "cloud_snapshot", entityId: lane,
+    fieldName: "head_version", baseJson: JSON.stringify({ baseVersion: space.cloudVersion }),
+    localJson: JSON.stringify({ localVersion: space.cloudVersion }), remoteJson,
+    status: "open", createdAt: nowIso(),
+  });
+}
+
+// 请求已经落库但回执丢失时，用恢复点上的批次号确认当时打包的记录。
+// 只写同步元数据。上传过程中在本机做的新修改仍会与提交时的摘要比较。
+function recoverWebCommit(meta: WebGlobalMeta, space: WebSpaceStore, head: WebHead["head"]) {
+  const pending = space.pendingCommit;
+  const ref = head?.backupRefs[0];
+  if (!pending || !ref || ref.batchId !== pending.batchId || ref.deviceId !== meta.deviceId ||
+      ref.version !== space.cloudVersion + 1 || ref.version !== pending.version || ref.version > head.headVersion) return false;
+  space.cloudVersion = ref.version;
+  space.lastFullSyncAt = ref.createdAt;
+  space.lastPayloadHash = pending.fingerprint;
+  space.recordIndex = pending.index;
+  if (pending.includesEvents) {
+    const events = pending.index.learningEvents ?? {};
+    for (const event of space.learningEvents) {
+      if (events[JSON.stringify([event.eventId])]) event.syncedBatchId ??= pending.batchId;
+    }
+  }
+  delete space.pendingCommit;
+  saveSpace(meta.activeOwnerSpaceId, space);
+  return true;
+}
+
+function webEventHasSyncedQuestion(index: RecordIndex | undefined, ev: StoredLearningEvent): boolean {
+  if (!index?.banks?.[JSON.stringify([ev.bankId])]) return false;
+  if (ev.eventType === "bank_progress_reset" && ev.questionId === "*") return true;
+  return Boolean(index.questions?.[JSON.stringify([ev.questionId])]);
+}
+
+let uploadingSpace: string | null = null;
+async function syncWeb(
+  meta: WebGlobalMeta, space: WebSpaceStore, input: CloudSyncNowInput, automatic = false, clear?: string
+): Promise<ApiResponse<CloudSyncResult>> {
+  if (uploadingSpace) return err("SYNC_BATCH_PENDING", "当前同步尚未完成，请稍后再试");
+  uploadingSpace = meta.activeOwnerSpaceId;
+  try {
+    return await submitWebChanges(meta, space, input, automatic, clear);
+  } finally {
+    uploadingSpace = null;
+  }
+}
+
+async function submitWebChanges(
+  meta: WebGlobalMeta,
+  space: WebSpaceStore,
+  input: CloudSyncNowInput,
+  automatic = false,
+  clear?: string
+): Promise<ApiResponse<CloudSyncResult>> {
+  if (!meta.session || !webAuthorized(meta)) return err("SESSION_EXPIRED", "请先登录云账号");
+  const spaceId = meta.activeOwnerSpaceId;
+  const prefs = space.cloudPreferences;
+  const lane = input.lane;
+  const progress = lane === "progress_events";
+  if (!progress && lane !== "full_backup") return err("VALIDATION_ERROR", "未知的同步类型");
+  if (!prefs.cloudSyncEnabled && !clear) return err("VALIDATION_ERROR", "请先开启云端同步");
+  if (progress && !prefs.questionBank) return err("VALIDATION_ERROR", "已关闭题库与学习进度同步");
+  const skip = (message: string) => ok<CloudSyncResult>({
+    lane, skipped: true, headVersion: space.cloudVersion, contentSha256: "",
+    byteLength: 0, sensitiveWarnings: [], syncedAt: nowIso(),
+  }, message);
+  let before = JSON.stringify(space);
+  const unchanged = () => webAuthorized(meta) && JSON.stringify(loadSpace(spaceId)) === before;
+  if (progress && !space.pendingCommit && space.cloudVersion > 0) {
+    if (!space.recordIndex) {
+      return automatic
+        ? skip("更新后请先手动执行一次普通同步")
+        : err("VALIDATION_ERROR", "请先执行一次普通同步以确认云端题库基线");
+    }
+    const unsynced = space.learningEvents.filter(e => !e.syncedBatchId);
+    if (unsynced.length > 0 && !unsynced.some(e => webEventHasSyncedQuestion(space.recordIndex, e))) {
+      return automatic
+        ? skip("新增题库或题目尚未同步，等待普通同步一并上传")
+        : err("VALIDATION_ERROR", "新增的题库或题目尚未同步到云端，请先执行一次普通同步，再单独同步学习进度");
+    }
+  }
+  if (automatic) {
+    if (!space.cloudVersion || !space.recordIndex) return skip("请先手动上传、恢复或核对云端版本");
+    if (!progress && !space.pendingCommit &&
+        (space.lastPayloadHash === await webFullBackupFingerprint(meta, space) ||
+          await webUnsyncedCount(meta, space, false) === 0)) return skip("没有新改动");
+    if (progress && !space.learningEvents.some(e => !e.syncedBatchId)) return skip("没有新进度");
+  }
+  const result = await readWebHead(meta);
+  if (!result.ok || !result.data) return err(result.code, result.message);
+  const { head, quota, recordDeltaVersion } = result.data;
+  const version = head?.headVersion ?? 0;
+  const latest = head?.backupRefs[0];
+  const initial = !latest;
+  if (recordDeltaVersion !== 1) return err("VALIDATION_ERROR", "云服务尚未支持增量同步，已保留本机改动");
+  if (initial && (automatic || progress || clear)) return err("VALIDATION_ERROR", "请先手动完成首次全量上传");
+  if (initial && version > 0 && !prefs.questionBank) {
+    return err("VALIDATION_ERROR", "云端有早期学习进度，请开启题库同步后再合并");
+  }
+  if (!unchanged()) return err("VERSION_CONFLICT", "同步期间本机数据已变化，请重试");
+  if (recoverWebCommit(meta, space, head)) {
+    before = JSON.stringify(space);
+  }
+  if (latest && !space.cloudVersion) return err("VERSION_CONFLICT", "已有备份，请先从云端恢复或核对差异");
+  if (version < space.cloudVersion) return err("VERSION_CONFLICT", "云端版本早于本机记录，已停止上传");
+  if (version > space.cloudVersion) {
+    if (latest && (!prefs.questionBank || latest.version > space.cloudVersion)) {
+      webConflict(space, lane, version, latest.fileId);
+      saveSpace(spaceId, space);
+      return err("VERSION_CONFLICT", "云端有新版本，请先核对差异");
+    }
+    const events = await readWebEvents(meta, space.cloudVersion, version);
+    const known = new Map(space.learningEvents.map(e => [e.eventId, e]));
+    for (const event of events) {
+      const previous = known.get(event.eventId);
+      if (previous) previous.syncedBatchId = event.syncedBatchId;
+      else {
+        space.learningEvents.push(event);
+        known.set(event.eventId, event);
+      }
+      if (space.recordIndex) {
+        const ids = (space.recordIndex.learningEvents ??= {});
+        ids[JSON.stringify([event.eventId])] = await webHash(event.eventId);
+      }
+    }
+    replayWebStudy(space);
+    if (!unchanged()) return err("VERSION_CONFLICT", "同步期间本机内容已变化，请重试");
+    space.cloudVersion = version;
+    saveSpace(spaceId, space);
+    before = JSON.stringify(space);
+  }
+
+  const kind = progress ? "progress_events" : initial ? "full_backup" : "record_delta";
+  const common = { schemaVersion: 1, schoolId: meta.session.schoolId, deviceId: meta.deviceId };
+  let payload: Bundle;
+  let index = space.recordIndex;
+  let fingerprint = space.lastPayloadHash;
+  let packaged: StoredLearningEvent[] = [];
+  if (progress) {
+    const unsynced = space.learningEvents.filter(e => !e.syncedBatchId);
+    if (!unsynced.length) return skip("暂无待上传的学习记录，未消耗额度");
+    if (!index) {
+      return automatic
+        ? skip("更新后请先手动执行一次普通同步")
+        : err("VALIDATION_ERROR", "请先执行一次普通同步以确认云端题库基线");
+    }
+    packaged = unsynced.filter(e => webEventHasSyncedQuestion(index, e)).slice(0, 500);
+    if (!packaged.length) {
+      return automatic
+        ? skip("新增题库或题目尚未同步，等待普通同步一并上传")
+        : err("VALIDATION_ERROR", "新增的题库或题目尚未同步到云端，请先执行一次普通同步，再单独同步学习进度");
+    }
+    payload = { ...common, kind, events: packaged.map(eventRecord) };
+    const ids = (index.learningEvents ??= {});
+    for (const event of packaged) ids[JSON.stringify([event.eventId])] = await webHash(event.eventId);
+  } else {
+    if (latest && !index) {
+      const remote = emptySpace();
+      restoreWebBundle(remote, await readWebBackup(meta, latest, version), "overwrite");
+      index = retainWebKeys(await webIndex(meta, remote, true), await webIndex(meta, space, true));
+    }
+    const full = webFullBackupPayload(meta, space);
+    const delta = await diffRecords(full, index ?? {}, webHash, clear ? [clear] : [], webSkip);
+    index = delta.index;
+    fingerprint = clear ? null : await webFullBackupFingerprint(meta, space);
+    if (!initial && !hasChanges(delta.changes)) {
+      if (!unchanged()) return err("VERSION_CONFLICT", "同步期间本机内容已变化，请重试");
+      delete space.pendingCommit;
+      space.recordIndex = index;
+      space.lastPayloadHash = fingerprint;
+      saveSpace(spaceId, space);
+      return skip("没有需要上传的改动，未消耗额度");
+    }
+    payload = initial ? full : { ...common, kind, ...delta.changes };
+    const changed = delta.changes.upsert;
+    if (!input.ignoreSensitiveWarnings) {
+      const questions = new Set(changed.questions?.map(q => q.id));
+      const countdowns = new Set(changed.countdowns?.map(c => c.id));
+      const warnings = scanWebSensitiveText({
+        questions: prefs.questionBank ? space.questions.filter(q => initial || questions.has(q.id)) : [],
+        countdowns: space.countdowns.filter(c => initial || countdowns.has(c.id)),
+      });
+      if (warnings.length) return err("VALIDATION_ERROR", "准备上传的内容可能包含隐私信息，请确认后继续", {
+        ...skip("").data!, sensitiveWarnings: warnings,
+      });
+    }
+    if (!clear && prefs.questionBank) packaged = space.learningEvents;
+  }
+
+  const gz = await gzipBytes(new TextEncoder().encode(JSON.stringify(payload)));
+  if (gz.byteLength > (quota?.maxChunkBytes ?? 2 * 1024 * 1024)) {
+    return err("VALIDATION_ERROR", "本次改动超出上传大小上限，请先整理同步内容");
+  }
+  const sha = await sha256Hex(gz);
+  const batchId = "web_" + (await webHash([spaceId, kind, version, sha])).slice(0, 32);
+  const ids = new Set(packaged.map(e => e.eventId));
+  if (!unchanged()) return err("VERSION_CONFLICT", "本机数据或同步范围已变化，请重新同步");
+  if (!progress && index) {
+    space.pendingCommit = {
+      batchId, version: version + 1, index, fingerprint, includesEvents: !clear && prefs.questionBank,
+    };
+    saveSpace(spaceId, space);
+    before = JSON.stringify(space);
+    await flushSpaceWrites();
+    if (!unchanged()) return err("VERSION_CONFLICT", "本机数据或同步范围已变化，请重新同步");
+  }
+  const commit = await callCoreApiFromWeb<{
+    headVersion: number; batchId: string; skipped?: boolean; serverVersion?: number; manifestFileId?: string;
+  }>(meta.runtimeConfig, "POST", "/sync/commit", true, {
+    batchId, deviceId: meta.deviceId, schoolId: meta.session.schoolId, kind, recordDeltaVersion: 1,
+    baseVersion: version, contentSha256: sha, byteLength: gz.byteLength,
+    chunkRefs: [], payloadGzipBase64: bytesToBase64(gz),
+  });
+  if (!webAuthorized(meta)) return err("SESSION_EXPIRED", "账号已切换，未写入旧账号的回执");
+  const current = loadSpace(spaceId);
+  if (current.cloudVersion !== version) return err("VERSION_CONFLICT", "同步版本已变化，请重新检查");
+  if (!commit.ok || !commit.data) {
+    if (commit.code === "VERSION_CONFLICT" && commit.data?.serverVersion) {
+      webConflict(current, lane, commit.data.serverVersion, commit.data.manifestFileId);
+    }
+    appendLog(current, "cloud_sync", kind, "error", commit.message);
+    saveSpace(spaceId, current);
+    return err(commit.code, commit.message);
+  }
+  const { headVersion, skipped = false } = commit.data;
+  if (headVersion !== version + (skipped ? 0 : 1) || (!skipped && commit.data.batchId !== batchId)) {
+    return err("INTERNAL_ERROR", "同步回执与提交不符，已保留本机改动");
+  }
+  current.cloudVersion = headVersion;
+  delete current.pendingCommit;
+  current.recordIndex = index;
+  current.lastPayloadHash = fingerprint;
+  for (const event of current.learningEvents) {
+    if (!event.syncedBatchId && ids.has(event.eventId)) event.syncedBatchId = batchId;
+  }
+  if (!skipped) {
+    if (progress) current.lastProgressSyncAt = nowIso();
+    else current.lastFullSyncAt = nowIso();
+  }
+  const message = skipped ? "云端已有这些改动，未消耗额度" : initial ? "首次全量上传成功，未占用今日额度"
+    : progress ? "学习进度已同步" : "改动已同步到云端";
+  appendLog(current, "cloud_sync", kind, skipped ? "skipped" : "ok", message);
+  saveSpace(spaceId, current);
+  return ok({ lane, skipped, headVersion, contentSha256: sha, byteLength: gz.byteLength,
+    sensitiveWarnings: [], syncedAt: nowIso() }, message);
 }
 
 async function webReviewFingerprint(account: WebSpaceStore, guest: WebSpaceStore): Promise<string> {
@@ -2121,6 +2426,28 @@ function webDiffFields(local: Record<string, unknown>, remote: Record<string, un
     .filter((key) => JSON.stringify(local[key]) !== JSON.stringify(remote[key]))
     .slice(0, 24)
     .map((field) => ({ field, local: local[field] ?? null, remote: remote[field] ?? null }));
+}
+
+function bankRecords(space: WebSpaceStore, bank: StoredBank) {
+  const id = bank.id;
+  return {
+    banks: [bank],
+    questions: space.questions.filter(q => q.bankId === id),
+    learningEvents: space.learningEvents.filter(e => e.bankId === id).map(eventRecord),
+    examSessions: Object.values(space.examSessions).filter(s => s.summary.bankId === id),
+  };
+}
+
+function removeWebBank(space: WebSpaceStore, id: string) {
+  space.banks = space.banks.filter(b => b.id !== id);
+  space.questions = space.questions.filter(q => q.bankId !== id);
+  space.learningEvents = space.learningEvents.filter(e => e.bankId !== id);
+  for (const [key, exam] of Object.entries(space.examSessions)) {
+    if (exam.summary.bankId === id) delete space.examSessions[key];
+  }
+  for (const [key, session] of Object.entries(space.practiceSessions)) {
+    if (session.bankId === id) delete space.practiceSessions[key];
+  }
 }
 
 async function buildWebReviewItems(
@@ -2137,9 +2464,9 @@ async function buildWebReviewItems(
     const remoteQuestions = remoteBank
       ? account.questions.filter((question) => question.bankId === remoteBank.id)
       : [];
-    const localHash = await webHash({ bank, questions });
+    const localHash = await webHash(bankRecords(guest, bank));
     const remoteHash = remoteBank
-      ? await webHash({ bank: remoteBank, questions: remoteQuestions })
+      ? await webHash(bankRecords(account, remoteBank))
       : null;
     if (remoteHash === localHash) continue;
     items.push({
@@ -2167,7 +2494,7 @@ async function buildWebReviewItems(
             }
           )
         : [],
-      recommended: remoteBank ? "keep_both" : "keep_local",
+      recommended: "skip",
     });
   }
   const accountCountdowns = new Map(account.countdowns.map((item) => [item.id, item]));
@@ -2193,7 +2520,7 @@ async function buildWebReviewItems(
             remote as unknown as Record<string, unknown>
           )
         : [],
-      recommended: remote ? "keep_both" : "keep_local",
+      recommended: "skip",
     });
   }
   return items;
@@ -2221,6 +2548,9 @@ export async function handleWebCommand<T>(
   if (!publicCommand && !authorized()) return err("SESSION_EXPIRED", "请重新登录");
   try {
     return await handleWebCommandInner<T>(command, args);
+  } catch (error) {
+    if (!command.startsWith("cloud_")) throw error;
+    return err("INTERNAL_ERROR", error instanceof Error ? error.message : "无法完成操作，已保留本机数据");
   } finally {
     await flushSpaceWrites();
   }
@@ -3041,7 +3371,7 @@ async function handleWebCommandInner<T>(
           question: toQuestionItem(c.q, bank.name),
         })),
       };
-      space.examSessions[examId] = exam;
+      space.examSessions[examId] = { ...exam, configJson: JSON.stringify(req) };
       saveSpace(spaceId, space);
       return ok(exam as T, "已生成模拟试卷");
     }
@@ -3353,9 +3683,10 @@ async function handleWebCommandInner<T>(
         policies: [],
         cloudPreferences: space.cloudPreferences,
         logs: space.logs,
-        pendingOutboxCount: space.learningEvents.filter((event) => !event.syncedBatchId).length,
+        pendingOutboxCount: await webUnsyncedCount(meta, space, false),
         openConflictCount: space.conflicts.filter((c) => c.status === "open").length,
-        autoSyncWindowLabel: "网页端支持手动触发与退出练习提交",
+        autoSyncWindowLabel: "每日 00:10 至 02:40（北京时间）",
+        cloudSignedIn: !!meta.session,
         cloudVersion: space.cloudVersion,
         lastFullSyncAt: space.lastFullSyncAt,
         lastProgressSyncAt: space.lastProgressSyncAt,
@@ -3430,6 +3761,7 @@ async function handleWebCommandInner<T>(
       );
     }
 
+    case "cloud_startup_announcements":
     case "cloud_get_status": {
       const cfg = meta.runtimeConfig;
       const configured = Boolean(cfg.appwriteEndpoint && cfg.appwriteProjectId && cfg.coreApiUrl);
@@ -3443,35 +3775,39 @@ async function handleWebCommandInner<T>(
         hasUnclaimedLocalData:
           spaceId !== "local" &&
           (localSpace.banks.some((b) => !b.deletedAt) || localSpace.countdowns.length > 0),
+        hasLocalData: webHasAnyData(space),
+        syncPreferences: space.cloudPreferences,
         localCloudVersion: space.cloudVersion,
         remoteCloudVersion: null,
         quota: null,
         backups: [],
-        announcements: [],
+        announcements: startupNews?.space === spaceId ? startupNews.announcements : [],
         officialBanks: [],
-        pendingOutboxCount: space.learningEvents.filter((event) => !event.syncedBatchId).length,
+        pendingOutboxCount: command === "cloud_get_status" ? await webUnsyncedCount(meta, space, false) : 0,
         openConflictCount: space.conflicts.filter((c) => c.status === "open").length,
       };
-      if (args?.refreshRemote && configured && meta.session) {
-        const headRes = await callCoreApiFromWeb<{
-          profile?: { userId: string; schoolId: string };
-          head?: { headVersion?: number; backupRefs?: CloudStatusOverview["backups"] } | null;
-          quota?: CloudStatusOverview["quota"];
-          announcements?: CloudStatusOverview["announcements"];
-          officialBanks?: CloudStatusOverview["officialBanks"];
-        }>(cfg, "GET", `/sync/head?schoolId=${SCHOOL_MANIFEST.schoolId}`, true);
+      let remote = command === "cloud_get_status" ? loginHead : null;
+      if (remote) loginHead = null;
+      if (!remote && args?.refreshRemote && configured && meta.session) {
+        const headRes = await callCoreApiFromWeb<WebHead>(cfg, "GET", `/sync/head?schoolId=${SCHOOL_MANIFEST.schoolId}`, true);
         if (!headRes.ok) return err(headRes.code, headRes.message);
-        if (headRes.ok && headRes.data) {
-          if (headRes.data.profile?.userId !== meta.session.userId || headRes.data.profile?.schoolId !== meta.session.schoolId) {
-            lockWeb();
-            return err("SESSION_EXPIRED", "账号已切换，请重新登录");
-          }
-          overview.remoteCloudVersion = headRes.data.head?.headVersion ?? 0;
-          overview.backups = headRes.data.head?.backupRefs ?? [];
-          overview.quota = headRes.data.quota ?? null;
-          overview.announcements = headRes.data.announcements ?? [];
-          overview.officialBanks = headRes.data.officialBanks ?? [];
+        remote = headRes.data;
+      }
+      if (remote && meta.session) {
+        if (!webAuthorized(meta) || remote.profile?.userId !== meta.session.userId ||
+            remote.profile?.schoolId !== meta.session.schoolId) {
+          return err("SESSION_EXPIRED", "账号已切换，请重新登录");
         }
+        const fresh = loadSpace(spaceId);
+        if (recoverWebCommit(meta, fresh, remote.head)) {
+          overview.localCloudVersion = fresh.cloudVersion;
+          overview.pendingOutboxCount = await webUnsyncedCount(meta, fresh, false);
+        }
+        overview.remoteCloudVersion = remote.head === null ? 0 : remote.head?.headVersion ?? null;
+        overview.backups = remote.head?.backupRefs ?? [];
+        overview.quota = remote.quota ?? null;
+        overview.announcements = remote.announcements ?? [];
+        overview.officialBanks = remote.officialBanks ?? [];
       }
       return ok(overview as T, "已加载云服务状态");
     }
@@ -3496,14 +3832,38 @@ async function handleWebCommandInner<T>(
       if (!meta.session) return err("UNAUTHENTICATED", "请先登录云账号");
       const guest = loadSpace("local");
       const account = loadSpace(spaceId);
-      const items = await buildWebReviewItems(guest, account);
-      const now = Date.now();
-      for (const [key, value] of webReviewPreviews) {
-        if (value.expiresAt <= now) webReviewPreviews.delete(key);
+      let remote: WebSpaceStore | undefined;
+      let fileId: string | undefined;
+      let items: LoginReviewItem[];
+      if (args?.guestOnly === false) {
+        const res = await readWebHead(meta);
+        if (!res.ok) return err(res.code, res.message);
+        const ref = res.data?.head?.backupRefs[0];
+        if (!ref || !res.data?.head) return err("BACKUP_INVALID", "没有可核对的云端备份");
+        remote = emptySpace();
+        fileId = ref.fileId;
+        remote.cloudVersion = res.data.head.headVersion;
+        restoreWebBundle(remote, await readWebBackup(meta, ref, remote.cloudVersion), "overwrite");
+        replayWebStudy(remote);
+        const local = await buildWebReviewItems(account, remote);
+        const onlyRemote = (await buildWebReviewItems(remote, account)).filter(item => item.status === "local_only");
+        items = local.map(item => ({
+          ...item, itemId: item.itemId.replace(/^local:/, "account:"), sourceSpace: "account",
+          recommended: item.status === "local_only" ? "keep_local" : "skip",
+        }));
+        for (const item of onlyRemote) items.push({
+          ...item, itemId: item.itemId.replace(/^local:/, "account:"), sourceSpace: "account",
+          status: "remote_only", recommended: "use_remote", localHash: null, remoteHash: item.localHash,
+          remoteUpdatedAt: item.localUpdatedAt, localUpdatedAt: null,
+        });
+      } else {
+        items = await buildWebReviewItems(guest, account);
       }
+      const now = Date.now();
+      webReviewPreviews.clear();
       const token = randomId("review");
       webReviewPreviews.set(token, {
-        token,
+        token, remote, fileId,
         userId: meta.session.userId,
         ownerSpaceId: spaceId,
         items,
@@ -3514,8 +3874,8 @@ async function handleWebCommandInner<T>(
         token,
         userId: meta.session.userId,
         ownerSpaceId: spaceId,
-        remoteHeadVersion: account.cloudVersion,
-        remoteFileId: null,
+        remoteHeadVersion: remote?.cloudVersion ?? account.cloudVersion,
+        remoteFileId: fileId ?? null,
         generatedAt: nowIso(),
         localSummary: webSpaceSummary(account),
         guestSummary: webSpaceSummary(guest),
@@ -3527,8 +3887,8 @@ async function handleWebCommandInner<T>(
     case "cloud_apply_login_review": {
       const req = input as unknown as CloudLoginReviewApplyInput;
       const prepared = webReviewPreviews.get(req.token);
-      if (!prepared) {
-        return err("VALIDATION_ERROR", "登录核对已过期，请重新核对");
+      if (!prepared || prepared.expiresAt <= Date.now()) {
+        return err("VALIDATION_ERROR", "数据核对已过期，请重新核对");
       }
       if (
         !meta.session ||
@@ -3544,47 +3904,71 @@ async function handleWebCommandInner<T>(
         webReviewPreviews.delete(req.token);
         return err("VALIDATION_ERROR", "本机数据已变化，请重新核对");
       }
-      for (const decision of req.decisions) {
-        const item = prepared.items.find((entry) => entry.itemId === decision.itemId);
-        if (!item) continue;
-        if (decision.resolution !== "keep_local" && decision.resolution !== "keep_both") {
-          continue;
-        }
-        if (item.category === "bank") {
-          const bank = guest.banks.find((entry) => entry.id === item.entityId);
-          if (!bank) continue;
-          const questions = guest.questions.filter((entry) => entry.bankId === bank.id);
-          const conflict = account.banks.some((entry) => entry.id === bank.id);
-          const bankId = conflict ? randomId("bank") : bank.id;
-          account.banks.push({
-            ...bank,
-            id: bankId,
-            name: conflict ? `${bank.name}（副本）` : bank.name,
-          });
-          for (const question of questions) {
-            const questionConflict = account.questions.some((entry) => entry.id === question.id);
-            account.questions.push({
-              ...question,
-              id: questionConflict ? randomId("q") : question.id,
-              bankId,
-            });
-          }
-          guest.banks = guest.banks.filter((entry) => entry.id !== bank.id);
-          guest.questions = guest.questions.filter((entry) => entry.bankId !== bank.id);
-        } else if (item.category === "countdown") {
-          const countdown = guest.countdowns.find((entry) => entry.id === item.entityId);
-          if (!countdown) continue;
-          const conflict = account.countdowns.some((entry) => entry.id === countdown.id);
-          account.countdowns.push({
-            ...countdown,
-            id: conflict ? randomId("countdown") : countdown.id,
-            title: conflict ? `${countdown.title}（副本）` : countdown.title,
-          });
-          guest.countdowns = guest.countdowns.filter((entry) => entry.id !== countdown.id);
+      const remote = prepared.remote;
+      if (remote) {
+        const check = await readWebHead(meta);
+        if (!check.ok) return err(check.code, check.message);
+        if (check.data?.head?.headVersion !== remote.cloudVersion ||
+            check.data.head.backupRefs[0]?.fileId !== prepared.fileId) {
+          webReviewPreviews.delete(req.token);
+          return err("VERSION_CONFLICT", "云端内容已变化，请重新核对");
         }
       }
-      saveSpace("local", guest);
+      const seen = new Set<string>();
+      let complete = true;
+      for (const decision of req.decisions) {
+        const item = prepared.items.find(entry => entry.itemId === decision.itemId);
+        if (!item || seen.has(item.itemId)) return err("VALIDATION_ERROR", "核对项重复或不存在");
+        seen.add(item.itemId);
+        const choice = decision.resolution;
+        if (choice === "skip") {
+          complete = false;
+          continue;
+        }
+        if (remote && choice === "keep_local") continue;
+        if (choice !== "keep_both" && choice !== (remote ? "use_remote" : "keep_local")) {
+          return err("VALIDATION_ERROR", "核对方式无效");
+        }
+        const from = remote ?? guest;
+        if (item.category === "bank") {
+          const bank = from.banks.find(b => b.id === item.entityId);
+          if (!bank) return err("VALIDATION_ERROR", "待合并的题库不存在");
+          if (choice === "use_remote") removeWebBank(account, bank.id);
+          const guestSessions = !remote ? Object.entries(guest.practiceSessions).filter(([, s]) => s.bankId === bank.id) : [];
+          if (guestSessions.length && (account.banks.some(b => b.id === bank.id)
+              || guestSessions.some(([id]) => account.practiceSessions[id])
+              || from.questions.some(q => q.bankId === bank.id && account.questions.some(existing => existing.id === q.id)))) {
+            return err("VERSION_CONFLICT", "访客练习与当前题库编号重复，已保留访客数据");
+          }
+          restoreWebBundle(account, bankRecords(from, bank), remote ? "copy" : "guest");
+          if (!remote) {
+            for (const [id, practice] of guestSessions) account.practiceSessions[id] = practice;
+            removeWebBank(guest, bank.id);
+          }
+        } else if (item.category === "countdown") {
+          const countdown = from.countdowns.find(entry => entry.id === item.entityId);
+          if (!countdown) return err("VALIDATION_ERROR", "待合并的倒计时不存在");
+          if (choice === "use_remote") account.countdowns = account.countdowns.filter(c => c.id !== countdown.id);
+          restoreWebBundle(account, { countdowns: [countdown] }, "copy");
+          if (!remote) guest.countdowns = guest.countdowns.filter(c => c.id !== countdown.id);
+        }
+      }
+      if (remote && complete && seen.size === prepared.items.length) {
+        account.campusReplicas = remote.campusReplicas;
+        delete account.pendingCommit;
+        account.recordIndex = retainWebKeys(await webIndex(meta, remote, true), await webIndex(meta, account, true));
+        account.cloudVersion = remote.cloudVersion;
+        account.lastPayloadHash = null;
+        account.conflicts = [];
+      }
+      if (!webAuthorized(meta) || await webReviewFingerprint(loadSpace(spaceId), loadSpace("local")) !== prepared.fingerprint) {
+        return err("VERSION_CONFLICT", "核对期间账号或数据已变化，请重试");
+      }
       saveSpace(spaceId, account);
+      if (!remote) {
+        await flushSpaceWrites();
+        saveSpace("local", guest);
+      }
       webReviewPreviews.delete(req.token);
       return handleWebCommand<T>("cloud_get_status", { refreshRemote: false });
     }
@@ -3612,20 +3996,8 @@ async function handleWebCommandInner<T>(
       }
       const auth = await signIn(browserAccount(cfg.appwriteEndpoint, cfg.appwriteProjectId), req);
       if (auth.code !== "OK") return err(auth.code, auth.message);
-      const headRes = await callCoreApiFromWeb<{
-        head?: {
-          headVersion?: number;
-          latestFullFileId?: string | null;
-          backupRefs?: Array<{ version?: number; fileId?: string }>;
-        } | null;
-        profile?: {
-          userId: string;
-          email: string;
-          displayName?: string;
-          schoolId: string;
-          isAdmin?: boolean;
-        };
-      }>(cfg, "GET", `/sync/head?schoolId=${SCHOOL_MANIFEST.schoolId}`, true);
+      temporaryJwt = null;
+      const headRes = await callCoreApiFromWeb<WebHead>(cfg, "GET", `/sync/head?schoolId=${SCHOOL_MANIFEST.schoolId}`, true);
       if (!headRes.ok || !headRes.data?.profile || headRes.data.profile.userId !== auth.user.$id || headRes.data.profile.schoolId !== SCHOOL_MANIFEST.schoolId) {
         const client = createAppwriteClient(cfg.appwriteEndpoint, cfg.appwriteProjectId);
         await new Account(client).deleteSession({ sessionId: "current" }).catch(() => undefined);
@@ -3648,93 +4020,9 @@ async function handleWebCommandInner<T>(
       saveMeta(meta);
       verifiedSpace = nextSpaceId;
       await ensureSpaceLoaded(nextSpaceId);
-      const targetSpace = loadSpace(nextSpaceId);
-      const hasLocalPersonalData =
-        targetSpace.banks.length > 0 ||
-        targetSpace.questions.length > 0 ||
-        targetSpace.learningEvents.length > 0 ||
-        targetSpace.countdowns.length > 0;
-      const hasLocalCampusData =
-        targetSpace.campusReplicas.schedule !== null ||
-        targetSpace.campusReplicas.exams !== null ||
-        targetSpace.campusReplicas.tasks !== null ||
-        targetSpace.campusReplicas.electricitySummary !== null ||
-        targetSpace.campusReplicas.librarySeatSummary !== null;
-      const remoteHead = headRes.data.head;
-      const remoteHeadVersion = remoteHead?.headVersion ?? 0;
-      const latestFullFileId =
-        remoteHead?.latestFullFileId ?? remoteHead?.backupRefs?.[0]?.fileId ?? null;
-      if (
-        targetSpace.cloudVersion === 0 &&
-        !hasLocalPersonalData &&
-        !hasLocalCampusData &&
-        remoteHeadVersion > 0 &&
-        latestFullFileId
-      ) {
-        const download = await callCoreApiFromWeb<{
-          payloadGzipBase64?: string;
-          contentSha256?: string;
-        }>(
-          cfg,
-          "GET",
-          `/sync/download/${encodeURIComponent(latestFullFileId)}?schoolId=${SCHOOL_MANIFEST.schoolId}`,
-          true
-        );
-        if (download.ok && download.data?.payloadGzipBase64) {
-          try {
-            const gz = base64ToBytes(download.data.payloadGzipBase64);
-            const actualSha = await sha256Hex(gz);
-            if (
-              download.data.contentSha256 &&
-              download.data.contentSha256 !== actualSha
-            ) {
-              throw new Error("云端备份 SHA-256 校验失败");
-            }
-            const plain = await gunzipBytes(gz);
-            const bundle = JSON.parse(
-              new TextDecoder().decode(plain)
-            ) as Record<string, unknown>;
-            if (String(bundle.schoolId ?? "") !== SCHOOL_MANIFEST.schoolId) {
-              throw new Error("云端备份归属学校与当前应用不一致");
-            }
-            restoreWebBundle(targetSpace, bundle, "overwrite");
-            targetSpace.cloudVersion = remoteHead?.backupRefs?.find(ref => ref.fileId === latestFullFileId)?.version ?? 0;
-            if (targetSpace.cloudVersion < remoteHeadVersion) await pullProgress(meta, targetSpace);
-            targetSpace.lastFullSyncAt = nowIso();
-            targetSpace.lastPayloadHash = await webFullBackupFingerprint(meta, targetSpace);
-            appendLog(
-              targetSpace,
-              "cloud_sync",
-              "full_backup",
-              "ok",
-              `新设备已自动下载云端备份（v${targetSpace.cloudVersion}）`
-            );
-            saveSpace(nextSpaceId, targetSpace);
-          } catch (error) {
-            appendLog(
-              targetSpace,
-              "cloud_sync",
-              "full_backup",
-              "error",
-              `新设备自动恢复云端备份失败：${
-                error instanceof Error ? error.message : String(error)
-              }`
-            );
-            const unchanged = loadSpace(nextSpaceId);
-            unchanged.logs = targetSpace.logs;
-            saveSpace(nextSpaceId, unchanged);
-          }
-        } else {
-          appendLog(
-            targetSpace,
-            "cloud_sync",
-            "full_backup",
-            "error",
-            `新设备下载云端备份失败：${download.message}`
-          );
-          saveSpace(nextSpaceId, targetSpace);
-        }
-      }
+      startupNews = { space: nextSpaceId, announcements: headRes.data.announcements ?? [] };
+      loginHead = headRes.data;
+      previewFile = null;
       window.dispatchEvent(new Event("web-login"));
       return handleWebCommand<T>("cloud_get_status", { refreshRemote: false });
     }
@@ -3751,8 +4039,8 @@ async function handleWebCommandInner<T>(
         return err("SESSION_EXPIRED", "账号状态已变化，请重新登录");
       }
       const account = loadSpace(accountSpaceId);
-      const unsyncedCount = await webUnsyncedCount(meta, account);
-      if (choice === "follow_account" && unsyncedCount > 0) {
+      if (choice === "follow_account" && (await webUnsyncedCount(meta, account) > 0 ||
+          !webAuthorized(meta) || JSON.stringify(loadSpace(accountSpaceId)) !== JSON.stringify(account))) {
         return err(
           "VALIDATION_ERROR",
           "当前账号还有未同步数据，请先同步或选择保留在本机"
@@ -3822,279 +4110,8 @@ async function handleWebCommandInner<T>(
       return handleWebCommand<T>("cloud_get_status", { refreshRemote: true });
     }
 
-    case "cloud_sync_now": {
-      const req = input as unknown as CloudSyncNowInput;
-      if (!meta.session) return err("UNAUTHENTICATED", "请先登录云账号");
-      const lane = req.lane === "progress_events" ? "progress_events" : "full_backup";
-      const prefs = space.cloudPreferences;
-      if (!prefs.cloudSyncEnabled) {
-        return err("VALIDATION_ERROR", "请先开启云端同步总开关");
-      }
-      if (lane === "progress_events" && !prefs.questionBank) {
-        return err("VALIDATION_ERROR", "已关闭题库与学习进度同步，不能上传学习事件");
-      }
-      const remoteHeadRes = await callCoreApiFromWeb<{
-        head?: {
-          headVersion?: number;
-          latestFullFileId?: string | null;
-          backupRefs?: Array<{ version?: number; fileId?: string }>;
-        } | null;
-        quota?: { maxChunkBytes?: number };
-      }>(
-        meta.runtimeConfig,
-        "GET",
-        `/sync/head?view=sync&schoolId=${SCHOOL_MANIFEST.schoolId}`,
-        true
-      );
-      if (!remoteHeadRes.ok) return remoteHeadRes as ApiResponse<T>;
-      const remoteHeadVersion = remoteHeadRes.data?.head?.headVersion ?? 0;
-      const remoteManifestFileId =
-        remoteHeadRes.data?.head?.latestFullFileId ??
-        remoteHeadRes.data?.head?.backupRefs?.[0]?.fileId ??
-        null;
-      if (remoteHeadVersion > space.cloudVersion && prefs.questionBank) {
-        const before = JSON.stringify(space);
-        await pullProgress(meta, space);
-        if (JSON.stringify(loadSpace(spaceId)) !== before) return err("VERSION_CONFLICT", "同步期间本机内容有变化，请重试");
-        saveSpace(spaceId, space);
-      }
-      if (remoteHeadVersion !== space.cloudVersion) {
-        const existing = space.conflicts.find(
-          (item) =>
-            item.status === "open" &&
-            item.fieldName === "head_version" &&
-            item.remoteJson?.includes(`"serverVersion":${remoteHeadVersion}`)
-        );
-        if (!existing) {
-          space.conflicts.unshift({
-            conflictId: `web_conf_${remoteHeadVersion}_${Date.now()}`,
-            entityType: "cloud_snapshot",
-            entityId: lane,
-            fieldName: "head_version",
-            baseJson: JSON.stringify({ baseVersion: space.cloudVersion }),
-            localJson: JSON.stringify({ localVersion: space.cloudVersion }),
-            remoteJson: JSON.stringify({
-              serverVersion: remoteHeadVersion,
-              manifestFileId: remoteManifestFileId,
-            }),
-            status: "open",
-            createdAt: nowIso(),
-          });
-        }
-        appendLog(
-          space,
-          "cloud_sync",
-          lane,
-          "error",
-          `版本冲突：本地 v${space.cloudVersion}，云端 v${remoteHeadVersion}`
-        );
-        saveSpace(spaceId, space);
-        return err("VERSION_CONFLICT", "云端已有更新版本，请先处理同步冲突");
-      }
-      const bankIncluded = prefs.questionBank;
-      if (lane === "full_backup" && !req.ignoreSensitiveWarnings) {
-        const warnings = scanWebSensitiveText(space);
-        if (warnings.length > 0) {
-          const result: CloudSyncResult = {
-            lane,
-            skipped: true,
-            headVersion: space.cloudVersion,
-            contentSha256: "",
-            byteLength: 0,
-            sensitiveWarnings: warnings,
-            syncedAt: nowIso(),
-          };
-          return {
-            ok: false,
-            code: "VALIDATION_ERROR",
-            message: `检测到 ${warnings.length} 处可能包含个人隐私信息的自由文本，请确认后再上传`,
-            data: result as T,
-          };
-        }
-      }
-      const unsyncedEvents = space.learningEvents.filter((e) => !e.syncedBatchId).slice(0, 500);
-      if (lane === "progress_events" && unsyncedEvents.length === 0) {
-        return ok(
-          {
-            lane,
-            skipped: true,
-            headVersion: space.cloudVersion,
-            contentSha256: "",
-            byteLength: 0,
-            sensitiveWarnings: [],
-            syncedAt: nowIso(),
-          } as T,
-          "暂无待同步的学习事件，已跳过上传"
-        );
-      }
-      const packagedEventIds = new Set(
-        lane === "progress_events"
-          ? unsyncedEvents.map((e) => e.eventId)
-          : bankIncluded
-            ? space.learningEvents.map((e) => e.eventId)
-            : []
-      );
-      const payloadObj =
-        lane === "progress_events"
-          ? {
-              kind: "progress_events",
-              schemaVersion: 1,
-              schoolId: meta.session.schoolId,
-              deviceId: meta.deviceId,
-              events: unsyncedEvents,
-            }
-          : webFullBackupPayload(meta, space);
-
-      const rawBytes = new TextEncoder().encode(JSON.stringify(payloadObj));
-      const gz = await gzipBytes(rawBytes);
-      const sha = await sha256Hex(gz);
-      const stablePayload = { ...(payloadObj as Record<string, unknown>) };
-      delete stablePayload.exportedAt;
-      const contentFingerprint = await sha256Hex(
-        new TextEncoder().encode(JSON.stringify(stablePayload))
-      );
-      if (
-        lane === "full_backup" &&
-        space.lastPayloadHash === contentFingerprint &&
-        space.cloudVersion === remoteHeadVersion
-      ) {
-        return ok(
-          {
-            lane,
-            skipped: true,
-            headVersion: space.cloudVersion,
-            contentSha256: contentFingerprint,
-            byteLength: 0,
-            sensitiveWarnings: [],
-            syncedAt: nowIso(),
-          } as T,
-          "数据与上次同步完全一致，已跳过上传"
-        );
-      }
-      const batchId = `web_${lane}_${space.cloudVersion}_${sha.slice(0, 12)}`;
-      const mcpSnapshot = lane === "full_backup" ? fitWebMcpSnapshot({
-        generatedAt: nowIso(),
-        study: {
-          reviewPlan: bankIncluded
-            ? space.banks
-                .filter((bank) => !bank.deletedAt)
-                .map((bank) => ({
-                  bankId: bank.id,
-                  bankName: bank.name,
-                  targetExamDate: bank.targetExamDate,
-                  totalQuestions: space.questions.filter(
-                    (question) => question.bankId === bank.id && !question.deletedAt
-                  ).length,
-                  dueCount: space.questions.filter(
-                    (question) =>
-                      question.bankId === bank.id &&
-                      !question.deletedAt &&
-                      question.state.isWrong
-                  ).length,
-                  wrongCount: space.questions.filter(
-                    (question) =>
-                      question.bankId === bank.id &&
-                      !question.deletedAt &&
-                      question.state.isWrong
-                  ).length,
-                }))
-            : [],
-          weakTopics: [],
-          wrongQuestions: bankIncluded
-            ? space.questions
-                .filter((question) => !question.deletedAt && question.state.isWrong)
-                .slice(0, 50)
-                .map((question) => ({
-                  questionId: question.id,
-                  bankId: question.bankId,
-                  bankName: space.banks.find((bank) => bank.id === question.bankId)?.name ?? "",
-                  chapter: question.chapter,
-                  typeLabel: question.typeLabel,
-                  stem: question.stem,
-                  explanation: question.explanation,
-                  userNote: question.userNote,
-                  wrongCount: question.state.wrongCount,
-                }))
-            : [],
-        },
-        ...(prefs.schedule && space.campusReplicas.schedule
-          ? { schedule: space.campusReplicas.schedule }
-          : {}),
-        ...(prefs.exams && space.campusReplicas.exams
-          ? { exams: space.campusReplicas.exams }
-          : {}),
-        ...(prefs.tasks && space.campusReplicas.tasks
-          ? { tasks: space.campusReplicas.tasks }
-          : {}),
-        countdowns: { items: space.countdowns },
-      }) : undefined;
-
-      const commitRes = await callCoreApiFromWeb<{
-        headVersion: number;
-        skipped?: boolean;
-        serverVersion?: number;
-        manifestFileId?: string | null;
-      }>(meta.runtimeConfig, "POST", "/sync/commit", true, {
-        batchId,
-        deviceId: meta.deviceId,
-        schoolId: meta.session.schoolId,
-        kind: lane,
-        baseVersion: space.cloudVersion,
-        contentSha256: sha,
-        byteLength: gz.byteLength,
-        chunkRefs: [],
-        payloadGzipBase64: bytesToBase64(gz),
-        mcpSnapshot,
-      });
-
-      Object.assign(space, loadSpace(spaceId));
-      if (!commitRes.ok) {
-        if (commitRes.code === "VERSION_CONFLICT") {
-          space.conflicts.unshift({
-            conflictId: `web_conf_${commitRes.data?.serverVersion ?? remoteHeadVersion}_${Date.now()}`,
-            entityType: "cloud_snapshot",
-            entityId: lane,
-            fieldName: "head_version",
-            baseJson: JSON.stringify({ baseVersion: space.cloudVersion }),
-            localJson: JSON.stringify({ localVersion: space.cloudVersion }),
-            remoteJson: JSON.stringify({
-              serverVersion: commitRes.data?.serverVersion ?? remoteHeadVersion,
-              manifestFileId: commitRes.data?.manifestFileId ?? null,
-            }),
-            status: "open",
-            createdAt: nowIso(),
-          });
-        }
-        appendLog(space, "cloud_sync", lane, "error", commitRes.message);
-        saveSpace(spaceId, space);
-        return commitRes as ApiResponse<T>;
-      }
-      const nextVer = commitRes.data?.headVersion ?? space.cloudVersion + 1;
-      space.cloudVersion = nextVer;
-      for (const ev of space.learningEvents) {
-        if (!ev.syncedBatchId && packagedEventIds.has(ev.eventId)) {
-          ev.syncedBatchId = batchId;
-        }
-      }
-      if (lane === "full_backup") {
-        space.lastFullSyncAt = nowIso();
-        space.lastPayloadHash = contentFingerprint;
-      } else {
-        space.lastProgressSyncAt = nowIso();
-      }
-      appendLog(space, "cloud_sync", lane, "ok", `网页端同步成功（v${nextVer}）`);
-      saveSpace(spaceId, space);
-      const out: CloudSyncResult = {
-        lane,
-        skipped: Boolean(commitRes.data?.skipped),
-        headVersion: nextVer,
-        contentSha256: sha,
-        byteLength: gz.byteLength,
-        sensitiveWarnings: [] as SensitiveScanFinding[],
-        syncedAt: nowIso(),
-      };
-      return ok(out as T, commitRes.message);
-    }
+    case "cloud_sync_now":
+      return await syncWeb(meta, space, input as unknown as CloudSyncNowInput) as ApiResponse<T>;
 
     case "cloud_web_rollback": {
       const key = spaceId + ":pre_restore";
@@ -4113,24 +4130,51 @@ async function handleWebCommandInner<T>(
       return ok(true as T, "已回到上次覆盖恢复前的本机状态");
     }
 
+    case "cloud_resolve_conflict":
     case "cloud_preview_restore":
     case "cloud_execute_restore": {
       const before = JSON.stringify(space);
-      const fileId = String(args?.fileId ?? input.fileId ?? "");
-      const dl = await callCoreApiFromWeb<{ payloadGzipBase64: string; contentSha256?: string }>(
-        meta.runtimeConfig,
-        "GET",
-        `/sync/download/${encodeURIComponent(fileId)}?schoolId=${SCHOOL_MANIFEST.schoolId}`,
-        true
-      );
-      if (!dl.ok || !dl.data?.payloadGzipBase64) return err(dl.code, dl.message);
-      const gz = base64ToBytes(dl.data.payloadGzipBase64);
-      const actualSha = await sha256Hex(gz);
-      if (dl.data.contentSha256 && dl.data.contentSha256 !== actualSha) {
-        return err("BACKUP_INVALID", "云端备份内容 SHA-256 校验失败");
+      const previewing = command === "cloud_preview_restore";
+      const resolving = command === "cloud_resolve_conflict";
+      const conflict = resolving ? space.conflicts.find(item =>
+        item.conflictId === input.conflictId && item.status === "open") : undefined;
+      if (resolving && !conflict) return err("VALIDATION_ERROR", "未找到对应同步冲突");
+      const resolution = resolving ? String(input.resolution ?? "") : "";
+      if (conflict && !["keep_local", "keep_remote", "keep_both"].includes(resolution)) {
+        return err("VALIDATION_ERROR", "无效的冲突解决策略");
       }
-      const plain = await gunzipBytes(gz);
-      const bundle = JSON.parse(new TextDecoder().decode(plain)) as Record<string, unknown>;
+      const expected = conflict ? parseBackupJson<{ serverVersion: number; manifestFileId: string }>(conflict.remoteJson) : null;
+      const fileId = String(expected?.manifestFileId ?? args?.fileId ?? input.fileId ?? "");
+      const mode = conflict ? (resolution === "keep_remote" ? "overwrite" : "copy") : String(input.mode ?? "copy");
+      const empty = !webHasAnyData(space);
+      let bundle: Bundle;
+      let version = 0;
+      let latest = false;
+      if (!previewing) {
+        if (!["latest", "overwrite", "copy"].includes(mode)) return err("VALIDATION_ERROR", "未知的恢复方式");
+        if (!conflict && mode === "overwrite" && input.confirmedOverwrite !== true) return err("VALIDATION_ERROR", "覆盖恢复需要二次确认");
+        const check = await readWebHead(meta);
+        if (!check.ok || !check.data) return err(check.code, check.message);
+        const head = check.data.head;
+        if (conflict && head?.backupRefs[0] &&
+            (head.headVersion !== expected?.serverVersion || head.backupRefs[0].fileId !== fileId)) {
+          if (webAuthorized(meta) && JSON.stringify(loadSpace(spaceId)) === before) {
+            conflict.remoteJson = JSON.stringify({ serverVersion: head.headVersion, manifestFileId: head.backupRefs[0].fileId });
+            saveSpace(spaceId, space);
+          }
+          return err("VERSION_CONFLICT", "云端版本已变化，请重新核对后选择");
+        }
+        const ref = head?.backupRefs.find(item => item.fileId === fileId);
+        if (!head || !ref) return err("BACKUP_INVALID", "恢复点已失效，请刷新");
+        latest = head.backupRefs[0]?.fileId === fileId;
+        if (mode === "latest" && (!empty || !latest)) return err("VERSION_CONFLICT", "本机数据或备份已变化，请先核对差异");
+        version = latest ? head.headVersion : ref.version;
+        bundle = await readWebBackup(meta, ref, version);
+      } else {
+        const file = await downloadWebFile(meta, fileId);
+        bundle = file.bundle;
+        previewFile = { ...file, fileId, space: spaceId, expires: Date.now() + 600_000 };
+      }
       const schoolId = String(bundle.schoolId ?? "");
       const banksArr = Array.isArray(bundle.banks) ? bundle.banks : [];
       const questionsArr = Array.isArray(bundle.questions) ? bundle.questions : [];
@@ -4171,41 +4215,40 @@ async function handleWebCommandInner<T>(
           `备份归属学校（${schoolId}）与当前应用（${SCHOOL_MANIFEST.schoolId}）不一致`
         );
       }
-      const mode = String(input.mode ?? "copy");
-      if (mode !== "overwrite" && mode !== "copy") {
-        return err("VALIDATION_ERROR", "未知的备份恢复模式");
-      }
-      if (mode === "overwrite" && input.confirmedOverwrite !== true) {
-        return err("VALIDATION_ERROR", "覆盖恢复需要用户二次确认");
-      }
       let restored: { banks: number; questions: number; events: number; courses: number };
       try {
-        restored = restoreWebBundle(space, bundle, mode);
+        restored = resolution === "keep_local" ? { banks: 0, questions: 0, events: 0, courses: 0 }
+          : restoreWebBundle(space, bundle, mode);
       } catch (error) {
         return err(
           "BACKUP_INVALID",
           `备份结构无效：${error instanceof Error ? error.message : String(error)}`
         );
       }
-      const headAfterRestore = await callCoreApiFromWeb<{
-        head?: {
-          headVersion?: number;
-          backupRefs?: Array<{ version?: number; fileId?: string }>;
-        } | null;
-      }>(
-        meta.runtimeConfig,
-        "GET",
-        `/sync/head?schoolId=${SCHOOL_MANIFEST.schoolId}`,
-        true
-      );
-      if (!headAfterRestore.ok) return err(headAfterRestore.code, headAfterRestore.message);
-      if (verifiedSpace !== spaceId || JSON.stringify(loadSpace(spaceId)) !== before) {
-        return err("VERSION_CONFLICT", "恢复期间本地数据已变化，请重新预览");
+      if (restored.events) replayWebStudy(space);
+      if (conflict && resolution !== "keep_remote") {
+        const remote = emptySpace();
+        restoreWebBundle(remote, bundle, "overwrite");
+        replayWebStudy(remote);
+        space.recordIndex = retainWebKeys(await webIndex(meta, remote, true), await webIndex(meta, space, true));
+        space.cloudVersion = version;
+        space.lastPayloadHash = null;
+        delete space.pendingCommit;
+      } else if (latest && (empty || mode === "overwrite")) {
+        delete space.pendingCommit;
+        space.cloudVersion = version;
+        const includesStudy = bundle.questionBankIncluded === true ||
+          (bundle.questionBankIncluded !== false && !!(banksArr.length || questionsArr.length || eventsArr.length));
+        const restoredScope = { ...space, cloudPreferences: { ...space.cloudPreferences, questionBank: includesStudy } };
+        space.recordIndex = await webIndex(meta, restoredScope);
+        space.lastPayloadHash = await webFullBackupFingerprint(meta, restoredScope);
+      } else {
+        space.lastPayloadHash = null;
+      }
+      if (!webAuthorized(meta) || JSON.stringify(loadSpace(spaceId)) !== before) {
+        return err("VERSION_CONFLICT", "恢复期间本机数据已变化，请重新预览");
       }
       if (mode === "overwrite") {
-        const matched = headAfterRestore.data?.head?.backupRefs?.find(b => b.fileId === fileId);
-        if (!matched?.version) return err("BACKUP_INVALID", "该恢复点已失效，请刷新");
-        space.cloudVersion = matched.version;
         const key = spaceId + ":pre_restore";
         try {
           await flushSpaceWrites();
@@ -4219,6 +4262,12 @@ async function handleWebCommandInner<T>(
           return err("VERSION_CONFLICT", "本机数据已变化，请重新预览");
         }
       }
+      if (conflict) {
+        space.conflicts = space.conflicts.filter(c => c.entityType !== "cloud_snapshot");
+        appendLog(space, "cloud_sync", "conflict_resolve", "ok", `已解决同步冲突（云端 v${version}）`);
+        saveSpace(spaceId, space);
+        return ok(space.conflicts.filter(c => c.status === "open") as T, "冲突已处理，待传改动将在下次同步时提交");
+      }
       appendLog(
         space,
         "backup_restore",
@@ -4226,7 +4275,6 @@ async function handleWebCommandInner<T>(
         "ok",
         `网页端恢复完成（${restored.banks} 个题库、${restored.questions} 道题、${restored.events} 条学习事件）`
       );
-      space.lastPayloadHash = null;
       saveSpace(spaceId, space);
       const res: ExecuteRestoreResult = {
         mode,
@@ -4242,82 +4290,6 @@ async function handleWebCommandInner<T>(
 
     case "cloud_list_conflicts":
       return ok(space.conflicts.filter((c) => c.status === "open") as T, "已加载冲突列表");
-
-    case "cloud_resolve_conflict": {
-      const cid = String(input.conflictId ?? "");
-      const target = space.conflicts.find((c) => c.conflictId === cid);
-      if (!target) return err("VALIDATION_ERROR", "未找到对应同步冲突");
-      const resolution = String(input.resolution ?? "");
-      if (!["keep_local", "keep_remote", "keep_both"].includes(resolution)) {
-        return err("VALIDATION_ERROR", "无效的冲突解决策略");
-      }
-      const remote = parseBackupJson<{
-        serverVersion?: number;
-        manifestFileId?: string | null;
-      }>(target.remoteJson);
-      if (resolution === "keep_remote" || resolution === "keep_both") {
-        let manifestFileId = remote?.manifestFileId ?? null;
-        if (!manifestFileId) {
-          const headRes = await callCoreApiFromWeb<{
-            head?: {
-              latestFullFileId?: string | null;
-              backupRefs?: Array<{ fileId?: string }>;
-            } | null;
-          }>(
-            meta.runtimeConfig,
-            "GET",
-            `/sync/head?schoolId=${SCHOOL_MANIFEST.schoolId}`,
-            true
-          );
-          manifestFileId =
-            headRes.data?.head?.latestFullFileId ??
-            headRes.data?.head?.backupRefs?.[0]?.fileId ??
-            null;
-        }
-        if (!manifestFileId) {
-          return err("BACKUP_INVALID", "云端暂无可恢复的完整备份，请先刷新状态或选择保留本机数据");
-        }
-        const restored = await handleWebCommand<ExecuteRestoreResult>(
-          "cloud_execute_restore",
-          {
-            input: {
-              fileId: manifestFileId,
-              mode: resolution === "keep_remote" ? "overwrite" : "copy",
-              confirmedOverwrite: resolution === "keep_remote",
-            },
-          }
-        );
-        if (!restored?.ok) return restored as ApiResponse<T>;
-        const freshSpace = loadSpace(spaceId);
-        const freshTarget = freshSpace.conflicts.find((item) => item.conflictId === cid);
-        if (freshTarget) {
-          freshTarget.status = "resolved";
-          freshSpace.conflicts = freshSpace.conflicts.filter(
-            (item) => item.conflictId !== cid
-          );
-        }
-        if (typeof remote?.serverVersion === "number") {
-          freshSpace.cloudVersion = remote.serverVersion;
-        }
-        freshSpace.lastPayloadHash = null;
-        saveSpace(spaceId, freshSpace);
-        return ok(
-          freshSpace.conflicts.filter((item) => item.status === "open") as T,
-          "冲突已按云端备份解决"
-        );
-      }
-      target.status = "resolved";
-      space.conflicts = space.conflicts.filter((item) => item.conflictId !== cid);
-      if (typeof remote?.serverVersion === "number") {
-        space.cloudVersion = remote.serverVersion;
-      }
-      space.lastPayloadHash = null;
-      saveSpace(spaceId, space);
-      return ok(
-        space.conflicts.filter((c) => c.status === "open") as T,
-        "已保留本机数据，下次同步将提交为云端新版本"
-      );
-    }
 
     case "cloud_get_mcp_grants":
       return callCoreApiFromWeb<McpGrantView>(
@@ -4363,39 +4335,12 @@ async function handleWebCommandInner<T>(
       } else {
         space.cloudPreferences.librarySeatSummary = false;
       }
-      appendLog(space, "cloud_sync", category, "ok", "已关闭网页端该类别云端同步");
-      space.lastPayloadHash = null;
       saveSpace(spaceId, space);
-      if (meta.session) {
-        const synced = await handleWebCommand<CloudSyncResult>("cloud_sync_now", {
-          input: { lane: "full_backup", ignoreSensitiveWarnings: false },
-        });
-        if (!synced?.ok) {
-          return (synced ?? err("INTERNAL_ERROR", "洁净快照提交失败")) as ApiResponse<T>;
-        }
-          if (synced.data?.skipped) return err("VALIDATION_ERROR", "已停止同步，云端清理待重试");
-          const fresh = loadSpace(spaceId);
-          const key = category === "electricity_summary" ? "electricitySummary" :
-            category === "library_seat_summary" ? "librarySeatSummary" : category;
-          if (key === "schedule" || key === "exams" || key === "tasks" || key === "electricitySummary" || key === "librarySeatSummary") {
-            fresh.campusReplicas[key] = null;
-            saveSpace(spaceId, fresh);
-          }
-        return ok(
-          synced.data as T,
-          "已关闭该类别，并推送不含该类别的云端洁净快照"
-        );
-      }
-      const result: CloudSyncResult = {
-        lane: "full_backup",
-        skipped: true,
-        headVersion: space.cloudVersion,
-        contentSha256: "",
-        byteLength: 0,
-        sensitiveWarnings: [],
-        syncedAt: nowIso(),
-      };
-      return ok(result as T, "已关闭该类别并清除网页端副本");
+      const key = category === "electricity_summary" ? "electricitySummary"
+        : category === "library_seat_summary" ? "librarySeatSummary" : category;
+      const res = await syncWeb(meta, space, { lane: "full_backup" }, false, key);
+      if (!res.ok) return err(res.code, "已关闭此项同步，云端清理尚未完成。" + res.message);
+      return ok(res.data as T, "已关闭此项同步，最新云端备份不再包含该分类");
     }
 
     case "cloud_run_due_syncs": {
@@ -4408,9 +4353,13 @@ async function handleWebCommandInner<T>(
         ? new Date(lastFullMs + 8 * 3600 * 1000).toISOString().slice(0, 10)
         : "";
       const prefs = space.cloudPreferences;
-      const pendingEvents = space.learningEvents.filter((event) => !event.syncedBatchId).length;
+      const pendingEvents = space.learningEvents.filter(
+        (event) => !event.syncedBatchId && (Boolean(space.pendingCommit) || webEventHasSyncedQuestion(space.recordIndex, event))
+      ).length;
+      const ready = !!meta.session && space.cloudVersion > 0 && !!space.recordIndex &&
+        !space.conflicts.some(c => c.status === "open");
       const fullDue =
-        Boolean(meta.session) &&
+        ready && space.lastNightlyCheck !== today &&
         prefs.cloudSyncEnabled &&
         prefs.autoNightlySync &&
         minute >= 10 &&
@@ -4420,7 +4369,7 @@ async function handleWebCommandInner<T>(
         ? Date.parse(space.lastProgressSyncAt)
         : 0;
       const progressDue =
-        Boolean(meta.session) &&
+        ready && space.progressLimitDay !== today &&
         prefs.cloudSyncEnabled &&
         prefs.autoProgressSync &&
         prefs.questionBank &&
@@ -4430,25 +4379,27 @@ async function handleWebCommandInner<T>(
       let progressExecuted = false;
       const skippedReasons: string[] = [];
       const messages: string[] = [];
-      if (fullDue) {
-        const result = await handleWebCommand<CloudSyncResult>("cloud_sync_now", {
-          input: { lane: "full_backup" },
-        });
-        if (result?.ok && result.data && !result.data.skipped) {
-          fullExecuted = true;
-          messages.push(result.message);
-        } else if (result) {
-          skippedReasons.push(result.message);
+      let retryAfterSeconds = 0;
+      for (const lane of ["full_backup", "progress_events"] as const) {
+        const progress = lane === "progress_events";
+        if (!(progress ? progressDue : fullDue) || fullExecuted || retryAfterSeconds) continue;
+        const result = await syncWeb(meta, loadSpace(spaceId), { lane }, true);
+        if (!webAuthorized(meta)) return err("SESSION_EXPIRED", "云账号已切换");
+        const fresh = loadSpace(spaceId);
+        const exhausted = result.code === "QUOTA_EXCEEDED";
+        if (!progress && (result.ok || exhausted || result.code === "VALIDATION_ERROR")) {
+          fresh.lastNightlyCheck = today;
+          saveSpace(spaceId, fresh);
+        } else if (progress && exhausted) {
+          fresh.progressLimitDay = today;
+          saveSpace(spaceId, fresh);
         }
-      }
-      if (!fullExecuted && progressDue) {
-        const result = await handleWebCommand<CloudSyncResult>("cloud_sync_now", {
-          input: { lane: "progress_events" },
-        });
-        if (result?.ok && result.data && !result.data.skipped) {
-          progressExecuted = true;
+        if (result.ok && result.data && !result.data.skipped) {
+          fullExecuted = !progress;
+          progressExecuted = progress;
           messages.push(result.message);
-        } else if (result) {
+        } else {
+          if (!result.ok && !exhausted) retryAfterSeconds = 600;
           skippedReasons.push(result.message);
         }
       }
@@ -4457,6 +4408,7 @@ async function handleWebCommandInner<T>(
           checkedAt: now.toISOString(),
           fullExecuted,
           progressExecuted,
+          retryAfterSeconds,
           skippedReasons,
           messages,
         } as T,

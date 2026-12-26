@@ -56,8 +56,8 @@ export function AccountProfileCard({
   const sublineText = hasPortalProfile
     ? academicSubline ?? `已连接${SCHOOL_MANIFEST.schoolName}智慧门户`
     : hasChaoxingProfile
-      ? "尚未绑定智慧门户，绑定后同步课表与校园数据"
-      : "授权智慧门户或学习通后自动同步个人资料";
+      ? "尚未授权智慧门户，授权后可手动刷新课表、考试与校园数据"
+      : "授权智慧门户或学习通后可在本机获取校园数据";
 
   const avatarGlyph =
     hasPortalProfile || hasChaoxingProfile ? pickAvatarGlyph(displayName) : null;

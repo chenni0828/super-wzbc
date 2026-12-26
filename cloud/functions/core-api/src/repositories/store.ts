@@ -74,6 +74,7 @@ export interface UserDailyUsageRecord {
 
 export interface BackupRef {
   backupId: string;
+  batchId?: string;
   version: number;
   fileId: string;
   contentSha256: string;
@@ -98,7 +99,7 @@ export interface SyncBatchRecord {
   batchId: string;
   userId: string;
   schoolId: string;
-  kind: "full_backup" | "progress_events";
+  kind: "full_backup" | "record_delta" | "progress_events";
   contentSha256: string;
   status: "pending" | "committed" | "aborted";
   stagingFileId: string | null;
@@ -188,7 +189,7 @@ export interface ReserveQuotaInput {
   userId: string;
   schoolId: string;
   batchId: string;
-  kind: "full_backup" | "progress_events";
+  kind: "full_backup" | "record_delta" | "progress_events";
   contentSha256: string;
   limit: number | null; // null 表示管理员豁免个人日额度
   dateKey: string;
@@ -272,11 +273,13 @@ export interface CloudStore {
     userId: string,
     fileId: string
   ): Promise<void>;
-  listSyncBatchesForUser(userId: string, schoolId: string): Promise<SyncBatchRecord[]>;
+  listSyncBatchesForUser(
+    userId: string, schoolId: string, progress?: { after: number; through: number }
+  ): Promise<SyncBatchRecord[]>;
   abortSyncBatchAndReleaseQuota(
     batchId: string,
     userId: string,
-    kind: "full_backup" | "progress_events",
+    kind: "full_backup" | "record_delta" | "progress_events",
     dateKey: string
   ): Promise<void>;
   incrementMcpCallAtomically(
@@ -288,6 +291,7 @@ export interface CloudStore {
   // Sync Head & Storage Blobs
   getSyncHead(userId: string): Promise<SyncHeadRecord | null>;
   putPrivateBlob(fileId: string, bytes: Uint8Array, ownerUserId: string): Promise<void>;
+  privateBlobSize(fileId: string): Promise<number>;
   getPrivateBlob(fileId: string): Promise<{ bytes: Uint8Array; ownerUserId: string } | null>;
   deletePrivateBlob(fileId: string): Promise<void>;
   listOrphanPendingBatches(olderThanIso: string): Promise<SyncBatchRecord[]>;
@@ -598,17 +602,16 @@ export class InMemoryCloudStore implements CloudStore {
       mcpCalls: 0,
     };
 
-    const currentCount = input.kind === "full_backup" ? usage.fullCount : usage.progressCount;
-    if (input.limit !== null && currentCount >= input.limit) {
+    const currentCount = input.kind === "progress_events" ? usage.progressCount : usage.fullCount;
+    if (input.kind !== "full_backup" && input.limit !== null && currentCount >= input.limit) {
       return { outcome: "quota_exceeded", usedAfter: currentCount };
     }
 
-    if (input.kind === "full_backup") {
-      usage.fullCount += 1;
-    } else {
-      usage.progressCount += 1;
+    if (input.kind !== "full_backup") {
+      if (input.kind === "record_delta") usage.fullCount += 1;
+      else usage.progressCount += 1;
+      this.dailyUsage.set(usageKey, usage);
     }
-    this.dailyUsage.set(usageKey, usage);
 
     this.syncBatches.set(input.batchId, {
       batchId: input.batchId,
@@ -624,7 +627,7 @@ export class InMemoryCloudStore implements CloudStore {
 
     return {
       outcome: "reserved",
-      usedAfter: input.kind === "full_backup" ? usage.fullCount : usage.progressCount,
+      usedAfter: input.kind === "progress_events" ? usage.progressCount : usage.fullCount,
     };
   }
 
@@ -665,9 +668,11 @@ export class InMemoryCloudStore implements CloudStore {
 
   async listSyncBatchesForUser(
     userId: string,
-    schoolId: string
+    schoolId: string,
+    progress?: { after: number; through: number }
   ): Promise<SyncBatchRecord[]> {
     return Array.from(this.syncBatches.values())
+      .filter(batch => !progress || (batch.status === "committed" && batch.kind === "progress_events"))
       .filter((batch) => batch.userId === userId && batch.schoolId === schoolId)
       .map((batch) => ({ ...batch }));
   }
@@ -675,7 +680,7 @@ export class InMemoryCloudStore implements CloudStore {
   async abortSyncBatchAndReleaseQuota(
     batchId: string,
     userId: string,
-    kind: "full_backup" | "progress_events",
+    kind: "full_backup" | "record_delta" | "progress_events",
     dateKey: string
   ): Promise<void> {
     const batch = this.syncBatches.get(batchId);
@@ -684,7 +689,7 @@ export class InMemoryCloudStore implements CloudStore {
       const usageKey = `${userId}:${dateKey}`;
       const usage = this.dailyUsage.get(usageKey);
       if (usage) {
-        if (kind === "full_backup" && usage.fullCount > 0) usage.fullCount -= 1;
+        if (kind === "record_delta" && usage.fullCount > 0) usage.fullCount -= 1;
         if (kind === "progress_events" && usage.progressCount > 0) usage.progressCount -= 1;
       }
     }
@@ -719,6 +724,10 @@ export class InMemoryCloudStore implements CloudStore {
 
   async putPrivateBlob(fileId: string, bytes: Uint8Array, ownerUserId: string): Promise<void> {
     this.blobs.set(fileId, { bytes: new Uint8Array(bytes), ownerUserId });
+  }
+
+  async privateBlobSize(fileId: string): Promise<number> {
+    return this.blobs.get(fileId)?.bytes.byteLength ?? 0;
   }
 
   async getPrivateBlob(fileId: string): Promise<{ bytes: Uint8Array; ownerUserId: string } | null> {
@@ -789,6 +798,7 @@ export class InMemoryCloudStore implements CloudStore {
     let batches = 0;
     for (const [key, batch] of this.syncBatches) {
       if (batches >= limit) break;
+      if (batch.status === "committed" && batch.kind === "progress_events") continue;
       if (batch.status !== "pending" && batch.createdAt < input.batchBeforeIso) {
         this.syncBatches.delete(key);
         batches += 1;

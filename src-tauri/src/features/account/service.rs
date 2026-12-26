@@ -354,7 +354,7 @@ pub async fn login_via_webview(
                 ChaoxingWebViewOutcome::Timeout => {
                     ApiResponse::unauthenticated("学习通授权登录超时，原有账号状态未改变")
                 }
-                ChaoxingWebViewOutcome::Verified(cookies) => {
+                ChaoxingWebViewOutcome::Verified(cookies, courses) => {
                     let mut session = state.sessions.lock().await;
                     session.chaoxing += 1;
                     let normalized_cookies = tasks_service::normalize_chaoxing_cookies(&cookies);
@@ -393,6 +393,7 @@ pub async fn login_via_webview(
                     if let Err(err) = save_meta(state, &next_meta).await {
                         return ApiResponse::internal_error(err);
                     }
+                    session.verified_courses = Some((std::time::Instant::now(), courses));
                     ApiResponse::ok(next_meta.chaoxing, "学习通授权登录并验证成功")
                 }
             }
@@ -549,7 +550,7 @@ async fn check_chaoxing_session(state: &AppState) -> ApiResponse<AccountState> {
             meta.chaoxing.status = AccountConnectionStatus::Unauthenticated;
             meta.chaoxing.status_detail = None;
         }
-        Ok(tasks_service::ChaoxingProbeStatus::Authenticated) => {
+        Ok(tasks_service::ChaoxingProbeStatus::Authenticated(_)) => {
             meta.chaoxing.status = AccountConnectionStatus::Authenticated;
             meta.chaoxing.status_detail = None;
         }
@@ -605,6 +606,7 @@ pub async fn logout(state: &AppState, input: LogoutAccountInput) -> ApiResponse<
         }
         "chaoxing" => {
             session.chaoxing += 1;
+            session.verified_courses = None;
             let _ = state.vault.clear_cookies("chaoxing");
             let _ = tasks_service::clear_cache(state).await;
             meta.chaoxing = default_chaoxing_state();

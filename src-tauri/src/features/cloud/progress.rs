@@ -142,7 +142,7 @@ fn insert_remote_events(
     Ok(inserted_ids)
 }
 
-fn replay_states_on_conn(conn: &Connection) -> Result<(), String> {
+pub fn replay_states_on_conn(conn: &Connection) -> Result<(), String> {
     let space = active_owner_space_id(conn)?;
     let mut bank_map = HashMap::new();
     {
@@ -252,11 +252,24 @@ fn replay_states_on_conn(conn: &Connection) -> Result<(), String> {
         }
     }
 
-    let projected = superwzbc_qb_core::replay::replay_learning_events(
+    let mut projected = superwzbc_qb_core::replay::replay_learning_events(
         &events,
         &bank_map,
         &now_iso_shanghai(),
     );
+    // 若最后一次作答也已撤销，重放不会产生这一题。清掉备份中残留的旧状态，
+    // 保留没有事件记录的旧版题目状态。
+    let revoked: HashSet<&str> = events.iter()
+        .filter(|event| event.event_type == LearningEventType::Revoke)
+        .filter_map(|event| event.target_event_id.as_deref())
+        .collect();
+    for event in &events {
+        if revoked.contains(event.event_id.as_str()) {
+            if let Some(id) = event.question_id.as_deref().filter(|id| *id != "*") {
+                projected.entry(id.to_owned()).or_default();
+            }
+        }
+    }
     for (question_id, state) in projected {
         let bank_id: Option<String> = conn
             .query_row(
@@ -315,17 +328,13 @@ fn replay_states_on_conn(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// 拉取基线版本之后的云端学习事件并重放到本地投影。
-/// 若云端已有比本地基线更新的完整备份，则不擅自覆盖本机数据，返回原基线等待冲突处理。
-pub async fn pull_remote_progress(
-    state: &AppState,
+pub(super) async fn fetch_progress(
     client: &CloudHttpClient,
     cfg: &CloudRuntimeConfig,
     secret: &str,
     school_id: &str,
-    owner_space_id: &str,
     base_version: u64,
-) -> Result<u64, CoreApiError> {
+) -> Result<Vec<(u64, String, Value)>, CoreApiError> {
     let list_path = format!(
         "/sync/progress?schoolId={}&afterVersion={}",
         school_id, base_version
@@ -334,7 +343,8 @@ pub async fn pull_remote_progress(
         .call_core_api(cfg, Method::GET, &list_path, Some(secret), None)
         .await?;
     if listed["fullRestoreRequired"].as_bool() == Some(true) {
-        return Ok(base_version);
+        return Err(CoreApiError { code: crate::shared::ApiCode::VersionConflict,
+            message: "云端备份已更新，请刷新后重试".into(), data: None });
     }
     let entries = listed["entries"].as_array()
         .ok_or_else(|| CoreApiError::internal("云端学习事件列表无效"))?;
@@ -363,15 +373,33 @@ pub async fn pull_remote_progress(
         let hash = entry["contentSha256"].as_str().filter(|v| !v.is_empty())
             .ok_or_else(|| CoreApiError::internal("云端学习事件缺少校验值"))?;
         let payload = decode_progress_payload(encoded, Some(hash))?;
+        if payload["kind"] != "progress_events" || payload["schoolId"] != school_id
+            || !payload["events"].is_array() {
+            return Err(CoreApiError::internal("学习事件包格式或学校不匹配"));
+        }
         payloads.push((version, batch_id, payload));
         next_version = version;
     }
     if listed["headVersion"].as_u64() != Some(next_version) {
         return Err(CoreApiError::internal("云端学习事件列表不完整，已停止合并"));
     }
-    if payloads.is_empty() {
+    Ok(payloads)
+}
+
+/// 批次完整后一起写入，确保事件、投影和同步版本同时生效。
+pub async fn pull_remote_progress(
+    state: &AppState,
+    client: &CloudHttpClient,
+    cfg: &CloudRuntimeConfig,
+    secret: &str,
+    school_id: &str,
+    owner_space_id: &str,
+    base_version: u64,
+) -> Result<u64, CoreApiError> {
+    let payloads = fetch_progress(client, cfg, secret, school_id, base_version).await?;
+    let Some(next_version) = payloads.last().map(|p| p.0) else {
         return Ok(base_version);
-    }
+    };
     let school_id = school_id.to_string();
     let space = owner_space_id.to_string();
     state
@@ -380,14 +408,22 @@ pub async fn pull_remote_progress(
             if active_owner_space_id(tx)? != space {
                 return Err("同步期间账号已切换".to_string());
             }
+            let mut index = super::delta::load(tx, &space)?;
             let mut applied = HashSet::new();
             for (_, batch_id, payload) in payloads {
                 let inserted = insert_remote_events(tx, &school_id, &batch_id, &payload)?;
                 applied.extend(inserted);
+                if let (Some(index), Some(events)) = (&mut index, payload["events"].as_array()) {
+                    super::delta::remember_events(index, events);
+                }
             }
             if !applied.is_empty() {
                 replay_states_on_conn(tx)?;
             }
+            if let Some(index) = &index {
+                super::delta::save(tx, &space, index)?;
+            }
+            super::delta::clear_confirmed_progress(tx, &space)?;
             ensure_sync_state_row(tx, &space)?;
             tx.execute(
                 "UPDATE sync_state

@@ -14,6 +14,7 @@ interface HistoryEntry {
 
 const home: AppRoute = { tab: "home", toolboxFeature: null };
 const modalLayers: BackLayerEntry[] = [];
+const idleListeners = new Set<() => void>();
 let route: AppRoute = home;
 let routeDepth = 0;
 let onRouteBack: ((next: AppRoute) => void) | null = null;
@@ -40,6 +41,23 @@ function getTopModalLayer(): BackLayerEntry | undefined {
 
 export function hasActiveModalLayers(): boolean {
   return modalLayers.length > 0;
+}
+
+export function onModalStackEmpty(listener: () => void): () => void {
+  idleListeners.add(listener);
+  return () => { idleListeners.delete(listener); };
+}
+
+function removeLayer(entry: BackLayerEntry): void {
+  const index = modalLayers.indexOf(entry);
+  if (index < 0) return;
+  modalLayers.splice(index, 1);
+  if (!modalLayers.length && idleListeners.size) {
+    // 等同一轮中替换的弹窗注册完成，避免在两个对话框之间插入公告。
+    queueMicrotask(() => {
+      if (!modalLayers.length) idleListeners.forEach(listener => listener());
+    });
+  }
 }
 
 function resolveRouteDepth(targetRoute: AppRoute, candidateDepth?: number): number {
@@ -121,10 +139,7 @@ function handlePopState(event: PopStateEvent): void {
   const top = getTopModalLayer();
   if (top) {
     if (top.canDismiss()) {
-      const idx = modalLayers.indexOf(top);
-      if (idx >= 0) {
-        modalLayers.splice(idx, 1);
-      }
+      removeLayer(top);
       top.onBack();
     }
     syncHistory();
@@ -165,9 +180,7 @@ export function registerBackLayer(
   return {
     isTop: () => getTopModalLayer() === entry,
     unregister() {
-      const index = modalLayers.indexOf(entry);
-      if (index < 0) return;
-      modalLayers.splice(index, 1);
+      removeLayer(entry);
       queueMicrotask(syncHistory);
     },
   };

@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { ChevronRight } from "lucide-react";
-import { refreshSeat, useSeatSnapshot } from "./seatSnapshot";
+import { useSeatSnapshot } from "./seatSnapshot";
 import { useLiveClock } from "../../shared/useLiveClock";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
 import type { MetricCardUrgency } from "../../shared/metricCardPriority";
@@ -60,11 +60,6 @@ export function LibrarySeatMetricCard({
       : null;
 
   // 严格按 §2.1.1 三档严重度：缺勤容错极低属紧急（红）；仅今日待签到属注意（反色胶囊）
-  const today = new Date(liveNowMs + 8 * 3600000).toISOString().slice(0, 10);
-  useEffect(() => {
-    if (snapshotOverride === undefined && guard?.stale) void refreshSeat(refreshKey);
-  }, [today, refreshKey, guard?.stale, snapshotOverride]);
-
   const isAbsenceAlert = Boolean(hasSeat && guard && guard.isAbsenceUrgent);
   const isCheckInNotice = Boolean(hasSeat && guard && guard.needsCheckInNow);
   const urgency: MetricCardUrgency = !hasSeat

@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { invokeBackend } from "../../platform/tauriBridge";
 import { ChevronLeft, CloudDownload, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { useViewportMode } from "../../platform/viewport";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
+import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
 import { ModalSheet } from "../../shared/ModalSheet";
 import {
   clearCampusCloudCategory,
@@ -21,8 +23,15 @@ interface BackupRestorePageProps {
   onRestored?: () => void;
 }
 
+type CampusCategoryId =
+  | "schedule"
+  | "exams"
+  | "tasks"
+  | "electricity_summary"
+  | "library_seat_summary";
+
 const CAMPUS_CATEGORIES: readonly {
-  id: "schedule" | "exams" | "tasks" | "electricity_summary" | "library_seat_summary";
+  id: CampusCategoryId;
   label: string;
   desc: string;
 }[] = [
@@ -40,56 +49,79 @@ function formatBytes(bytes: number): string {
 }
 
 export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps) {
+  const viewport = useViewportMode();
   const [status, setStatus] = useState<CloudStatusOverview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ message: string; tone: FloatingNoticeTone } | null>(
     null
   );
   const [preview, setPreview] = useState<RestorePreview | null>(null);
-  const [restoreMode, setRestoreMode] = useState<"copy" | "overwrite">("copy");
+  const [restoreMode, setRestoreMode] = useState<"copy" | "overwrite" | null>(null);
   const [overwriteConfirmed, setOverwriteConfirmed] = useState(false);
   const [canRollback, setCanRollback] = useState(false);
+  const [rollbackConfirmOpen, setRollbackConfirmOpen] = useState(false);
+  const [clearConfirm, setClearConfirm] = useState<{
+    id: CampusCategoryId;
+    label: string;
+  } | null>(null);
+
   const checkSnapshot = (confirmed: boolean) => invokeBackend<boolean>(
     "cloud_web_rollback", { confirmed },
     () => ({ ok: false, code: "BACKUP_INVALID", message: "未找到快照", data: null })
   );
-  const rollback = async () => {
-    if (!window.confirm("回到上次覆盖恢复前的本机状态？之后新增的本机数据将被替换，云端不受影响。")) return;
+
+  const handleConfirmRollback = async () => {
     setBusy(true);
+    setBusyLabel("正在回退到上次覆盖恢复前的本机状态…");
     try {
       const result = await checkSnapshot(true);
+      setRollbackConfirmOpen(false);
       setNotice({ message: result.message, tone: result.ok ? "info" : "error" });
       if (result.ok) onRestored?.();
     } finally {
       setBusy(false);
+      setBusyLabel(null);
     }
   };
 
   const load = useCallback(async () => {
-    setBusy(true);
+    setLoading(true);
+    setLoadFailed(false);
     try {
       const res = await getCloudStatus(true);
       if (res.ok && res.data) {
         setStatus(res.data);
       } else {
+        setLoadFailed(true);
         setNotice({ message: res.message, tone: "error" });
       }
     } finally {
-      setBusy(false);
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void load();
-    if (!isTauri()) void checkSnapshot(false).then(result => setCanRollback(result.ok));
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      void load();
+      if (!isTauri()) void checkSnapshot(false).then(result => { if (active) setCanRollback(result.ok); });
+    });
+    return () => { active = false; };
   }, [load]);
 
   const handleOpenPreview = async (bk: BackupPointView) => {
+    if (busy || loading) return;
     setBusy(true);
+    setBusyLabel(`正在校验并预览版本 v${bk.version}…`);
     try {
       const res = await previewCloudRestore(bk.fileId);
       if (res.ok && res.data) {
-        setRestoreMode("copy");
+        // 本机为空时可直接写入；本机已有数据时不预选副本或覆盖，避免误导或无意导入重复副本。
+        setRestoreMode(status?.hasLocalData ? null : "copy");
         setOverwriteConfirmed(false);
         setPreview(res.data);
       } else {
@@ -97,13 +129,15 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
       }
     } finally {
       setBusy(false);
+      setBusyLabel(null);
     }
   };
 
   const handleExecuteRestore = async () => {
-    if (!preview) return;
+    if (!preview || !restoreMode || busy) return;
     if (restoreMode === "overwrite" && !overwriteConfirmed) return;
     setBusy(true);
+    setBusyLabel(restoreMode === "overwrite" ? "正在覆盖恢复本机数据…" : "正在导入恢复点内容…");
     try {
       const res = await executeCloudRestore(
         preview.fileId,
@@ -112,53 +146,60 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
       );
       if (res.ok && res.data) {
         setPreview(null);
+        setRestoreMode(null);
+        setOverwriteConfirmed(false);
         if (!isTauri() && restoreMode === "overwrite") setCanRollback(true);
         onRestored?.();
         setNotice({
           message: `已安全恢复 ${res.data.restoredBanks} 个题库、${res.data.restoredQuestions} 道题目、${res.data.restoredCourses} 节课程（已通过完整性校验）`,
           tone: "info",
         });
+        await load();
       } else {
         setNotice({ message: res.message, tone: "error" });
       }
     } finally {
       setBusy(false);
+      setBusyLabel(null);
     }
   };
 
-  const handleClearCampus = async (
-    cat: "schedule" | "exams" | "tasks" | "electricity_summary" | "library_seat_summary",
-    label: string
-  ) => {
-    if (!window.confirm("停止同步「" + label + "」并提交移除此分类的新备份？将使用完整上传额度，历史备份仍可能保留此数据。")) return;
+  const handleConfirmClearCampus = async () => {
+    if (!clearConfirm || busy) return;
+    const target = clearConfirm;
     setBusy(true);
+    setBusyLabel(`正在从最新云端备份清除「${target.label}」…`);
     try {
-      const res = await clearCampusCloudCategory(cat);
+      const res = await clearCampusCloudCategory(target.id);
+      setClearConfirm(null);
       setNotice({
         message: res.message,
         tone: res.ok ? "info" : "error",
       });
-      await load();
+      if (res.ok && !res.data?.skipped) await load();
     } finally {
       setBusy(false);
+      setBusyLabel(null);
     }
   };
 
   const backups = status?.backups ?? [];
+  const modalVariant = viewport === "mobile" ? "sheet" : "dialog";
+  const hasLocalData = Boolean(status?.hasLocalData);
 
   return (
     <div className="cloud-page">
       <header className="subpage-topbar">
         <button type="button" className="subpage-topbar__back" onClick={onBack}>
           <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-          <span>返回</span>
+          <span>云服务</span>
         </button>
         <h1 className="subpage-topbar__title">云端备份与恢复</h1>
         <div className="subpage-topbar__right">
           <button
             type="button"
             className="subpage-topbar__action"
-            disabled={busy}
+            disabled={busy || loading}
             onClick={() => void load()}
           >
             <RefreshCw size={14} strokeWidth={2} aria-hidden="true" />
@@ -173,39 +214,59 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
         onClose={() => setNotice(null)}
       />
 
+      {busyLabel && <InlineSyncProgress message={busyLabel} />}
+
       <section className="cloud-card">
-        <h2 className="cloud-card__title">安全恢复承诺</h2>
+        <h2 className="cloud-card__title">历史恢复说明</h2>
         <p className="cloud-card__subtitle">
-          下载和恢复不消耗个人每日上传额度。默认恢复为独立副本，覆盖恢复前会在本机留存安全快照。校园登录状态不受影响。
+          下载和恢复不消耗每日上传额度，也不影响本机校园登录。若需在新设备首次恢复最新云端数据，可在「云服务」页直接点击「从云端恢复」；此处用于按历史恢复点选择导入独立副本或覆盖当前空间。
         </p>
-        {canRollback && <button className="btn-secondary" disabled={busy} onClick={() => void rollback()}>
-          回到上次覆盖恢复前
-        </button>}
+        {canRollback && (
+          <div className="cloud-actions">
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy || loading}
+              onClick={() => setRollbackConfirmOpen(true)}
+            >
+              回到上次覆盖恢复前
+            </button>
+          </div>
+        )}
       </section>
 
-      {backups.length === 0 ? (
+      {!status ? (
+        <EmptyStateCard
+          busy={loading}
+          tone={loadFailed && !loading ? "error" : "surface"}
+          icon={<CloudDownload size={18} />}
+          title={loading ? "正在读取恢复点" : "暂时无法读取恢复点"}
+          description={loading ? "正在查询云端备份列表" : "请检查网络后重新加载"}
+          actions={loadFailed && !loading ? [{ label: "重新加载", onClick: () => void load() }] : undefined}
+        />
+      ) : backups.length === 0 ? (
         <EmptyStateCard
           icon={<CloudDownload size={18} strokeWidth={1.9} />}
           title="暂无云端历史恢复点"
-          description="完成一次云端综合同步后，系统会自动保留最近 2–3 个经过 SHA-256 校验的历史恢复点。"
+          description="首次上传后会在这里显示恢复点。下载时会校验备份完整性。"
         />
       ) : (
         <section className="cloud-card cloud-card--flush" aria-label="历史恢复点列表">
-          {backups.map((bk) => (
+          {backups.map((bk, idx) => (
             <div key={bk.backupId} className="cloud-list-row">
               <div className="cloud-list-row__body">
                 <span className="cloud-list-row__title tabular">
-                  版本 v{bk.version} · {formatBytes(bk.byteLength)}
+                  版本 v{bk.version}{idx === 0 ? "（最新）" : ""} · {formatBytes(bk.byteLength)}
                 </span>
                 <span className="cloud-list-row__meta tabular">
                   时间：{bk.createdAt.replace("T", " ").slice(0, 16)} · 设备 {bk.deviceId} ·
-                  SHA {bk.contentSha256.slice(0, 10)}
+                  校验 {bk.contentSha256.slice(0, 10)}
                 </span>
               </div>
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={busy}
+                disabled={busy || loading}
                 onClick={() => void handleOpenPreview(bk)}
               >
                 <ShieldCheck size={15} strokeWidth={2} aria-hidden="true" />
@@ -216,38 +277,41 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
         </section>
       )}
 
-      <section className="cloud-card cloud-card--flush" aria-label="分类清除云端校园数据">
-        <div className="cloud-list-row">
-          <div className="cloud-list-row__body">
-            <h2 className="cloud-card__title">停止并清除单类云端校园数据</h2>
-            <p className="cloud-card__subtitle">
-              关闭某类校园数据同步后，立即推送洁净快照从云端最新副本中移除该类数据；历史恢复点仍按保留数量自动轮换。
-            </p>
-          </div>
-        </div>
-        {CAMPUS_CATEGORIES.map((cat) => (
-          <div key={cat.id} className="cloud-list-row">
+      {backups.length > 0 && (
+        <section className="cloud-card cloud-card--flush" aria-label="分类清除云端校园数据">
+          <div className="cloud-list-row">
             <div className="cloud-list-row__body">
-              <span className="cloud-list-row__title">{cat.label}</span>
-              <span className="cloud-list-row__meta">{cat.desc}</span>
+              <h2 className="cloud-card__title">停止并清除单类云端校园数据</h2>
+              <p className="cloud-card__subtitle">
+                清除时会关闭该分类同步，并从最新云端备份移除该类数据。本机内容和历史恢复点不变。
+              </p>
             </div>
-            <button
-              type="button"
-              className="btn-ghost"
-              disabled={busy}
-              onClick={() => void handleClearCampus(cat.id, cat.label)}
-            >
-              <Trash2 size={14} strokeWidth={2} aria-hidden="true" />
-              <span>清除云端</span>
-            </button>
           </div>
-        ))}
-      </section>
+          {CAMPUS_CATEGORIES.map((cat) => (
+            <div key={cat.id} className="cloud-list-row">
+              <div className="cloud-list-row__body">
+                <span className="cloud-list-row__title">{cat.label}</span>
+                <span className="cloud-list-row__meta">{cat.desc}</span>
+              </div>
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={busy || loading}
+                onClick={() => setClearConfirm({ id: cat.id, label: cat.label })}
+              >
+                <Trash2 size={14} strokeWidth={2} aria-hidden="true" />
+                <span>清除云端</span>
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
 
       <ModalSheet
         open={preview !== null}
-        onClose={() => setPreview(null)}
-        variant="dialog"
+        onClose={() => { if (!busy) setPreview(null); }}
+        disableDismiss={busy}
+        variant={modalVariant}
         ariaLabel="恢复预览确认"
       >
         {preview && (
@@ -268,64 +332,156 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
               </div>
             ) : (
               <>
-                <div className="cloud-actions">
-                  <button
-                    type="button"
-                    className={restoreMode === "copy" ? "btn-primary" : "btn-secondary"}
-                    onClick={() => {
-                      setRestoreMode("copy");
-                      setOverwriteConfirmed(false);
-                    }}
-                  >
-                    保留独立副本（推荐）
-                  </button>
-                  <button
-                    type="button"
-                    className={
-                      restoreMode === "overwrite" ? "cloud-btn-critical" : "btn-secondary"
-                    }
-                    onClick={() => setRestoreMode("overwrite")}
-                  >
-                    覆盖当前空间数据
-                  </button>
-                </div>
+                {hasLocalData ? (
+                  <div className="cloud-mode-group" role="radiogroup" aria-label="选择历史恢复方式">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={restoreMode === "copy"}
+                      disabled={busy}
+                      className={`cloud-mode-choice${restoreMode === "copy" ? " is-selected" : ""}`}
+                      onClick={() => {
+                        setRestoreMode("copy");
+                        setOverwriteConfirmed(false);
+                      }}
+                    >
+                      <span className="cloud-mode-choice__title">导入为独立副本</span>
+                      <span className="cloud-mode-choice__desc">
+                        保留本机现有内容，将此恢复点额外导入为独立副本；若本机已有同项内容会产生副本，且不会自动更新同步版本。
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={restoreMode === "overwrite"}
+                      disabled={busy}
+                      className={`cloud-mode-choice cloud-mode-choice--critical${restoreMode === "overwrite" ? " is-selected" : ""}`}
+                      onClick={() => setRestoreMode("overwrite")}
+                    >
+                      <span className="cloud-mode-choice__title">覆盖当前空间数据</span>
+                      <span className="cloud-mode-choice__desc">
+                        用此恢复点替换本机当前账号的业务数据；覆盖前会自动留存本机安全备份，不影响校园登录。
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <p className="cloud-modal-desc">
+                    当前账号在本机尚无数据，确认后将直接恢复到此设备，不影响校园登录。
+                  </p>
+                )}
 
                 {restoreMode === "overwrite" && (
-                  <label className="cloud-card__subtitle" style={{ display: "flex", gap: 8 }}>
+                  <label className="cloud-confirm-check">
                     <input
                       type="checkbox"
+                      disabled={busy}
                       checked={overwriteConfirmed}
                       onChange={(e) => setOverwriteConfirmed(e.target.checked)}
                     />
                     <span>
-                      我已确认覆盖当前空间的题库与业务数据（恢复前将自动备份本机原库且不影响校园登录态）
+                      我已确认覆盖当前空间的题库与业务数据（覆盖前将自动备份本机原数据）
                     </span>
                   </label>
                 )}
 
-                <div className="cloud-actions">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={
-                      busy || (restoreMode === "overwrite" && !overwriteConfirmed)
-                    }
-                    onClick={() => void handleExecuteRestore()}
-                  >
-                    {busy ? "安全恢复中…" : "确认执行恢复"}
-                  </button>
+                <div className="cloud-actions cloud-actions--end">
                   <button
                     type="button"
                     className="btn-secondary"
+                    disabled={busy}
                     onClick={() => setPreview(null)}
                   >
                     取消
+                  </button>
+                  <button
+                    type="button"
+                    className={restoreMode === "overwrite" ? "cloud-btn-critical" : "btn-primary"}
+                    disabled={
+                      busy || !restoreMode || (restoreMode === "overwrite" && !overwriteConfirmed)
+                    }
+                    onClick={() => void handleExecuteRestore()}
+                  >
+                    {busy
+                      ? "安全恢复中…"
+                      : restoreMode === "overwrite"
+                        ? "确认覆盖恢复"
+                        : hasLocalData
+                          ? "确认导入副本"
+                          : "确认恢复到本机"}
                   </button>
                 </div>
               </>
             )}
           </div>
         )}
+      </ModalSheet>
+
+      <ModalSheet
+        open={clearConfirm !== null}
+        onClose={() => { if (!busy) setClearConfirm(null); }}
+        disableDismiss={busy}
+        variant={modalVariant}
+        ariaLabel="清除云端分类数据确认"
+      >
+        {clearConfirm && (
+          <div className="cloud-modal-inner">
+            <h2 className="cloud-modal-title">清除云端「{clearConfirm.label}」？</h2>
+            <p className="cloud-modal-desc">
+              确认后将关闭此项云同步，并从最新云端备份中移除该分类（若云端有变化会使用 1 次今日普通同步额度）。本机已保存的数据和历史恢复点不受影响。
+            </p>
+            <div className="cloud-actions cloud-actions--end">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy}
+                onClick={() => setClearConfirm(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="cloud-btn-critical"
+                disabled={busy}
+                onClick={() => void handleConfirmClearCampus()}
+              >
+                {busy ? "正在清除…" : "确认清除云端数据"}
+              </button>
+            </div>
+          </div>
+        )}
+      </ModalSheet>
+
+      <ModalSheet
+        open={rollbackConfirmOpen}
+        onClose={() => { if (!busy) setRollbackConfirmOpen(false); }}
+        disableDismiss={busy}
+        variant={modalVariant}
+        ariaLabel="回退本机安全快照确认"
+      >
+        <div className="cloud-modal-inner">
+          <h2 className="cloud-modal-title">回到上次覆盖恢复前？</h2>
+          <p className="cloud-modal-desc">
+            将用上次覆盖恢复前自动留存的本机快照替换当前浏览器空间；覆盖恢复之后在本机新增或修改的数据将被替换，云端备份不受影响。
+          </p>
+          <div className="cloud-actions cloud-actions--end">
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy}
+              onClick={() => setRollbackConfirmOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="cloud-btn-critical"
+              disabled={busy}
+              onClick={() => void handleConfirmRollback()}
+            >
+              {busy ? "正在回退…" : "确认回退本机"}
+            </button>
+          </div>
+        </div>
       </ModalSheet>
     </div>
   );

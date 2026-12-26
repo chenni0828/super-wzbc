@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ExternalLink, RefreshCw } from "lucide-react";
 import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import {
@@ -21,7 +21,6 @@ import {
   openLibrarySeatOfficialPage,
   refreshAllLibrarySeatZones,
   refreshLibrarySeatZone,
-  refreshMyLibrarySeat,
   reserveLibrarySeat,
   subscribeLibrarySeatSyncProgress,
   VALID_LIBRARY_ZONE_CATALOG,
@@ -46,25 +45,6 @@ import type {
 } from "./types";
 import { ZoneSeatExplorer } from "./ZoneSeatExplorer";
 import "./librarySeat.css";
-
-/** 进入座位页时本地缓存超过该新鲜期（2 分钟）则自动刷新 */
-const AUTO_REFRESH_STALE_MS = 2 * 60_000;
-
-function isTimestampStale(iso: string | null | undefined): boolean {
-  if (!iso) return true;
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return true;
-  return Date.now() - ms > AUTO_REFRESH_STALE_MS;
-}
-
-function shouldAutoRefreshSixZones(snapshot: LibrarySeatSnapshot | null): boolean {
-  if (!snapshot) return true;
-  if (snapshot.zones.length < VALID_LIBRARY_ZONE_CATALOG.length) return true;
-  if (snapshot.zones.some((z) => z.availableCount == null || z.totalCount == null)) {
-    return true;
-  }
-  return isTimestampStale(snapshot.lastSyncedAt);
-}
 
 interface LibrarySeatDetailPageProps {
   refreshKey?: number;
@@ -105,15 +85,11 @@ export function LibrarySeatDetailPage({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [initialSnapshotResolved, setInitialSnapshotResolved] = useState(
-    () => snapshotOverride !== undefined
-  );
   const [syncProgress, setSyncProgress] =
     useState<LibrarySeatSyncProgress | null>(null);
   const [liveZoneOverrides, setLiveZoneOverrides] = useState<
     Record<string, ZoneSummary>
   >({});
-  const autoRefreshedKeyRef = useRef<number | null>(null);
 
   const liveNowMs = useLiveClock({
     intervalMs: 30_000,
@@ -122,7 +98,6 @@ export function LibrarySeatDetailPage({
 
   const { mountedRef, busyMode, beginRead, runAction, reloadTick, reload } =
     useSnapshotRequests<
-      | "refresh-my-seat"
       | "refresh-zone"
       | "refresh-all"
       | "open-official"
@@ -157,7 +132,6 @@ export function LibrarySeatDetailPage({
     if (!isCurrent) return;
     void getLibrarySeatSnapshot().then((res) => {
       if (!isCurrent()) return;
-      setInitialSnapshotResolved(true);
       if (!res.ok) {
         setLoadError(res.message || "读取本地图书馆座位缓存失败");
         return;
@@ -250,24 +224,6 @@ export function LibrarySeatDetailPage({
     setFeedback(res.message);
   };
 
-  const handleRefreshMySeatSilent = () =>
-    runAction("refresh-my-seat", async () => {
-      const res = await refreshMyLibrarySeat();
-      if (!mountedRef.current) return;
-      if (res.ok && res.data) {
-        setSessionStatus("authenticated");
-        setFetchedSnapshot(res.data);
-        writeMemorySnapshot(
-          LIBRARY_SEAT_SNAPSHOT_CACHE_KEY,
-          res.data,
-          refreshKey
-        );
-        setLoadError(null);
-      } else {
-        applySnapshotResult(res);
-      }
-    });
-
   const handleRefreshZone = (zoneName: string) =>
     runAction("refresh-zone", async () => {
       const res = await refreshLibrarySeatZone(zoneName);
@@ -275,7 +231,7 @@ export function LibrarySeatDetailPage({
       applySnapshotResult(res, zoneName);
     });
 
-  const handleRefreshAllZones = (silentAuto = false) =>
+  const handleRefreshAllZones = () =>
     runAction("refresh-all", async () => {
       setLiveZoneOverrides({});
       setSyncProgress({
@@ -291,20 +247,7 @@ export function LibrarySeatDetailPage({
         const res = await refreshAllLibrarySeatZones(selectedZone);
         if (!mountedRef.current) return;
         setLiveZoneOverrides({});
-        if (silentAuto && res.ok) {
-          setSessionStatus("authenticated");
-          if (res.data) {
-            setFetchedSnapshot(res.data);
-            writeMemorySnapshot(
-              LIBRARY_SEAT_SNAPSHOT_CACHE_KEY,
-              res.data,
-              refreshKey
-            );
-          }
-          setLoadError(null);
-        } else {
-          applySnapshotResult(res, selectedZone);
-        }
+        applySnapshotResult(res, selectedZone);
       } finally {
         if (mountedRef.current) {
           setSyncProgress(null);
@@ -312,36 +255,7 @@ export function LibrarySeatDetailPage({
       }
     });
 
-  // 已授权进入页面时：无座默认自动刷全 6 区；持座仅轻量刷「我的座位」考勤状态
-  useEffect(() => {
-    if (
-      snapshotOverride !== undefined ||
-      !initialSnapshotResolved ||
-      sessionStatus !== "authenticated" ||
-      busy ||
-      autoRefreshedKeyRef.current === refreshKey
-    ) {
-      return;
-    }
-    autoRefreshedKeyRef.current = refreshKey;
-    if (fetchedSnapshot?.mySeat.hasSeat) {
-      if (isTimestampStale(fetchedSnapshot.mySeat.lastSyncedAt)) {
-        void handleRefreshMySeatSilent();
-      }
-      return;
-    }
-    if (shouldAutoRefreshSixZones(fetchedSnapshot)) {
-      void handleRefreshAllZones(true);
-    }
-  }, [
-    snapshotOverride,
-    initialSnapshotResolved,
-    sessionStatus,
-    busy,
-    refreshKey,
-    fetchedSnapshot,
-  ]);
-
+  // 页面打开只读取本机缓存，跨楼层查询由用户主动刷新。
   const handleSelectZone = (zoneName: string) => {
     setSelectedZone(zoneName);
     if (snapshotOverride !== undefined) return;
@@ -468,7 +382,7 @@ export function LibrarySeatDetailPage({
             type="button"
             className="subpage-topbar__action"
             disabled={busy}
-            onClick={() => handleRefreshAllZones(false)}
+            onClick={handleRefreshAllZones}
             aria-label="刷新全部 6 个楼层与我的座位"
             data-testid="library-topbar-refresh-btn"
           >

@@ -87,6 +87,8 @@ pub struct CloudStatusOverview {
     pub device_id: String,
     pub session: Option<CloudSessionView>,
     pub has_unclaimed_local_data: bool,
+    pub has_local_data: bool,
+    pub sync_preferences: crate::features::sync_center::models::CloudSyncScopePreferences,
     pub local_cloud_version: u64,
     pub remote_cloud_version: Option<u64>,
     pub quota: Option<CloudQuotaView>,
@@ -245,6 +247,7 @@ pub struct AutoCloudSyncReport {
   pub checked_at: String,
   pub full_executed: bool,
   pub progress_executed: bool,
+  pub retry_after_seconds: u32,
   pub skipped_reasons: Vec<String>,
   pub messages: Vec<String>,
 }

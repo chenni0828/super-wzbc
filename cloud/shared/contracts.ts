@@ -124,7 +124,7 @@ export const RegisterWithInviteSchema = z
   })
   .strict();
 
-export const SyncKindSchema = z.enum(["full_backup", "progress_events"]);
+export const SyncKindSchema = z.enum(["full_backup", "record_delta", "progress_events"]);
 
 export const SyncCommitRequestSchema = z
   .object({
@@ -132,6 +132,7 @@ export const SyncCommitRequestSchema = z
     deviceId: z.string().min(6).max(64),
     schoolId: z.string().min(2).max(32),
     kind: SyncKindSchema,
+    recordDeltaVersion: z.literal(1).optional(),
     baseVersion: z.number().int().min(0),
     contentSha256: z.string().regex(/^[a-f0-9]{64}$/),
     byteLength: z.number().int().min(1).max(2 * 1024 * 1024),

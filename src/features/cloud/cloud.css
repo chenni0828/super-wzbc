@@ -340,7 +340,8 @@
 }
 
 .cloud-btn-critical:hover:not(:disabled) {
-  background-color: var(--signal-critical-bg);
+  background-color: var(--bg-surface-hover);
+  border-color: var(--signal-critical);
 }
 
 .cloud-btn-critical:disabled {
@@ -348,57 +349,205 @@
   cursor: not-allowed;
 }
 
-.cloud-quota-grid {
+.cloud-summary__action {
+  display: grid;
+  gap: var(--space-2);
+  padding-block: var(--space-4);
+  border-block: 1px solid var(--border-subtle);
+}
+
+.cloud-summary__action h3,
+.cloud-news__item h3 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 650;
+}
+
+.cloud-summary__action .cloud-actions {
+  margin-top: var(--space-1);
+}
+
+.cloud-usage {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
+  margin: 0;
 }
 
-.cloud-quota-item {
-  padding: 12px var(--space-3);
-  border-radius: var(--radius-control);
-  background-color: var(--bg-canvas);
+.cloud-usage > div {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.cloud-quota-item__row {
-  display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
+  gap: 4px var(--space-2);
 }
 
-.cloud-quota-item__label {
+.cloud-usage dt,
+.cloud-news__item time {
   font-size: var(--text-sm);
   color: var(--ink-secondary);
 }
 
-.cloud-quota-item__value {
+.cloud-usage dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.cloud-management {
+  min-width: 0;
+  border: 0;
+  margin: 0;
+}
+
+.cloud-management-row:enabled:hover {
+  background-color: var(--bg-inset);
+}
+
+.cloud-account-session-actions .cloud-card__head,
+.cloud-danger-zone .cloud-card__head {
+  align-items: center;
+}
+
+.cloud-danger-zone {
+  position: relative;
+  overflow: hidden;
+  padding-left: calc(var(--space-4) + 3px);
+}
+
+.cloud-danger-zone::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+}
+
+.cloud-danger-zone__title {
+  color: var(--ink-primary);
+}
+
+.cloud-action-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.cloud-mode-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cloud-mode-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-canvas);
+  text-align: left;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+
+.cloud-mode-choice:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.cloud-mode-choice.is-selected {
+  border-color: var(--border-strong);
+  background-color: var(--bg-selected);
+}
+
+.cloud-mode-choice--critical.is-selected {
+  border-color: var(--signal-critical);
+  background-color: var(--bg-canvas);
+}
+
+.cloud-mode-choice--critical .cloud-mode-choice__title {
+  color: var(--signal-critical);
+}
+
+.cloud-mode-choice__title {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.cloud-mode-choice__desc {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+
+.cloud-confirm-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.cloud-confirm-check input {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.cloud-compare-box__value {
   font-size: var(--text-md);
   font-weight: 700;
   color: var(--ink-primary);
 }
 
-.cloud-meter {
-  height: 4px;
-  border-radius: var(--radius-pill);
-  background-color: var(--bg-inset);
-  overflow: hidden;
+.cloud-conflict-guide {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  line-height: 1.5;
 }
 
-.cloud-meter__fill {
-  width: 100%;
-  height: 100%;
-  background-color: var(--bg-inverted);
-  border-radius: var(--radius-pill);
-  transform-origin: left center;
-  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
+.cloud-conflict-guide strong {
+  color: var(--ink-primary);
+  font-weight: 600;
 }
 
-.cloud-meter__fill--critical {
-  background-color: var(--signal-critical);
+.cloud-news .shared-modal__title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cloud-news .shared-modal__close {
+  width: 44px;
+  height: 44px;
+}
+
+.cloud-news__item {
+  overflow-wrap: anywhere;
+}
+
+.cloud-news__item + .cloud-news__item {
+  border-top: 1px solid var(--border-default);
+  padding-top: var(--space-4);
+}
+
+.cloud-news__item p {
+  margin: var(--space-3) 0 0;
+  white-space: pre-wrap;
+  line-height: 1.7;
+}
+
+.cloud-news > .btn-primary {
+  flex-shrink: 0;
+  min-height: 44px;
 }
 
 .cloud-code-box {
@@ -500,10 +649,18 @@
 }
 
 .cloud-modal-inner {
-  padding: var(--space-5);
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+}
+
+.cloud-modal-inner > * {
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .cloud-modal-title {
@@ -527,18 +684,31 @@
 }
 
 .cloud-finding-item {
-  padding: 10px 12px;
+  position: relative;
+  overflow: hidden;
+  padding: 10px 12px 10px 15px;
   border-radius: var(--radius-control);
   background-color: var(--bg-surface);
-  border-left: 3px solid var(--signal-critical);
   font-size: var(--text-sm);
 }
 
+.cloud-finding-item::before,
+.cloud-warning-strip::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3px;
+  background-color: var(--signal-critical);
+}
+
 .cloud-warning-strip {
-  padding: 12px var(--space-4);
+  position: relative;
+  overflow: hidden;
+  padding: 12px var(--space-4) 12px calc(var(--space-4) + 3px);
   border-radius: var(--radius-card);
   border: 1px solid var(--border-subtle);
-  border-left: 3px solid var(--signal-critical);
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
   font-size: var(--text-sm);
@@ -550,11 +720,12 @@
 }
 
 @media (max-width: 767px) {
-  .cloud-quota-grid,
   .cloud-compare-grid {
     grid-template-columns: 1fr;
   }
 
+  .cloud-account-session-actions .cloud-card__head,
+  .cloud-danger-zone .cloud-card__head,
   .cloud-list-row {
     flex-direction: column;
     align-items: stretch;
@@ -567,6 +738,21 @@
 
   .cloud-actions {
     width: 100%;
+  }
+
+  .cloud-actions > button,
+  .cloud-action-btn,
+  .cloud-list-row > button {
+    min-height: 40px;
+  }
+
+  .cloud-refresh-btn {
+    min-height: 34px;
+  }
+
+  .cloud-summary__action .cloud-actions > button,
+  .cloud-modal-inner .cloud-actions > button {
+    flex: 1 1 auto;
   }
 }
 

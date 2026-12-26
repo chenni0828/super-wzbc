@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useViewportMode } from "../../platform/viewport";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField } from "../../shared/SelectField";
 import type {
@@ -24,17 +25,43 @@ const STATUS_LABELS: Record<string, string> = {
   different: "内容不同",
 };
 
-const GUEST_REVIEW_OPTIONS = [
+const FIELD_LABELS: Record<string, string> = {
+  name: "名称",
+  description: "简介",
+  questionCount: "题目数量",
+  questionsHash: "题目内容摘要",
+  learningEventCount: "学习记录数",
+  examCount: "模拟考场数",
+  title: "标题",
+  targetDate: "目标日期",
+  category: "分类",
+  repeatRule: "重复规则",
+  note: "备注",
+  isPinned: "置顶",
+  teacher: "教师",
+  location: "地点",
+  weeksText: "周次",
+  startsAt: "开始时间",
+  endsAt: "结束时间",
+  status: "状态",
+  dueAt: "截止时间",
+};
+
+const GUEST_LOCAL_ONLY_OPTIONS = [
   { value: "skip", label: "暂不认领" },
   { value: "keep_local", label: "认领到当前账号" },
+];
+
+const GUEST_CONFLICT_OPTIONS = [
+  { value: "skip", label: "暂不认领" },
   { value: "keep_both", label: "认领并保留双份" },
 ];
 
 const ACCOUNT_DIFFERENT_OPTIONS = [
+  { value: "skip", label: "暂不处理" },
   { value: "keep_local", label: "保留本机" },
   { value: "use_remote", label: "采用云端" },
   { value: "keep_both", label: "保留双份" },
-  { value: "skip", label: "暂不处理" },
 ];
 
 const ACCOUNT_LOCAL_ONLY_OPTIONS = [
@@ -46,6 +73,10 @@ const ACCOUNT_REMOTE_ONLY_OPTIONS = [
   { value: "use_remote", label: "下载到本机" },
   { value: "skip", label: "暂不下载" },
 ];
+
+export function guestDecisionOptions(item: LoginReviewItem) {
+  return item.status === "different" ? GUEST_CONFLICT_OPTIONS : GUEST_LOCAL_ONLY_OPTIONS;
+}
 
 function accountDecisionOptions(item: LoginReviewItem) {
   if (item.status === "local_only") return ACCOUNT_LOCAL_ONLY_OPTIONS;
@@ -65,8 +96,7 @@ function formatTime(value: string | null): string {
 }
 
 function defaultDecision(item: LoginReviewItem): string {
-  if (item.sourceSpace === "local") return "skip";
-  if (item.recommended === "keep_both") return "keep_both";
+  if (item.sourceSpace === "local" || item.status === "different") return "skip";
   if (item.recommended === "use_remote") return "use_remote";
   return "keep_local";
 }
@@ -113,30 +143,34 @@ export function LoginReviewDialog({
     () => preview?.items.filter((item) => item.sourceSpace === "local") ?? [],
     [preview]
   );
+  const viewport = useViewportMode();
   if (!preview) return null;
+  const guest = guestItems.length > 0;
+  const title = guest ? "核对访客数据" : "核对云端数据";
   const renderItems = (items: LoginReviewItem[]) =>
     items.map((item) => (
-      <div key={item.itemId} className="cloud-card" style={{ marginTop: 10 }}>
+      <div key={item.itemId} className="cloud-card">
         <div>
           <h3 className="cloud-card__title">{item.title || "未命名数据"}</h3>
           <p className="cloud-card__subtitle tabular">
             {CATEGORY_LABELS[item.category] ?? item.category} ·{" "}
-            {STATUS_LABELS[item.status] ?? item.status} · 本机：{formatTime(item.localUpdatedAt)} ·
-            云端：{formatTime(item.remoteUpdatedAt)}
+            {guest ? "访客空间" : STATUS_LABELS[item.status] ?? item.status}
+            {item.localUpdatedAt && ` · ${guest ? "访客" : "本机"} ${formatTime(item.localUpdatedAt)}`}
+            {item.remoteUpdatedAt && ` · ${guest ? "当前账号" : "云端"} ${formatTime(item.remoteUpdatedAt)}`}
           </p>
         </div>
         {item.fields.length > 0 && (
           <div className="cloud-compare-grid">
             <div className="cloud-compare-box">
-              <span className="cloud-compare-box__label">本机内容</span>
+              <span className="cloud-compare-box__label">{guest ? "访客内容" : "本机内容"}</span>
               <pre className="cloud-compare-box__content">
-                {item.fields.map((field) => `${field.field}: ${pretty(field.local)}`).join("\n")}
+                {item.fields.map((field) => `${FIELD_LABELS[field.field] ?? field.field}: ${pretty(field.local)}`).join("\n")}
               </pre>
             </div>
             <div className="cloud-compare-box">
-              <span className="cloud-compare-box__label">云端内容</span>
+              <span className="cloud-compare-box__label">{guest ? "当前账号" : "云端内容"}</span>
               <pre className="cloud-compare-box__content">
-                {item.fields.map((field) => `${field.field}: ${pretty(field.remote)}`).join("\n")}
+                {item.fields.map((field) => `${FIELD_LABELS[field.field] ?? field.field}: ${pretty(field.remote)}`).join("\n")}
               </pre>
             </div>
           </div>
@@ -148,7 +182,7 @@ export function LoginReviewDialog({
             value={choices[item.itemId] ?? defaultDecision(item)}
             options={
               item.sourceSpace === "local"
-                ? GUEST_REVIEW_OPTIONS
+                ? guestDecisionOptions(item)
                 : accountDecisionOptions(item)
             }
             onChange={(nextValue) =>
@@ -165,27 +199,22 @@ export function LoginReviewDialog({
       open
       onClose={onClose}
       disableDismiss={busy}
-      variant="dialog"
-      ariaLabel="登录数据核对"
+      variant={viewport === "mobile" ? "sheet" : "dialog"}
+      ariaLabel={title}
     >
       <div className="cloud-modal-inner">
-        <h2 className="cloud-modal-title">登录数据核对</h2>
+        <h2 className="cloud-modal-title">{title}</h2>
         <p className="cloud-modal-desc">
-          对比在设备本地完成，不消耗个人上传额度；确认后只修改本机数据，不会自动上传。
+          {guest ? "仅将选中的内容移到当前账号。未认领的内容保留在访客空间。"
+            : accountItems.length ? "确认后只更新本机，不会上传。处理完全部差异后才会记录云端版本。"
+            : "没有需要选择的差异。确认后将记录当前云端版本，不会上传。"}
         </p>
         <p className="cloud-card__subtitle">
-          当前账号本机：{summaryText(preview.localSummary)}
-          <br />
-          本机访客空间：{summaryText(preview.guestSummary)}
+          当前账号 · {summaryText(preview.localSummary)}
+          {guest && <><br />访客空间 · {summaryText(preview.guestSummary)}</>}
         </p>
         {guestItems.length > 0 && (
           <>
-            <h3 className="cloud-card__title" style={{ marginTop: 14 }}>
-              本机访客数据（未归属）
-            </h3>
-            <p className="cloud-card__subtitle">
-              这些数据目前不会显示在当前云账号空间；认领后会迁移到当前账号，暂不认领则保留在访客空间。
-            </p>
             {renderItems(guestItems)}
           </>
         )}
@@ -214,7 +243,7 @@ export function LoginReviewDialog({
               )
             }
           >
-            {busy ? "正在应用…" : "应用选择"}
+            {busy ? "正在应用…" : !preview.items.length ? "确认版本" : "应用选择"}
           </button>
         </div>
       </div>
@@ -235,15 +264,16 @@ export function LogoutDialog({
   syncing: boolean;
   onClose: () => void;
   onChoose: (choice: "keep_local" | "follow_account") => void;
-  onSyncThenLogout: () => void;
+  onSyncThenLogout?: () => void;
 }) {
+  const viewport = useViewportMode();
   if (!preview) return null;
   return (
     <ModalSheet
       open
       onClose={onClose}
       disableDismiss={busy || syncing}
-      variant="dialog"
+      variant={viewport === "mobile" ? "sheet" : "dialog"}
       ariaLabel="退出云账号的数据归属"
     >
       <div className="cloud-modal-inner">
@@ -253,8 +283,7 @@ export function LogoutDialog({
         </p>
         {preview.unsyncedCount > 0 && (
           <div className="feedback-banner feedback-banner--error" role="alert">
-            当前账号还有 {preview.unsyncedCount} 项未同步数据。仅退出登录时这些数据会继续保留在本机；
-            如需清除本机缓存，请先完成同步。
+            还有 {preview.unsyncedCount} 项数据未同步。退出时请保留本机数据。
           </div>
         )}
         <div className="cloud-actions" style={{ marginTop: 14 }}>
@@ -267,30 +296,29 @@ export function LogoutDialog({
             disabled={busy || syncing}
             onClick={() => onChoose("keep_local")}
           >
-            仅退出登录（保留本机缓存）
+            退出并保留本机数据
           </button>
           <button
             type="button"
-            className="btn-secondary"
+            className="cloud-btn-critical"
             disabled={busy || syncing || preview.unsyncedCount > 0}
             onClick={() => onChoose("follow_account")}
           >
-            退出并清除本机缓存
+            退出并清除本机数据
           </button>
-          {preview.unsyncedCount > 0 && (
+          {onSyncThenLogout && preview.unsyncedCount > 0 && (
             <button
               type="button"
               className="btn-secondary"
               disabled={busy || syncing}
               onClick={onSyncThenLogout}
             >
-              {syncing ? "正在同步…" : "先同步并退出"}
+              {syncing ? "正在同步…" : "同步后退出并保留本机数据"}
             </button>
           )}
         </div>
-        <p className="cloud-card__subtitle" style={{ marginTop: 10 }}>
-          仅退出登录：只结束当前会话，本机账号缓存和学习数据原样保留，其他账号无法访问；下次登录该账号可继续使用。
-          退出并清除本机缓存：仅清除此账号在本机的缓存，云端数据不变；未同步数据需先处理。
+        <p className="cloud-card__subtitle">
+          保留的数据在下次登录此账号时可用。清除只影响当前账号的本机数据，云端备份不变。
         </p>
       </div>
     </ModalSheet>

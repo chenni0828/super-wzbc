@@ -88,6 +88,10 @@ pub fn assert_no_forbidden_payload_fields(value: &Value, path: &str) -> Result<(
 
 /// 用户自由文本上传前敏感信息检测（手机号、身份证号、密码/Token 片段），用于上传前温和提示。
 pub fn scan_free_text_sensitive_findings(bundle: &CloudSyncBundle) -> Vec<SensitiveScanFinding> {
+    scan_sensitive_rows(&bundle.questions, &bundle.countdowns)
+}
+
+pub(super) fn scan_sensitive_rows(questions: &[Value], countdowns: &[Value]) -> Vec<SensitiveScanFinding> {
     let mut findings = Vec::new();
     let check_text =
         |entity_type: &str, entity_id: &str, field: &str, text: &str, out: &mut Vec<SensitiveScanFinding>| {
@@ -125,7 +129,7 @@ pub fn scan_free_text_sensitive_findings(bundle: &CloudSyncBundle) -> Vec<Sensit
             }
         };
 
-    for q in &bundle.questions {
+    for q in questions {
         let qid = q["id"].as_str().unwrap_or("");
         if let Some(stem) = q["stem"].as_str() {
             check_text("question", qid, "stem", stem, &mut findings);
@@ -137,7 +141,7 @@ pub fn scan_free_text_sensitive_findings(bundle: &CloudSyncBundle) -> Vec<Sensit
             check_text("question", qid, "explanation", exp, &mut findings);
         }
     }
-    for c in &bundle.countdowns {
+    for c in countdowns {
         let cid = c["id"].as_str().unwrap_or("");
         if let Some(note) = c["note"].as_str() {
             check_text("countdown", cid, "note", note, &mut findings);
@@ -496,7 +500,13 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
             })
             .map_err(|e| e.to_string())?;
         for r in rows {
-            countdowns.push(r.map_err(|e| e.to_string())?);
+            let mut item = r.map_err(|e| e.to_string())?;
+            if !prefs.exams {
+                if let Some(row) = item.as_object_mut() {
+                    row.remove("sourceExamRef");
+                }
+            }
+            countdowns.push(item);
         }
     }
 

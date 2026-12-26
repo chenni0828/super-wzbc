@@ -231,6 +231,7 @@ pub async fn clear_local_data_core(
         let mut sessions = state.sessions.lock().await;
         sessions.portal = sessions.portal.saturating_add(1);
         sessions.chaoxing = sessions.chaoxing.saturating_add(1);
+        sessions.verified_courses = None;
     }
 
     // 2. 在事务内清空 SQLite 业务表（WAL checkpoint + VACUUM）及可能残留的历史 JSON 文件

@@ -20,6 +20,13 @@ pub async fn cloud_get_status(
 }
 
 #[tauri::command]
+pub async fn cloud_startup_announcements(
+    state: State<'_, AppState>,
+) -> Result<ApiResponse<CloudStatusOverview>, String> {
+    Ok(service::startup_announcements(&state).await)
+}
+
+#[tauri::command]
 pub async fn cloud_save_runtime_config(
     state: State<'_, AppState>,
     config: CloudRuntimeConfig,
@@ -48,8 +55,10 @@ pub async fn cloud_login(
 #[tauri::command]
 pub async fn cloud_prepare_login_review(
     state: State<'_, AppState>,
+    guest_only: Option<bool>,
 ) -> Result<ApiResponse<LoginReviewPreview>, String> {
-    Ok(review::prepare_login_review(&state).await)
+    let _operation = state.cloud_operation.lock().await;
+    Ok(review::prepare_login_review(&state, guest_only.unwrap_or(true)).await)
 }
 
 #[tauri::command]

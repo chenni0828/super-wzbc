@@ -25,7 +25,7 @@ function createActorResolver(endpoint: string, projectId: string, apiKey: string
   const teams = new Teams(adminClient);
   const adminsTeamId = process.env.ADMINS_TEAM_ID || ADMINS_TEAM_ID;
 
-  return async (req: Request): Promise<AuthenticatedActor | null> => {
+  return async (req: Request, checkAdmin = true): Promise<AuthenticatedActor | null> => {
     const jwt =
       req.headers.get("x-appwrite-user-jwt") ||
       (req.headers.get("authorization")?.startsWith("Bearer ")
@@ -42,13 +42,15 @@ function createActorResolver(endpoint: string, projectId: string, apiKey: string
       const account = new Account(userClient);
       const user = await account.get();
       let isAdmin = false;
-      try {
-        const memberships = await teams.listMemberships({ teamId: adminsTeamId });
-        isAdmin = memberships.memberships.some(
-          (m) => m.userId === user.$id && m.confirm
-        );
-      } catch {
-        isAdmin = false;
+      if (checkAdmin) {
+        try {
+          const memberships = await teams.listMemberships({ teamId: adminsTeamId });
+          isAdmin = memberships.memberships.some(
+            (m) => m.userId === user.$id && m.confirm
+          );
+        } catch {
+          isAdmin = false;
+        }
       }
 
       const mfaVerified = Boolean(user.mfa);
@@ -58,8 +60,10 @@ function createActorResolver(endpoint: string, projectId: string, apiKey: string
         isAdmin,
         mfaVerified,
       };
-    } catch {
-      return null;
+    } catch (error) {
+      if ((error as { code?: number }).code === 401) return null;
+      // 网络、限流或服务异常不能作为凭据失效的证据。
+      throw error;
     }
   };
 }

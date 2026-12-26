@@ -63,6 +63,10 @@ pub(super) fn normalize_backup(bundle: &mut CloudSyncBundle) -> Result<(), Strin
     }
     for exam in &mut bundle.exam_sessions {
         if !exam["summary"].is_object() {
+            // 旧网页的扁平模拟考只保留场次摘要，缺省组卷配置沿用嵌套格式的处理。
+            if exam.is_object() && exam["configJson"].is_null() {
+                exam["configJson"] = json!("{}");
+            }
             continue;
         }
         let mut summary = exam["summary"].take();
@@ -79,7 +83,9 @@ pub(super) fn normalize_backup(bundle: &mut CloudSyncBundle) -> Result<(), Strin
             }
             bundle.exam_items.push(q);
         }
-        summary["configJson"] = json!("{}");
+        if summary["configJson"].is_null() {
+            summary["configJson"] = exam["configJson"].as_str().unwrap_or("{}").into();
+        }
         *exam = summary;
     }
     for item in &mut bundle.exam_items {

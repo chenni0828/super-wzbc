@@ -47,7 +47,7 @@ interface AccountPageProps {
   updater: UpdaterController;
   dataRevision?: number;
   onOpenSubPage?: (page: AccountSubPageId) => void;
-  onSessionChange?: (providerId: AccountProviderId | undefined, loggedIn: boolean) => void;
+  onSessionChange?: (providerId: AccountProviderId | undefined, loggedIn: boolean, electricityOnly?: boolean) => void;
 }
 
 const THEME_OPTIONS: readonly { id: ThemePreference; label: string }[] = [
@@ -68,6 +68,8 @@ export function AccountPage({
   onOpenSubPage,
   onSessionChange,
 }: AccountPageProps) {
+  const native = isTauri();
+  const hasCloud = SCHOOL_MANIFEST.capabilities.cloudSync;
   const [cloudOverview, setCloudOverview] = useState<CloudStatusOverview | null>(null);
   const [statesMap, setStatesMap] = useState<
     Record<AccountProviderId, AccountState>
@@ -189,6 +191,12 @@ export function AccountPage({
   useEffect(() => {
     const version = ++statesVersion.current;
     let active = true;
+    if (hasCloud) {
+      void getCloudStatus(false).then(res => {
+        if (active) setCloudOverview(res.ok ? res.data : null);
+      });
+    }
+    if (!native) return () => { active = false; };
     const applyLoadFailure = (message: string) => {
       setHasLoadError(true);
       setFeedbackSource("account");
@@ -231,15 +239,10 @@ export function AccountPage({
             : LOAD_FALLBACK_ERROR
         );
       });
-    void getCloudStatus(false).then((res) => {
-      if (active && res.ok && res.data) {
-        setCloudOverview(res.data);
-      }
-    });
     return () => {
       active = false;
     };
-  }, [dataRevision, loadReloadTick]);
+  }, [dataRevision, loadReloadTick, hasCloud, native]);
 
   const handleRetryLoad = () => {
     setFeedback(null);
@@ -281,16 +284,16 @@ export function AccountPage({
   };
 
   // 授权窗口返回或退出成功时，用户可能已经切到其他页面。
-  const invalidateSession = (providerId?: AccountProviderId, loggedIn = false) => {
+  const invalidateSession = (providerId?: AccountProviderId, loggedIn = false, electricityOnly = false) => {
     clearMemorySnapshots();
-    onSessionChange?.(providerId, loggedIn);
+    onSessionChange?.(providerId, loggedIn, electricityOnly);
   };
 
   const handleStartWebView = (input: WebViewLoginInput) =>
     runProviderAction(input.providerId, async () => {
       const res = await startWebViewLogin(input);
       if (res.ok && res.data?.status === "authenticated") {
-        invalidateSession(input.providerId, true);
+        invalidateSession(input.providerId, true, input.targetSubService === "electricity");
       }
       if (mountedRef.current) {
         setLoginTarget((prev) => (prev?.id === input.providerId ? null : prev));
@@ -316,12 +319,22 @@ export function AccountPage({
     loginTarget != null && busyByProvider[loginTarget.id]
   );
 
+  const cloudSession = cloudOverview?.session;
+  const cloudSummary = () => {
+    if (!cloudOverview) return "查看账号、备份与恢复";
+    if (!cloudSession) return "登录后可在多台设备间同步数据";
+    if (cloudOverview.openConflictCount) return `${cloudOverview.openConflictCount} 项同步冲突待处理`;
+    if (!cloudOverview.syncPreferences.cloudSyncEnabled) return "云端同步已关闭";
+    if (!cloudOverview.localCloudVersion) return "首次上传或从云端恢复";
+    return cloudOverview.pendingOutboxCount ? `${cloudOverview.pendingOutboxCount} 项改动待同步` : "本机暂无待传改动";
+  };
+
   return (
     <div className="account-page">
       <header className="page-header account-page__header">
         <div>
           <h1 className="page-header__title">个人中心</h1>
-          <p className="page-header__subtitle">管理云账号、校园连接、同步与版本</p>
+          <p className="page-header__subtitle">{SCHOOL_MANIFEST.schoolName}</p>
         </div>
       </header>
 
@@ -345,40 +358,42 @@ export function AccountPage({
         onClose={handleCloseNotice}
       />
 
-      {SCHOOL_MANIFEST.capabilities.cloudSync && onOpenSubPage && (
-        <section className="account-section" aria-label="云账号与跨设备服务">
-          <h2 className="account-group-label">云服务</h2>
-          <button
-            type="button"
-            className="account-entry-card"
-            onClick={() => onOpenSubPage("cloud-account")}
-          >
-            <div className="account-entry-card__lead">
-              <span className="account-entry-card__icon" aria-hidden="true">
-                <Cloud size={18} strokeWidth={1.9} />
+      {onOpenSubPage && (native || hasCloud) && (
+        <section className="account-section" aria-label="账号与同步">
+          <h2 className="account-group-label">账号与同步</h2>
+          <div className="account-grid account-grid--entries">
+            {hasCloud && (
+              <button type="button" className="account-entry-card" onClick={() => onOpenSubPage("cloud-account")}>
+                <span className="account-entry-card__lead">
+                  <span className="account-entry-card__icon" aria-hidden="true"><Cloud size={18} /></span>
+                  <span className="account-entry-card__body">
+                    <span className="account-entry-card__title">云服务</span>
+                    <span className="account-entry-card__desc">
+                      {cloudSession && <>{cloudSession.displayName?.trim() || cloudSession.email} · </>}
+                      {cloudSummary()}
+                    </span>
+                  </span>
+                </span>
+                <ChevronRight className="account-entry-card__trailing" size={16} aria-hidden="true" />
+              </button>
+            )}
+            <button type="button" className="account-entry-card" onClick={() => onOpenSubPage("sync-settings")}>
+              <span className="account-entry-card__lead">
+                <span className="account-entry-card__icon" aria-hidden="true"><RefreshCw size={17} /></span>
+                <span className="account-entry-card__body">
+                  <span className="account-entry-card__title">{native ? "自动获取与同步" : "同步设置"}</span>
+                  <span className="account-entry-card__desc">
+                    {[native && "获取频率", hasCloud && "同步范围", "最近记录"].filter(Boolean).join("、")}
+                  </span>
+                </span>
               </span>
-              <div className="account-entry-card__body">
-                <div className="account-entry-card__title">
-                  {cloudOverview?.session
-                    ? cloudOverview.session.displayName || cloudOverview.session.email
-                    : "SuperWZBC 云账号"}
-                </div>
-                <div className="account-entry-card__desc tabular">
-                  {cloudOverview?.session
-                    ? `已登录 · ${cloudOverview.session.email} · 本地 v${cloudOverview.localCloudVersion}`
-                    : "使用邀请码注册或登录，实现跨设备同步、云端备份与 AI MCP 接入"}
-                </div>
-              </div>
-            </div>
-            <span className="account-entry-card__trailing" aria-hidden="true">
-              <ChevronRight size={16} strokeWidth={2} />
-            </span>
-          </button>
-
+              <ChevronRight className="account-entry-card__trailing" size={16} aria-hidden="true" />
+            </button>
+          </div>
         </section>
       )}
 
-      {loadPhase === "loading" ? (
+      {!native ? null : loadPhase === "loading" ? (
         <section
           className="account-load-state"
           role="status"
@@ -391,7 +406,7 @@ export function AccountPage({
             className="account-load-state__spinner"
             aria-hidden="true"
           />
-          <span>正在校验登录状态…</span>
+          <span>正在读取校园账号…</span>
         </section>
       ) : loadPhase === "error" ? (
         <section
@@ -416,10 +431,8 @@ export function AccountPage({
             </button>
           </div>
         </section>
-      ) : !isTauri() ? (
-        <p className="account-section">网页仅展示已同步的校园数据。请在客户端连接校园账号。</p>
       ) : (
-        <section className="account-section" aria-label="账号">
+        <section className="account-section" aria-label="校园账号">
           <h2 className="account-group-label">校园账号（仅本机保存）</h2>
 
           <AccountProfileCard
@@ -453,36 +466,11 @@ export function AccountPage({
         </section>
       )}
 
-      <section className="account-section" aria-label="偏好">
-        <h2 className="account-group-label">偏好</h2>
-
-        {onOpenSubPage && (
-          <button
-            type="button"
-            className="account-entry-card"
-            onClick={() => onOpenSubPage("sync-settings")}
-          >
-            <div className="account-entry-card__lead">
-              <span className="account-entry-card__icon" aria-hidden="true">
-                <RefreshCw size={17} strokeWidth={1.9} />
-              </span>
-              <div className="account-entry-card__body">
-                <div className="account-entry-card__title">自动获取与同步</div>
-                <div className="account-entry-card__desc">
-                  本机自动抓取与会话检查频率、云端同步范围、隐私边界与最近记录
-                </div>
-              </div>
-            </div>
-            <span className="account-entry-card__trailing" aria-hidden="true">
-              <ChevronRight size={16} strokeWidth={2} />
-            </span>
-          </button>
-        )}
-
+      <section className="account-section" aria-label="应用设置">
+        <h2 className="account-group-label">应用设置</h2>
         <div className="account-pref-card">
           <div>
             <h3 className="account-pref-card__title">外观主题</h3>
-            <p className="account-pref-card__desc">浅色、深色或跟随系统</p>
           </div>
 
           <div
@@ -527,9 +515,9 @@ export function AccountPage({
         <h2 className="account-group-label">关于</h2>
         <UpdateSectionCard updater={updater} suppressNotice />
         <FriendLinksSectionCard onNotify={publishChildNotice} />
-        <p className="account-security-footnote">
-          通过内置 WebView 授权，会话由系统安全存储本地加密保存，不采集明文密码。
-        </p>
+        {native && <p className="account-security-footnote">
+          校园账号通过内置窗口授权，登录凭证仅保存在本机。
+        </p>}
       </section>
 
       <AccountLoginModal

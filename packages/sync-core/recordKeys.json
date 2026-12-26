@@ -1,0 +1,23 @@
+{
+  "banks": ["id"],
+  "questions": ["id"],
+  "bankExamLinks": ["bankId"],
+  "learningEvents": ["eventId"],
+  "questionStates": ["questionId"],
+  "examSessions": ["id"],
+  "examItems": ["examId", "questionId"],
+  "countdowns": ["id"],
+  "schedule.terms": ["academicYear", "termCode"],
+  "schedule.courses": ["academicYear", "termCode", "source", "courseId"],
+  "schedule.unscheduledCourses": ["academicYear", "termCode", "courseId"],
+  "schedule.hidden": ["academicYear", "termCode", "courseId"],
+  "exams.terms": ["academicYear", "termCode", "examTypeId"],
+  "exams.items": ["academicYear", "termCode", "examTypeId", "examId"],
+  "tasks.items": ["taskId"],
+  "tasks.ignoredTasks": ["taskId"],
+  "tasks.ignoredCourses": ["key"],
+  "schedule.settings": [],
+  "electricitySummary": [],
+  "librarySeatSummary": [],
+  "preferences": []
+}

@@ -54,6 +54,7 @@ export interface SyncCenterSnapshot {
   openConflictCount: number;
   autoSyncWindowLabel: string;
   cloudVersion: number;
+  cloudSignedIn: boolean;
   lastFullSyncAt: string | null;
   lastProgressSyncAt: string | null;
   campusSwitchPaused: boolean;
@@ -71,7 +72,6 @@ export interface DueCatchupReport {
   executedModules: string[];
   skippedModules: string[];
   failedModules: string[];
-  summary: string;
 }
 
 export function createDefaultCloudSyncScope(): CloudSyncScopePreferences {
@@ -105,6 +105,7 @@ export function getSyncCenterSnapshot(): Promise<ApiResponse<SyncCenterSnapshot>
         openConflictCount: 0,
         autoSyncWindowLabel: "每日 00:30（北京时间错峰窗口）",
         cloudVersion: 0,
+        cloudSignedIn: false,
         lastFullSyncAt: null,
         lastProgressSyncAt: null,
         campusSwitchPaused: false,

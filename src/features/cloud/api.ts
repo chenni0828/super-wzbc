@@ -1,3 +1,4 @@
+import type { CloudSyncScopePreferences } from "../sync-center/api";
 import type { ApiResponse } from "../../platform/contracts";
 import { invokeBackend } from "../../platform/tauriBridge";
 
@@ -34,6 +35,7 @@ export interface CloudQuotaView {
 
 export interface BackupPointView {
   backupId: string;
+  batchId?: string;
   version: number;
   fileId: string;
   contentSha256: string;
@@ -71,6 +73,8 @@ export interface CloudStatusOverview {
   deviceId: string;
   session: CloudSessionView | null;
   hasUnclaimedLocalData: boolean;
+  hasLocalData: boolean;
+  syncPreferences: CloudSyncScopePreferences;
   localCloudVersion: number;
   remoteCloudVersion: number | null;
   quota: CloudQuotaView | null;
@@ -197,6 +201,7 @@ export interface AutoCloudSyncReport {
   checkedAt: string;
   fullExecuted: boolean;
   progressExecuted: boolean;
+  retryAfterSeconds: number;
   skippedReasons: string[];
   messages: string[];
 }
@@ -307,10 +312,14 @@ export function loginCloudAccount(
   );
 }
 
-export function prepareLoginReview(): Promise<ApiResponse<LoginReviewPreview>> {
+export function checkStartupAnnouncements(): Promise<ApiResponse<CloudStatusOverview>> {
+  return invokeBackend<CloudStatusOverview>("cloud_startup_announcements", undefined, () => NOT_AVAILABLE());
+}
+
+export function prepareLoginReview(guestOnly = true): Promise<ApiResponse<LoginReviewPreview>> {
   return invokeBackend<LoginReviewPreview>(
     "cloud_prepare_login_review",
-    undefined,
+    { guestOnly },
     () => NOT_AVAILABLE()
   );
 }
@@ -398,7 +407,7 @@ export function previewCloudRestore(fileId: string): Promise<ApiResponse<Restore
 
 export function executeCloudRestore(
   fileId: string,
-  mode: "copy" | "overwrite",
+  mode: "copy" | "overwrite" | "latest",
   confirmedOverwrite = false
 ): Promise<ApiResponse<ExecuteRestoreResult>> {
   return invokeBackend<ExecuteRestoreResult>(
@@ -452,6 +461,7 @@ export function runDueCloudSyncs(): Promise<ApiResponse<AutoCloudSyncReport>> {
         checkedAt: new Date().toISOString(),
         fullExecuted: false,
         progressExecuted: false,
+        retryAfterSeconds: 0,
         skippedReasons: [],
         messages: [],
       },
