@@ -5,6 +5,7 @@ pub mod countdown;
 pub mod electricity;
 pub mod exams;
 pub mod library_seat;
+pub mod navigation;
 pub mod question_bank;
 pub mod schedule;
 pub mod sync_center;

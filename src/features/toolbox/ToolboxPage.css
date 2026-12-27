@@ -6,6 +6,16 @@
 
 .toolbox-page .page-header {
   margin-bottom: 0;
+  align-items: center;
+}
+
+.toolbox-page__heading {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.toolbox-manage-btn {
+  flex-shrink: 0;
 }
 
 .toolbox-groups {

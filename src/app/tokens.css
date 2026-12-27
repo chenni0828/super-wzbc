@@ -494,6 +494,12 @@ p {
   background-color: var(--bg-surface);
 }
 
+.subpage-topbar__spacer {
+  justify-self: start;
+  width: 1px;
+  min-height: 36px;
+}
+
 .subpage-topbar__title {
   justify-self: center;
   max-width: 100%;

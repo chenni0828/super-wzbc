@@ -60,9 +60,30 @@ function removeLayer(entry: BackLayerEntry): void {
   }
 }
 
+function isSameRoute(a: AppRoute, b: AppRoute): boolean {
+  return (
+    a.tab === b.tab &&
+    a.toolboxFeature === b.toolboxFeature &&
+    (a.accountSubPage ?? null) === (b.accountSubPage ?? null) &&
+    (a.toolboxOrigin ?? null) === (b.toolboxOrigin ?? null)
+  );
+}
+
 function resolveRouteDepth(targetRoute: AppRoute, candidateDepth?: number): number {
   if (targetRoute.tab === "home") return 0;
   if (targetRoute.tab === "toolbox" && targetRoute.toolboxFeature) {
+    if (
+      targetRoute.toolboxOrigin === "toolbox" ||
+      targetRoute.toolboxOrigin === "account"
+    ) {
+      return 2;
+    }
+    if (
+      targetRoute.toolboxOrigin === "pinned" ||
+      targetRoute.toolboxOrigin === "home"
+    ) {
+      return 1;
+    }
     return candidateDepth === 2 ? 2 : 1;
   }
   if (targetRoute.tab === "account" && targetRoute.accountSubPage) {
@@ -111,9 +132,11 @@ function syncHistory(): void {
       return;
     }
     const parentRoute: AppRoute =
-      route.tab === "account"
-        ? { tab: "account", toolboxFeature: null, accountSubPage: null }
-        : { tab: "toolbox", toolboxFeature: null };
+      route.toolboxOrigin === "account"
+        ? { tab: "account", toolboxFeature: null, accountSubPage: "cloud-account" }
+        : route.tab === "account"
+          ? { tab: "account", toolboxFeature: null, accountSubPage: null }
+          : { tab: "toolbox", toolboxFeature: null };
     for (let level = previous + 1; level <= depth; level++) {
       history.pushState({
         __superwzbcRoute: level < routeDepth ? parentRoute : route,
@@ -196,12 +219,19 @@ export function setRouteBackHandler(handler: (next: AppRoute) => void): () => vo
 }
 
 export function setRouteHistory(next: AppRoute, fromToolbox = false): void {
-  route = next;
-  routeDepth =
+  const nextDepth =
     next.tab === "home"
       ? 0
-      : (fromToolbox && next.toolboxFeature) || (next.tab === "account" && next.accountSubPage)
+      : next.toolboxOrigin === "toolbox" ||
+          next.toolboxOrigin === "account" ||
+          (fromToolbox && Boolean(next.toolboxFeature)) ||
+          (next.tab === "account" && Boolean(next.accountSubPage))
         ? 2
         : 1;
+  if (isSameRoute(route, next) && routeDepth === nextDepth) {
+    return;
+  }
+  route = next;
+  routeDepth = nextDepth;
   syncHistory();
 }

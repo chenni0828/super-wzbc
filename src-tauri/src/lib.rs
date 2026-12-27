@@ -204,6 +204,9 @@ pub fn run() {
             // 跨端原生主题同步与安全区读取（Windows 标题栏 / Android 状态栏与安全区）
             shared::theme::app_set_native_theme,
             shared::theme::app_get_safe_area_insets,
+            // 导航栏自定义布局偏好接口（按账号空间隔离，复用 app_preferences）
+            features::navigation::commands::navigation_get_preferences,
+            features::navigation::commands::navigation_save_layout,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SuperWZBC Tauri application");

@@ -33,6 +33,8 @@ import "./exams.css";
 
 interface ExamsDetailPageProps {
   refreshKey?: number;
+  showBackButton?: boolean;
+  backLabel?: string;
   onBack: () => void;
   onOpenAccountCenter: () => void;
 }
@@ -147,6 +149,8 @@ interface ExamMonthGroup {
 
 export function ExamsDetailPage({
   refreshKey = 0,
+  showBackButton = true,
+  backLabel = "功能",
   onBack,
   onOpenAccountCenter,
 }: ExamsDetailPageProps) {
@@ -336,15 +340,19 @@ export function ExamsDetailPage({
   return (
     <div className="exams-detail">
       <header className="subpage-topbar">
-        <button
-          type="button"
-          className="subpage-topbar__back"
-          onClick={onBack}
-          data-testid="subpage-back-btn"
-        >
-          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-          <span>功能</span>
-        </button>
+        {showBackButton ? (
+          <button
+            type="button"
+            className="subpage-topbar__back"
+            onClick={onBack}
+            data-testid="subpage-back-btn"
+          >
+            <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+            <span>{backLabel}</span>
+          </button>
+        ) : (
+          <span className="subpage-topbar__spacer" aria-hidden="true" />
+        )}
 
         <h1 className="subpage-topbar__title">考试安排</h1>
 

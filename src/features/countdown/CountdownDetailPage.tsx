@@ -48,6 +48,8 @@ import "./countdown.css";
 
 interface CountdownDetailPageProps {
   refreshKey?: number;
+  showBackButton?: boolean;
+  backLabel?: string;
   onBack: () => void;
 }
 
@@ -55,6 +57,8 @@ type CategoryFilter = "all" | CountdownCategory;
 
 export function CountdownDetailPage({
   refreshKey = 0,
+  showBackButton = true,
+  backLabel = "功能",
   onBack,
 }: CountdownDetailPageProps) {
   const [items, setItems] = useState<CountdownItem[]>(
@@ -338,15 +342,19 @@ export function CountdownDetailPage({
   return (
     <div className="countdown-detail">
       <header className="subpage-topbar">
-        <button
-          type="button"
-          className="subpage-topbar__back"
-          onClick={onBack}
-          data-testid="subpage-back-btn"
-        >
-          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-          <span>功能</span>
-        </button>
+        {showBackButton ? (
+          <button
+            type="button"
+            className="subpage-topbar__back"
+            onClick={onBack}
+            data-testid="subpage-back-btn"
+          >
+            <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+            <span>{backLabel}</span>
+          </button>
+        ) : (
+          <span className="subpage-topbar__spacer" aria-hidden="true" />
+        )}
 
         <h1 className="subpage-topbar__title">倒计时</h1>
 

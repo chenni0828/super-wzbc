@@ -85,6 +85,8 @@ function unscheduledCourseToEditable(
 interface CourseManagerPageProps {
   refreshKey?: number;
   initialTab?: CourseManagerTab;
+  showBackButton?: boolean;
+  backLabel?: string;
   onBack: () => void;
   onOpenAccountCenter: () => void;
 }
@@ -92,6 +94,8 @@ interface CourseManagerPageProps {
 export function CourseManagerPage({
   refreshKey = 0,
   initialTab = "courses",
+  showBackButton = true,
+  backLabel = "功能",
   onBack,
   onOpenAccountCenter,
 }: CourseManagerPageProps) {
@@ -238,15 +242,19 @@ export function CourseManagerPage({
   return (
     <div className="schedule-editor" data-testid="course-manager-page">
       <header className="subpage-topbar">
-        <button
-          type="button"
-          className="subpage-topbar__back"
-          onClick={onBack}
-          data-testid="subpage-back-btn"
-        >
-          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-          <span>功能</span>
-        </button>
+        {showBackButton ? (
+          <button
+            type="button"
+            className="subpage-topbar__back"
+            onClick={onBack}
+            data-testid="subpage-back-btn"
+          >
+            <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+            <span>{backLabel}</span>
+          </button>
+        ) : (
+          <span className="subpage-topbar__spacer" aria-hidden="true" />
+        )}
 
         <h1 className="subpage-topbar__title">课程管理</h1>
 

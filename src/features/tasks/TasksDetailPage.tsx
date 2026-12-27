@@ -84,6 +84,8 @@ import "./tasks.css";
 
 interface TasksDetailPageProps {
   refreshKey?: number;
+  showBackButton?: boolean;
+  backLabel?: string;
   onBack: () => void;
   onOpenAccountCenter: () => void;
   /** 可选外部注入任务响应，便于精确验证分组、告警与忽略交互 */
@@ -137,6 +139,8 @@ const DEFAULT_LOAD_ERROR_MESSAGE = "读取本地任务列表失败";
 
 export function TasksDetailPage({
   refreshKey = 0,
+  showBackButton = true,
+  backLabel = "功能",
   onBack,
   onOpenAccountCenter,
   listOverride,
@@ -920,15 +924,19 @@ export function TasksDetailPage({
   return (
     <div className="tasks-detail">
       <header className="subpage-topbar">
-        <button
-          type="button"
-          className="subpage-topbar__back"
-          onClick={onBack}
-          data-testid="subpage-back-btn"
-        >
-          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-          <span>功能</span>
-        </button>
+        {showBackButton ? (
+          <button
+            type="button"
+            className="subpage-topbar__back"
+            onClick={onBack}
+            data-testid="subpage-back-btn"
+          >
+            <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+            <span>{backLabel}</span>
+          </button>
+        ) : (
+          <span className="subpage-topbar__spacer" aria-hidden="true" />
+        )}
 
         <h1 className="subpage-topbar__title">全部待办</h1>
 

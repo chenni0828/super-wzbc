@@ -48,6 +48,8 @@ import "./librarySeat.css";
 
 interface LibrarySeatDetailPageProps {
   refreshKey?: number;
+  showBackButton?: boolean;
+  backLabel?: string;
   onBack: () => void;
   onOpenAccountCenter: () => void;
   /** 可选外部注入快照，便于确定性冒烟测试 */
@@ -56,6 +58,8 @@ interface LibrarySeatDetailPageProps {
 
 export function LibrarySeatDetailPage({
   refreshKey = 0,
+  showBackButton = true,
+  backLabel = "功能",
   onBack,
   onOpenAccountCenter,
   snapshotOverride,
@@ -365,15 +369,19 @@ export function LibrarySeatDetailPage({
   return (
     <div className="library-seat-detail" data-testid="library-seat-detail-page">
       <header className="subpage-topbar">
-        <button
-          type="button"
-          className="subpage-topbar__back"
-          onClick={onBack}
-          data-testid="subpage-back-btn"
-        >
-          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-          <span>功能</span>
-        </button>
+        {showBackButton ? (
+          <button
+            type="button"
+            className="subpage-topbar__back"
+            onClick={onBack}
+            data-testid="subpage-back-btn"
+          >
+            <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+            <span>{backLabel}</span>
+          </button>
+        ) : (
+          <span className="subpage-topbar__spacer" aria-hidden="true" />
+        )}
 
         <h1 className="subpage-topbar__title">图书馆座位</h1>
 

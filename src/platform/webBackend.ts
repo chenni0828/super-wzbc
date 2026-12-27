@@ -5,6 +5,16 @@ import { Account } from "appwrite";
 import { createAppwriteClient } from "../lib/appwrite";
 import type { ApiCode, ApiResponse } from "./contracts";
 import { SCHOOL_MANIFEST } from "./schoolConfig";
+import {
+  isPlainObject,
+  MOBILE_PINNED_LIMIT,
+  NAV_DESKTOP_PREF_KEY,
+  NAV_MOBILE_PREF_KEY,
+  parseStoredNavigationValue,
+  type NavigationPreferencesSnapshot,
+  type SaveNavigationLayoutInput,
+} from "../features/navigation";
+import { resolveEnabledToolboxFeatureMetas } from "../features/toolbox/catalog";
 import type {
   BankDailyStudyPlan,
   BankDetailResponse,
@@ -175,6 +185,9 @@ interface WebSpaceStore {
   examSessions: Record<string, ExamSessionDetail & { configJson?: string }>;
   countdowns: CountdownItem[];
   campusReplicas: WebCampusReplicas;
+  preferences: Record<string, unknown>;
+  preferenceRevisions: Record<string, number>;
+  preferenceUpdatedAt: Record<string, string>;
   cloudPreferences: CloudSyncScopePreferences;
   cloudVersion: number;
   lastPayloadHash: string | null;
@@ -431,6 +444,9 @@ function emptySpace(): WebSpaceStore {
       electricitySummary: null,
       librarySeatSummary: null,
     },
+    preferences: {},
+    preferenceRevisions: {},
+    preferenceUpdatedAt: {},
     cloudPreferences: createDefaultCloudSyncScope(),
     cloudVersion: 0,
     lastPayloadHash: null,
@@ -447,12 +463,45 @@ function decodeWebSpace(raw: string): WebSpaceStore {
     return {
       ...emptySpace(),
       ...parsed,
+      preferences: isPlainObject(parsed.preferences) ? { ...parsed.preferences } : {},
+      preferenceRevisions: isPlainObject(parsed.preferenceRevisions)
+        ? (parsed.preferenceRevisions as Record<string, number>)
+        : {},
+      preferenceUpdatedAt: isPlainObject(parsed.preferenceUpdatedAt)
+        ? (parsed.preferenceUpdatedAt as Record<string, string>)
+        : {},
       cloudPreferences: { ...createDefaultCloudSyncScope(), ...(parsed.cloudPreferences ?? {}) },
       campusReplicas: { ...emptySpace().campusReplicas, ...(parsed.campusReplicas ?? {}) },
     };
   } catch {
     return emptySpace();
   }
+}
+
+function buildWebNavigationSnapshot(
+  spaceId: string,
+  space: WebSpaceStore
+): NavigationPreferencesSnapshot {
+  const buildSlot = (prefKey: string) => {
+    const hasKey =
+      isPlainObject(space.preferences) &&
+      Object.prototype.hasOwnProperty.call(space.preferences, prefKey);
+    const parsed = parseStoredNavigationValue(
+      hasKey ? space.preferences[prefKey] : undefined
+    );
+    return {
+      state: parsed.state,
+      pinned: parsed.pinned,
+      revision: Number(space.preferenceRevisions?.[prefKey] ?? (hasKey ? 1 : 0)),
+      updatedAt: space.preferenceUpdatedAt?.[prefKey] ?? null,
+      unsupportedVersion: parsed.unsupportedVersion,
+    };
+  };
+  return {
+    ownerSpaceId: spaceId,
+    mobile: buildSlot(NAV_MOBILE_PREF_KEY),
+    desktop: buildSlot(NAV_DESKTOP_PREF_KEY),
+  };
 }
 
 function loadSpace(spaceId: string): WebSpaceStore {
@@ -3156,6 +3205,83 @@ async function handleWebCommandInner<T>(
       const snapshot = buildWebLibrarySeatSnapshot(space);
       if (!snapshot) return null;
       return ok(snapshot as T, "已加载云端图书馆座位只读摘要");
+    }
+
+    // =========================================================================
+    // 0.5 导航栏自定义布局偏好（按当前账号空间隔离，不跨账号共享）
+    // =========================================================================
+    case "navigation_get_preferences": {
+      return ok(
+        buildWebNavigationSnapshot(spaceId, space) as T,
+        "已读取导航布局配置"
+      );
+    }
+
+    case "navigation_save_layout": {
+      const req = input as unknown as SaveNavigationLayoutInput;
+      if (
+        req.expectedOwnerSpaceId !== undefined &&
+        req.expectedOwnerSpaceId !== spaceId
+      ) {
+        return err("SESSION_EXPIRED", "当前账号空间已切换，请重新确认后再保存导航布局");
+      }
+      const prefKey =
+        req.layout === "mobile"
+          ? NAV_MOBILE_PREF_KEY
+          : req.layout === "desktop"
+            ? NAV_DESKTOP_PREF_KEY
+            : null;
+      if (!prefKey) {
+        return err("VALIDATION_ERROR", "未知的导航布局类型");
+      }
+      if (!Array.isArray(req.pinned)) {
+        return err("VALIDATION_ERROR", "导航布局参数无效");
+      }
+      const allowedSet = new Set<string>(
+        resolveEnabledToolboxFeatureMetas(SCHOOL_MANIFEST.capabilities).map(
+          (item) => item.id
+        )
+      );
+      const normalized: string[] = [];
+      const seen = new Set<string>();
+      for (const rawId of req.pinned) {
+        if (typeof rawId !== "string" || !allowedSet.has(rawId)) {
+          return err("VALIDATION_ERROR", `功能「${String(rawId)}」不可加入主导航`);
+        }
+        if (!seen.has(rawId)) {
+          seen.add(rawId);
+          normalized.push(rawId);
+        }
+      }
+      if (req.layout === "mobile" && normalized.length > MOBILE_PINNED_LIMIT) {
+        return err(
+          "VALIDATION_ERROR",
+          `底栏最多放 ${MOBILE_PINNED_LIMIT} 个自定义入口，请先移回一项`
+        );
+      }
+      const hasExisting =
+        isPlainObject(space.preferences) &&
+        Object.prototype.hasOwnProperty.call(space.preferences, prefKey);
+      const currentRev = Number(
+        space.preferenceRevisions?.[prefKey] ?? (hasExisting ? 1 : 0)
+      );
+      if (
+        req.expectedRevision !== undefined &&
+        req.expectedRevision !== currentRev
+      ) {
+        return err(
+          "VERSION_CONFLICT",
+          "导航配置已被同步或其他操作更新，请核对最新布局后再保存"
+        );
+      }
+      space.preferences[prefKey] = { pinned: normalized };
+      space.preferenceRevisions[prefKey] = currentRev + 1;
+      space.preferenceUpdatedAt[prefKey] = nowIso();
+      saveSpace(spaceId, space);
+      return ok(
+        buildWebNavigationSnapshot(spaceId, space) as T,
+        "导航已更新"
+      );
     }
 
     // =========================================================================

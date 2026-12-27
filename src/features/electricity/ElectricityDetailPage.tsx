@@ -59,6 +59,8 @@ function hasDisplayableElectricityData(
 
 interface ElectricityDetailPageProps {
   refreshKey?: number;
+  showBackButton?: boolean;
+  backLabel?: string;
   onBack: () => void;
   onOpenAccountCenter: () => void;
   /** 可选外部注入详情数据，便于确定性冒烟测试 */
@@ -71,6 +73,8 @@ type RecordTab = "usage" | "recharge";
 
 export function ElectricityDetailPage({
   refreshKey = 0,
+  showBackButton = true,
+  backLabel = "功能",
   onBack,
   onOpenAccountCenter,
   detailOverride,
@@ -270,15 +274,19 @@ export function ElectricityDetailPage({
     return (
       <div className="electricity-detail">
         <header className="subpage-topbar">
-          <button
-          type="button"
-          className="subpage-topbar__back"
-          onClick={onBack}
-          data-testid="subpage-back-btn"
-        >
-            <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-            <span>功能</span>
-          </button>
+          {showBackButton ? (
+            <button
+              type="button"
+              className="subpage-topbar__back"
+              onClick={onBack}
+              data-testid="subpage-back-btn"
+            >
+              <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+              <span>{backLabel}</span>
+            </button>
+          ) : (
+            <span className="subpage-topbar__spacer" aria-hidden="true" />
+          )}
 
           <h1 className="subpage-topbar__title">宿舍电费</h1>
 
@@ -320,15 +328,19 @@ export function ElectricityDetailPage({
   return (
     <div className="electricity-detail">
       <header className="subpage-topbar">
-        <button
-          type="button"
-          className="subpage-topbar__back"
-          onClick={onBack}
-          data-testid="subpage-back-btn"
-        >
-          <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-          <span>功能</span>
-        </button>
+        {showBackButton ? (
+          <button
+            type="button"
+            className="subpage-topbar__back"
+            onClick={onBack}
+            data-testid="subpage-back-btn"
+          >
+            <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+            <span>{backLabel}</span>
+          </button>
+        ) : (
+          <span className="subpage-topbar__spacer" aria-hidden="true" />
+        )}
 
         <h1 className="subpage-topbar__title">宿舍电费</h1>
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AccountPage,
   SyncProgressToast,
@@ -13,8 +13,17 @@ import {
 import { useOptionalAnnouncements } from "../features/announcements/AnnouncementsProvider";
 import { useScheduleRefresh } from "../features/schedule/useScheduleRefresh";
 import { HomePage } from "../features/home";
-import { runDueLocalFetches, SyncSettingsPage, useAutoSyncScheduler } from "../features/sync-center";
+import {
+  deriveNavigationLayout,
+  useNavigationPreferences,
+} from "../features/navigation";
+import {
+  runDueLocalFetches,
+  SyncSettingsPage,
+  useAutoSyncScheduler,
+} from "../features/sync-center";
 import { ToolboxPage } from "../features/toolbox";
+import { isToolboxFeatureEnabled } from "../features/toolbox/registry";
 import { UpdateModal, useUpdater } from "../features/updater";
 import { useNativeSafeAreaInsets } from "../platform/safeArea";
 import { useViewportMode } from "../platform/viewport";
@@ -25,6 +34,8 @@ import type {
   AccountSubPageId,
   AppRoute,
   NavTabId,
+  PinnableFeatureId,
+  ShellNavItem,
   ToolboxFeatureId,
 } from "./navigation";
 import { useThemePreference } from "./theme";
@@ -53,6 +64,12 @@ interface RouteViewState {
   transition: RouteTransitionKind;
 }
 
+function isDetailRoute(route: AppRoute): boolean {
+  if (route.accountSubPage) return true;
+  if (!route.toolboxFeature) return false;
+  return route.toolboxOrigin !== "pinned";
+}
+
 function resolveRouteTransition(
   prev: AppRoute,
   next: AppRoute
@@ -60,12 +77,13 @@ function resolveRouteTransition(
   if (
     prev.tab === next.tab &&
     prev.toolboxFeature === next.toolboxFeature &&
-    (prev.accountSubPage ?? null) === (next.accountSubPage ?? null)
+    (prev.accountSubPage ?? null) === (next.accountSubPage ?? null) &&
+    (prev.toolboxOrigin ?? null) === (next.toolboxOrigin ?? null)
   ) {
     return "none";
   }
-  const prevDetail = Boolean(prev.toolboxFeature || prev.accountSubPage);
-  const nextDetail = Boolean(next.toolboxFeature || next.accountSubPage);
+  const prevDetail = isDetailRoute(prev);
+  const nextDetail = isDetailRoute(next);
   if (!prevDetail && nextDetail) {
     return "enter-detail";
   }
@@ -84,24 +102,43 @@ export function App() {
   const accountSync = useAccountSync();
   const announcements = useOptionalAnnouncements();
   const [syncTab, setSyncTab] = useState<"cloud" | "logs" | undefined>();
-  const [conflictReturnTo, setConflictReturnTo] = useState<AccountSubPageId>("cloud-account");
+  const [conflictReturnTo, setConflictReturnTo] =
+    useState<AccountSubPageId>("cloud-account");
 
   const [sessionRevision, setSessionRevision] = useState(0);
   const [refreshRevision, setRefreshRevision] = useState(0);
-  useAutoSyncScheduler(() => setRefreshRevision(value => value + 1));
+  useAutoSyncScheduler(() => setRefreshRevision((value) => value + 1));
+
+  const navPrefs = useNavigationPreferences(sessionRevision + refreshRevision);
+  const derivedNav = useMemo(
+    () => deriveNavigationLayout(navPrefs.snapshot, viewport),
+    [navPrefs.snapshot, viewport]
+  );
+
   const [initialQuestionBankId, setInitialQuestionBankId] = useState<
     string | null
   >(null);
-  const dataRevision = accountSync.dataRevision + sessionRevision + refreshRevision;
+  const [qbInSubView, setQbInSubView] = useState(false);
+
+  const dataRevision =
+    accountSync.dataRevision + sessionRevision + refreshRevision;
   const [routeState, setRouteState] = useState<RouteViewState>({
     route: {
       tab: "home",
       toolboxFeature: null,
       accountSubPage: null,
+      toolboxOrigin: null,
     },
     transition: "none",
   });
   const { route, transition } = routeState;
+
+  useEffect(() => {
+    if (route.tab !== "toolbox" || route.toolboxFeature !== "question-bank") {
+      setQbInSubView(false);
+    }
+  }, [route.tab, route.toolboxFeature]);
+
   const showRoute = useCallback((next: AppRoute) => {
     setRouteState((prev) => ({
       route: next,
@@ -112,25 +149,79 @@ export function App() {
 
   useEffect(() => setRouteBackHandler(showRoute), [showRoute]);
 
-  const navigate = useCallback((next: AppRoute, fromToolbox = false) => {
-    setRouteHistory(next, fromToolbox);
-    showRoute(next);
-  }, [showRoute]);
+  const navigate = useCallback(
+    (next: AppRoute, fromToolbox = false) => {
+      setRouteHistory(next, fromToolbox);
+      showRoute(next);
+    },
+    [showRoute]
+  );
 
-  const handleSelectTab = useCallback((tab: NavTabId) => {
-    setInitialQuestionBankId(null);
-    navigate({ tab, toolboxFeature: null, accountSubPage: null });
-  }, [navigate]);
+  const handleSelectTab = useCallback(
+    (tab: NavTabId) => {
+      setInitialQuestionBankId(null);
+      navigate({
+        tab,
+        toolboxFeature: null,
+        accountSubPage: null,
+        toolboxOrigin: null,
+      });
+    },
+    [navigate]
+  );
 
-  const handleOpenToolboxFeature = useCallback(
+  const handleSelectNav = useCallback(
+    (item: ShellNavItem) => {
+      if (item.kind === "fixed") {
+        handleSelectTab(item.id);
+        return;
+      }
+      if (!isToolboxFeatureEnabled(item.id)) return;
+      setInitialQuestionBankId(null);
+      navigate({
+        tab: "toolbox",
+        toolboxFeature: item.id,
+        accountSubPage: null,
+        toolboxOrigin: "pinned",
+      });
+    },
+    [handleSelectTab, navigate]
+  );
+
+  const handleOpenToolboxFeatureFromHome = useCallback(
     (
       feature: ToolboxFeatureId,
       options?: { questionBankId?: string | null }
     ) => {
+      if (!isToolboxFeatureEnabled(feature)) return;
       setInitialQuestionBankId(
         feature === "question-bank" ? (options?.questionBankId ?? null) : null
       );
-      navigate({ tab: "toolbox", toolboxFeature: feature, accountSubPage: null });
+      navigate({
+        tab: "toolbox",
+        toolboxFeature: feature,
+        accountSubPage: null,
+        toolboxOrigin: "home",
+      });
+    },
+    [navigate]
+  );
+
+  const handleOpenToolboxFeatureFromAccount = useCallback(
+    (
+      feature: ToolboxFeatureId,
+      options?: { questionBankId?: string | null }
+    ) => {
+      if (!isToolboxFeatureEnabled(feature)) return;
+      setInitialQuestionBankId(
+        feature === "question-bank" ? (options?.questionBankId ?? null) : null
+      );
+      navigate({
+        tab: "toolbox",
+        toolboxFeature: feature,
+        accountSubPage: null,
+        toolboxOrigin: "account",
+      });
     },
     [navigate]
   );
@@ -138,14 +229,30 @@ export function App() {
   const handleSelectToolboxFeature = useCallback(
     (feature: ToolboxFeatureId | null) => {
       setInitialQuestionBankId(null);
-      navigate({ tab: "toolbox", toolboxFeature: feature, accountSubPage: null }, true);
+      if (feature !== null && !isToolboxFeatureEnabled(feature)) {
+        return;
+      }
+      navigate(
+        {
+          tab: "toolbox",
+          toolboxFeature: feature,
+          accountSubPage: null,
+          toolboxOrigin: feature ? "toolbox" : null,
+        },
+        Boolean(feature)
+      );
     },
     [navigate]
   );
 
   const handleOpenAccountSubPage = useCallback(
     (subPage: AccountSubPageId | null) => {
-      navigate({ tab: "account", toolboxFeature: null, accountSubPage: subPage });
+      navigate({
+        tab: "account",
+        toolboxFeature: null,
+        accountSubPage: subPage,
+        toolboxOrigin: null,
+      });
     },
     [navigate]
   );
@@ -154,6 +261,69 @@ export function App() {
     handleSelectTab("account");
   }, [handleSelectTab]);
 
+  const isPinnedRootPage = useMemo(() => {
+    if (
+      route.tab !== "toolbox" ||
+      !route.toolboxFeature ||
+      route.toolboxOrigin !== "pinned"
+    ) {
+      return false;
+    }
+    return derivedNav.displayedPinned.includes(
+      route.toolboxFeature as PinnableFeatureId
+    );
+  }, [route.tab, route.toolboxFeature, route.toolboxOrigin, derivedNav.displayedPinned]);
+
+  const activeNavId = useMemo(() => {
+    if (route.tab === "home") return "home";
+    if (route.tab === "account") return "account";
+    if (route.toolboxFeature) {
+      if (isPinnedRootPage) return route.toolboxFeature;
+      if (route.toolboxOrigin === "home") return "home";
+      if (route.toolboxOrigin === "account") return "account";
+    }
+    return "toolbox";
+  }, [route.tab, route.toolboxFeature, route.toolboxOrigin, isPinnedRootPage]);
+
+  const hideMobileTabbar = useMemo(() => {
+    if (route.accountSubPage) return true;
+    if (route.tab === "toolbox" && route.toolboxFeature !== null) {
+      if (!isPinnedRootPage) return true;
+      if (route.toolboxFeature === "question-bank" && qbInSubView) return true;
+    }
+    return false;
+  }, [
+    route.accountSubPage,
+    route.tab,
+    route.toolboxFeature,
+    isPinnedRootPage,
+    qbInSubView,
+  ]);
+
+  const toolboxBackLabel =
+    route.toolboxOrigin === "home"
+      ? "首页"
+      : route.toolboxOrigin === "account"
+        ? "云服务"
+        : "功能";
+
+  const handleToolboxBack = useCallback(() => {
+    if (route.toolboxOrigin === "home") {
+      handleSelectTab("home");
+      return;
+    }
+    if (route.toolboxOrigin === "account") {
+      handleOpenAccountSubPage("cloud-account");
+      return;
+    }
+    handleSelectToolboxFeature(null);
+  }, [
+    route.toolboxOrigin,
+    handleSelectTab,
+    handleOpenAccountSubPage,
+    handleSelectToolboxFeature,
+  ]);
+
   const routeKey = `${route.tab}:${route.toolboxFeature ?? ""}:${route.accountSubPage ?? ""}`;
 
   return (
@@ -161,9 +331,12 @@ export function App() {
       <AppShell
         viewport={viewport}
         activeTab={route.tab}
+        activeNavId={activeNavId}
+        navItems={derivedNav.navItems}
         wideContent={route.tab === "home"}
-        hideMobileTabbar={route.toolboxFeature !== null || Boolean(route.accountSubPage)}
+        hideMobileTabbar={hideMobileTabbar}
         onSelectTab={handleSelectTab}
+        onSelectNav={handleSelectNav}
       >
         <ErrorBoundary
           resetKey={routeKey}
@@ -178,7 +351,7 @@ export function App() {
                 key={sessionRevision}
                 viewport={viewport}
                 dataRevision={dataRevision}
-                onOpenToolboxFeature={handleOpenToolboxFeature}
+                onOpenToolboxFeature={handleOpenToolboxFeatureFromHome}
                 onOpenAccountCenter={handleOpenAccountCenter}
               />
             )}
@@ -186,9 +359,18 @@ export function App() {
             {route.tab === "toolbox" && (
               <ToolboxPage
                 key={sessionRevision}
+                viewport={viewport}
                 activeFeature={route.toolboxFeature}
                 dataRevision={dataRevision}
                 initialQuestionBankId={initialQuestionBankId}
+                showBackButton={!isPinnedRootPage}
+                backLabel={toolboxBackLabel}
+                navSnapshot={navPrefs.snapshot}
+                derivedLayout={derivedNav}
+                savingNavigation={navPrefs.saving}
+                onSaveNavigationLayout={navPrefs.saveLayout}
+                onBack={handleToolboxBack}
+                onQuestionBankSubViewChange={setQbInSubView}
                 onSelectFeature={handleSelectToolboxFeature}
                 onOpenAccountCenter={handleOpenAccountCenter}
               />
@@ -206,63 +388,91 @@ export function App() {
                 }}
                 onSessionChange={(providerId, loggedIn, electricityOnly) => {
                   accountSync.clearProviderSync?.(providerId);
-                  setSessionRevision(value => value + 1);
-                  if (loggedIn) void runDueLocalFetches(
-                    providerId === "chaoxing" ? "chaoxing_login" : electricityOnly ? "electricity_login" : "portal_login"
-                  ).then(result => {
-                    if (result.data?.executedModules.length || result.data?.failedModules.length) setRefreshRevision(value => value + 1);
-                  });
+                  setSessionRevision((value) => value + 1);
+                  if (loggedIn)
+                    void runDueLocalFetches(
+                      providerId === "chaoxing"
+                        ? "chaoxing_login"
+                        : electricityOnly
+                          ? "electricity_login"
+                          : "portal_login"
+                    ).then((result) => {
+                      if (
+                        result.data?.executedModules.length ||
+                        result.data?.failedModules.length
+                      )
+                        setRefreshRevision((value) => value + 1);
+                    });
                 }}
               />
             )}
 
-            {route.tab === "account" && route.accountSubPage === "sync-settings" && (
-              <SyncSettingsPage
-                initialSegment={syncTab}
-                onBack={() => handleOpenAccountSubPage(syncTab ? "cloud-account" : null)}
-                onOpenSubPage={(sub) => {
-                  if (sub === "sync-conflicts") setConflictReturnTo("sync-settings");
-                  handleOpenAccountSubPage(sub);
-                }}
-                dataRevision={dataRevision}
-                onDataChanged={() => setRefreshRevision((value) => value + 1)}
-              />
-            )}
+            {route.tab === "account" &&
+              route.accountSubPage === "sync-settings" && (
+                <SyncSettingsPage
+                  initialSegment={syncTab}
+                  onBack={() =>
+                    handleOpenAccountSubPage(syncTab ? "cloud-account" : null)
+                  }
+                  onOpenSubPage={(sub) => {
+                    if (sub === "sync-conflicts")
+                      setConflictReturnTo("sync-settings");
+                    handleOpenAccountSubPage(sub);
+                  }}
+                  dataRevision={dataRevision}
+                  onDataChanged={() => setRefreshRevision((value) => value + 1)}
+                />
+              )}
 
-            {route.tab === "account" && route.accountSubPage === "cloud-account" && (
-              <CloudAccountPage
-                onOpenSync={tab => {
-                  setSyncTab(tab);
-                  handleOpenAccountSubPage("sync-settings");
-                }}
-                onOpenBank={questionBankId => handleOpenToolboxFeature("question-bank", { questionBankId })}
-                onBack={() => handleOpenAccountSubPage(null)}
-                onOpenSubPage={(sub) => {
-                  if (sub === "sync-conflicts") setConflictReturnTo("cloud-account");
-                  handleOpenAccountSubPage(sub);
-                }}
-                onDataChanged={() => setSessionRevision((v) => v + 1)}
-              />
-            )}
+            {route.tab === "account" &&
+              route.accountSubPage === "cloud-account" && (
+                <CloudAccountPage
+                  onOpenSync={(tab) => {
+                    setSyncTab(tab);
+                    handleOpenAccountSubPage("sync-settings");
+                  }}
+                  onOpenBank={(questionBankId) =>
+                    handleOpenToolboxFeatureFromAccount("question-bank", {
+                      questionBankId,
+                    })
+                  }
+                  onBack={() => handleOpenAccountSubPage(null)}
+                  onOpenSubPage={(sub) => {
+                    if (sub === "sync-conflicts")
+                      setConflictReturnTo("cloud-account");
+                    handleOpenAccountSubPage(sub);
+                  }}
+                  onDataChanged={() => setSessionRevision((v) => v + 1)}
+                />
+              )}
 
-            {route.tab === "account" && route.accountSubPage === "backup-restore" && (
-              <BackupRestorePage
-                onBack={() => handleOpenAccountSubPage("cloud-account")}
-                onRestored={() => setSessionRevision((v) => v + 1)}
-              />
-            )}
+            {route.tab === "account" &&
+              route.accountSubPage === "backup-restore" && (
+                <BackupRestorePage
+                  onBack={() => handleOpenAccountSubPage("cloud-account")}
+                  onRestored={() => setSessionRevision((v) => v + 1)}
+                />
+              )}
 
-            {route.tab === "account" && route.accountSubPage === "sync-conflicts" && (
-              <SyncConflictsPage
-                backLabel={conflictReturnTo === "sync-settings" ? "自动获取与同步" : "云服务"}
-                onBack={() => handleOpenAccountSubPage(conflictReturnTo)}
-                onResolved={() => setSessionRevision((v) => v + 1)}
-              />
-            )}
+            {route.tab === "account" &&
+              route.accountSubPage === "sync-conflicts" && (
+                <SyncConflictsPage
+                  backLabel={
+                    conflictReturnTo === "sync-settings"
+                      ? "自动获取与同步"
+                      : "云服务"
+                  }
+                  onBack={() => handleOpenAccountSubPage(conflictReturnTo)}
+                  onResolved={() => setSessionRevision((v) => v + 1)}
+                />
+              )}
 
-            {route.tab === "account" && route.accountSubPage === "mcp-access" && (
-              <McpAccessPage onBack={() => handleOpenAccountSubPage("cloud-account")} />
-            )}
+            {route.tab === "account" &&
+              route.accountSubPage === "mcp-access" && (
+                <McpAccessPage
+                  onBack={() => handleOpenAccountSubPage("cloud-account")}
+                />
+              )}
           </div>
         </ErrorBoundary>
       </AppShell>

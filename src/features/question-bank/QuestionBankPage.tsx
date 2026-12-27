@@ -80,6 +80,9 @@ import "./questionBank.css";
 interface QuestionBankPageProps {
   refreshKey?: number;
   initialBankId?: string | null;
+  showBackButton?: boolean;
+  backLabel?: string;
+  onSubViewActiveChange?: (inSubView: boolean) => void;
   onBack: () => void;
 }
 
@@ -108,6 +111,9 @@ const SEARCH_PAGE_SIZE = 50;
 export function QuestionBankPage({
   refreshKey = 0,
   initialBankId = null,
+  showBackButton = true,
+  backLabel = "功能",
+  onSubViewActiveChange,
   onBack,
 }: QuestionBankPageProps) {
   const viewport = useViewportMode();
@@ -198,6 +204,16 @@ export function QuestionBankPage({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    onSubViewActiveChange?.(screen.kind !== "overview");
+  }, [screen.kind, onSubViewActiveChange]);
+
+  useEffect(() => {
+    return () => {
+      onSubViewActiveChange?.(false);
+    };
+  }, [onSubViewActiveChange]);
 
   const loadBanks = useCallback(async () => {
     setLoadingBanks(true);
@@ -789,15 +805,19 @@ export function QuestionBankPage({
       ) : (
         <div className="qb-page" data-testid="question-bank-page">
           <header className="subpage-topbar">
-            <button
-              type="button"
-              className="subpage-topbar__back"
-              onClick={onBack}
-              data-testid="qb-back-btn"
-            >
-              <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
-              <span>功能</span>
-            </button>
+            {showBackButton ? (
+              <button
+                type="button"
+                className="subpage-topbar__back"
+                onClick={onBack}
+                data-testid="qb-back-btn"
+              >
+                <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+                <span>{backLabel}</span>
+              </button>
+            ) : (
+              <span className="subpage-topbar__spacer" aria-hidden="true" />
+            )}
 
             <h1 className="subpage-topbar__title">题库</h1>
 

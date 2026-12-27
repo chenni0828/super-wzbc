@@ -1,21 +1,32 @@
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { CalendarDays, LayoutGrid, User } from "lucide-react";
+import { renderToolboxFeatureIcon } from "../features/toolbox/featureIcons";
 import type { ViewportMode } from "../platform/viewport";
-import { PRIMARY_NAV_ITEMS, type NavTabId } from "./navigation";
+import {
+  DEFAULT_SHELL_NAV_ITEMS,
+  type NavTabId,
+  type ShellNavItem,
+} from "./navigation";
 import "./AppShell.css";
 
 interface AppShellProps {
   viewport: ViewportMode;
-  activeTab: NavTabId;
+  activeTab?: NavTabId;
+  activeNavId?: string;
+  navItems?: readonly ShellNavItem[];
   wideContent?: boolean;
   hideMobileTabbar?: boolean;
-  onSelectTab: (tab: NavTabId) => void;
+  onSelectTab?: (tab: NavTabId) => void;
+  onSelectNav?: (item: ShellNavItem) => void;
   children: ReactNode;
 }
 
-function renderNavIcon(id: NavTabId, active: boolean) {
+function renderNavIcon(item: ShellNavItem, active: boolean) {
   const strokeWidth = active ? 2.1 : 1.7;
-  switch (id) {
+  if (item.kind === "feature") {
+    return renderToolboxFeatureIcon(item.id, { size: 19, strokeWidth });
+  }
+  switch (item.id) {
     case "home":
       return <CalendarDays size={19} strokeWidth={strokeWidth} aria-hidden="true" />;
     case "toolbox":
@@ -27,15 +38,38 @@ function renderNavIcon(id: NavTabId, active: boolean) {
 
 export function AppShell({
   viewport,
-  activeTab,
+  activeTab = "home",
+  activeNavId,
+  navItems = DEFAULT_SHELL_NAV_ITEMS,
   wideContent = false,
   hideMobileTabbar = false,
   onSelectTab,
+  onSelectNav,
   children,
 }: AppShellProps) {
   const isDesktop = viewport === "desktop";
   const showMobileTabbar = !isDesktop && !hideMobileTabbar;
-  const accountNavItem = PRIMARY_NAV_ITEMS.find((item) => item.id === "account");
+  const resolvedActiveId = activeNavId ?? activeTab;
+  const accountNavItem = navItems.find(
+    (item) => item.kind === "fixed" && item.id === "account"
+  );
+  const desktopMainItems = navItems.filter(
+    (item) => !(item.kind === "fixed" && item.id === "account")
+  );
+
+  const handleSelect = (item: ShellNavItem) => {
+    if (onSelectNav) {
+      onSelectNav(item);
+      return;
+    }
+    if (item.kind === "fixed" && onSelectTab) {
+      onSelectTab(item.id);
+    }
+  };
+
+  const mobileTabbarStyle = {
+    "--mobile-tab-count": String(Math.max(3, Math.min(5, navItems.length))),
+  } as CSSProperties;
 
   return (
     <div
@@ -72,19 +106,20 @@ export function AppShell({
             <span className="desktop-rail__wordmark">SuperWZBC</span>
           </div>
 
-          <nav className="desktop-rail__nav">
-            {PRIMARY_NAV_ITEMS.filter((item) => item.id !== "account").map((item) => {
-              const active = item.id === activeTab;
+          <nav className="desktop-rail__nav" aria-label="主导航列表">
+            {desktopMainItems.map((item) => {
+              const active = item.id === resolvedActiveId;
               return (
                 <button
-                  key={item.id}
+                  key={`${item.kind}:${item.id}`}
                   type="button"
                   className={`desktop-rail__item ${active ? "is-active" : ""}`}
                   aria-current={active ? "page" : undefined}
-                  onClick={() => onSelectTab(item.id)}
+                  data-testid={`nav-item-${item.id}`}
+                  onClick={() => handleSelect(item)}
                 >
-                  {renderNavIcon(item.id, active)}
-                  <span>{item.label}</span>
+                  {renderNavIcon(item, active)}
+                  <span className="desktop-rail__label">{item.label}</span>
                 </button>
               );
             })}
@@ -95,13 +130,19 @@ export function AppShell({
               <button
                 type="button"
                 className={`desktop-rail__item ${
-                  activeTab === accountNavItem.id ? "is-active" : ""
+                  resolvedActiveId === accountNavItem.id ? "is-active" : ""
                 }`}
-                aria-current={activeTab === accountNavItem.id ? "page" : undefined}
-                onClick={() => onSelectTab(accountNavItem.id)}
+                aria-current={
+                  resolvedActiveId === accountNavItem.id ? "page" : undefined
+                }
+                data-testid={`nav-item-${accountNavItem.id}`}
+                onClick={() => handleSelect(accountNavItem)}
               >
-                {renderNavIcon(accountNavItem.id, activeTab === accountNavItem.id)}
-                <span>{accountNavItem.label}</span>
+                {renderNavIcon(
+                  accountNavItem,
+                  resolvedActiveId === accountNavItem.id
+                )}
+                <span className="desktop-rail__label">{accountNavItem.label}</span>
               </button>
             )}
           </div>
@@ -117,19 +158,25 @@ export function AppShell({
       </main>
 
       {showMobileTabbar && (
-        <nav className="mobile-tabbar" aria-label="底部主导航">
-          {PRIMARY_NAV_ITEMS.map((item) => {
-            const active = item.id === activeTab;
+        <nav
+          className={`mobile-tabbar${navItems.length >= 5 ? " mobile-tabbar--dense" : ""}`}
+          style={mobileTabbarStyle}
+          aria-label="底部主导航"
+          data-testid="mobile-tabbar"
+        >
+          {navItems.map((item) => {
+            const active = item.id === resolvedActiveId;
             return (
               <button
-                key={item.id}
+                key={`${item.kind}:${item.id}`}
                 type="button"
                 className={`mobile-tabbar__item ${active ? "is-active" : ""}`}
                 aria-current={active ? "page" : undefined}
-                onClick={() => onSelectTab(item.id)}
+                data-testid={`nav-item-${item.id}`}
+                onClick={() => handleSelect(item)}
               >
                 <span className="mobile-tabbar__icon">
-                  {renderNavIcon(item.id, active)}
+                  {renderNavIcon(item, active)}
                 </span>
                 <span className="mobile-tabbar__label">{item.label}</span>
               </button>
