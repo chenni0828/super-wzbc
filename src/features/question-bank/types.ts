@@ -282,6 +282,7 @@ export interface ActiveSessionBrief {
   currentIndex: number;
   totalCount: number;
   answeredCount: number;
+  pendingRetryCount?: number;
   updatedAt: string;
   filterSummary?: string | null;
   filter?: PracticeFilter | null;
@@ -461,6 +462,7 @@ export interface PracticeSessionSlot {
   id: string;
   questionId: string;
   isRetry: boolean;
+  retryOf?: string;
   userAnswer: UserAnswer | null;
   result: PracticeSlotResult | null;
   ratedValue: number | null;
@@ -473,6 +475,8 @@ export interface PracticeSessionSlot {
 }
 
 export interface PracticeSessionDetail {
+  studyDay?: string;
+  filter?: PracticeFilter;
   id: string;
   bankId: string;
   bankName: string;

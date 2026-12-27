@@ -409,7 +409,7 @@ export function BankSettingsModal({
                     : daysLeft != null
                       ? "考期已过，恢复日常计划。"
                       : ""}
-              {`今日复习 ${plan.reviewDue} 题，还需新学 ${Math.max(0, suggested - plan.newCompleted)} 题。`}
+              {`今日已新学 ${plan.newCompleted} 题，${plan.newCompleted >= suggested ? "新学任务已完成" : `还需新学 ${suggested - plan.newCompleted} 题`}。待复习 ${plan.reviewDue} 题。`}
             </div>
           </div>
 

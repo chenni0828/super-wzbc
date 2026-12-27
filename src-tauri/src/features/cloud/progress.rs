@@ -1,15 +1,14 @@
 use super::client::{CloudHttpClient, CoreApiError};
 use super::models::CloudRuntimeConfig;
-use crate::features::question_bank::models::{
-    BankReplayConfig, LearningEvent, LearningEventType, PracticeResult, WrongReason,
-};
+use crate::features::question_bank::models::{BankReplayConfig, WrongReason};
+use crate::features::question_bank::repository::study_history;
 use crate::shared::db::{active_owner_space_id, ensure_sync_state_row};
 use crate::shared::storage::AppState;
 use crate::shared::time::now_iso_shanghai;
 use base64::Engine;
 use flate2::read::GzDecoder;
 use reqwest::Method;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -175,101 +174,12 @@ pub fn replay_states_on_conn(conn: &Connection) -> Result<(), String> {
         }
     }
 
-    let mut events = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT event_id, bank_id, question_id, event_type, target_event_id,
-                        source_mode, rating, result, bool_value, device_id, occurred_at
-                 FROM qb_learning_events
-                 WHERE owner_space_id = ?1
-                 ORDER BY occurred_at ASC, event_id ASC",
-            )
-            .map_err(|err| err.to_string())?;
-        let rows = stmt
-            .query_map([&space], |row| {
-                let event_type_raw: String = row.get(3)?;
-                let event_type = match event_type_raw.as_str() {
-                    "answer" => Some(LearningEventType::Attempt),
-                    "attempt" => Some(LearningEventType::Attempt),
-                    "revoke" => Some(LearningEventType::Revoke),
-                    "favorite_set" => Some(LearningEventType::FavoriteSet),
-                    "wrong_dismiss" => Some(LearningEventType::WrongDismiss),
-                    "bank_progress_reset" => Some(LearningEventType::BankProgressReset),
-                    _ => None,
-                };
-                let Some(event_type) = event_type else {
-                    return Ok(None);
-                };
-                let result_raw: Option<String> = row.get(7)?;
-                let result = result_raw
-                    .as_deref()
-                    .and_then(PracticeResult::from_db);
-                let is_favorite = row
-                    .get::<_, Option<i64>>(8)?
-                    .map(|value| value != 0);
-                let reset_scope = if event_type == LearningEventType::BankProgressReset {
-                    Some(
-                        if row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0 {
-                            "wrong_only"
-                        } else {
-                            "all"
-                        }
-                        .to_string(),
-                    )
-                } else {
-                    None
-                };
-                Ok(Some(LearningEvent {
-                    event_id: row.get(0)?,
-                    bank_id: row.get(1)?,
-                    question_id: row.get(2)?,
-                    event_type,
-                    target_event_id: row.get(4)?,
-                    source_mode: row.get(5)?,
-                    rating: row
-                        .get::<_, Option<i64>>(6)?
-                        .map(|value| value.clamp(0, u8::MAX as i64) as u8),
-                    result,
-                    is_correct: result.map(|value| value == PracticeResult::Correct),
-                    is_in_session_retry: false,
-                    favorite_value: if event_type == LearningEventType::FavoriteSet {
-                        is_favorite
-                    } else {
-                        None
-                    },
-                    reset_scope,
-                    device_id: row.get(9)?,
-                    client_ts: row.get(10)?,
-                    server_seq: None,
-                }))
-            })
-            .map_err(|err| err.to_string())?;
-        for row in rows {
-            if let Some(event) = row.map_err(|err| err.to_string())? {
-                events.push(event);
-            }
-        }
-    }
-
-    let mut projected = superwzbc_qb_core::replay::replay_learning_events(
-        &events,
-        &bank_map,
-        &now_iso_shanghai(),
+    let now = now_iso_shanghai();
+    let events = study_history::load_events(conn, &space, None)?;
+    let snapshots = study_history::snapshots(conn, &space, None, &now)?;
+    let projected = superwzbc_qb_core::replay::replay_with_snapshots(
+        &events, &bank_map, &now, snapshots,
     );
-    // 若最后一次作答也已撤销，重放不会产生这一题。清掉备份中残留的旧状态，
-    // 保留没有事件记录的旧版题目状态。
-    let revoked: HashSet<&str> = events.iter()
-        .filter(|event| event.event_type == LearningEventType::Revoke)
-        .filter_map(|event| event.target_event_id.as_deref())
-        .collect();
-    for event in &events {
-        if revoked.contains(event.event_id.as_str()) {
-            if let Some(id) = event.question_id.as_deref().filter(|id| *id != "*") {
-                projected.entry(id.to_owned()).or_default();
-            }
-        }
-    }
     for (question_id, state) in projected {
         let bank_id: Option<String> = conn
             .query_row(
@@ -277,7 +187,8 @@ pub fn replay_states_on_conn(conn: &Connection) -> Result<(), String> {
                 params![&question_id, &space],
                 |row| row.get(0),
             )
-            .ok();
+            .optional()
+            .map_err(|err| format!("查询学习事件所属题库失败：{err}"))?;
         let Some(bank_id) = bank_id else {
             continue;
         };

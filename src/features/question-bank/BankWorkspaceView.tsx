@@ -103,7 +103,9 @@ export function BankWorkspaceView({
     dailySession?.filter?.advanceReviewTomorrow
   );
   const dailySessionRemaining = dailySession
-    ? Math.max(0, dailySession.totalCount - dailySession.answeredCount)
+    ? isExtraSession || isAdvanceSession
+      ? Math.max(0, dailySession.totalCount - dailySession.answeredCount)
+      : dailySession.pendingRetryCount ?? 0
     : 0;
   const planRemaining = plan ? plan.reviewDue + plan.newRemaining : 0;
   const extraBatchSize = plan?.extraBatchSize ?? 0;
@@ -137,7 +139,7 @@ export function BankWorkspaceView({
           ? `提前复习进行中 · 剩 ${dailySessionRemaining} 题`
           : `继续本轮巩固 · 剩 ${dailySessionRemaining} 题`;
       return {
-        badge,
+        badge: planRemaining === 0 ? "今日计划已完成" : badge,
         headline,
         hint: `今日已新学 ${plan.newCompleted} 题 · 题库进度 ${bank.answeredCount}/${bank.totalQuestions}`,
         actionLabel: isExtraSession ? "继续加练" : "继续",
@@ -150,7 +152,7 @@ export function BankWorkspaceView({
       return {
         badge: plan.dailyPlanMode === "custom" ? "自定义计划" : "按序推进",
         headline: `复习 ${plan.reviewDue} · 新学 ${plan.newRemaining}`,
-        hint: `今日已新学 ${plan.newCompleted}${plan.newTarget > 0 ? `/${plan.newTarget}` : ""} 题${
+        hint: `今日已新学 ${plan.newCompleted} 题${plan.newTarget > 0 ? ` · 目标 ${plan.newTarget} 题` : ""}${
           plan.overdue > 0 ? ` · 逾期 ${plan.overdue} 题` : ""
         } · 总进度 ${bank.answeredCount}/${bank.totalQuestions}`,
         actionLabel: dailySession ? "继续" : "开始",
@@ -162,7 +164,7 @@ export function BankWorkspaceView({
       return {
         badge: "今日计划已完成",
         headline: `已学 ${bank.answeredCount}/${bank.totalQuestions} 题`,
-        hint: `今日已新学 ${plan.newCompleted} 题 · 还可按顺序继续学 ${plan.unseen} 道新题`,
+        hint: `今日已新学 ${plan.newCompleted} 题 · 目标 ${plan.newTarget} 题 · 还可继续学 ${plan.unseen} 道新题`,
         actionLabel: `顺序加练 +${extraBatchSize}`,
         onClick: () =>
           onStartPractice("ebbinghaus", { extraNewCount: extraBatchSize }, true),
@@ -173,7 +175,7 @@ export function BankWorkspaceView({
       return {
         badge: "今日计划已完成",
         headline: `全库已首刷 · 明日待复习 ${plan.tomorrowReviewDue} 题`,
-        hint: `今日复习已清空，可提前进入明日艾宾浩斯巩固`,
+        hint: `今日已新学 ${plan.newCompleted} 题，复习已完成，可提前复习明日题目`,
         actionLabel: "提前复习",
         onClick: () =>
           onStartPractice("ebbinghaus", { advanceReviewTomorrow: true }, true),
@@ -183,7 +185,7 @@ export function BankWorkspaceView({
     return {
       badge: "今日计划已完成",
       headline: `全库均已首刷 (${bank.totalQuestions}/${bank.totalQuestions})`,
-      hint: "今日复习已清空，可随时按题库顺序再刷一轮",
+      hint: `今日已新学 ${plan.newCompleted} 题，复习已完成，可随时按顺序再刷一轮`,
       actionLabel: "顺序重刷",
       onClick: () => onStartPractice("sequential", undefined, true),
     };

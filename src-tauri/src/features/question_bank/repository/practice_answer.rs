@@ -1,5 +1,5 @@
 use super::{
-    append_learning_event_on_tx, ensure_question_state_row, global_recall_calibration,
+    append_learning_event_on_tx, ensure_question_state_row, study_history,
     load_practice_slots, load_question_by_id_on_conn, load_question_state_on_conn,
     map_practice_slot, PRACTICE_SLOT_FIELDS,
 };
@@ -10,7 +10,6 @@ use crate::features::question_bank::models::{
     UndoPracticeAnswerInput, UserAnswer, WrongReason,
 };
 use crate::features::question_bank::parser::grade_objective_answer;
-use crate::features::question_bank::srs::{schedule_review_with_recall, SrsSnapshot};
 use crate::shared::db::{active_owner_space_id, Database};
 use crate::shared::time::now_shanghai;
 use chrono::{DateTime, FixedOffset};
@@ -175,7 +174,10 @@ pub async fn rate_memory(
         let question = load_question(tx, &input.question_id, &review_timestamp(now))?;
         let previous = &slot.view;
         let previous_result = previous.result;
-        let rating = input.rating.clamp(1, 3);
+        if !(1..=3).contains(&input.rating) {
+            return Err("记忆评分无效".into());
+        }
+        let rating = input.rating;
         let subjective =
             !question.question_type.is_objective() || input.source_mode == PracticeMode::Memorize;
         let override_correct = input.override_as_correct.unwrap_or(false);
@@ -351,7 +353,7 @@ fn load_question(
 }
 
 fn review_timestamp(now: DateTime<FixedOffset>) -> String {
-    now.format("%Y-%m-%dT%H:%M:%S+08:00").to_string()
+    now.to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
 }
 
 fn json_answer(answer: Option<&UserAnswer>) -> Result<Option<String>, String> {
@@ -426,17 +428,18 @@ fn record_attempt(
         review_state(&current)
     };
 
-    let log_id = write_review_log(
+    let (log_id, event_id) = write_review_log(
         tx,
         question,
         mode,
         &attempt,
         is_retry,
         previous_log,
-        &now_iso,
+        &review_timestamp(review_at),
     )?;
-    if !is_retry {
-        schedule_attempt(tx, question, mode, &previous, &attempt, review_at)?;
+    if let Some(event_id) = event_id {
+        let pending = [(event_id, (question.id.clone(), previous.clone()))].into();
+        study_history::apply_recorded_answers(tx, &question.bank_id, review_at, pending)?;
     }
     let state = load_question_state_on_conn(tx, &question.id, &now_iso)?;
     let prior_json =
@@ -475,7 +478,7 @@ fn write_review_log(
     is_retry: bool,
     previous_log: Option<i64>,
     now_iso: &str,
-) -> Result<i64, String> {
+) -> Result<(i64, Option<String>), String> {
     let space = active_owner_space_id(tx)?;
     let correct = attempt.result == PracticeResult::Correct;
     if let Some(log_id) = previous_log {
@@ -501,7 +504,7 @@ fn write_review_log(
                     None,
                     None,
                     None,
-                    now_iso,
+                    &review_timestamp(now_shanghai()),
                 )?;
             }
             next_event_id = Some(append_learning_event_on_tx(
@@ -531,7 +534,7 @@ fn write_review_log(
             ],
         )
         .map_err(|err| format!("修改复习反馈失败：{err}"))?;
-        return Ok(log_id);
+        return Ok((log_id, next_event_id));
     }
     let event_id = if !is_retry {
         Some(append_learning_event_on_tx(
@@ -568,81 +571,10 @@ fn write_review_log(
         ],
     )
     .map_err(|err| format!("保存复习反馈失败：{err}"))?;
-    Ok(tx.last_insert_rowid())
+    Ok((tx.last_insert_rowid(), event_id))
 }
 
-fn schedule_attempt(
-    tx: &Transaction<'_>,
-    question: &QuestionItem,
-    mode: PracticeMode,
-    previous: &QuestionStateView,
-    attempt: &Attempt,
-    review_at: DateTime<FixedOffset>,
-) -> Result<(), String> {
-    let (date, threshold): (Option<String>, u32) = tx
-        .query_row(
-            "SELECT target_exam_date, wrong_auto_resolve_streak FROM qb_banks WHERE id = ?1",
-            [&question.bank_id],
-            |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.max(1) as u32)),
-        )
-        .map_err(|err| format!("读取题库设置失败：{err}"))?;
-    let baseline = SrsSnapshot {
-        stage: previous.srs_stage,
-        ease: previous.srs_ease,
-        interval_minutes: previous.srs_interval_minutes,
-        consecutive_correct: previous.consecutive_correct,
-        is_wrong: previous.is_wrong,
-    };
-    let recall_scale = global_recall_calibration(tx, review_at).interval_scale;
-    // 错答即使自评为记住，也要在次日复习，不能跳过巩固。
-    let rating = match attempt.result {
-        PracticeResult::Wrong | PracticeResult::Unknown => 1,
-        _ => attempt.rating,
-    };
-    let outcome = schedule_review_with_recall(
-        baseline,
-        rating,
-        threshold,
-        date.as_deref(),
-        review_at,
-        recall_scale,
-    );
-    let mut next = previous.clone();
-    next.attempts_count = next.attempts_count.saturating_add(1);
-    next.correct_count = next
-        .correct_count
-        .saturating_add((attempt.result == PracticeResult::Correct) as u32);
-    next.wrong_count = next
-        .wrong_count
-        .saturating_add((attempt.result == PracticeResult::Wrong) as u32);
-    next.last_result = Some(
-        if mode == PracticeMode::Memorize && attempt.result == PracticeResult::Correct {
-            "memorized"
-        } else {
-            attempt.result.as_db_str()
-        }
-        .to_string(),
-    );
-    next.last_answered_at = Some(review_timestamp(review_at));
-    next.srs_stage = outcome.next_stage;
-    next.srs_ease = outcome.next_ease;
-    next.srs_interval_minutes = outcome.interval_minutes;
-    next.srs_due_at = Some(outcome.due_at_iso);
-    (next.is_wrong, next.wrong_reason, next.consecutive_correct) = match attempt.result {
-        PracticeResult::Wrong => (true, Some(WrongReason::Wrong), 0),
-        PracticeResult::Unknown => (true, Some(WrongReason::Unknown), 0),
-        _ if outcome.is_wrong => (
-            true,
-            previous.wrong_reason.or(Some(WrongReason::Wrong)),
-            outcome.consecutive_correct,
-        ),
-        _ => (false, None, outcome.consecutive_correct),
-    };
-    write_question_review(tx, &question.id, &next)?;
-    Ok(())
-}
-
-fn write_question_review(
+pub(super) fn write_question_review(
     tx: &Transaction<'_>,
     question_id: &str,
     state: &QuestionStateView,

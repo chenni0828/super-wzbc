@@ -1,136 +1,94 @@
+use crate::history::{timestamp, StudyHistory};
 use crate::model::{
     BankReplayConfig, LearningEvent, LearningEventType, McpReviewBankItem, McpStudySnapshot,
-    McpWeakTopicItem, McpWrongQuestionItem, PracticeResult, QuestionMetaLite, QuestionStateView,
-    WrongReason,
+    McpWeakTopicItem, McpWrongQuestionItem, QuestionMetaLite, QuestionStateView,
 };
-use crate::srs::{
-    baseline_stage_minutes, calibrate_global_recall_scale, review_day_cutoff,
-    schedule_review_with_recall, shanghai_offset, CalibrationSample, SrsSnapshot,
-};
+use crate::srs::{apply_review, review_date, shanghai_offset};
 use chrono::DateTime;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// 确定性重放不可变学习事件流，返回 `question_id -> QuestionStateView`。
-/// - 先按 `(server_seq, client_ts, event_id)` 规范排序，确保三端结果字节级一致；
-/// - 收集全部 `Revoke` 目标 ID 并在投影前剔除被撤销事件；
-/// - 使用一次全局 MAP 校准估算倍率（O(N) 线性重放，避免历史逐点 O(N^2) 算力爆炸）。
+/// 按有效事件顺序重放。每次排期使用当时已经产生的样本，后来的样本不改写旧日期。
 pub fn replay_learning_events(
     events: &[LearningEvent],
     banks: &HashMap<String, BankReplayConfig>,
     now_iso: &str,
 ) -> HashMap<String, QuestionStateView> {
+    replay_with_snapshots(events, banks, now_iso, HashMap::new())
+}
+
+/// 无事件的老备份仍保留学习状态。相同历史下，迁移只重排首轮，后续轮次沿用有效日期。
+pub fn replay_with_snapshots(
+    events: &[LearningEvent],
+    banks: &HashMap<String, BankReplayConfig>,
+    now_iso: &str,
+    snapshots: HashMap<String, (String, QuestionStateView)>,
+) -> HashMap<String, QuestionStateView> {
     let now = DateTime::parse_from_rfc3339(now_iso)
-        .unwrap_or_else(|_| DateTime::from_timestamp(0, 0).unwrap().with_timezone(&shanghai_offset()))
+        .unwrap_or_else(|_| {
+            DateTime::from_timestamp(0, 0)
+                .unwrap()
+                .with_timezone(&shanghai_offset())
+        })
         .with_timezone(&shanghai_offset());
-    let cutoff = review_day_cutoff(now);
-
-    let mut ordered: Vec<&LearningEvent> = events.iter().collect();
-    ordered.sort_by(|a, b| {
-        let sa = a.server_seq.unwrap_or(i64::MAX);
-        let sb = b.server_seq.unwrap_or(i64::MAX);
-        let ta = DateTime::parse_from_rfc3339(&a.client_ts)
-            .map(|value| value.timestamp_millis())
-            .ok();
-        let tb = DateTime::parse_from_rfc3339(&b.client_ts)
-            .map(|value| value.timestamp_millis())
-            .ok();
-        sa.cmp(&sb)
-            .then_with(|| match (ta, tb) {
-                (Some(left), Some(right)) => left.cmp(&right),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
-            .then_with(|| a.client_ts.cmp(&b.client_ts))
-            .then_with(|| a.event_id.cmp(&b.event_id))
-    });
-
-    // 1. 去重（同 event_id 只留首次）并收集所有被撤销的事件 ID
-    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(ordered.len());
-    let mut deduped: Vec<&LearningEvent> = Vec::with_capacity(ordered.len());
-    let mut revoked_ids: HashSet<&str> = HashSet::new();
-
-    for ev in ordered {
-        if !seen_ids.insert(ev.event_id.as_str()) {
-            continue;
+    let history = StudyHistory::new(events, now);
+    let mut reviews = history.reviews.iter();
+    let mut states = HashMap::<String, QuestionStateView>::new();
+    let mut question_bank_map = HashMap::<String, String>::new();
+    // 包括已撤销和重置前的原作答，避免最后一笔撤销后又从备份取回旧进度。
+    let mut attempted = HashSet::new();
+    for ev in events.iter().filter(|e| {
+        e.event_type == LearningEventType::Attempt
+            && !e.is_in_session_retry
+            && timestamp(&e.client_ts).is_some()
+    }) {
+        if let Some(id) = &ev.question_id {
+            attempted.insert(id.as_str());
+            states.entry(id.clone()).or_default();
+            question_bank_map
+                .entry(id.clone())
+                .or_insert_with(|| ev.bank_id.clone());
         }
-        if ev.event_type == LearningEventType::Revoke {
-            if let Some(target) = ev.target_event_id.as_deref() {
-                revoked_ids.insert(target);
-            }
-        }
-        deduped.push(ev);
     }
-
-    // 2. 一趟扫描构建延迟回忆样本，估算全局个性化倍率
-    let mut last_attempt_ts: HashMap<&str, (DateTime<chrono::FixedOffset>, u32)> = HashMap::new();
-    let mut cal_samples: Vec<CalibrationSample> = Vec::new();
-    for ev in &deduped {
-        if ev.event_type != LearningEventType::Attempt
-            || ev.is_in_session_retry
-            || revoked_ids.contains(ev.event_id.as_str())
+    let mut before_snapshot = HashMap::<&str, u32>::new();
+    for review in &history.reviews {
+        let Some(qid) = review.event.question_id.as_deref() else {
+            continue;
+        };
+        if snapshots
+            .get(qid)
+            .and_then(|(_, s)| s.last_answered_at.as_deref())
+            .and_then(timestamp)
+            .is_some_and(|saved| review.at <= saved)
         {
-            continue;
-        }
-        let Some(qid) = ev.question_id.as_deref() else {
-            continue;
-        };
-        let Ok(ts) = DateTime::parse_from_rfc3339(&ev.client_ts) else {
-            continue;
-        };
-        let ts_sh = ts.with_timezone(&shanghai_offset());
-        let rating = ev
-            .rating
-            .unwrap_or(if ev.is_correct.unwrap_or(false) { 3 } else { 1 })
-            .clamp(1, 3);
-        let outcome = match ev.result {
-            Some(PracticeResult::Correct) => 1.0,
-            Some(PracticeResult::Partial) => 0.5,
-            Some(PracticeResult::Wrong | PracticeResult::Unknown) => 0.0,
-            None => match rating {
-                3 => 1.0,
-                2 => 0.5,
-                _ => 0.0,
-            },
-        };
-        if let Some((prev_ts, prev_stage)) = last_attempt_ts.get(qid) {
-            let elapsed_minutes = (ts_sh - *prev_ts).num_seconds() as f64 / 60.0;
-            let age_days = ((now - ts_sh).num_seconds() as f64 / 86400.0).max(0.0);
-            if elapsed_minutes >= 720.0 && age_days <= 90.0 {
-                cal_samples.push(CalibrationSample {
-                    elapsed_minutes,
-                    expected_stability_minutes: baseline_stage_minutes(*prev_stage),
-                    outcome,
-                    age_days,
-                });
-            }
-            let next_stage = if outcome >= 0.99 {
-                prev_stage.saturating_add(1)
-            } else if outcome >= 0.49 {
-                (*prev_stage).max(1)
-            } else {
-                0
-            };
-            last_attempt_ts.insert(qid, (ts_sh, next_stage));
-        } else {
-            last_attempt_ts.insert(qid, (ts_sh, if outcome >= 0.99 { 1 } else { 0 }));
+            *before_snapshot.entry(qid).or_default() += 1;
         }
     }
-    let calibration = calibrate_global_recall_scale(&cal_samples);
-    let recall_scale = if calibration.active {
-        calibration.interval_scale
-    } else {
-        1.0
-    };
-
-    // 3. 确定性投影到每道题的 QuestionStateView
-    let mut states: HashMap<String, QuestionStateView> = HashMap::new();
-    let mut question_bank_map: HashMap<String, String> = HashMap::new();
-
-    for ev in deduped {
-        if revoked_ids.contains(ev.event_id.as_str()) {
-            continue;
+    let revoked_questions: HashSet<_> = events
+        .iter()
+        .filter(|e| e.event_type == LearningEventType::Revoke)
+        .filter_map(|e| e.question_id.as_deref())
+        .collect();
+    let mut legacy_end = HashMap::new();
+    for (qid, (bank, snapshot)) in &snapshots {
+        question_bank_map
+            .entry(qid.clone())
+            .or_insert_with(|| bank.clone());
+        let state = states.entry(qid.clone()).or_default();
+        state.is_favorite = snapshot.is_favorite;
+        if !attempted.contains(qid.as_str()) {
+            *state = snapshot.clone();
+        } else if !revoked_questions.contains(qid.as_str())
+            && snapshot.attempts_count > before_snapshot.get(qid.as_str()).copied().unwrap_or(0)
+        {
+            // 旧备份只含部分答题事件，以保存时点为起点，之后新增的正式作答仍需应用。
+            if let Some(last) = snapshot.last_answered_at.as_deref().and_then(timestamp) {
+                *state = snapshot.clone();
+                legacy_end.insert(qid.as_str(), last);
+            }
         }
+    }
+
+    for ev in history.events {
         match ev.event_type {
             LearningEventType::Revoke => {}
             LearningEventType::BankProgressReset => {
@@ -150,6 +108,7 @@ pub fn replay_learning_events(
                             st.consecutive_correct = 0;
                         }
                     } else {
+                        legacy_end.remove(qid.as_str());
                         let fav = st.is_favorite;
                         *st = QuestionStateView::default();
                         st.is_favorite = fav;
@@ -176,95 +135,53 @@ pub fn replay_learning_events(
                 }
             }
             LearningEventType::Attempt => {
-                if ev.is_in_session_retry {
+                let Some(review) = reviews.next() else {
                     continue;
-                }
+                };
                 let Some(qid) = ev.question_id.as_deref() else {
                     continue;
                 };
+                if legacy_end.get(qid).is_some_and(|last| review.at <= *last) {
+                    continue;
+                }
                 question_bank_map
-                    .entry(qid.to_string())
+                    .entry(qid.to_owned())
                     .or_insert_with(|| ev.bank_id.clone());
-                let st = states.entry(qid.to_string()).or_default();
-                let bank_cfg = banks.get(&ev.bank_id);
-                let streak_threshold = bank_cfg.map(|b| b.wrong_auto_resolve_streak).unwrap_or(2);
-                let target_exam_date = bank_cfg.and_then(|b| b.target_exam_date.as_deref());
-                let event_time = DateTime::parse_from_rfc3339(&ev.client_ts)
-                    .map(|t| t.with_timezone(&shanghai_offset()))
-                    .unwrap_or(now);
-
-                let requested_rating = ev
-                    .rating
-                    .unwrap_or_else(|| if ev.is_correct.unwrap_or(false) { 3 } else { 1 })
-                    .clamp(1, 3);
-                let result = ev.result.unwrap_or_else(|| match requested_rating {
-                    3 => PracticeResult::Correct,
-                    2 => PracticeResult::Partial,
-                    _ => PracticeResult::Wrong,
-                });
-                let rating = match result {
-                    PracticeResult::Wrong | PracticeResult::Unknown => 1,
-                    _ => requested_rating,
-                };
-                let passed = result == PracticeResult::Correct;
-
-                let srs = schedule_review_with_recall(
-                    SrsSnapshot {
-                        stage: st.srs_stage,
-                        ease: st.srs_ease,
-                        interval_minutes: st.srs_interval_minutes,
-                        consecutive_correct: st.consecutive_correct,
-                        is_wrong: st.is_wrong,
-                    },
-                    rating,
-                    streak_threshold,
-                    target_exam_date,
-                    event_time,
-                    recall_scale,
+                let st = states.entry(qid.to_owned()).or_default();
+                let bank = banks.get(&ev.bank_id);
+                apply_review(
+                    st,
+                    review.result,
+                    review.rating,
+                    ev.source_mode.as_deref(),
+                    bank.map_or(2, |b| b.wrong_auto_resolve_streak),
+                    bank.and_then(|b| b.target_exam_date.as_deref()),
+                    review.at,
+                    review.scale,
                 );
-
-                st.attempts_count = st.attempts_count.saturating_add(1);
-                if passed {
-                    st.correct_count = st.correct_count.saturating_add(1);
-                } else if result == PracticeResult::Wrong {
-                    st.wrong_count = st.wrong_count.saturating_add(1);
-                }
-                match result {
-                    PracticeResult::Wrong => {
-                        st.is_wrong = true;
-                        st.wrong_reason = Some(WrongReason::Wrong);
-                        st.consecutive_correct = 0;
+                // 新作答、撤销或纠偏需要重新计算。仅在已复习题确为同一笔历史时承接原排期。
+                if let Some((_, saved)) = snapshots.get(qid) {
+                    let same_answer = saved.attempts_count == st.attempts_count
+                        && saved.correct_count == st.correct_count
+                        && saved.wrong_count == st.wrong_count
+                        && saved.last_result == st.last_result
+                        && saved.last_answered_at.as_deref().and_then(timestamp) == Some(review.at);
+                    if same_answer {
+                        // 保留旧版原始时间字符串，避免秒与毫秒格式差异导致已答槽位无法撤销。
+                        st.last_answered_at.clone_from(&saved.last_answered_at);
                     }
-                    PracticeResult::Unknown => {
-                        st.is_wrong = true;
-                        st.wrong_reason = Some(WrongReason::Unknown);
-                        st.consecutive_correct = 0;
-                    }
-                    _ if srs.is_wrong => {
-                        st.is_wrong = true;
-                        st.wrong_reason = st.wrong_reason.or(Some(WrongReason::Wrong));
-                        st.consecutive_correct = srs.consecutive_correct;
-                    }
-                    _ => {
-                        st.is_wrong = false;
-                        st.wrong_reason = None;
-                        st.consecutive_correct = srs.consecutive_correct;
-                    }
-                }
-                st.last_result = Some(
-                    if ev.source_mode.as_deref() == Some("memorize")
-                        && result == PracticeResult::Correct
+                    if same_answer
+                        && saved.attempts_count >= 2
+                        && saved.srs_interval_minutes > 0
+                        && saved.srs_due_at.as_deref().and_then(review_date).is_some()
+                        && (!revoked_questions.contains(qid) || saved.srs_stage == st.srs_stage)
                     {
-                        "memorized".to_string()
-                    } else {
-                        result.as_db_str().to_string()
-                    },
-                );
-                st.last_answered_at = Some(ev.client_ts.clone());
-                st.srs_stage = srs.next_stage;
-                st.srs_ease = srs.next_ease;
-                st.srs_interval_minutes = srs.interval_minutes;
-                st.srs_due_at = Some(srs.due_at_iso);
+                        st.srs_stage = saved.srs_stage;
+                        st.srs_ease = saved.srs_ease;
+                        st.srs_interval_minutes = saved.srs_interval_minutes;
+                        st.srs_due_at.clone_from(&saved.srs_due_at);
+                    }
+                }
             }
         }
     }
@@ -273,8 +190,8 @@ pub fn replay_learning_events(
         st.is_due = st
             .srs_due_at
             .as_deref()
-            .map(|due| due < cutoff.as_str())
-            .unwrap_or(false);
+            .and_then(review_date)
+            .is_some_and(|d| d <= now.date_naive());
     }
 
     states
@@ -320,7 +237,10 @@ pub fn build_mcp_study_snapshot(
                     stem_preview: q.stem_preview.chars().take(120).collect(),
                     wrong_count: st.wrong_count,
                     wrong_reason: st.wrong_reason,
-                    user_note: q.user_note.as_deref().map(|n| n.chars().take(160).collect()),
+                    user_note: q
+                        .user_note
+                        .as_deref()
+                        .map(|n| n.chars().take(160).collect()),
                     last_answered_at: st.last_answered_at.clone(),
                 });
             }
@@ -343,7 +263,10 @@ pub fn build_mcp_study_snapshot(
     let mut review_plan: Vec<McpReviewBankItem> = banks
         .values()
         .map(|b| {
-            let (total, due, wrong) = bank_totals.get(b.bank_id.as_str()).copied().unwrap_or((0, 0, 0));
+            let (total, due, wrong) = bank_totals
+                .get(b.bank_id.as_str())
+                .copied()
+                .unwrap_or((0, 0, 0));
             McpReviewBankItem {
                 bank_id: b.bank_id.clone(),
                 bank_name: b.bank_name.clone(),
@@ -354,7 +277,11 @@ pub fn build_mcp_study_snapshot(
             }
         })
         .collect();
-    review_plan.sort_by(|a, b| b.due_count.cmp(&a.due_count).then_with(|| a.bank_name.cmp(&b.bank_name)));
+    review_plan.sort_by(|a, b| {
+        b.due_count
+            .cmp(&a.due_count)
+            .then_with(|| a.bank_name.cmp(&b.bank_name))
+    });
 
     let mut weak_topics: Vec<McpWeakTopicItem> = topic_stats
         .into_iter()
@@ -405,7 +332,7 @@ pub fn build_mcp_study_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::QuestionType;
+    use crate::model::{PracticeResult, QuestionType};
 
     fn sample_bank() -> HashMap<String, BankReplayConfig> {
         let mut map = HashMap::new();

@@ -71,23 +71,7 @@ pub struct BankExamLink {
     pub needs_review: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BankDailyStudyPlan {
-    pub review_due: u32,
-    pub overdue: u32,
-    pub new_remaining: u32,
-    pub new_target: u32,
-    pub new_completed: u32,
-    pub unseen: u32,
-    pub tomorrow_review_due: u32,
-    pub tomorrow_new_target: u32,
-    pub daily_new_limit: u32,
-    pub daily_plan_mode: String,
-    pub exam_finish_buffer_days: u32,
-    pub recommended_daily_new: Option<u32>,
-    pub extra_batch_size: u32,
-}
+pub use superwzbc_qb_core::study::{BankDailyStudyPlan, BankMemoryAnalytics};
 
 /// 活跃练习会话摘要（用于工作台显示「继续上次进度」）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +82,7 @@ pub struct ActiveSessionBrief {
     pub current_index: usize,
     pub total_count: usize,
     pub answered_count: usize,
+    pub pending_retry_count: usize,
     pub updated_at: String,
     pub filter_summary: Option<String>,
     pub filter: Option<PracticeFilter>,
@@ -517,66 +502,7 @@ pub struct RateMemoryResult {
     pub slots: Vec<PracticeSessionSlot>,
 }
 
-/// 未来单日待复习规划点（用于「复习规划」折线图）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewForecastPoint {
-    pub date: String,
-    pub label: String,
-    /// 该日计划到期题量（首日包含历史已逾期堆积题量）
-    pub due_count: u32,
-    /// 仅首日可能 > 0：其中属于今日之前已逾期的堆积题量
-    pub overdue_count: u32,
-    /// 仅首日有意义：当前时刻已到期、立即可复习的题量
-    pub due_now_count: u32,
-    pub is_exam_day: bool,
-}
 
-/// 历史单日学习与复习趋势点（用于「学习趋势」折线图）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DailyReviewTrendPoint {
-    pub date: String,
-    pub label: String,
-    pub total_count: u32,
-    pub new_count: u32,
-    pub review_count: u32,
-    pub pass_count: u32,
-    pub accuracy_pct: Option<u32>,
-}
-
-/// 记忆阶段分布汇总（用于曲线页底部 4 阶段掌握度进度条）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MemoryStageDistribution {
-    pub unseen: u32,
-    pub short_term: u32,
-    pub medium_term: u32,
-    pub long_term: u32,
-}
-
-/// 艾宾浩斯记忆分析响应（`bank_id = None` 时为全部题库全局汇总，否则为指定单题库）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BankMemoryAnalytics {
-    pub bank_id: Option<String>,
-    pub total_questions: u32,
-    pub learned_count: u32,
-    pub mastered_count: u32,
-    pub due_now_count: u32,
-    pub due_today_count: u32,
-    pub overdue_count: u32,
-    pub current_retention_pct: Option<u32>,
-    pub target_exam_date: Option<String>,
-    pub days_until_exam: Option<i64>,
-    pub forecast_14d: Vec<ReviewForecastPoint>,
-    pub daily_trend_30d: Vec<DailyReviewTrendPoint>,
-    pub forgetting_curve: Vec<ForgettingCurvePoint>,
-    pub stage_distribution: MemoryStageDistribution,
-    pub total_review_pairs: u32,
-    pub interval_scale: f64,
-    pub calibration: GlobalCalibrationStats,
-}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

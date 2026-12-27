@@ -149,7 +149,7 @@ pub async fn start_or_resume_practice_session(
         }
 
         let slots = load_practice_slots(tx, &id)?;
-        if slots.is_empty() {
+        if slots.is_empty() || (daily && slots.iter().all(|s| s.result.is_some())) {
             return Err("今天的学习任务已完成".into());
         }
         let ids: Vec<_> = slots
@@ -160,7 +160,7 @@ pub async fn start_or_resume_practice_session(
         let questions = load_questions_by_ids_ordered(tx, &ids, &timestamp)?;
         let current_index = slots
             .iter()
-            .position(|s| Some(&s.id) == cursor.as_ref())
+            .position(|s| Some(&s.id) == cursor.as_ref() && (!daily || s.result.is_none()))
             .or_else(|| slots.iter().position(|s| s.result.is_none()))
             .unwrap_or(0);
         let current_slot_id = Some(slots[current_index].id.clone());
@@ -283,8 +283,8 @@ fn sync_extra_queue(
                 "SELECT q.id
                  FROM qb_questions q
                  JOIN qb_question_states s ON s.question_id = q.id
-                 WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND s.srs_due_at IS NOT NULL AND s.srs_due_at < ?2
-                 ORDER BY s.srs_due_at ASC, q.order_in_bank ASC, q.id ASC",
+                 WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND s.srs_due_at IS NOT NULL AND julianday(s.srs_due_at) < julianday(?2)
+                 ORDER BY julianday(s.srs_due_at) ASC, q.order_in_bank ASC, q.id ASC",
             )
             .map_err(|e| format!("查询待复习题目失败：{e}"))?;
         let collected = stmt

@@ -1,12 +1,12 @@
 use crate::features::exams::{models::ExamReference, repository as exams};
 use crate::features::question_bank::models::{
     resolve_type_label, ActiveSessionBrief, BankDailyStudyPlan, BankDetailResponse, BankExamLink,
-    BankMemoryAnalytics, ChapterStats, DailyReviewTrendPoint, DraftQuestion, DuplicateStrategy,
+    BankMemoryAnalytics, ChapterStats, DraftQuestion, DuplicateStrategy,
     ExamConfigInput, ExamItemDetail, ExamSessionDetail, ExamSessionSummary,
-    GlobalCalibrationStats, GradeExamSubjectiveInput, ImportCommitResult, LinkedExamCandidate,
-    MemoryStageDistribution, PracticeFilter, PracticeMode, PracticeResult, PracticeSessionDetail,
+    GradeExamSubjectiveInput, ImportCommitResult, LinkedExamCandidate,
+    PracticeFilter, PracticeMode, PracticeResult, PracticeSessionDetail,
     PracticeSessionSlot, QuestionAnswer, QuestionBankOverviewSummary, QuestionBankSummary,
-    QuestionItem, QuestionOption, QuestionStateView, QuestionType, ReviewForecastPoint,
+    QuestionItem, QuestionOption, QuestionStateView, QuestionType,
     SaveExamAnswerInput, SearchQuestionsInput, SearchQuestionsResult, SectionStats,
     StartPracticeInput, TypeCountItem, UpdateBankInput, UpdateSessionCursorInput,
     UpsertQuestionInput, UserAnswer, WrongReason,
@@ -15,13 +15,14 @@ use crate::features::question_bank::parser::{
     compute_question_fingerprint, grade_objective_answer,
 };
 use crate::features::question_bank::srs::{
-    baseline_stage_minutes, build_forgetting_curve, calibrate_global_recall_scale,
-    days_until_exam_date, estimate_item_retention, review_date, review_day_cutoff,
-    schedule_review_with_recall, CalibrationSample, SrsSnapshot,
+    days_until_exam_date, review_date, review_day_cutoff,
 };
+use superwzbc_qb_core::{history::StudyHistory, study::{daily_plan, memory_analytics}};
+
+pub(crate) mod study_history;
 use crate::shared::db::{active_owner_space_id, local_device_id, Database};
 use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms};
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate};
+use chrono::{DateTime, Duration, FixedOffset};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,25 +98,12 @@ fn shuffle_in_place<T>(items: &mut [T], seed_extra: u64) {
 /// 读取首页指标卡与功能箱状态行所需的全局题库概览摘要（与单库工作台今日学习口径完全一致）。
 pub async fn get_overview_summary(db: &Database) -> Result<QuestionBankOverviewSummary, String> {
     let now = now_shanghai();
-    let today_prefix = now.format("%Y-%m-%d").to_string();
-
     db.read(move |conn| {
-        let space = active_owner_space_id(conn)?;
         let banks = load_banks_on_conn(conn, now)?;
         if banks.is_empty() {
             return Ok(QuestionBankOverviewSummary::default());
         }
-
-        let answered_today: i64 = conn
-            .query_row(
-                "SELECT COUNT(DISTINCT l.question_id) FROM qb_review_logs l
-                 JOIN qb_questions q ON q.id = l.question_id AND q.owner_space_id = l.owner_space_id
-                 WHERE l.owner_space_id = ?1 AND q.deleted_at IS NULL
-                   AND l.answered_at LIKE ?2 AND l.is_in_session_retry = 0",
-                params![&space, format!("{}%", today_prefix)],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
+        let (_, answered_today) = study_history::counts(conn, None, now)?;
 
         let mut total_questions = 0u32;
         let mut due_count = 0u32;
@@ -165,7 +153,7 @@ pub async fn get_overview_summary(db: &Database) -> Result<QuestionBankOverviewS
             today_total_remaining,
             wrong_count,
             favorite_count,
-            answered_today: answered_today.max(0) as u32,
+            answered_today,
             primary_bank_id,
             primary_bank_name,
             nearest_exam_days,
@@ -200,7 +188,7 @@ fn load_banks_on_conn(
                 (SELECT COUNT(*) FROM qb_questions q WHERE q.bank_id = b.id AND q.deleted_at IS NULL) AS total_q,
                 (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.attempts_count > 0) AS answered_q,
                 (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.srs_stage >= 2 AND s.is_wrong = 0) AS mastered_q,
-                (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.srs_due_at IS NOT NULL AND s.srs_due_at < ?1) AS due_q,
+                (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.srs_due_at IS NOT NULL AND julianday(s.srs_due_at) < julianday(?1)) AS due_q,
                 (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.is_wrong = 1) AS wrong_q,
                 (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.is_favorite = 1) AS fav_q,
                 b.daily_new_limit,
@@ -465,7 +453,7 @@ pub async fn get_bank_detail(
             let mut stmt = conn
                 .prepare(
                     "SELECT p.id, p.mode, p.filter_json, p.current_index, p.updated_at,
-                            COUNT(*), COUNT(s.result)
+                            COUNT(*), COUNT(s.result), SUM(CASE WHEN s.retry_of IS NOT NULL AND s.result IS NULL THEN 1 ELSE 0 END)
                      FROM qb_practice_sessions p JOIN qb_practice_slots s ON s.session_id = p.id
                      JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = p.owner_space_id
                      WHERE p.bank_id = ?1 AND p.status = 'active' AND p.study_day IS NOT NULL
@@ -486,6 +474,7 @@ pub async fn get_bank_detail(
                     updated_at: row.get(4)?,
                     total_count: total,
                     answered_count: row.get::<_, u32>(6)? as usize,
+                    pending_retry_count: row.get::<_, u32>(7)? as usize,
                     filter_summary: format_practice_filter_summary(raw.as_deref()),
                     filter: raw.and_then(|json| serde_json::from_str(&json).ok()),
                 })
@@ -685,10 +674,10 @@ fn load_bank_daily_study_plan(
     let tomorrow_cutoff = review_day_cutoff(now + Duration::days(1));
     let (review_due, overdue, unseen, tomorrow_review_due) = conn
         .query_row(
-            "SELECT COUNT(CASE WHEN s.srs_due_at < ?2 THEN 1 END),
-                    COUNT(CASE WHEN s.srs_due_at < ?3 THEN 1 END),
+            "SELECT COUNT(CASE WHEN julianday(s.srs_due_at) < julianday(?2) THEN 1 END),
+                    COUNT(CASE WHEN julianday(s.srs_due_at) < julianday(?3) THEN 1 END),
                     COUNT(CASE WHEN COALESCE(s.attempts_count, 0) = 0 THEN 1 END),
-                    COUNT(CASE WHEN s.srs_due_at >= ?2 AND s.srs_due_at < ?4 THEN 1 END)
+                    COUNT(CASE WHEN julianday(s.srs_due_at) >= julianday(?2) AND julianday(s.srs_due_at) < julianday(?4) THEN 1 END)
              FROM qb_questions q
              LEFT JOIN qb_question_states s ON s.question_id = q.id
              WHERE q.bank_id = ?1 AND q.deleted_at IS NULL",
@@ -696,25 +685,7 @@ fn load_bank_daily_study_plan(
             |row| Ok((row.get::<_, u32>(0)?, row.get(1)?, row.get::<_, u32>(2)?, row.get(3)?)),
         )
         .map_err(|e| format!("计算今日学习任务失败：{}", e))?;
-    let new_completed = conn
-        .query_row(
-            "SELECT COUNT(DISTINCT today_log.question_id)
-             FROM qb_review_logs today_log
-             JOIN qb_questions q ON q.id = today_log.question_id AND q.owner_space_id = today_log.owner_space_id
-             WHERE today_log.bank_id = ?1 AND today_log.answered_at >= ?2 AND today_log.answered_at < ?3
-               AND q.deleted_at IS NULL AND today_log.is_in_session_retry = 0
-               AND NOT EXISTS (
-                   SELECT 1 FROM qb_review_logs earlier_log
-                   WHERE earlier_log.bank_id = today_log.bank_id
-                     AND earlier_log.owner_space_id = today_log.owner_space_id
-                     AND earlier_log.question_id = today_log.question_id
-                     AND earlier_log.answered_at < ?2
-                     AND earlier_log.is_in_session_retry = 0
-               )",
-            params![bank_id, today, cutoff],
-            |row| row.get::<_, u32>(0),
-        )
-        .map_err(|e| format!("统计今日新学题数失败：{}", e))?;
+    let (new_completed, _) = study_history::counts(conn, Some(bank_id), now)?;
     let (daily_new_limit, raw_plan_mode, raw_buffer_days): (u32, String, u32) = conn
         .query_row(
             "SELECT daily_new_limit, daily_plan_mode, exam_finish_buffer_days FROM qb_banks WHERE id = ?1",
@@ -728,66 +699,10 @@ fn load_bank_daily_study_plan(
             },
         )
         .map_err(|e| format!("读取每日新题计划设置失败：{e}"))?;
-    let daily_plan_mode = if raw_plan_mode == "custom" {
-        "custom".to_string()
-    } else {
-        "auto".to_string()
-    };
-    let exam_finish_buffer_days = raw_buffer_days.clamp(1, 30);
-    let unlearned_today = unseen.saturating_add(new_completed);
-    let recommended_daily_new = match days_until_exam {
-        Some(n) if n > 0 => {
-            let study_days = (n - i64::from(exam_finish_buffer_days.saturating_sub(1))).max(1) as u32;
-            Some(unlearned_today.div_ceil(study_days))
-        }
-        _ => None,
-    };
-    // 今天已经学过的新题也计入分母，避免中途退出、再进入时反复追加。
-    let target = |unlearned: u32, days: Option<i64>| -> u32 {
-        if daily_plan_mode == "custom" {
-            match days {
-                Some(0) => 0,
-                _ => unlearned.min(daily_new_limit),
-            }
-        } else {
-            match days {
-                Some(0) => 0,
-                Some(n) if n > 0 => {
-                    let study_days =
-                        (n - i64::from(exam_finish_buffer_days.saturating_sub(1))).max(1) as u32;
-                    unlearned.div_ceil(study_days)
-                }
-                _ => unlearned.min(daily_new_limit),
-            }
-        }
-    };
-    let new_target = target(unlearned_today, days_until_exam);
-    let new_remaining = new_target.saturating_sub(new_completed).min(unseen);
-    let tomorrow_new_target = target(
-        unseen.saturating_sub(new_remaining),
-        days_until_exam.map(|d| d - 1),
-    );
-    let preferred_batch = if daily_new_limit > 0 {
-        daily_new_limit.min(50)
-    } else {
-        20
-    };
-    let extra_batch_size = unseen.min(preferred_batch);
-    Ok(BankDailyStudyPlan {
-        review_due,
-        overdue,
-        new_remaining,
-        tomorrow_new_target,
-        daily_new_limit,
-        daily_plan_mode,
-        exam_finish_buffer_days,
-        recommended_daily_new,
-        extra_batch_size,
-        new_target,
-        new_completed,
-        unseen,
-        tomorrow_review_due,
-    })
+    Ok(daily_plan(
+        review_due, overdue, tomorrow_review_due, unseen, new_completed, daily_new_limit,
+        &raw_plan_mode, raw_buffer_days, days_until_exam,
+    ))
 }
 
 /// 检查一批指纹在指定目标题库中的重复数量（供导入 Dry-Run 预检使用）。
@@ -1439,7 +1354,7 @@ pub async fn reset_bank_progress(
     bank_id: String,
     wrong_only: bool,
 ) -> Result<usize, String> {
-    let now_iso = now_iso_shanghai();
+    let now_iso = now_shanghai().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
     db.write_tx(move |tx| {
         if !is_active_bank(tx, &bank_id)? {
             return Err("题库不存在".into());
@@ -2197,8 +2112,8 @@ fn select_question_ids_for_mode(
                         "SELECT q.id
                          FROM qb_questions q
                          JOIN qb_question_states s ON s.question_id = q.id
-                         WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND s.srs_due_at IS NOT NULL AND s.srs_due_at < ?2
-                         ORDER BY s.srs_due_at ASC, q.order_in_bank ASC, q.id ASC",
+                         WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND s.srs_due_at IS NOT NULL AND julianday(s.srs_due_at) < julianday(?2)
+                         ORDER BY julianday(s.srs_due_at) ASC, q.order_in_bank ASC, q.id ASC",
                     )
                     .map_err(|e| format!("查询明日待复习队列失败：{e}"))?;
                 let mut ids = stmt
@@ -2216,8 +2131,8 @@ fn select_question_ids_for_mode(
                     "SELECT q.id
                      FROM qb_questions q
                      JOIN qb_question_states s ON s.question_id = q.id
-                     WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND s.srs_due_at < ?2
-                     ORDER BY s.srs_due_at ASC, q.order_in_bank ASC, q.id ASC",
+                     WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND julianday(s.srs_due_at) < julianday(?2)
+                     ORDER BY julianday(s.srs_due_at) ASC, q.order_in_bank ASC, q.id ASC",
                 )
                 .map_err(|e| format!("查询今日待复习队列失败：{e}"))?;
             let mut ids = reviews
@@ -2372,97 +2287,7 @@ pub use practice_answer::{
     mark_practice_unknown, rate_memory, save_practice_slot, submit_answer, undo_practice_answer,
 };
 
-fn parse_shanghai_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
-    DateTime::parse_from_rfc3339(raw.trim()).ok()
-}
 
-// 全库校准与单库学习趋势必须使用同一批有效作答，避免旧空间或已删题目影响复习计划。
-const REVIEW_LOGS_SQL: &str =
-    "SELECT l.question_id, l.rating, l.is_correct, l.answered_at, l.result
-     FROM qb_review_logs l
-     JOIN qb_questions q ON q.id = l.question_id AND q.owner_space_id = l.owner_space_id
-     JOIN qb_banks b ON b.id = q.bank_id AND b.owner_space_id = q.owner_space_id
-     WHERE l.owner_space_id = ?1 AND (?2 IS NULL OR l.bank_id = ?2)
-       AND l.is_in_session_retry = 0 AND q.deleted_at IS NULL AND b.deleted_at IS NULL
-     ORDER BY l.question_id, l.answered_at, l.id";
-
-/// 跨全部题库与全部正式作答模式采集近 90 天延迟回忆样本（≥12h），执行贝叶斯 MAP 全局个性化校准。
-pub(super) fn global_recall_calibration(
-    conn: &Connection,
-    now: DateTime<FixedOffset>,
-) -> GlobalCalibrationStats {
-    let Ok(space) = active_owner_space_id(conn) else {
-        return calibrate_global_recall_scale(&[]);
-    };
-    let Ok(mut stmt) = conn.prepare(REVIEW_LOGS_SQL) else {
-        return calibrate_global_recall_scale(&[]);
-    };
-    let Ok(rows) = stmt.query_map(params![space, None::<String>], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)? != 0,
-            row.get::<_, String>(3)?,
-            row.get::<_, Option<String>>(4)?,
-        ))
-    }) else {
-        return calibrate_global_recall_scale(&[]);
-    };
-
-    let mut samples: Vec<CalibrationSample> = Vec::new();
-    let mut prev_qid: Option<String> = None;
-    let mut prev_ts: Option<DateTime<FixedOffset>> = None;
-    let mut stage = 0u32;
-
-    for r in rows.flatten() {
-        let (qid, rating, is_correct, answered_at, result) = r;
-        let Some(ts) = parse_shanghai_timestamp(&answered_at) else {
-            continue;
-        };
-        let outcome = match result.as_deref() {
-            Some("correct") => 1.0,
-            Some("partial") => 0.5,
-            Some("wrong" | "unknown") => 0.0,
-            _ => {
-                if rating >= 3 || is_correct {
-                    1.0
-                } else if rating == 2 {
-                    0.5
-                } else {
-                    0.0
-                }
-            }
-        };
-
-        let same_question = prev_qid.as_deref() == Some(qid.as_str());
-        if !same_question {
-            stage = 0;
-        } else if let Some(pts) = prev_ts {
-            let elapsed_minutes = (ts - pts).num_seconds() as f64 / 60.0;
-            let age_days = ((now - ts).num_seconds() as f64 / 86400.0).max(0.0);
-            if elapsed_minutes >= 720.0 && age_days <= 90.0 {
-                samples.push(CalibrationSample {
-                    elapsed_minutes,
-                    expected_stability_minutes: baseline_stage_minutes(stage),
-                    outcome,
-                    age_days,
-                });
-            }
-        }
-
-        if outcome >= 0.99 {
-            stage = stage.saturating_add(1);
-        } else if outcome >= 0.49 {
-            stage = stage.max(1);
-        } else {
-            stage = 0;
-        }
-        prev_qid = Some(qid);
-        prev_ts = Some(ts);
-    }
-
-    calibrate_global_recall_scale(&samples)
-}
 
 /// 聚合艾宾浩斯记忆分析（`bank_id = None` 汇总全部题库，`Some(id)` 查看单库；均应用全库个性化校准倍率）。
 pub async fn get_bank_memory_analytics(
@@ -2470,7 +2295,6 @@ pub async fn get_bank_memory_analytics(
     bank_id: Option<String>,
 ) -> Result<Option<BankMemoryAnalytics>, String> {
     let now = now_shanghai();
-    let today = now.date_naive();
     let scoped_bank_id = bank_id
         .as_deref()
         .map(str::trim)
@@ -2536,243 +2360,12 @@ pub async fn get_bank_memory_analytics(
                 (None, nearest, total)
             };
 
-        let calibration = global_recall_calibration(conn, now);
-        let recall_scale = calibration.interval_scale;
-
-        // 1. 初始化未来 14 天复习规划桶
-        let mut forecast_14d: Vec<ReviewForecastPoint> = (0..14i64)
-            .map(|offset| {
-                let d = today + Duration::days(offset);
-                let date_str = d.format("%Y-%m-%d").to_string();
-                let is_exam_day = target_exam_date
-                    .as_deref()
-                    .map(str::trim)
-                    .map(|ex| ex == date_str)
-                    .unwrap_or(false);
-                ReviewForecastPoint {
-                    date: date_str,
-                    label: d.format("%m-%d").to_string(),
-                    due_count: 0,
-                    overdue_count: 0,
-                    due_now_count: 0,
-                    is_exam_day,
-                }
-            })
-            .collect();
-
-        // 2. 扫描单题状态表：统计未来到期分布、4 阶段分布、当前实时保持率与遗忘曲线推演输入
-        let mut stage_dist = MemoryStageDistribution::default();
-        let mut state_rows_count = 0u32;
-        let mut learned_count = 0u32;
-        let mut due_now_count = 0u32;
-        let mut due_today_count = 0u32;
-        let mut overdue_count = 0u32;
-        let mut learned_items: Vec<(i64, f64)> = Vec::new();
-        let mut current_retention_sum = 0.0_f64;
-
-        {
-            let mut stmt = conn.prepare(
-                "SELECT s.attempts_count, s.is_wrong, s.last_answered_at, s.srs_stage,
-                        s.srs_ease, s.srs_interval_minutes, s.srs_due_at
-                 FROM qb_question_states s
-                 JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = s.owner_space_id
-                 JOIN qb_banks b ON b.id = q.bank_id AND b.owner_space_id = q.owner_space_id
-                 WHERE s.owner_space_id = ?1 AND (?2 IS NULL OR s.bank_id = ?2)
-                   AND q.deleted_at IS NULL AND b.deleted_at IS NULL",
-            )
-            .map_err(|e| format!("查询题库记忆状态失败：{}", e))?;
-
-            let rows = stmt.query_map(params![&space, &scoped_bank_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?.max(0) as u32,
-                    row.get::<_, i64>(1)? != 0,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, i64>(3)?.max(0) as u32,
-                    row.get::<_, f64>(4)?,
-                    row.get::<_, i64>(5)?.max(0),
-                    row.get::<_, Option<String>>(6)?,
-                ))
-            }).map_err(|e| format!("读取题库记忆状态失败：{}", e))?;
-
-            for row in rows {
-                let (attempts, is_wrong, last_answered_at, stage, ease, interval_minutes, due_at) =
-                    row.map_err(|e| format!("解析题库记忆状态失败：{}", e))?;
-                state_rows_count = state_rows_count.saturating_add(1);
-
-                if attempts == 0 {
-                    stage_dist.unseen = stage_dist.unseen.saturating_add(1);
-                } else {
-                    learned_count = learned_count.saturating_add(1);
-                    learned_items.push((interval_minutes, ease));
-
-                    let elapsed_now = last_answered_at
-                        .as_deref()
-                        .and_then(parse_shanghai_timestamp)
-                        .map(|ts| ((now - ts).num_seconds() as f64 / 60.0).max(0.0))
-                        .unwrap_or(0.0);
-                    current_retention_sum +=
-                        estimate_item_retention(interval_minutes, ease, elapsed_now, recall_scale);
-
-                    if stage >= 4 && !is_wrong {
-                        stage_dist.long_term = stage_dist.long_term.saturating_add(1);
-                    } else if (2..=3).contains(&stage) && !is_wrong {
-                        stage_dist.medium_term = stage_dist.medium_term.saturating_add(1);
-                    } else {
-                        stage_dist.short_term = stage_dist.short_term.saturating_add(1);
-                    }
-                }
-
-                let Some(due_date) = due_at.as_deref().and_then(review_date) else {
-                    continue;
-                };
-                let day_diff = (due_date - today).num_days();
-                if day_diff <= 0 {
-                    due_today_count = due_today_count.saturating_add(1);
-                    due_now_count = due_now_count.saturating_add(1);
-                    forecast_14d[0].due_count = forecast_14d[0].due_count.saturating_add(1);
-                    forecast_14d[0].due_now_count = forecast_14d[0].due_now_count.saturating_add(1);
-                    if day_diff < 0 {
-                        overdue_count = overdue_count.saturating_add(1);
-                        forecast_14d[0].overdue_count =
-                            forecast_14d[0].overdue_count.saturating_add(1);
-                    }
-                } else if let Some(point) = forecast_14d.get_mut(day_diff as usize) {
-                    point.due_count = point.due_count.saturating_add(1);
-                }
-            }
-        }
-
-        // 尚未创建 qb_question_states 记录的题均计入「未学习」，保证 4 阶段总和等于 total_questions
-        if total_questions > state_rows_count {
-            stage_dist.unseen = stage_dist
-                .unseen
-                .saturating_add(total_questions - state_rows_count);
-        }
-
-        let mastered_count = stage_dist.medium_term.saturating_add(stage_dist.long_term);
-
-        let current_retention_pct = if learned_count > 0 {
-            Some(
-                (current_retention_sum / learned_count as f64)
-                    .round()
-                    .clamp(0.0, 100.0) as u32,
-            )
-        } else {
-            None
-        };
-
-        // 3. 扫描复习日志：一次有序遍历同时产出「近 30 天新学/复习趋势」与「同题相邻复习真实间隔实测对」
-        let start_date = today - Duration::days(29);
-        let mut trend_map: HashMap<NaiveDate, (u32, u32, u32, u32)> = HashMap::new();
-        let mut review_pairs: Vec<(f64, bool)> = Vec::new();
-
-        {
-            let mut stmt = conn.prepare(REVIEW_LOGS_SQL)
-                .map_err(|e| format!("查询题库复习日志失败：{}", e))?;
-            let log_rows = stmt.query_map(params![&space, &scoped_bank_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)? != 0,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ))
-            }).map_err(|e| format!("读取题库复习日志失败：{}", e))?;
-
-            let mut prev_qid: Option<String> = None;
-            let mut prev_date: Option<NaiveDate> = None;
-            let mut prev_ts: Option<DateTime<FixedOffset>> = None;
-
-            for row in log_rows {
-                let (qid, rating, is_correct, answered_at, result) =
-                    row.map_err(|e| format!("解析题库复习日志失败：{}", e))?;
-                let Some(day) = review_date(&answered_at) else {
-                    continue;
-                };
-                let parsed_ts = parse_shanghai_timestamp(&answered_at);
-                let passed = match result.as_deref() {
-                    Some("correct") => true,
-                    Some("wrong" | "unknown" | "partial") => false,
-                    _ => rating >= 3 || is_correct,
-                };
-                let is_first_for_question = prev_qid.as_deref() != Some(qid.as_str());
-                if !is_first_for_question {
-                    if let (Some(curr_ts), Some(last_ts)) = (parsed_ts, prev_ts) {
-                        let elapsed_minutes = (curr_ts - last_ts).num_seconds() as f64 / 60.0;
-                        if elapsed_minutes >= 5.0 {
-                            review_pairs.push((elapsed_minutes, passed));
-                        }
-                    } else if let Some(previous_day) = prev_date {
-                        if previous_day != day {
-                            review_pairs.push(((day - previous_day).num_days() as f64 * 1440.0, passed));
-                        }
-                    }
-                }
-
-                let same_day_repeat = !is_first_for_question && prev_date == Some(day);
-                if !same_day_repeat && day >= start_date && day <= today {
-                    let entry = trend_map.entry(day).or_insert((0, 0, 0, 0));
-                    entry.0 = entry.0.saturating_add(1);
-                    if is_first_for_question {
-                        entry.1 = entry.1.saturating_add(1);
-                    } else {
-                        entry.2 = entry.2.saturating_add(1);
-                    }
-                    if passed {
-                        entry.3 = entry.3.saturating_add(1);
-                    }
-                }
-
-                prev_qid = Some(qid);
-                prev_date = Some(day);
-                prev_ts = parsed_ts;
-            }
-        }
-
-        let daily_trend_30d: Vec<DailyReviewTrendPoint> = (0..30i64)
-            .map(|offset| {
-                let d = start_date + Duration::days(offset);
-                let (total_count, new_count, review_count, pass_count) =
-                    trend_map.get(&d).copied().unwrap_or((0, 0, 0, 0));
-                let accuracy_pct = if total_count > 0 {
-                    Some(((pass_count as f64 / total_count as f64) * 100.0).round() as u32)
-                } else {
-                    None
-                };
-                DailyReviewTrendPoint {
-                    date: d.format("%Y-%m-%d").to_string(),
-                    label: d.format("%m-%d").to_string(),
-                    total_count,
-                    new_count,
-                    review_count,
-                    pass_count,
-                    accuracy_pct,
-                }
-            })
-            .collect();
-
-        let (forgetting_curve, total_review_pairs) =
-            build_forgetting_curve(&learned_items, &review_pairs, recall_scale);
-
-        Ok(Some(BankMemoryAnalytics {
-            bank_id: scoped_bank_id,
-            total_questions,
-            learned_count,
-            mastered_count,
-            due_now_count,
-            due_today_count,
-            overdue_count,
-            current_retention_pct,
-            target_exam_date,
-            days_until_exam,
-            forecast_14d,
-            daily_trend_30d,
-            forgetting_curve,
-            stage_distribution: stage_dist,
-            total_review_pairs,
-            interval_scale: recall_scale,
-            calibration,
-        }))
+        let events = study_history::load_events(conn, &space, None)?;
+        let history = StudyHistory::new(&events, now);
+        let states = study_history::snapshots(conn, &space, scoped_bank_id.as_deref(), &now.to_rfc3339())?;
+        let items = states.iter().map(|(id, (_, state))| (id.as_str(), state));
+        Ok(Some(memory_analytics(&history, items, total_questions, scoped_bank_id,
+            target_exam_date, days_until_exam, now)))
     })
     .await
 }
@@ -2853,6 +2446,33 @@ fn ensure_question_state_row(
     Ok(())
 }
 
+fn read_question_state(row: &rusqlite::Row<'_>, now_iso: &str) -> rusqlite::Result<QuestionStateView> {
+    let srs_due_at: Option<String> = row.get(11)?;
+    let is_due = srs_due_at
+        .as_deref()
+        .and_then(review_date)
+        .zip(review_date(now_iso))
+        .is_some_and(|(due, today)| due <= today);
+    let is_wrong = row.get::<_, i64>(4)? != 0;
+    let reason: Option<String> = row.get(12)?;
+    Ok(QuestionStateView {
+        attempts_count: row.get::<_, i64>(0)?.max(0) as u32,
+        correct_count: row.get::<_, i64>(1)?.max(0) as u32,
+        wrong_count: row.get::<_, i64>(2)?.max(0) as u32,
+        consecutive_correct: row.get::<_, i64>(3)?.max(0) as u32,
+        is_wrong,
+        wrong_reason: WrongReason::from_db(reason.as_deref(), is_wrong),
+        is_favorite: row.get::<_, i64>(5)? != 0,
+        last_result: row.get(6)?,
+        last_answered_at: row.get(7)?,
+        srs_stage: row.get::<_, i64>(8)?.max(0) as u32,
+        srs_ease: row.get(9)?,
+        srs_interval_minutes: row.get(10)?,
+        srs_due_at,
+        is_due,
+    })
+}
+
 fn load_question_state_on_conn(
     conn: &Connection,
     question_id: &str,
@@ -2867,32 +2487,7 @@ fn load_question_state_on_conn(
              FROM qb_question_states
              WHERE question_id = ?1",
             [question_id],
-            |row| {
-                let srs_due_at: Option<String> = row.get(11)?;
-                let is_due = srs_due_at
-                    .as_deref()
-                    .and_then(review_date)
-                    .zip(review_date(now_iso))
-                    .is_some_and(|(due, today)| due <= today);
-                let is_wrong = row.get::<_, i64>(4)? != 0;
-                let reason: Option<String> = row.get(12)?;
-                Ok(QuestionStateView {
-                    attempts_count: row.get::<_, i64>(0)?.max(0) as u32,
-                    correct_count: row.get::<_, i64>(1)?.max(0) as u32,
-                    wrong_count: row.get::<_, i64>(2)?.max(0) as u32,
-                    consecutive_correct: row.get::<_, i64>(3)?.max(0) as u32,
-                    is_wrong,
-                    wrong_reason: WrongReason::from_db(reason.as_deref(), is_wrong),
-                    is_favorite: row.get::<_, i64>(5)? != 0,
-                    last_result: row.get(6)?,
-                    last_answered_at: row.get(7)?,
-                    srs_stage: row.get::<_, i64>(8)?.max(0) as u32,
-                    srs_ease: row.get(9)?,
-                    srs_interval_minutes: row.get(10)?,
-                    srs_due_at,
-                    is_due,
-                })
-            },
+            |row| read_question_state(row, now_iso),
         )
         .optional()
         .map_err(|e| format!("读取单题学习状态失败：{}", e))?;

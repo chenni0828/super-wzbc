@@ -581,6 +581,9 @@ pub fn apply_restore_bundle_with_options_on_tx(
         .map_err(|e| format!("恢复题目记忆状态失败：{}", e))?;
     }
 
+    if !bundle.question_states.is_empty() {
+        crate::features::question_bank::repository::study_history::migrate_first_reviews(tx, &space)?;
+    }
 
     // 4. 恢复课表副本（标记 origin = 'cloud_replica'，新设备无需教务登录立即可看）
     if let Some(sched) = bundle.schedule.as_ref() {

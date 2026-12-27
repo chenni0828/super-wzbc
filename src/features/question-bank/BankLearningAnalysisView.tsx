@@ -204,17 +204,17 @@ function LearningChart({
               {calibration.active
                 ? pctDelta === 0
                   ? "与标准曲线贴合"
-                  : `全局间隔${scale > 1 ? "+" : "-"}${pctDelta}%`
+                  : `个人间隔${scale > 1 ? "+" : "-"}${pctDelta}%`
                 : `采集中 ${calibration.sampleCount}/5`}
             </span>
           </div>
           <p className="qb-calibration-card__desc">
             {calibration.active
-              ? `基于全部题库近 90 天 ${calibration.sampleCount} 次延迟回忆样本（置信度 ${calibration.confidencePct}%${
+              ? `基于全部题库近 90 天 ${calibration.sampleCount} 次延迟回忆样本（样本充足度 ${calibration.confidencePct}%${
                   calibration.observedRecallPct != null
                     ? ` · 加权回忆率 ${calibration.observedRecallPct}%`
                     : ""
-                }）通过贝叶斯模型校准，已自动应用到全部题库的复习排期。`
+                }）校准个人间隔。每道题仍根据作答表现和考试日期安排复习。`
               : `采集全部题库任意正式模式的延迟回忆记录（≥12 小时）满 5 次后，将自动拟合你的个人遗忘速率并应用到全部题库。`}
           </p>
         </section>
@@ -236,13 +236,13 @@ function LearningChart({
           </summary>
           <div className="qb-more-options__body qb-daily__hint tabular">
             <p>
-              新学题从次日开始复习，记住后按 1 / 2 / 4 / 7 / 15 天阶梯并随难度因子递增；答错、不会或模糊的题次日再练，本轮巩固复测不重复记入间隔样本。
+              首次独立答对通常隔 2 天再复习。答错、不会、忘了或模糊的题次日优先巩固。持续记住时，基础间隔逐步延长到 4、7、15、30 天。本轮复测不重复计入进度。
             </p>
             <p>
               系统跨全部题库与所有正式学习模式（含今日学习、专项、错题、背题与模拟考）采集近 90 天间隔 ≥12 小时的真实回忆结果，并按 45 天半衰期赋予近期数据更高权重。
             </p>
             <p>
-              采用以标准艾宾浩斯模型为先验的贝叶斯 MAP 估计器平滑拟合个人记忆稳定度倍率（范围 70%~135%），实时应用于全部题库的下次复习排期；考前 30 天仍会自动压缩超长间隔。
+              根据同一道题隔一段时间后的回忆表现，估算个人间隔倍率（70% 至 135%）。系统会结合单题难度调整排期，考前 30 天还会压缩过长的间隔。
             </p>
           </div>
         </details>

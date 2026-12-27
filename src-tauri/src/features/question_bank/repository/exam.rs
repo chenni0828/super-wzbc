@@ -193,7 +193,7 @@ pub async fn submit_exam(
     answers: Vec<FinalExamAnswer>,
 ) -> Result<ExamSessionDetail, String> {
     let now = now_shanghai();
-    let now_iso = now.format("%Y-%m-%dT%H:%M:%S+08:00").to_string();
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
 
     db.write_tx(move |tx| {
         if exam_status(tx, &exam_id)? != "in_progress" {
@@ -229,13 +229,7 @@ pub async fn submit_exam(
         let Some(detail) = load_exam_detail_on_conn(tx, &exam_id, &now_iso)? else {
             return Err("模拟考试记录不存在".to_string());
         };
-        let (target_exam_date, streak_threshold): (Option<String>, u32) = tx
-            .query_row(
-                "SELECT target_exam_date, wrong_auto_resolve_streak FROM qb_banks WHERE id = ?1",
-                [&detail.summary.bank_id],
-                |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.max(1) as u32)),
-            )
-            .unwrap_or((None, 2));
+        let mut pending_reviews = HashMap::new();
 
         let mut objective_earned = 0.0f64;
         let mut has_subjective = false;
@@ -268,22 +262,21 @@ pub async fn submit_exam(
                 )
                 .map_err(|e| format!("保存客观题判分失败：{}", e))?;
 
-                apply_exam_outcome_to_state(
+                record_exam_outcome(
                     tx,
                     &exam_id,
                     &detail.summary.bank_id,
                     &item.question.id,
                     is_correct,
-                    streak_threshold,
-                    target_exam_date.as_deref(),
-                    now,
                     &now_iso,
+                    &mut pending_reviews,
                 )?;
             } else {
                 has_subjective = true;
             }
         }
 
+        study_history::apply_recorded_answers(tx, &detail.summary.bank_id, now, pending_reviews)?;
         let next_status = if has_subjective {
             "pending_self_grade"
         } else {
@@ -317,7 +310,7 @@ pub async fn grade_exam_subjective(
     input: GradeExamSubjectiveInput,
 ) -> Result<ExamSessionDetail, String> {
     let now = now_shanghai();
-    let now_iso = now.format("%Y-%m-%dT%H:%M:%S+08:00").to_string();
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
 
     db.write_tx(move |tx| {
         let Some(detail) = load_exam_detail_on_conn(tx, &input.exam_id, &now_iso)? else {
@@ -332,13 +325,7 @@ pub async fn grade_exam_subjective(
             || !pending.is_empty() {
             return Err("请为每道主观题打分一次".into());
         }
-        let (target_exam_date, streak_threshold): (Option<String>, u32) = tx
-            .query_row(
-                "SELECT target_exam_date, wrong_auto_resolve_streak FROM qb_banks WHERE id = ?1",
-                [&detail.summary.bank_id],
-                |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.max(1) as u32)),
-            )
-            .unwrap_or((None, 2));
+        let mut pending_reviews = HashMap::new();
 
         let max_score_map: HashMap<&str, f64> = detail
             .items
@@ -368,19 +355,18 @@ pub async fn grade_exam_subjective(
             )
             .map_err(|e| format!("保存主观题自评分数失败：{}", e))?;
 
-            apply_exam_outcome_to_state(
+            record_exam_outcome(
                 tx,
                 &input.exam_id,
                 &detail.summary.bank_id,
                 &g.question_id,
                 is_correct,
-                streak_threshold,
-                target_exam_date.as_deref(),
-                now,
                 &now_iso,
+                &mut pending_reviews,
             )?;
         }
 
+        study_history::apply_recorded_answers(tx, &detail.summary.bank_id, now, pending_reviews)?;
         let total_earned: f64 = tx
             .query_row(
                 "SELECT COALESCE(SUM(COALESCE(earned_score, 0.0)), 0.0) FROM qb_exam_items WHERE exam_id = ?1",
@@ -401,16 +387,14 @@ pub async fn grade_exam_subjective(
     .await
 }
 
-fn apply_exam_outcome_to_state(
+fn record_exam_outcome(
     tx: &Transaction<'_>,
     exam_id: &str,
     bank_id: &str,
     question_id: &str,
     is_correct: bool,
-    streak_threshold: u32,
-    target_exam_date: Option<&str>,
-    now: chrono::DateTime<chrono::FixedOffset>,
     now_iso: &str,
+    pending: &mut HashMap<String, (String, QuestionStateView)>,
 ) -> Result<(), String> {
     if !tx
         .query_row(
@@ -428,59 +412,6 @@ fn apply_exam_outcome_to_state(
     ensure_question_state_row(tx, question_id, bank_id)?;
     let prev = load_question_state_on_conn(tx, question_id, now_iso)?;
     let rating: u8 = if is_correct { 3 } else { 1 };
-    let recall_scale = global_recall_calibration(tx, now).interval_scale;
-    let outcome = schedule_review_with_recall(
-        SrsSnapshot {
-            stage: prev.srs_stage,
-            ease: prev.srs_ease,
-            interval_minutes: prev.srs_interval_minutes,
-            consecutive_correct: prev.consecutive_correct,
-            is_wrong: prev.is_wrong,
-        },
-        rating,
-        streak_threshold,
-        target_exam_date,
-        now,
-        recall_scale,
-    );
-    let wrong_reason = if !outcome.is_wrong {
-        None
-    } else if is_correct {
-        prev.wrong_reason.or(Some(WrongReason::Wrong))
-    } else {
-        Some(WrongReason::Wrong)
-    };
-    tx.execute(
-        "UPDATE qb_question_states
-         SET attempts_count = attempts_count + 1,
-             correct_count = correct_count + ?1,
-             wrong_count = wrong_count + ?2,
-             consecutive_correct = ?3,
-             is_wrong = ?4,
-             last_result = ?5,
-             last_answered_at = ?6,
-             srs_stage = ?7,
-             srs_ease = ?8,
-             srs_interval_minutes = ?9,
-             srs_due_at = ?10,
-             wrong_reason = ?11
-         WHERE question_id = ?12",
-        params![
-            if is_correct { 1 } else { 0 },
-            if is_correct { 0 } else { 1 },
-            outcome.consecutive_correct as i64,
-            if outcome.is_wrong { 1 } else { 0 },
-            if is_correct { "correct" } else { "wrong" },
-            now_iso,
-            outcome.next_stage as i64,
-            outcome.next_ease,
-            outcome.interval_minutes,
-            &outcome.due_at_iso,
-            wrong_reason.map(WrongReason::as_db_str),
-            question_id
-        ],
-    )
-    .map_err(|e| format!("同步模拟考错题与记忆状态失败：{}", e))?;
 
     let space = active_owner_space_id(tx)?;
     let result_str = if is_correct { "correct" } else { "wrong" };
@@ -513,6 +444,7 @@ fn apply_exam_outcome_to_state(
         ],
     )
     .map_err(|e| format!("记录模拟考日志失败：{}", e))?;
+    pending.insert(event_id, (question_id.to_owned(), prev));
     Ok(())
 }
 
