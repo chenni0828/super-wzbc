@@ -94,6 +94,7 @@ fn load_provider_row(
             .get(7)
             .map_err(|e| format!("读取 status_detail 失败：{}", e))?,
         sub_sessions,
+        recommended_sync_steps: None,
     };
 
     Ok(Some((state, clear_next != 0)))

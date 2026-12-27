@@ -42,7 +42,7 @@ const LOCAL_GROUPS = [
   { title: "学习通", keys: ["tasks_full", "account_session_check"],
     note: "获取待办时一并验证账号。同一轮无需重复读取课程列表。" },
   { title: "教务系统", keys: ["schedule", "exams"],
-    note: "自动获取默认关闭。登录失效后需手动授权，不会自动续期。" },
+    note: "首次登录会自动全量同步一次课表与考试；日常自动获取默认关闭，失效后需手动授权，不会自动续期。" },
   { title: "智慧门户", keys: ["electricity", "library_seat"],
     note: "电费和座位分别按所选频率获取，不会触发教务查询。" },
 ];

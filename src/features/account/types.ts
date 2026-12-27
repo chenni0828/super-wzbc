@@ -29,6 +29,8 @@ export interface AccountState {
   lastVerifiedAt: string | null;
   statusDetail: string | null;
   subSessions: SubServiceSession[];
+  /** 仅登录成功响应按需返回：建议立即带进度同步的模块步骤 */
+  recommendedSyncSteps?: string[];
 }
 
 export interface WebViewLoginInput {

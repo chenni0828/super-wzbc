@@ -39,6 +39,9 @@ pub struct AccountState {
     pub last_verified_at: Option<String>,
     pub status_detail: Option<String>,
     pub sub_sessions: Vec<SubServiceSession>,
+    /// 仅在登录成功响应中按需填充：建议前端立即展示进度并执行的同步步骤。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_sync_steps: Option<Vec<String>>,
 }
 
 /// WebView 授权登录请求：不收集或传输明文密码，由独立 WebView 完成后由后端接管 Cookie Jar。

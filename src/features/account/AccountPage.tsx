@@ -48,7 +48,12 @@ interface AccountPageProps {
   updater: UpdaterController;
   dataRevision?: number;
   onOpenSubPage?: (page: AccountSubPageId) => void;
-  onSessionChange?: (providerId: AccountProviderId | undefined, loggedIn: boolean, electricityOnly?: boolean) => void;
+  onSessionChange?: (
+    providerId: AccountProviderId | undefined,
+    loggedIn: boolean,
+    electricityOnly?: boolean,
+    recommendedSyncSteps?: string[]
+  ) => void;
 }
 
 const THEME_OPTIONS: readonly { id: ThemePreference; label: string }[] = [
@@ -285,16 +290,26 @@ export function AccountPage({
   };
 
   // 授权窗口返回或退出成功时，用户可能已经切到其他页面。
-  const invalidateSession = (providerId?: AccountProviderId, loggedIn = false, electricityOnly = false) => {
+  const invalidateSession = (
+    providerId?: AccountProviderId,
+    loggedIn = false,
+    electricityOnly = false,
+    recommendedSyncSteps?: string[]
+  ) => {
     clearMemorySnapshots();
-    onSessionChange?.(providerId, loggedIn, electricityOnly);
+    onSessionChange?.(providerId, loggedIn, electricityOnly, recommendedSyncSteps);
   };
 
   const handleStartWebView = (input: WebViewLoginInput) =>
     runProviderAction(input.providerId, async () => {
       const res = await startWebViewLogin(input);
       if (res.ok && res.data?.status === "authenticated") {
-        invalidateSession(input.providerId, true, input.targetSubService === "electricity");
+        invalidateSession(
+          input.providerId,
+          true,
+          input.targetSubService === "electricity",
+          res.data.recommendedSyncSteps
+        );
       }
       if (mountedRef.current) {
         setLoginTarget((prev) => (prev?.id === input.providerId ? null : prev));

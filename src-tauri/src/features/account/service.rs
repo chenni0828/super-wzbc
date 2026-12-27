@@ -12,12 +12,15 @@ use crate::features::exams::service as exams_service;
 use crate::features::library_seat::service as library_seat_service;
 use crate::features::schedule::parser::StudentProfileInfo;
 use crate::features::schedule::service as schedule_service;
+use crate::features::sync_center::repository as sync_center_repo;
 use crate::features::tasks::service as tasks_service;
+use crate::shared::db::active_owner_space_id;
 use crate::shared::logger::log_info;
 use crate::shared::storage::AppState;
-use crate::shared::time::{now_iso_shanghai, now_shanghai_ms};
+use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms};
 use crate::shared::vault::find_cookie_value;
 use crate::shared::{ApiCode, ApiResponse};
+use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
@@ -48,6 +51,7 @@ pub fn default_portal_state() -> AccountState {
                 detail: None,
             })
             .collect(),
+        recommended_sync_steps: None,
     }
 }
 
@@ -62,6 +66,7 @@ pub fn default_chaoxing_state() -> AccountState {
         last_verified_at: None,
         status_detail: None,
         sub_sessions: Vec::new(),
+        recommended_sync_steps: None,
     }
 }
 
@@ -287,6 +292,92 @@ pub async fn list_states(state: &AppState) -> ApiResponse<Vec<AccountState>> {
     }
 }
 
+fn has_local_module_cache_on_conn(conn: &Connection, space: &str, module_id: &str) -> bool {
+    let sql = match module_id {
+        "schedule" => {
+            "SELECT EXISTS(SELECT 1 FROM schedule_terms WHERE owner_space_id = ?1)
+                 OR EXISTS(SELECT 1 FROM schedule_courses WHERE owner_space_id = ?1)"
+        }
+        "exams" => {
+            "SELECT EXISTS(SELECT 1 FROM exam_terms WHERE owner_space_id = ?1)
+                 OR EXISTS(SELECT 1 FROM exam_items WHERE owner_space_id = ?1)"
+        }
+        "electricity" => {
+            "SELECT EXISTS(SELECT 1 FROM campus_snapshots WHERE owner_space_id = ?1 AND snapshot_type = 'electricity_summary')
+                 OR EXISTS(SELECT 1 FROM electricity_summary WHERE id = 1 AND last_synced_at IS NOT NULL)"
+        }
+        "library_seat" => {
+            "SELECT EXISTS(SELECT 1 FROM campus_snapshots WHERE owner_space_id = ?1 AND snapshot_type = 'library_seat_summary')
+                 OR EXISTS(SELECT 1 FROM library_my_seat WHERE id = 1 AND my_seat_synced_at IS NOT NULL)"
+        }
+        "tasks_full" => {
+            "SELECT EXISTS(SELECT 1 FROM task_sync_meta WHERE owner_space_id = ?1 AND sync_scope = 'full')
+                 OR EXISTS(SELECT 1 FROM task_items WHERE owner_space_id = ?1)"
+        }
+        _ => return false,
+    };
+    conn.query_row(sql, params![space], |row| row.get::<_, bool>(0))
+        .unwrap_or(false)
+}
+
+/// 根据本次登录是否首次授权、切换账号、本地缓存及自动获取策略，计算应立即带进度同步的模块列表。
+pub fn compute_post_login_sync_steps_on_conn(
+    conn: &Connection,
+    provider_id: &str,
+    only_electricity: bool,
+    is_initial_or_switched: bool,
+    has_jwxt: bool,
+    has_elec: bool,
+) -> Result<Vec<String>, String> {
+    let space = active_owner_space_id(conn)?;
+    let policies = sync_center_repo::load_policies_on_conn(conn)?;
+    let now = now_shanghai();
+
+    let (trigger, candidates): (&str, Vec<&str>) = match provider_id {
+        "portal" if only_electricity => ("electricity_login", vec!["electricity", "library_seat"]),
+        "portal" => {
+            let mut list = Vec::new();
+            if has_jwxt {
+                list.push("schedule");
+                list.push("exams");
+            }
+            if has_elec {
+                list.push("electricity");
+                list.push("library_seat");
+            }
+            ("portal_login", list)
+        }
+        "chaoxing" => ("chaoxing_login", vec!["tasks_full"]),
+        _ => return Ok(Vec::new()),
+    };
+
+    let mut steps = Vec::new();
+    for module_id in candidates {
+        if !sync_center_repo::is_module_supported(module_id) {
+            continue;
+        }
+        let has_cache = has_local_module_cache_on_conn(conn, &space, module_id);
+        let due = policies
+            .iter()
+            .find(|p| p.module_id == module_id)
+            .is_some_and(|p| sync_center_repo::is_policy_due(p, trigger, now));
+        if is_initial_or_switched || !has_cache || due {
+            steps.push(module_id.to_string());
+        }
+    }
+    Ok(steps)
+}
+
+async fn record_sync_step_run(state: &AppState, module_id: &str, ok: bool, detail: &str) {
+    let mid = module_id.to_string();
+    let status = if ok { "ok" } else { "error" };
+    let msg = detail.to_string();
+    let _ = state
+        .db
+        .write_tx(move |tx| sync_center_repo::mark_policy_run_on_tx(tx, &mid, status, &msg))
+        .await;
+}
+
 pub async fn login_via_webview(
     app: &AppHandle,
     state: &AppState,
@@ -323,8 +414,44 @@ pub async fn login_via_webview(
                 PortalWebViewOutcome::Verified(captured) => {
                     let has_jwxt = captured.jwxt_cookies.is_some();
                     let has_elec = captured.electricity_cookies.is_some();
+                    let switched_account = match (
+                        meta.portal.account_identifier.as_deref(),
+                        captured
+                            .jwxt_profile
+                            .as_ref()
+                            .and_then(|p| p.student_id.as_deref()),
+                    ) {
+                        (Some(old_id), Some(new_id)) => old_id != new_id,
+                        _ => false,
+                    };
+                    let had_prior_auth = if only_electricity {
+                        meta.portal.sub_sessions.iter().any(|s| {
+                            s.service_id == "electricity"
+                                && s.status == AccountConnectionStatus::Authenticated
+                        })
+                    } else {
+                        meta.portal.status != AccountConnectionStatus::Unauthenticated
+                    };
+                    let is_initial_or_switched = switched_account || !had_prior_auth;
                     match persist_verified_portal_capture(state, captured).await {
-                        Ok(portal_state) => {
+                        Ok(mut portal_state) => {
+                            let has_jwxt_now = state.vault.has_cookies("jwxt");
+                            let has_elec_now = state.vault.has_cookies("electricity");
+                            let steps = state
+                                .db
+                                .read(move |conn| {
+                                    compute_post_login_sync_steps_on_conn(
+                                        conn,
+                                        "portal",
+                                        only_electricity,
+                                        is_initial_or_switched,
+                                        has_jwxt_now,
+                                        has_elec_now,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_default();
+                            portal_state.recommended_sync_steps = Some(steps);
                             let msg = match (has_jwxt, has_elec) {
                                 (true, true) => "智慧门户授权成功（教务与电费会话均已验证）",
                                 (true, false) => "教务会话已验证（电费会话可点击补充授权）",
@@ -390,11 +517,31 @@ pub async fn login_via_webview(
                     next_meta.chaoxing.last_verified_at = Some(now_iso_shanghai());
                     next_meta.clear_chaoxing_webview_next = false;
 
+                    let had_prior_cx_auth =
+                        meta.chaoxing.status != AccountConnectionStatus::Unauthenticated;
+                    let is_initial_or_switched = switched_cx || !had_prior_cx_auth;
                     if let Err(err) = save_meta(state, &next_meta).await {
                         return ApiResponse::internal_error(err);
                     }
                     session.verified_courses = Some((std::time::Instant::now(), courses));
-                    ApiResponse::ok(next_meta.chaoxing, "学习通授权登录并验证成功")
+                    drop(session);
+                    let steps = state
+                        .db
+                        .read(move |conn| {
+                            compute_post_login_sync_steps_on_conn(
+                                conn,
+                                "chaoxing",
+                                false,
+                                is_initial_or_switched,
+                                false,
+                                false,
+                            )
+                        })
+                        .await
+                        .unwrap_or_default();
+                    let mut result_state = next_meta.chaoxing;
+                    result_state.recommended_sync_steps = Some(steps);
+                    ApiResponse::ok(result_state, "学习通授权登录并验证成功")
                 }
             }
         }
@@ -831,6 +978,7 @@ fn build_initial_sync_steps(
 
     let steps: Vec<SyncStepProgress> = all_defs
         .into_iter()
+        .filter(|(id, _)| sync_center_repo::is_module_supported(id))
         .filter(|(id, _)| allowed.as_ref().map(|set| set.contains(id)).unwrap_or(true))
         .map(|(id, label)| SyncStepProgress {
             id: id.to_string(),
@@ -916,6 +1064,9 @@ pub async fn sync_provider_data_with_progress(
         )
     };
 
+    // 与本机自动获取调度器互斥，防止登录后全量同步与前台/定时器并发重复抓取。
+    let _local_fetch_guard = state.local_fetch_operation.lock().await;
+
     emit_snapshot();
 
     let step_order: Vec<String> = {
@@ -949,6 +1100,7 @@ pub async fn sync_provider_data_with_progress(
                             None,
                         );
                         let res = schedule_service::sync_from_jwxt(state, None).await;
+                        record_sync_step_run(state, "schedule", res.ok, &res.message).await;
                         if res.ok {
                             update_step(
                                 "schedule",
@@ -986,6 +1138,7 @@ pub async fn sync_provider_data_with_progress(
                             None,
                         );
                         let res = exams_service::refresh_exams(state, None).await;
+                        record_sync_step_run(state, "exams", res.ok, &res.message).await;
                         if res.ok {
                             update_step(
                                 "exams",
@@ -1048,6 +1201,7 @@ pub async fn sync_provider_data_with_progress(
                                 },
                                 None => res.message.clone(),
                             };
+                            record_sync_step_run(state, "electricity", true, &detail_msg).await;
                             update_step(
                                 "electricity",
                                 SyncStepStatus::Succeeded,
@@ -1056,6 +1210,7 @@ pub async fn sync_provider_data_with_progress(
                                 None,
                             );
                         } else {
+                            record_sync_step_run(state, "electricity", false, &res.message).await;
                             update_step(
                                 "electricity",
                                 SyncStepStatus::Failed,
@@ -1084,6 +1239,7 @@ pub async fn sync_provider_data_with_progress(
                             None,
                         );
                         let res = library_seat_service::refresh_my_seat(state).await;
+                        record_sync_step_run(state, "library_seat", res.ok, &res.message).await;
                         if res.ok {
                             update_step(
                                 "library_seat",
@@ -1144,7 +1300,15 @@ pub async fn sync_provider_data_with_progress(
                             }),
                         )
                         .await;
+                        record_sync_step_run(state, "tasks_full", res.ok, &res.message).await;
                         if res.ok {
+                            record_sync_step_run(
+                                state,
+                                "account_session_check",
+                                true,
+                                "本次登录同步已验证学习通账号",
+                            )
+                            .await;
                             update_step(
                                 "tasks_full",
                                 SyncStepStatus::Succeeded,

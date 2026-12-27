@@ -18,7 +18,6 @@ import {
   useNavigationPreferences,
 } from "../features/navigation";
 import {
-  runDueLocalFetches,
   SyncSettingsPage,
   useAutoSyncScheduler,
 } from "../features/sync-center";
@@ -386,23 +385,27 @@ export function App() {
                   setSyncTab(undefined);
                   handleOpenAccountSubPage(sub);
                 }}
-                onSessionChange={(providerId, loggedIn, electricityOnly) => {
+                onSessionChange={(providerId, loggedIn, electricityOnly, recommendedSyncSteps) => {
                   accountSync.clearProviderSync?.(providerId);
                   setSessionRevision((value) => value + 1);
-                  if (loggedIn)
-                    void runDueLocalFetches(
-                      providerId === "chaoxing"
-                        ? "chaoxing_login"
-                        : electricityOnly
-                          ? "electricity_login"
-                          : "portal_login"
-                    ).then((result) => {
-                      if (
-                        result.data?.executedModules.length ||
-                        result.data?.failedModules.length
-                      )
-                        setRefreshRevision((value) => value + 1);
-                    });
+                  if (loggedIn && providerId) {
+                    if (recommendedSyncSteps && recommendedSyncSteps.length > 0) {
+                      void accountSync.startSync({
+                        providerId,
+                        stepIds: recommendedSyncSteps,
+                      });
+                    } else if (recommendedSyncSteps === undefined) {
+                      void accountSync.startSync({
+                        providerId,
+                        stepIds:
+                          providerId === "chaoxing"
+                            ? ["tasks_full"]
+                            : electricityOnly
+                              ? ["electricity", "library_seat"]
+                              : undefined,
+                      });
+                    }
+                  }
                 }}
               />
             )}
