@@ -248,6 +248,16 @@ export const PublishCatalogItemSchema = z
   })
   .strict();
 
+export const DiffCatalogItemSchema = z
+  .object({
+    schoolId: z.string().min(2).max(32),
+    title: z.string().trim().min(1).max(120),
+    summary: z.string().trim().max(500).default(""),
+    externalUrl: z.string().trim().max(500).nullable().optional(),
+    payloadGzipBase64: z.string().optional(),
+  })
+  .strict();
+
 export const ToggleCatalogActiveSchema = z
   .object({
     active: z.boolean(),

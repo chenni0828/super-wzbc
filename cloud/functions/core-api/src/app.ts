@@ -4,11 +4,14 @@ import { materialize, summaryBytes, verifyProgressOnlyHead } from "./recordSync.
 import { Hono } from "hono";
 import {
   checkOfficialBank,
+  diffOfficialBanks,
+  parseNormalizedOfficialQuestions,
   validateSafeExternalBankUrl,
 } from "../../../shared/officialBank.ts";
 import { isValidSchoolId } from "../../../shared/announcements.ts";
 import {
   CreateInviteBatchSchema,
+  DiffCatalogItemSchema,
   ProgressEventsPayloadSchema,
   PublishCatalogItemSchema,
   RegisterWithInviteSchema,
@@ -95,25 +98,33 @@ function officialFilePrefix(schoolId: string): string {
 
 const MAX_OFFICIAL_BANK_PLAIN_BYTES = 4 * 1024 * 1024;
 
-function validateOfficialBankPayload(bytes: Buffer): { error: string | null; count: number } {
-  if (bytes.byteLength === 0) return { error: "官方题库内容为空", count: 0 };
-  let plain: Buffer = bytes;
+function decodeOfficialBankPlainText(bytes: Uint8Array): { error: string | null; text: string | null } {
+  if (bytes.byteLength === 0) return { error: "官方题库内容为空", text: null };
+  let plain: Uint8Array = bytes;
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
     try {
       plain = gunzipSync(bytes, { maxOutputLength: MAX_OFFICIAL_BANK_PLAIN_BYTES + 1 });
     } catch {
-      return { error: "官方题库内容解压失败或超过 4 MB 上限", count: 0 };
+      return { error: "官方题库内容解压失败或超过 4 MB 上限", text: null };
     }
   }
   if (plain.byteLength > MAX_OFFICIAL_BANK_PLAIN_BYTES) {
-    return { error: "官方题库内容超过 4 MB 安全上限", count: 0 };
+    return { error: "官方题库内容超过 4 MB 安全上限", text: null };
   }
   try {
-    const result = checkOfficialBank(new TextDecoder("utf-8", { fatal: true }).decode(plain));
-    return { error: result.error, count: result.count };
+    return { error: null, text: new TextDecoder("utf-8", { fatal: true }).decode(plain) };
   } catch {
-    return { error: "官方题库不是有效的 UTF-8 文本", count: 0 };
+    return { error: "官方题库不是有效的 UTF-8 文本", text: null };
   }
+}
+
+function validateOfficialBankPayload(bytes: Uint8Array): { error: string | null; count: number; text: string | null } {
+  const decoded = decodeOfficialBankPlainText(bytes);
+  if (decoded.error || decoded.text === null) {
+    return { error: decoded.error ?? "官方题库内容无效", count: 0, text: null };
+  }
+  const result = checkOfficialBank(decoded.text);
+  return { error: result.error, count: result.count, text: decoded.text };
 }
 
 function conflictResponse(head: SyncHeadRecord | null) {
@@ -380,7 +391,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     if (ifNoneMatch && ifNoneMatch === etag) {
       return c.body(null, 304);
     }
-    return jsonStatus(c, apiOk(feed, "获取云题库列表成功"));
+    return jsonStatus(c, apiOk(feed, "获取官方题库列表成功"));
   });
 
   app.get("/official-banks/:itemId/download", async (c) => {
@@ -403,7 +414,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
         c,
         apiErr(
           "UPLOAD_PAUSED",
-          "本月云题库公共下载流量已达安全保护上限，请稍后再试或使用本地文件导入"
+          "本月官方题库公共下载流量已达安全保护上限，请稍后再试或使用本地文件导入"
         ),
         503
       );
@@ -416,7 +427,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
         isOfficialBankVisible(item, now)
     );
     if (!entry || !entry.contentSha256) {
-      return jsonStatus(c, apiErr("BACKUP_INVALID", "题库已更新或下架，请刷新云题库列表"), 404);
+      return jsonStatus(c, apiErr("BACKUP_INVALID", "题库已更新或下架，请刷新官方题库列表"), 404);
     }
     const etag = `"${entry.contentSha256}"`;
     const ifNoneMatch = (c.req.header("if-none-match") || "").trim();
@@ -1308,6 +1319,102 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     return jsonStatus(c, apiOk(sorted));
   });
 
+  async function loadExistingOfficialBankQuestions(existing: CatalogItemRecord | null) {
+    if (!existing?.fileId) return { ok: true as const, questions: [] };
+    const blob = await deps.store.getPrivateBlob(existing.fileId);
+    if (!blob) return { ok: false as const, error: "无法读取线上当前版本的题库文件，请刷新后重试" };
+    const decoded = decodeOfficialBankPlainText(blob.bytes);
+    if (decoded.error || decoded.text === null) {
+      return { ok: false as const, error: "线上当前版本题库文件损坏，无法完成对比" };
+    }
+    const parsed = parseNormalizedOfficialQuestions(decoded.text);
+    if (parsed.error) {
+      return { ok: false as const, error: `线上当前版本题库解析失败：${parsed.error}` };
+    }
+    return { ok: true as const, questions: parsed.questions };
+  }
+
+  app.post("/admin/catalog/:itemId/diff", async (c) => {
+    const admin = await requireAdmin(c.req.raw);
+    if (!admin.ok) return jsonStatus(c, admin.response, admin.status);
+    const parsed = DiffCatalogItemSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "官方题库校验参数无效"), 400);
+    }
+    if (parsed.data.schoolId !== admin.profile.schoolId) {
+      return jsonStatus(c, apiErr("FORBIDDEN", "只能管理本校的内容"), 403);
+    }
+    const itemId = c.req.param("itemId").trim();
+    const existing = await deps.store.getCatalogItem(itemId);
+    if (!existing || existing.kind !== "official_bank") {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "待比对的官方题库不存在"), 404);
+    }
+    if (existing.schoolId !== parsed.data.schoolId) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", "该内容不属于当前学校"), 400);
+    }
+    const rawExternalUrl =
+      parsed.data.externalUrl === undefined
+        ? (existing.externalUrl ?? null)
+        : (parsed.data.externalUrl?.trim() || null);
+    const externalUrlError = validateSafeExternalBankUrl(rawExternalUrl);
+    if (externalUrlError) {
+      return jsonStatus(c, apiErr("VALIDATION_ERROR", externalUrlError), 400);
+    }
+    const prevLoaded = await loadExistingOfficialBankQuestions(existing);
+    if (!prevLoaded.ok) {
+      return jsonStatus(c, apiErr("INTERNAL_ERROR", prevLoaded.error), 503);
+    }
+
+    let nextQuestions: ReturnType<typeof parseNormalizedOfficialQuestions>["questions"] | null = null;
+    let nextMissingSourceIdCount = 0;
+    if (parsed.data.payloadGzipBase64) {
+      const bytes = Buffer.from(parsed.data.payloadGzipBase64, "base64");
+      if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+        return jsonStatus(c, apiErr("VALIDATION_ERROR", "题库文件必须使用 gzip 压缩"), 400);
+      }
+      const decoded = decodeOfficialBankPlainText(bytes);
+      if (decoded.error || decoded.text === null) {
+        return jsonStatus(c, apiErr("VALIDATION_ERROR", decoded.error ?? "题库内容无效"), 400);
+      }
+      const nextParsed = parseNormalizedOfficialQuestions(decoded.text);
+      if (nextParsed.error) {
+        return jsonStatus(c, apiErr("VALIDATION_ERROR", nextParsed.error), 400);
+      }
+      nextQuestions = nextParsed.questions;
+      nextMissingSourceIdCount = nextParsed.missingSourceIdCount;
+    }
+
+    const diff = diffOfficialBanks({
+      prevMeta: {
+        title: existing.title,
+        summary: existing.summary ?? "",
+        externalUrl: existing.externalUrl ?? null,
+      },
+      nextMeta: {
+        title: parsed.data.title,
+        summary: parsed.data.summary,
+        externalUrl: rawExternalUrl,
+      },
+      prevQuestions: prevLoaded.questions,
+      nextQuestions,
+      nextMissingSourceIdCount,
+    });
+
+    return jsonStatus(
+      c,
+      apiOk(
+        {
+          itemId: existing.itemId,
+          currentVersion: existing.version,
+          diff,
+        },
+        diff.hasAnyChange
+          ? "已完成变更对比"
+          : `当前提交与线上 v${existing.version} 完全一致，无需重复上传`
+      )
+    );
+  });
+
   app.post("/admin/catalog", async (c) => {
     const admin = await requireAdmin(c.req.raw);
     if (!admin.ok) return jsonStatus(c, admin.response, admin.status);
@@ -1351,26 +1458,93 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     if (!fileId && !parsed.data.payloadGzipBase64) {
       return jsonStatus(c, apiErr("VALIDATION_ERROR", "请提供题库文件"), 400);
     }
+
+    let incomingBytes: Buffer | null = null;
+    let incomingText: string | null = null;
+    let incomingCount: number | null = null;
+    let incomingSha: string | null = null;
     if (parsed.data.payloadGzipBase64) {
       const bytes = Buffer.from(parsed.data.payloadGzipBase64, "base64");
-      if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+      if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
         return jsonStatus(c, apiErr("VALIDATION_ERROR", "题库文件必须使用 gzip 压缩"), 400);
       }
       const payloadCheck = validateOfficialBankPayload(bytes);
-      if (payloadCheck.error) {
-        return jsonStatus(c, apiErr("VALIDATION_ERROR", payloadCheck.error), 400);
+      if (payloadCheck.error || payloadCheck.text === null) {
+        return jsonStatus(c, apiErr("VALIDATION_ERROR", payloadCheck.error ?? "题库内容无效"), 400);
       }
       const sha = sha256Hex(bytes);
       if (parsed.data.contentSha256 && parsed.data.contentSha256 !== sha) {
         return jsonStatus(c, apiErr("VALIDATION_ERROR", "官方题库内容 SHA-256 与声明不一致"), 400);
       }
-      resolvedSha256 = sha;
-      questionCount = payloadCheck.count;
-      byteLength = bytes.byteLength;
-      const prefix = officialFilePrefix(parsed.data.schoolId);
-      fileId = `${prefix}${sha.slice(0, 36 - prefix.length)}`;
-      await deps.store.putPrivateBlob(fileId, bytes, "official");
+      incomingBytes = bytes;
+      incomingText = payloadCheck.text;
+      incomingCount = payloadCheck.count;
+      incomingSha = sha;
     }
+
+    let reusedExistingBlob = false;
+    let auditDiffSummary: Record<string, unknown> | undefined;
+    if (existing) {
+      const prevLoaded = await loadExistingOfficialBankQuestions(existing);
+      if (!prevLoaded.ok) {
+        return jsonStatus(c, apiErr("INTERNAL_ERROR", prevLoaded.error), 503);
+      }
+      const nextParsed = incomingText !== null ? parseNormalizedOfficialQuestions(incomingText) : null;
+      if (nextParsed?.error) {
+        return jsonStatus(c, apiErr("VALIDATION_ERROR", nextParsed.error), 400);
+      }
+      const diff = diffOfficialBanks({
+        prevMeta: {
+          title: existing.title,
+          summary: existing.summary ?? "",
+          externalUrl: existing.externalUrl ?? null,
+        },
+        nextMeta: {
+          title: parsed.data.title,
+          summary: parsed.data.summary,
+          externalUrl: rawExternalUrl,
+        },
+        prevQuestions: prevLoaded.questions,
+        nextQuestions: nextParsed ? nextParsed.questions : null,
+        nextMissingSourceIdCount: nextParsed?.missingSourceIdCount ?? 0,
+      });
+      const scheduleOrActiveChanged =
+        existing.active !== parsed.data.active ||
+        (existing.startsAt ?? null) !== (startsAt ?? null) ||
+        (existing.endsAt ?? null) !== (endsAt ?? null);
+      if (!diff.hasAnyChange && !scheduleOrActiveChanged) {
+        return jsonStatus(
+          c,
+          apiErr(
+            "VALIDATION_ERROR",
+            `当前内容与线上 v${existing.version} 完全一致，无需重复上传`
+          ),
+          400
+        );
+      }
+      auditDiffSummary = {
+        metadataChanged: diff.metadataChanges.map((item) => item.field),
+        contentChanged: diff.contentChanged,
+        orderChanged: diff.orderChanged,
+        added: diff.summary.addedCount,
+        modified: diff.summary.modifiedCount,
+        removed: diff.summary.removedCount,
+        moved: diff.summary.movedCount,
+      };
+      if (incomingBytes && !diff.contentChanged && previousFileId) {
+        reusedExistingBlob = true;
+      }
+    }
+
+    if (incomingBytes && incomingSha && incomingCount !== null && !reusedExistingBlob) {
+      resolvedSha256 = incomingSha;
+      questionCount = incomingCount;
+      byteLength = incomingBytes.byteLength;
+      const prefix = officialFilePrefix(parsed.data.schoolId);
+      fileId = `${prefix}${incomingSha.slice(0, 36 - prefix.length)}`;
+      await deps.store.putPrivateBlob(fileId, incomingBytes, "official");
+    }
+
     const item: CatalogItemRecord = {
       itemId,
       schoolId: parsed.data.schoolId,
@@ -1401,7 +1575,12 @@ export function createCoreApiApp(deps: CoreApiDeps) {
             active: existing.active,
           })
         : null,
-      afterJson: JSON.stringify({ kind: item.kind, title: item.title, active: item.active }),
+      afterJson: JSON.stringify({
+        kind: item.kind,
+        title: item.title,
+        active: item.active,
+        ...(auditDiffSummary ? { diff: auditDiffSummary } : {}),
+      }),
       createdAt: nowIso,
     }).then(() => true, () => false);
     if (!committed) {
@@ -1414,7 +1593,12 @@ export function createCoreApiApp(deps: CoreApiDeps) {
         await deps.store.deletePrivateBlob(previousFileId).catch(() => undefined);
       }
     }
-    return jsonStatus(c, apiOk(item, existing ? "更新成功" : "发布成功"));
+    const successMsg = !existing
+      ? "发布成功"
+      : reusedExistingBlob
+        ? `题目内容无变化，已沿用原文件并更新题库信息至 v${item.version}`
+        : `更新成功（v${item.version}）`;
+    return jsonStatus(c, apiOk(item, successMsg));
   });
 
   app.post("/admin/catalog/:itemId/active", async (c) => {

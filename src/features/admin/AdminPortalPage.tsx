@@ -31,8 +31,10 @@ import { encodeOfficialBankPayload } from "./officialBankPayload";
 import type {
   AdminActionOutcome,
   AdminConnection,
+  AdminDiffOutcome,
   AdminTab,
   AuditLogItem,
+  CatalogDiffPreview,
   CatalogItemView,
   CreateInviteInput,
   GlobalUsageSummary,
@@ -353,6 +355,48 @@ export function AdminPortalPage() {
       return {
         ok: res.ok,
         message: res.message || "作废失败，请稍后重试",
+      };
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDiffOfficialBank = async (
+    input: PublishBankInput,
+    itemId: string
+  ): Promise<AdminDiffOutcome> => {
+    setBusy(true);
+    try {
+      const body: Record<string, unknown> = {
+        schoolId: SCHOOL_MANIFEST.schoolId,
+        title: input.title,
+        summary: input.summary,
+        externalUrl: input.externalUrl ?? null,
+      };
+      if (input.content) {
+        try {
+          body.payloadGzipBase64 = await encodeOfficialBankPayload(input.content);
+        } catch (error) {
+          return {
+            ok: false,
+            message:
+              error instanceof Error
+                ? error.message
+                : "题库压缩失败，请检查浏览器兼容性后重试",
+          };
+        }
+      }
+      const res = await adminFetch<CatalogDiffPreview>(
+        "POST",
+        `/admin/catalog/${encodeURIComponent(itemId)}/diff`,
+        body
+      );
+      if (res.ok && res.data) {
+        return { ok: true, message: res.message || "已完成变更对比", data: res.data };
+      }
+      return {
+        ok: false,
+        message: res.message || "变更对比失败，请确认后台服务已更新至最新版本",
       };
     } finally {
       setBusy(false);
@@ -703,6 +747,7 @@ export function AdminPortalPage() {
                     busy={busy || loading}
                     error={loadError}
                     onRetry={() => void loadAdminData()}
+                    onDiff={handleDiffOfficialBank}
                     onPublish={handlePublishOfficialBank}
                     onToggleActive={handleToggleCatalogActive}
                   />

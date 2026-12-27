@@ -94,11 +94,26 @@ export interface CreateInviteInput {
   note: string;
 }
 
+import type { OfficialBankDiffReport } from "../../../cloud/shared/officialBank";
+export type { OfficialBankDiffReport };
+
 export interface PublishBankInput {
   title: string;
   summary: string;
   content: string;
   externalUrl?: string | null;
+}
+
+export interface CatalogDiffPreview {
+  itemId: string;
+  currentVersion: number;
+  diff: OfficialBankDiffReport;
+}
+
+export interface AdminDiffOutcome {
+  ok: boolean;
+  message: string;
+  data?: CatalogDiffPreview | null;
 }
 
 export interface QuotaPolicyPatch {
