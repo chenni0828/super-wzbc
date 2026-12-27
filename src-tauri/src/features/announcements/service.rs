@@ -155,7 +155,7 @@ pub async fn get_public_feed(
     };
 
     let http = match reqwest::Client::builder()
-        .user_agent("SuperWZBC/0.3.4")
+        .user_agent("SuperWZBC/0.3.5")
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(15))
         .build()
