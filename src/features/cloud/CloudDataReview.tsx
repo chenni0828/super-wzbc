@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronUp, CloudDownload } from "lucide-react";
+import { ChevronDown, ChevronUp, CloudDownload, X } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField } from "../../shared/SelectField";
@@ -328,18 +328,34 @@ export function LoginReviewDialog({
     (item) => (choices[item.itemId] ?? "skip") !== "skip"
   ).length;
 
+  const buildConflictExpandedMap = () => {
+    const expanded: Record<string, boolean> = {};
+    for (const group of groupedItems) {
+      if (group.conflictCount > 0) expanded[group.id] = true;
+    }
+    return expanded;
+  };
+
   const selectPreset = (nextPreset: MacroPresetId) => {
     setPreset(nextPreset);
     if (nextPreset !== "use_remote_all") {
       setClearGuestAfterApply(false);
     }
     if (nextPreset === "custom") {
-      const allExpanded: Record<string, boolean> = {};
-      for (const group of groupedItems) allExpanded[group.id] = true;
-      setExpandedGroups(allExpanded);
+      const conflictExpanded = buildConflictExpandedMap();
+      if (Object.keys(conflictExpanded).length > 0) {
+        setExpandedGroups(conflictExpanded);
+      } else if (groupedItems.length <= 1 || preview.items.length <= 12) {
+        const allExpanded: Record<string, boolean> = {};
+        for (const group of groupedItems) allExpanded[group.id] = true;
+        setExpandedGroups(allExpanded);
+      } else {
+        setExpandedGroups({});
+      }
       return;
     }
     setChoices(computePresetChoices(preview.items, nextPreset, hasRemote));
+    setExpandedGroups(nextPreset === "smart_merge" ? buildConflictExpandedMap() : {});
   };
 
   const applyConflictBatch = (resolution: "keep_local" | "use_remote" | "keep_both") => {
@@ -405,13 +421,29 @@ export function LoginReviewDialog({
       onClose={onClose}
       disableDismiss={busy}
       variant={viewport === "mobile" ? "sheet" : "dialog"}
-      ariaLabel={title}
+      labelledBy="cloud-login-review-title"
+      panelClassName="cloud-review-dialog"
+      panelTestId="cloud-login-review-dialog"
     >
-      <div className="cloud-modal-inner cloud-review-modal" data-testid="cloud-login-review-dialog">
-        <div>
-          <h2 className="cloud-modal-title">{title}</h2>
-          <p className="cloud-modal-desc">{subtitle}</p>
+      <div className="shared-modal__head">
+        <div className="shared-modal__head-text">
+          <h2 id="cloud-login-review-title" className="shared-modal__title">
+            {title}
+          </h2>
+          <p className="shared-modal__subtitle">{subtitle}</p>
         </div>
+        <button
+          type="button"
+          className="shared-modal__close"
+          disabled={busy}
+          onClick={onClose}
+          aria-label="稍后处理"
+        >
+          <X size={18} strokeWidth={2} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="shared-modal__scroll cloud-review-scroll">
 
         {/* L1 空间概览对比卡 */}
         <div className="cloud-review-summary-grid" aria-label="两端数据概览">
@@ -747,37 +779,37 @@ export function LoginReviewDialog({
             })}
           </div>
         )}
+      </div>
 
-        <div className="cloud-actions cloud-actions--end" style={{ marginTop: 14 }}>
-          <button type="button" className="btn-secondary" disabled={busy} onClick={onClose}>
-            稍后处理
-          </button>
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={busy}
-            data-testid="cloud-review-apply-btn"
-            onClick={() => {
-              if (
-                preview.items.length > 0 &&
-                activeDecisionCount === 0 &&
-                !clearGuestAfterApply
-              ) {
-                onClose();
-                return;
-              }
-              onApply(
-                preview.items.map((item) => ({
-                  itemId: item.itemId,
-                  resolution: choices[item.itemId] ?? "skip",
-                })),
-                { clearGuestAfterApply }
-              );
-            }}
-          >
-            {primaryLabel}
-          </button>
-        </div>
+      <div className="shared-modal__actions cloud-actions cloud-actions--end cloud-review-actions">
+        <button type="button" className="btn-secondary" disabled={busy} onClick={onClose}>
+          稍后处理
+        </button>
+        <button
+          type="button"
+          className="btn-primary"
+          disabled={busy}
+          data-testid="cloud-review-apply-btn"
+          onClick={() => {
+            if (
+              preview.items.length > 0 &&
+              activeDecisionCount === 0 &&
+              !clearGuestAfterApply
+            ) {
+              onClose();
+              return;
+            }
+            onApply(
+              preview.items.map((item) => ({
+                itemId: item.itemId,
+                resolution: choices[item.itemId] ?? "skip",
+              })),
+              { clearGuestAfterApply }
+            );
+          }}
+        >
+          {primaryLabel}
+        </button>
       </div>
     </ModalSheet>
   );

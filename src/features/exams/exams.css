@@ -237,6 +237,7 @@
 
 /* L3 考试详情键值表 */
 .exam-detail-list {
+  flex-shrink: 0;
   margin: 0;
   padding: 0;
   display: flex;

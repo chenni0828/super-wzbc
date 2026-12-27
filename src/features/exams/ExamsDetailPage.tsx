@@ -668,45 +668,47 @@ export function ExamsDetailPage({
               </button>
             </div>
 
-            <dl className="exam-detail-list">
-              <div className="exam-detail-list__row">
-                <dt>考试时间</dt>
-                <dd className="tabular">
-                  {selectedExam.startsAt && selectedExam.endsAt
-                    ? formatShanghaiDateTimeRange(
-                        selectedExam.startsAt,
-                        selectedExam.endsAt
-                      )
-                    : "考试时间待公布"}
-                </dd>
-              </div>
-              <div className="exam-detail-list__row">
-                <dt>考场全称</dt>
-                <dd>
-                  {[selectedExam.campus, selectedExam.location]
-                    .filter(Boolean)
-                    .join(" ") || "--"}
-                </dd>
-              </div>
-              <div className="exam-detail-list__row">
-                <dt>考试方式</dt>
-                <dd>{selectedExam.examMethod ?? "--"}</dd>
-              </div>
-              <div className="exam-detail-list__row">
-                <dt>课程号</dt>
-                <dd className="tabular">{selectedExam.courseCode ?? "--"}</dd>
-              </div>
-              <div className="exam-detail-list__row">
-                <dt>重修标记</dt>
-                <dd>{selectedExam.retakeFlag ?? "--"}</dd>
-              </div>
-              {selectedExam.note && (
+            <div className="shared-modal__scroll">
+              <dl className="exam-detail-list">
                 <div className="exam-detail-list__row">
-                  <dt>备注</dt>
-                  <dd className="tabular">{selectedExam.note}</dd>
+                  <dt>考试时间</dt>
+                  <dd className="tabular">
+                    {selectedExam.startsAt && selectedExam.endsAt
+                      ? formatShanghaiDateTimeRange(
+                          selectedExam.startsAt,
+                          selectedExam.endsAt
+                        )
+                      : "考试时间待公布"}
+                  </dd>
                 </div>
-              )}
-            </dl>
+                <div className="exam-detail-list__row">
+                  <dt>考场全称</dt>
+                  <dd>
+                    {[selectedExam.campus, selectedExam.location]
+                      .filter(Boolean)
+                      .join(" ") || "--"}
+                  </dd>
+                </div>
+                <div className="exam-detail-list__row">
+                  <dt>考试方式</dt>
+                  <dd>{selectedExam.examMethod ?? "--"}</dd>
+                </div>
+                <div className="exam-detail-list__row">
+                  <dt>课程号</dt>
+                  <dd className="tabular">{selectedExam.courseCode ?? "--"}</dd>
+                </div>
+                <div className="exam-detail-list__row">
+                  <dt>重修标记</dt>
+                  <dd>{selectedExam.retakeFlag ?? "--"}</dd>
+                </div>
+                {selectedExam.note && (
+                  <div className="exam-detail-list__row">
+                    <dt>备注</dt>
+                    <dd className="tabular">{selectedExam.note}</dd>
+                  </div>
+                )}
+              </dl>
+            </div>
           </>
         )}
       </ModalSheet>

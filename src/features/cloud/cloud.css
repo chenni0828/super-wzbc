@@ -494,28 +494,16 @@
   border-radius: var(--radius-control);
   border: 1px solid var(--border-default);
   background-color: var(--bg-canvas);
+  color: var(--ink-primary);
   text-align: left;
   transition:
     border-color var(--transition-fast),
-    background-color var(--transition-fast);
+    background-color var(--transition-fast),
+    color var(--transition-fast);
 }
 
-.cloud-mode-choice:hover:not(:disabled) {
+.cloud-mode-choice:hover:not(:disabled):not(.is-selected) {
   border-color: var(--border-strong);
-}
-
-.cloud-mode-choice.is-selected {
-  border-color: var(--border-strong);
-  background-color: var(--bg-selected);
-}
-
-.cloud-mode-choice--critical.is-selected {
-  border-color: var(--signal-critical);
-  background-color: var(--bg-canvas);
-}
-
-.cloud-mode-choice--critical .cloud-mode-choice__title {
-  color: var(--signal-critical);
 }
 
 .cloud-mode-choice__title {
@@ -528,6 +516,40 @@
   font-size: var(--text-sm);
   color: var(--ink-secondary);
   line-height: 1.5;
+}
+
+.cloud-mode-choice.is-selected {
+  border-color: var(--bg-selected);
+  background-color: var(--bg-selected);
+  color: var(--ink-on-selected);
+}
+
+.cloud-mode-choice.is-selected .cloud-mode-choice__title {
+  color: var(--ink-on-selected);
+}
+
+.cloud-mode-choice.is-selected .cloud-mode-choice__desc {
+  color: var(--ink-on-selected);
+  opacity: 0.82;
+}
+
+.cloud-mode-choice--critical .cloud-mode-choice__title {
+  color: var(--signal-critical);
+}
+
+.cloud-mode-choice--critical.is-selected {
+  border-color: var(--signal-critical);
+  background-color: var(--signal-critical-bg);
+  color: var(--ink-primary);
+}
+
+.cloud-mode-choice--critical.is-selected .cloud-mode-choice__title {
+  color: var(--signal-critical);
+}
+
+.cloud-mode-choice--critical.is-selected .cloud-mode-choice__desc {
+  color: var(--ink-secondary);
+  opacity: 1;
 }
 
 .cloud-confirm-check {
@@ -698,9 +720,16 @@
   gap: var(--space-2);
   max-height: 220px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.cloud-finding-list > * {
+  flex-shrink: 0;
 }
 
 .cloud-finding-item {
+  flex-shrink: 0;
   position: relative;
   overflow: hidden;
   padding: 10px 12px 10px 15px;
@@ -789,8 +818,17 @@
   border-color: var(--border-strong);
 }
 
-.cloud-review-modal {
+.shared-modal-panel--dialog.cloud-review-dialog {
+  max-width: 520px;
+}
+
+.shared-modal__scroll.cloud-review-scroll {
   gap: var(--space-3);
+}
+
+.cloud-review-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
 }
 
 .cloud-review-summary-grid {
@@ -854,12 +892,14 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  max-height: 320px;
-  overflow-y: auto;
-  padding-right: 2px;
+}
+
+.cloud-review-groups > * {
+  flex-shrink: 0;
 }
 
 .cloud-review-group {
+  flex-shrink: 0;
   border-radius: var(--radius-control);
   background-color: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -1022,7 +1062,8 @@
   }
 
   .cloud-summary__action .cloud-actions > button,
-  .cloud-modal-inner .cloud-actions > button {
+  .cloud-modal-inner .cloud-actions > button,
+  .cloud-review-actions > button {
     flex: 1 1 auto;
   }
 }
