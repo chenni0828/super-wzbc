@@ -410,7 +410,7 @@ export function SyncSettingsPage({
                   </div>
                 </div>
                 {toggle("questionBank", "题库与学习进度", "包括收藏、笔记、错题、复习计划和模拟考试。")}
-                {!isWeb && toggle("preferences", "应用偏好", "主题设置仅保存在本机。")}
+                {toggle("preferences", "个性化设置", "同步导航栏的功能入口与顺序。主题仅保存在本机。")}
               </section>
               {!isWeb && (caps.schedule || caps.exams || caps.tasks || caps.electricity || caps.librarySeat) && (
                 <section className="sync-card">

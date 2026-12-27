@@ -148,10 +148,40 @@ pub(super) fn changes(
             continue;
         }
         let old = index.entry(path.clone()).or_default();
-        if keys.is_empty() {
-            if path == "preferences" && old.is_empty() && value.as_object().is_some_and(|o| o.is_empty()) {
+        if path == "preferences" {
+            let map = value
+                .as_object()
+                .ok_or_else(|| "无效的偏好设置 preferences".to_string())?;
+            if old.len() == 1 {
+                if let Some(legacy_hash) = old.get("[]").cloned() {
+                    if digest(value) == legacy_hash {
+                        let mut migrated = BTreeMap::new();
+                        for (k, v) in map {
+                            migrated.insert(k.clone(), digest(v));
+                        }
+                        *old = migrated;
+                        continue;
+                    }
+                }
+            }
+            if map.is_empty() && old.is_empty() {
                 continue;
             }
+            old.remove("[]");
+            let mut changed_prefs = serde_json::Map::new();
+            for (k, v) in map {
+                let hash = digest(v);
+                if old.get(k) != Some(&hash) {
+                    changed_prefs.insert(k.clone(), v.clone());
+                    old.insert(k.clone(), hash);
+                }
+            }
+            if !changed_prefs.is_empty() {
+                values.insert(path.clone(), Value::Object(changed_prefs));
+            }
+            continue;
+        }
+        if keys.is_empty() {
             let hash = digest(value);
             if old.get("[]") != Some(&hash) {
                 values.insert(path.clone(), value.clone());

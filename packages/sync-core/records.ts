@@ -64,6 +64,44 @@ export async function diffRecords(
     if (bundle.questionBankIncluded === false && fields.length && !path.includes(".") && path !== "countdowns") continue;
     const prior = previous[path] ?? {};
     const next: Record<string, string> = {};
+    if (path === "preferences") {
+      if (!isObject(value)) throw new Error("无效的偏好设置 " + path);
+      const entries = Object.entries(value);
+      const priorKeys = Object.keys(prior);
+      const legacyWholeDigest =
+        priorKeys.length === 1 && prior["[]"] !== undefined
+          ? prior["[]"]
+          : undefined;
+      if (legacyWholeDigest !== undefined) {
+        const wholeDigest = await hash(value);
+        if (wholeDigest === legacyWholeDigest) {
+          for (const [prefKey, prefVal] of entries) {
+            next[prefKey] = await hash(prefVal);
+          }
+          index[path] = next;
+          continue;
+        }
+      }
+      if (entries.length === 0 && priorKeys.length === 0) {
+        continue;
+      }
+      const nextPrefs: Record<string, string> = { ...prior };
+      delete nextPrefs["[]"];
+      const changedPrefs: Bundle = {};
+      for (const [prefKey, prefVal] of entries) {
+        if (prefVal === undefined) continue;
+        const digest = await hash(prefVal);
+        if (nextPrefs[prefKey] !== digest) {
+          changedPrefs[prefKey] = prefVal;
+          nextPrefs[prefKey] = digest;
+        }
+      }
+      if (Object.keys(changedPrefs).length > 0) {
+        changes.values[path] = changedPrefs;
+      }
+      index[path] = nextPrefs;
+      continue;
+    }
     if (!fields.length) {
       const digest = await hash(value);
       if (prior["[]"] !== digest) changes.values[path] = value;

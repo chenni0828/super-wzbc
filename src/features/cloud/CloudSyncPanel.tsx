@@ -31,7 +31,7 @@ export function CloudSyncPanel({
   const scope = [
     "倒计时", prefs.questionBank && "题库与学习进度", prefs.schedule && "课表", prefs.exams && "考试",
     prefs.tasks && "学习通待办", prefs.electricitySummary && "电费摘要",
-    prefs.librarySeatSummary && "座位摘要", prefs.preferences && "应用偏好",
+    prefs.librarySeatSummary && "座位摘要", prefs.preferences && "个性化设置",
   ].filter(Boolean).join("、");
   const action = () => {
     if (unknown) return { title: "暂时无法确认云端版本", label: "重新检查", run: onRefresh,

@@ -6,7 +6,9 @@ import { createAppwriteClient } from "../lib/appwrite";
 import type { ApiCode, ApiResponse } from "./contracts";
 import { SCHOOL_MANIFEST } from "./schoolConfig";
 import {
+  formatNavigationPinnedSummary,
   isPlainObject,
+  isValidNavigationPreferencePayload,
   MOBILE_PINNED_LIMIT,
   NAV_DESKTOP_PREF_KEY,
   NAV_MOBILE_PREF_KEY,
@@ -478,6 +480,31 @@ function decodeWebSpace(raw: string): WebSpaceStore {
   }
 }
 
+function isLocalOnlyWebPrefKey(key: string): boolean {
+  return (
+    key.startsWith("cloud.") ||
+    key === "sync.cloud_scope_prefs" ||
+    key === "theme" ||
+    key === "app.theme" ||
+    key === "superwzbc.theme"
+  );
+}
+
+function isWebNavigationPrefKey(key: string): boolean {
+  return key === NAV_MOBILE_PREF_KEY || key === NAV_DESKTOP_PREF_KEY;
+}
+
+function exportableWebPreferences(space: WebSpaceStore): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!isPlainObject(space.preferences)) return out;
+  for (const key of Object.keys(space.preferences).sort()) {
+    if (isLocalOnlyWebPrefKey(key)) continue;
+    const val = space.preferences[key];
+    if (val !== undefined) out[key] = val;
+  }
+  return out;
+}
+
 function buildWebNavigationSnapshot(
   spaceId: string,
   space: WebSpaceStore
@@ -502,6 +529,15 @@ function buildWebNavigationSnapshot(
     mobile: buildSlot(NAV_MOBILE_PREF_KEY),
     desktop: buildSlot(NAV_DESKTOP_PREF_KEY),
   };
+}
+
+function extractWebNavPreview(bundle: Bundle, key: string): string[] | null {
+  if (!isPlainObject(bundle.preferences)) return null;
+  if (!Object.prototype.hasOwnProperty.call(bundle.preferences, key)) return null;
+  const parsed = parseStoredNavigationValue(bundle.preferences[key]);
+  return parsed.state === "valid" || parsed.state === "unsupported"
+    ? parsed.pinned
+    : null;
 }
 
 function loadSpace(spaceId: string): WebSpaceStore {
@@ -1131,7 +1167,8 @@ function normalizeBackupQuestion(
 function restoreWebBundle(
   space: WebSpaceStore,
   bundle: Record<string, unknown>,
-  mode: string
+  mode: string,
+  applyPreferences = true
 ): { banks: number; questions: number; events: number; courses: number } {
   const overwrite = mode === "overwrite";
   const banksRaw = Array.isArray(bundle.banks) ? bundle.banks : [];
@@ -1418,6 +1455,22 @@ function restoreWebBundle(
           .map((item) => item.question.id),
         items,
       };
+    }
+  }
+
+  if (applyPreferences && isPlainObject(bundle.preferences)) {
+    for (const [prefKey, prefVal] of Object.entries(bundle.preferences)) {
+      if (prefVal === undefined || isLocalOnlyWebPrefKey(prefKey)) continue;
+      if (isWebNavigationPrefKey(prefKey) && !isValidNavigationPreferencePayload(prefVal)) {
+        continue;
+      }
+      const hasExisting = Object.prototype.hasOwnProperty.call(space.preferences, prefKey);
+      if (overwrite || !hasExisting) {
+        space.preferences[prefKey] = structuredClone(prefVal);
+        space.preferenceRevisions[prefKey] =
+          Number(space.preferenceRevisions[prefKey] ?? 0) + 1;
+        space.preferenceUpdatedAt[prefKey] = String(bundle.exportedAt ?? nowIso());
+      }
     }
   }
 
@@ -2257,6 +2310,7 @@ interface WebHead {
   profile?: { userId: string; schoolId: string; email: string; isAdmin?: boolean; displayName?: string };
   head?: { headVersion: number; backupRefs: CloudStatusOverview["backups"] } | null;
   recordDeltaVersion?: number;
+  preferencesMergeVersion?: number;
   quota?: CloudStatusOverview["quota"];
   officialBanks?: CloudStatusOverview["officialBanks"];
 }
@@ -2614,7 +2668,7 @@ function webSpaceSummary(space: WebSpaceStore): CloudSpaceDataSummary {
 }
 
 const webSkip = new Set(Object.keys(keys).filter(path =>
-  path.includes(".") || ["bankExamLinks", "preferences", "electricitySummary", "librarySeatSummary"].includes(path)
+  path.includes(".") || ["bankExamLinks", "electricitySummary", "librarySeatSummary"].includes(path)
 ));
 
 function eventRecord(event: StoredLearningEvent) {
@@ -2660,12 +2714,21 @@ function webFullBackupPayload(meta: WebGlobalMeta, space: WebSpaceStore): Bundle
     tasks: prefs.tasks ? space.campusReplicas.tasks : null,
     electricitySummary: prefs.electricitySummary ? space.campusReplicas.electricitySummary : null,
     librarySeatSummary: prefs.librarySeatSummary ? space.campusReplicas.librarySeatSummary : null,
-    preferences: null,
+    preferences: prefs.preferences ? exportableWebPreferences(space) : null,
   };
 }
 
 async function webIndex(meta: WebGlobalMeta, space: WebSpaceStore, all = false) {
-  const snapshot = all ? { ...space, cloudPreferences: { ...space.cloudPreferences, questionBank: true } } : space;
+  const snapshot = all
+    ? {
+        ...space,
+        cloudPreferences: {
+          ...space.cloudPreferences,
+          questionBank: true,
+          preferences: true,
+        },
+      }
+    : space;
   return (await diffRecords(webFullBackupPayload(meta, snapshot), {}, webHash, [], webSkip)).index;
 }
 
@@ -2697,15 +2760,33 @@ function webHasAnyData(space: WebSpaceStore): boolean {
     space.campusReplicas.exams !== null ||
     space.campusReplicas.tasks !== null ||
     space.campusReplicas.electricitySummary !== null ||
-    space.campusReplicas.librarySeatSummary !== null
+    space.campusReplicas.librarySeatSummary !== null ||
+    Object.keys(exportableWebPreferences(space)).length > 0
   );
 }
 
 async function webUnsyncedCount(meta: WebGlobalMeta, space: WebSpaceStore, all = true): Promise<number> {
-  const scope = all ? { ...space, cloudPreferences: { ...space.cloudPreferences, questionBank: true } } : space;
+  const scope = all
+    ? {
+        ...space,
+        cloudPreferences: {
+          ...space.cloudPreferences,
+          questionBank: true,
+          preferences: true,
+        },
+      }
+    : space;
   const { changes } = await diffRecords(webFullBackupPayload(meta, scope), space.recordIndex ?? {}, webHash, [], webSkip);
+  let valueCount = 0;
+  for (const [key, val] of Object.entries(changes.values)) {
+    if (key === "preferences" && isPlainObject(val)) {
+      valueCount += Object.keys(val).length;
+    } else {
+      valueCount += 1;
+    }
+  }
   return [...Object.values(changes.upsert), ...Object.values(changes.remove)]
-    .reduce((count, rows) => count + rows.length, 0) + Object.keys(changes.values).length;
+    .reduce((count, rows) => count + rows.length, 0) + valueCount;
 }
 
 async function webHash(value: unknown): Promise<string> {
@@ -2811,7 +2892,8 @@ async function submitWebChanges(
   }
   const result = await readWebHead(meta);
   if (!result.ok || !result.data) return err(result.code, result.message);
-  const { head, quota, recordDeltaVersion } = result.data;
+  const { head, quota, recordDeltaVersion, preferencesMergeVersion } = result.data;
+  const supportsPrefsMerge = (preferencesMergeVersion ?? 0) >= 1;
   const version = head?.headVersion ?? 0;
   const latest = head?.backupRefs[0];
   const initial = !latest;
@@ -2893,6 +2975,12 @@ async function submitWebChanges(
       space.lastPayloadHash = fingerprint;
       saveSpace(spaceId, space);
       return skip("没有需要上传的改动，未消耗额度");
+    }
+    if (!initial && delta.changes.values.preferences !== undefined && !supportsPrefsMerge) {
+      return err(
+        "VALIDATION_ERROR",
+        "云服务尚未支持个性化设置按键合并，已保留本机改动，请待云服务升级后再同步"
+      );
     }
     payload = initial ? full : { ...common, kind, ...delta.changes };
     const changed = delta.changes.upsert;
@@ -3005,7 +3093,8 @@ function removeWebBank(space: WebSpaceStore, id: string) {
 
 async function buildWebReviewItems(
   guest: WebSpaceStore,
-  account: WebSpaceStore
+  account: WebSpaceStore,
+  includePreferences = true
 ): Promise<LoginReviewItem[]> {
   const items: LoginReviewItem[] = [];
   const accountBanks = new Map(
@@ -3075,6 +3164,56 @@ async function buildWebReviewItems(
         : [],
       recommended: "skip",
     });
+  }
+  if (includePreferences) {
+    for (const prefKey of [NAV_MOBILE_PREF_KEY, NAV_DESKTOP_PREF_KEY] as const) {
+      const hasLocal =
+        isPlainObject(guest.preferences) &&
+        Object.prototype.hasOwnProperty.call(guest.preferences, prefKey);
+      if (!hasLocal) continue;
+      const localVal = guest.preferences[prefKey];
+      const localParsed = parseStoredNavigationValue(localVal);
+      if (localParsed.state !== "valid" && localParsed.state !== "unsupported") {
+        continue;
+      }
+      const hasRemote =
+        isPlainObject(account.preferences) &&
+        Object.prototype.hasOwnProperty.call(account.preferences, prefKey);
+      const remoteVal = hasRemote ? account.preferences[prefKey] : undefined;
+      const remoteParsed = hasRemote
+        ? parseStoredNavigationValue(remoteVal)
+        : null;
+      const validRemote =
+        remoteParsed &&
+        (remoteParsed.state === "valid" || remoteParsed.state === "unsupported");
+      const localHash = await webHash(localVal);
+      const remoteHash = validRemote ? await webHash(remoteVal) : null;
+      if (remoteHash === localHash) continue;
+      items.push({
+        itemId: `local:navigation_layout:${prefKey}`,
+        category: "navigation_layout",
+        entityId: prefKey,
+        title: prefKey === NAV_MOBILE_PREF_KEY ? "窄屏导航布局" : "宽屏导航布局",
+        sourceSpace: "local",
+        status: validRemote ? "different" : "local_only",
+        localUpdatedAt: guest.preferenceUpdatedAt?.[prefKey] ?? null,
+        remoteUpdatedAt: validRemote
+          ? (account.preferenceUpdatedAt?.[prefKey] ?? null)
+          : null,
+        localHash,
+        remoteHash,
+        fields: validRemote
+          ? [
+              {
+                field: "navigationLayout",
+                local: formatNavigationPinnedSummary(localParsed.pinned),
+                remote: formatNavigationPinnedSummary(remoteParsed.pinned),
+              },
+            ]
+          : [],
+        recommended: "skip",
+      });
+    }
   }
   return items;
 }
@@ -4558,7 +4697,11 @@ async function handleWebCommandInner<T>(
         session: meta.session,
         hasUnclaimedLocalData:
           spaceId !== "local" &&
-          (localSpace.banks.some((b) => !b.deletedAt) || localSpace.countdowns.length > 0),
+          (localSpace.banks.some((b) => !b.deletedAt) ||
+            localSpace.countdowns.length > 0 ||
+            Object.keys(exportableWebPreferences(localSpace)).some((k) =>
+              isWebNavigationPrefKey(k)
+            )),
         hasLocalData: webHasAnyData(space),
         syncPreferences: space.cloudPreferences,
         localCloudVersion: space.cloudVersion,
@@ -4628,10 +4771,11 @@ async function handleWebCommandInner<T>(
         remote = emptySpace();
         fileId = ref.fileId;
         remote.cloudVersion = res.data.head.headVersion;
-        restoreWebBundle(remote, await readWebBackup(meta, ref, remote.cloudVersion), "overwrite");
+        restoreWebBundle(remote, await readWebBackup(meta, ref, remote.cloudVersion), "overwrite", true);
         replayWebStudy(remote);
-        const local = await buildWebReviewItems(account, remote);
-        const onlyRemote = (await buildWebReviewItems(remote, account)).filter(item => item.status === "local_only");
+        const includePrefs = account.cloudPreferences.preferences;
+        const local = await buildWebReviewItems(account, remote, includePrefs);
+        const onlyRemote = (await buildWebReviewItems(remote, account, includePrefs)).filter(item => item.status === "local_only");
         items = local.map(item => ({
           ...item, itemId: item.itemId.replace(/^local:/, "account:"), sourceSpace: "account",
           recommended: item.status === "local_only" ? "keep_local" : "skip",
@@ -4736,12 +4880,38 @@ async function handleWebCommandInner<T>(
           if (choice === "use_remote") account.countdowns = account.countdowns.filter(c => c.id !== countdown.id);
           restoreWebBundle(account, { countdowns: [countdown] }, "copy");
           if (!remote) guest.countdowns = guest.countdowns.filter(c => c.id !== countdown.id);
+        } else if (item.category === "navigation_layout") {
+          if (choice === "keep_both") {
+            return err("VALIDATION_ERROR", "导航布局不支持保留双份，请选择保留本机或采用云端");
+          }
+          const prefKey = item.entityId;
+          const sourceVal = from.preferences?.[prefKey];
+          if (sourceVal === undefined || !isValidNavigationPreferencePayload(sourceVal)) {
+            return err("VALIDATION_ERROR", "待合并的导航布局不存在或格式无效");
+          }
+          account.preferences[prefKey] = structuredClone(sourceVal);
+          account.preferenceRevisions[prefKey] =
+            Number(account.preferenceRevisions[prefKey] ?? 0) + 1;
+          account.preferenceUpdatedAt[prefKey] = nowIso();
+          if (!remote) {
+            delete guest.preferences[prefKey];
+            delete guest.preferenceRevisions[prefKey];
+            delete guest.preferenceUpdatedAt[prefKey];
+          }
         }
       }
       if (remote && complete && seen.size === prepared.items.length) {
         account.campusReplicas = remote.campusReplicas;
         delete account.pendingCommit;
-        account.recordIndex = retainWebKeys(await webIndex(meta, remote, true), await webIndex(meta, account, true));
+        const remoteIndex = await webIndex(meta, remote, true);
+        const nextIndex = retainWebKeys(
+          structuredClone(remoteIndex),
+          await webIndex(meta, account, true)
+        );
+        if (remoteIndex.preferences) {
+          nextIndex.preferences = { ...remoteIndex.preferences };
+        }
+        account.recordIndex = nextIndex;
         account.cloudVersion = remote.cloudVersion;
         account.lastPayloadHash = null;
         account.conflicts = [];
@@ -4879,6 +5049,15 @@ async function handleWebCommandInner<T>(
       for (const [id, session] of Object.entries(guest.examSessions)) {
         if (!space.examSessions[id]) space.examSessions[id] = session;
       }
+      for (const [prefKey, prefVal] of Object.entries(exportableWebPreferences(guest))) {
+        if (!Object.prototype.hasOwnProperty.call(space.preferences, prefKey)) {
+          space.preferences[prefKey] = structuredClone(prefVal);
+          space.preferenceRevisions[prefKey] =
+            Number(space.preferenceRevisions[prefKey] ?? 0) + 1;
+          space.preferenceUpdatedAt[prefKey] =
+            guest.preferenceUpdatedAt?.[prefKey] ?? nowIso();
+        }
+      }
       space.campusReplicas = {
         syncedAt: space.campusReplicas.syncedAt ?? guest.campusReplicas.syncedAt,
         schedule: space.campusReplicas.schedule ?? guest.campusReplicas.schedule,
@@ -4988,6 +5167,8 @@ async function handleWebCommandInner<T>(
             : 0,
           hasElectricitySummary: Boolean(bundle.electricitySummary),
           hasLibrarySeatSummary: Boolean(bundle.librarySeatSummary),
+          navigationMobilePinned: extractWebNavPreview(bundle, NAV_MOBILE_PREF_KEY),
+          navigationDesktopPinned: extractWebNavPreview(bundle, NAV_DESKTOP_PREF_KEY),
           schoolMatches,
         };
         return ok(preview as T, "备份校验通过");
@@ -4999,10 +5180,11 @@ async function handleWebCommandInner<T>(
           `备份归属学校（${schoolId}）与当前应用（${SCHOOL_MANIFEST.schoolId}）不一致`
         );
       }
+      const applyPrefs = space.cloudPreferences.preferences;
       let restored: { banks: number; questions: number; events: number; courses: number };
       try {
         restored = resolution === "keep_local" ? { banks: 0, questions: 0, events: 0, courses: 0 }
-          : restoreWebBundle(space, bundle, mode);
+          : restoreWebBundle(space, bundle, mode, applyPrefs);
       } catch (error) {
         return err(
           "BACKUP_INVALID",
@@ -5012,9 +5194,17 @@ async function handleWebCommandInner<T>(
       if (restored.events) replayWebStudy(space);
       if (conflict && resolution !== "keep_remote") {
         const remote = emptySpace();
-        restoreWebBundle(remote, bundle, "overwrite");
+        restoreWebBundle(remote, bundle, "overwrite", true);
         replayWebStudy(remote);
-        space.recordIndex = retainWebKeys(await webIndex(meta, remote, true), await webIndex(meta, space, true));
+        const remoteIdx = await webIndex(meta, remote, true);
+        const nextIdx = retainWebKeys(
+          structuredClone(remoteIdx),
+          await webIndex(meta, space, true)
+        );
+        if (remoteIdx.preferences) {
+          nextIdx.preferences = { ...remoteIdx.preferences };
+        }
+        space.recordIndex = nextIdx;
         space.cloudVersion = version;
         space.lastPayloadHash = null;
         delete space.pendingCommit;
@@ -5023,7 +5213,14 @@ async function handleWebCommandInner<T>(
         space.cloudVersion = version;
         const includesStudy = bundle.questionBankIncluded === true ||
           (bundle.questionBankIncluded !== false && !!(banksArr.length || questionsArr.length || eventsArr.length));
-        const restoredScope = { ...space, cloudPreferences: { ...space.cloudPreferences, questionBank: includesStudy } };
+        const restoredScope = {
+          ...space,
+          cloudPreferences: {
+            ...space.cloudPreferences,
+            questionBank: includesStudy,
+            preferences: applyPrefs && bundle.preferences != null,
+          },
+        };
         space.recordIndex = await webIndex(meta, restoredScope);
         space.lastPayloadHash = await webFullBackupFingerprint(meta, restoredScope);
       } else {

@@ -462,7 +462,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
           !(await verifyProgressOnlyHead(deps.store, head))) {
         return jsonStatus(c, apiErr("BACKUP_INVALID", "云端恢复点清单损坏，已暂停同步以保护数据"), 400);
       }
-      return jsonStatus(c, apiOk({ profile, head, recordDeltaVersion: 1, quota: { maxChunkBytes: policy.maxChunkBytes } }));
+      return jsonStatus(c, apiOk({ profile, head, recordDeltaVersion: 1, preferencesMergeVersion: 1, quota: { maxChunkBytes: policy.maxChunkBytes } }));
     }
     const dateKey = beijingDateKey(now);
     const period = billingCycleKey(now);
@@ -506,6 +506,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
         },
         head,
         recordDeltaVersion: 1,
+        preferencesMergeVersion: 1,
         quota: {
           dateKey,
           fullUsed: usage.fullCount,

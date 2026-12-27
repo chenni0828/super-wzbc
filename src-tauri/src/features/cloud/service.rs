@@ -8,7 +8,7 @@ use crate::features::cloud::models::{
     OfficialBankDownload, SensitiveScanFinding, SyncConflictView, UpdateMcpGrantInput,
 };
 use crate::features::cloud::packager::{
-    apply_restore_bundle_on_tx, assert_no_forbidden_payload_fields,
+    apply_restore_bundle_with_options_on_tx, assert_no_forbidden_payload_fields,
     build_full_whitelist_bundle_on_conn, build_mcp_snapshot_on_conn,
     create_pre_restore_safety_snapshot, decode_and_verify_backup, pack_gzip_payload_with_limit,
     scan_free_text_sensitive_findings, scan_sensitive_rows,
@@ -162,7 +162,9 @@ fn has_claimable_guest_data(conn: &Connection) -> Result<bool, String> {
              OR EXISTS(SELECT 1 FROM schedule_courses WHERE owner_space_id='local')
              OR EXISTS(SELECT 1 FROM schedule_unscheduled_courses WHERE owner_space_id='local')
              OR EXISTS(SELECT 1 FROM exam_items WHERE owner_space_id='local')
-             OR EXISTS(SELECT 1 FROM task_items WHERE owner_space_id='local')",
+             OR EXISTS(SELECT 1 FROM task_items WHERE owner_space_id='local')
+             OR EXISTS(SELECT 1 FROM app_preferences
+                 WHERE owner_space_id='local' AND pref_key IN ('navigationMobileV1', 'navigationDesktopV1'))",
         [], |r| r.get(0)
     ).map_err(|e| e.to_string())
 }
@@ -968,6 +970,9 @@ async fn submit_changes(
     let latest = head_data["head"]["backupRefs"].as_array().and_then(|items| items.first());
     let initial = latest.is_none() && (head_data["head"].is_null()
         || head_data["head"]["backupRefs"].is_array());
+    let supports_prefs_merge = head_data["preferencesMergeVersion"]
+        .as_u64()
+        .is_some_and(|v| v >= 1);
     if head_data["recordDeltaVersion"].as_u64() != Some(1) {
         return ApiResponse::validation_error("云服务尚未支持增量同步，已保留本机改动");
     }
@@ -1201,6 +1206,11 @@ async fn submit_changes(
                 }
                 return skipped_sync(lane, effective_version, "没有需要上传的改动");
             };
+            if patch["values"].get("preferences").is_some() && !supports_prefs_merge {
+                return ApiResponse::validation_error(
+                    "云服务尚未支持个性化设置按键合并，已保留本机改动，请待云服务升级后再同步",
+                );
+            }
             wire_kind = "record_delta";
             changed_payload = Some(patch);
         }
@@ -1581,7 +1591,14 @@ pub async fn resolve_conflict(
         }
         if resolution != "keep_local" {
             let mode = if overwrite { "overwrite" } else { "copy" };
-            apply_restore_bundle_on_tx(tx, &bundle, mode, safety)?;
+            let sync_prefs = load_cloud_preferences_on_conn(tx)?;
+            apply_restore_bundle_with_options_on_tx(
+                tx,
+                &bundle,
+                mode,
+                safety,
+                sync_prefs.preferences,
+            )?;
             if !bundle.learning_events.is_empty() {
                 super::progress::replay_states_on_conn(tx)?;
             }
@@ -1806,7 +1823,14 @@ pub async fn execute_restore(
             if quick && !was_empty {
                 return Err("下载期间本机新增了数据，请先核对差异".into());
             }
-            let res = apply_restore_bundle_on_tx(tx, &bundle, &mode_owned, safety_path)?;
+            let sync_prefs = load_cloud_preferences_on_conn(tx)?;
+            let res = apply_restore_bundle_with_options_on_tx(
+                tx,
+                &bundle,
+                &mode_owned,
+                safety_path,
+                sync_prefs.preferences,
+            )?;
             if !bundle.learning_events.is_empty() {
                 super::progress::replay_states_on_conn(tx)?;
             }

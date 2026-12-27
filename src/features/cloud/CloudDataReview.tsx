@@ -17,6 +17,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   schedule_unscheduled: "未排课课程",
   campus_exam: "考试安排",
   task: "待办任务",
+  navigation_layout: "个性化设置",
 };
 
 const STATUS_LABELS: Record<string, string> = {
@@ -45,6 +46,7 @@ const FIELD_LABELS: Record<string, string> = {
   endsAt: "结束时间",
   status: "状态",
   dueAt: "截止时间",
+  navigationLayout: "导航入口",
 };
 
 const GUEST_LOCAL_ONLY_OPTIONS = [
@@ -74,13 +76,25 @@ const ACCOUNT_REMOTE_ONLY_OPTIONS = [
   { value: "skip", label: "暂不下载" },
 ];
 
+const ACCOUNT_DIFFERENT_SINGLE_CHOICE_OPTIONS = [
+  { value: "skip", label: "暂不处理" },
+  { value: "keep_local", label: "保留本机" },
+  { value: "use_remote", label: "采用云端" },
+];
+
 export function guestDecisionOptions(item: LoginReviewItem) {
+  if (item.category === "navigation_layout") {
+    return GUEST_LOCAL_ONLY_OPTIONS;
+  }
   return item.status === "different" ? GUEST_CONFLICT_OPTIONS : GUEST_LOCAL_ONLY_OPTIONS;
 }
 
 function accountDecisionOptions(item: LoginReviewItem) {
   if (item.status === "local_only") return ACCOUNT_LOCAL_ONLY_OPTIONS;
   if (item.status === "remote_only") return ACCOUNT_REMOTE_ONLY_OPTIONS;
+  if (item.category === "navigation_layout") {
+    return ACCOUNT_DIFFERENT_SINGLE_CHOICE_OPTIONS;
+  }
   return ACCOUNT_DIFFERENT_OPTIONS;
 }
 

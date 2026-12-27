@@ -1,7 +1,9 @@
 use super::models::{CloudSyncBundle, ExecuteRestoreResult};
+use crate::features::navigation::repository::{
+    is_local_only_pref_key, is_navigation_pref_key, is_valid_navigation_pref_value,
+};
 use crate::features::question_bank::models::{QuestionAnswer, QuestionOption};
 use crate::features::schedule::repository as schedule;
-use crate::features::sync_center::repository::CLOUD_PREFS_KEY;
 use crate::shared::db::active_owner_space_id;
 use crate::shared::school::active_school_manifest;
 use crate::shared::time::now_iso_shanghai;
@@ -194,7 +196,11 @@ fn restore_exams(
 }
 
 fn restore_personal_and_campus(
-    tx: &Transaction<'_>, bundle: &CloudSyncBundle, space: &str, overwrite: bool,
+    tx: &Transaction<'_>,
+    bundle: &CloudSyncBundle,
+    space: &str,
+    overwrite: bool,
+    apply_preferences: bool,
 ) -> Result<(), String> {
     if overwrite {
         clear_category(tx, space, &["countdown_items"])?;
@@ -206,16 +212,6 @@ fn restore_personal_and_campus(
         }
         if bundle.tasks.is_some() {
             clear_category(tx, space, &["task_local_actions", "task_items", "task_sync_meta", "task_ignored_tasks", "task_ignored_courses"])?;
-        }
-        if bundle.preferences.is_some() {
-            tx.execute(
-                "DELETE FROM app_preferences
-                 WHERE owner_space_id = ?1
-                   AND pref_key NOT LIKE 'cloud.%'
-                   AND pref_key <> ?2",
-                params![space, CLOUD_PREFS_KEY],
-            )
-            .map_err(|e| format!("清理旧应用偏好失败：{e}"))?;
         }
     }
     let mut has_pin: bool = tx.query_row(
@@ -340,19 +336,27 @@ fn restore_personal_and_campus(
             .map_err(|e| format!("恢复已忽略课程规则失败：{e}"))?;
         }
     }
-    if let Some(prefs) = &bundle.preferences {
-        for (key, value) in prefs.as_object().ok_or("备份偏好设置格式无效")? {
-            if key.starts_with("cloud.") || key == CLOUD_PREFS_KEY {
-                continue;
-            }
-            tx.execute("INSERT INTO app_preferences (owner_space_id, pref_key, value_json, updated_at)
-                        VALUES (?1, ?2, ?3, ?4)
-                        ON CONFLICT(owner_space_id, pref_key) DO UPDATE SET
-                            value_json = excluded.value_json,
-                            revision = app_preferences.revision + 1,
-                            updated_at = excluded.updated_at WHERE ?5",
-                params![space, key, value.to_string(), &bundle.exported_at, overwrite])
+    if apply_preferences {
+        if let Some(prefs) = &bundle.preferences {
+            for (key, value) in prefs.as_object().ok_or("备份偏好设置格式无效")? {
+                if is_local_only_pref_key(key) {
+                    continue;
+                }
+                if is_navigation_pref_key(key) && !is_valid_navigation_pref_value(value) {
+                    // 跳过无效导航值，避免旧备份或损坏字段覆盖本机已有有效布局
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO app_preferences (owner_space_id, pref_key, value_json, revision, updated_at)
+                     VALUES (?1, ?2, ?3, 1, ?4)
+                     ON CONFLICT(owner_space_id, pref_key) DO UPDATE SET
+                         value_json = excluded.value_json,
+                         revision = app_preferences.revision + 1,
+                         updated_at = excluded.updated_at WHERE ?5",
+                    params![space, key, value.to_string(), &bundle.exported_at, overwrite],
+                )
                 .map_err(|e| format!("恢复偏好设置失败：{e}"))?;
+            }
         }
     }
     Ok(())
@@ -365,6 +369,16 @@ pub fn apply_restore_bundle_on_tx(
     bundle: &CloudSyncBundle,
     mode: &str,
     safety_backup_path: Option<String>,
+) -> Result<ExecuteRestoreResult, String> {
+    apply_restore_bundle_with_options_on_tx(tx, bundle, mode, safety_backup_path, true)
+}
+
+pub fn apply_restore_bundle_with_options_on_tx(
+    tx: &Transaction<'_>,
+    bundle: &CloudSyncBundle,
+    mode: &str,
+    safety_backup_path: Option<String>,
+    apply_preferences: bool,
 ) -> Result<ExecuteRestoreResult, String> {
     let current_school = &active_school_manifest().school_id;
     if &bundle.school_id != current_school {
@@ -399,7 +413,7 @@ pub fn apply_restore_bundle_on_tx(
             "qb_banks",
         ])?;
     }
-    restore_personal_and_campus(tx, bundle, &space, is_overwrite)?;
+    restore_personal_and_campus(tx, bundle, &space, is_overwrite, apply_preferences)?;
 
     let mut restored_banks = 0usize;
     let mut restored_questions = 0usize;
@@ -566,6 +580,7 @@ pub fn apply_restore_bundle_on_tx(
         )
         .map_err(|e| format!("恢复题目记忆状态失败：{}", e))?;
     }
+
 
     // 4. 恢复课表副本（标记 origin = 'cloud_replica'，新设备无需教务登录立即可看）
     if let Some(sched) = bundle.schedule.as_ref() {

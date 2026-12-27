@@ -7,6 +7,7 @@ import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
 import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
 import { ModalSheet } from "../../shared/ModalSheet";
+import { formatNavigationPinnedSummary } from "../navigation";
 import {
   clearCampusCloudCategory,
   executeCloudRestore,
@@ -322,7 +323,16 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
               导出时间：{preview.exportedAt.replace("T", " ").slice(0, 16)}
             </p>
             <div className="cloud-code-box tabular">
-              {`题库：${preview.bankCount} 个 · 题目：${preview.questionCount} 道\n学习事件：${preview.learningEventCount} 条 · 模拟考：${preview.examSessionCount} 场\n倒计时：${preview.countdownCount} 项 · 课表课程：${preview.scheduleCourseCount} 节\n考试安排：${preview.campusExamCount} 场 · 待办：${preview.taskCount} 条`}
+              {`题库：${preview.bankCount} 个 · 题目：${preview.questionCount} 道\n学习事件：${preview.learningEventCount} 条 · 模拟考：${preview.examSessionCount} 场\n倒计时：${preview.countdownCount} 项 · 课表课程：${preview.scheduleCourseCount} 节\n考试安排：${preview.campusExamCount} 场 · 待办：${preview.taskCount} 条${
+                preview.navigationMobilePinned != null ||
+                preview.navigationDesktopPinned != null
+                  ? `\n窄屏导航：${formatNavigationPinnedSummary(preview.navigationMobilePinned)}\n宽屏导航：${formatNavigationPinnedSummary(preview.navigationDesktopPinned)}${
+                      status?.syncPreferences.preferences
+                        ? ""
+                        : "\n（未开启“个性化设置”同步，恢复时将保留本机导航）"
+                    }`
+                  : ""
+              }`}
             </div>
 
             {!preview.schoolMatches ? (

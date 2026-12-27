@@ -1,14 +1,21 @@
 use super::models::{
     CloudLoginReviewApplyInput, CloudLogoutInput, CloudLogoutPreview, CloudSpaceDataSummary,
-    LoginReviewField, LoginReviewItem, LoginReviewPreview,
+    LoginMergeDecision, LoginReviewField, LoginReviewItem, LoginReviewPreview,
 };
 use super::packager::{
     apply_restore_bundle_on_tx, build_full_whitelist_bundle_for_space_on_conn,
     hex_sha256, CLOUD_BUNDLE_SCHEMA_VERSION,
 };
 use super::{delta, service};
+use crate::features::navigation::models::{NAV_DESKTOP_PREF_KEY, NAV_MOBILE_PREF_KEY};
+use crate::features::navigation::repository::{
+    format_pinned_summary, is_local_only_pref_key, is_navigation_pref_key,
+    is_valid_navigation_pref_value, navigation_pref_title, parse_navigation_pref_value,
+};
 use crate::features::sync_center::models::CloudSyncScopePreferences;
+use crate::features::sync_center::repository::load_cloud_preferences_on_conn;
 use crate::shared::db::ensure_sync_state_row;
+use crate::shared::school::active_school_manifest;
 use crate::shared::storage::AppState;
 use crate::shared::time::now_iso_shanghai;
 use crate::shared::ApiResponse;
@@ -21,17 +28,17 @@ use std::time::{Duration, Instant};
 const PREVIEW_TTL_SECONDS: u64 = 600;
 
 #[derive(Clone)]
-struct PreparedReview {
-    user_id: String,
-    owner_space_id: String,
-    remote_head_version: u64,
-    remote_file_id: Option<String>,
-    guest_only: bool,
+pub struct PreparedReview {
+    pub user_id: String,
+    pub owner_space_id: String,
+    pub remote_head_version: u64,
+    pub remote_file_id: Option<String>,
+    pub guest_only: bool,
     local_bundle: super::models::CloudSyncBundle,
     remote_bundle: Option<super::models::CloudSyncBundle>,
     guest_bundle: super::models::CloudSyncBundle,
     local_fingerprint: String,
-    items: Vec<LoginReviewItem>,
+    pub items: Vec<LoginReviewItem>,
     expires_at: Instant,
 }
 
@@ -272,6 +279,28 @@ fn collect_entities(bundle: &super::models::CloudSyncBundle) -> Vec<EntitySnapsh
                 hash: hash_value(&row),
                 fields: row.clone(),
                 raw: row,
+            });
+        }
+    }
+
+    if let Some(prefs) = bundle.preferences.as_ref().and_then(Value::as_object) {
+        for key in [NAV_MOBILE_PREF_KEY, NAV_DESKTOP_PREF_KEY] {
+            let Some(val) = prefs.get(key) else {
+                continue;
+            };
+            let parsed = parse_navigation_pref_value(val, 0, None);
+            if !matches!(parsed.state.as_str(), "valid" | "unsupported") {
+                continue;
+            }
+            let summary = format_pinned_summary(Some(&parsed.pinned));
+            out.push(EntitySnapshot {
+                category: "navigation_layout",
+                entity_id: key.to_string(),
+                title: navigation_pref_title(key).to_string(),
+                updated_at: None,
+                hash: hash_value(val),
+                fields: json!({ "navigationLayout": summary }),
+                raw: val.clone(),
             });
         }
     }
@@ -582,9 +611,48 @@ fn mini_bundle_for_entity(
                 "ignoredCourses": []
             }));
         }
+        "navigation_layout" => {
+            if clone_keys {
+                return Err("导航布局不支持保留双份，请选择保留本机或采用云端".to_string());
+            }
+            let mut map = serde_json::Map::new();
+            map.insert(entity_id.to_string(), entity.raw.clone());
+            bundle.preferences = Some(Value::Object(map));
+        }
         _ => return Err("不支持的核对数据类型".to_string()),
     }
     Ok(bundle)
+}
+
+fn upsert_navigation_preference_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    space: &str,
+    pref_key: &str,
+    value: &Value,
+    updated_at: &str,
+) -> Result<(), String> {
+    if !is_navigation_pref_key(pref_key) || is_local_only_pref_key(pref_key) {
+        return Err("不支持的导航布局偏好键".to_string());
+    }
+    if !is_valid_navigation_pref_value(value) {
+        return Err("待应用的导航布局格式无效".to_string());
+    }
+    let ts = if updated_at.trim().is_empty() {
+        now_iso_shanghai()
+    } else {
+        updated_at.to_string()
+    };
+    tx.execute(
+        "INSERT INTO app_preferences (owner_space_id, pref_key, value_json, revision, updated_at)
+         VALUES (?1, ?2, ?3, 1, ?4)
+         ON CONFLICT(owner_space_id, pref_key) DO UPDATE SET
+             value_json = excluded.value_json,
+             revision = app_preferences.revision + 1,
+             updated_at = excluded.updated_at",
+        params![space, pref_key, value.to_string(), ts],
+    )
+    .map_err(|e| format!("更新导航布局偏好失败：{e}"))?;
+    Ok(())
 }
 
 fn delete_entity_on_tx(
@@ -664,6 +732,13 @@ fn delete_entity_on_tx(
             )
             .map_err(|e| e.to_string())?;
         }
+        "navigation_layout" => {
+            tx.execute(
+                "DELETE FROM app_preferences WHERE owner_space_id = ?1 AND pref_key = ?2",
+                params![space, entity_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         _ => {}
     }
     Ok(())
@@ -738,9 +813,65 @@ pub(crate) fn pending_count(
                 pending += entries.as_array().map_or(0, Vec::len);
             }
         }
-        pending += patch["values"].as_object().map_or(0, |o| o.len());
+        if let Some(vals) = patch["values"].as_object() {
+            for (k, v) in vals {
+                if k == "preferences" {
+                    pending += v.as_object().map_or(1, serde_json::Map::len);
+                } else {
+                    pending += 1;
+                }
+            }
+        }
     }
     Ok(pending.max(outstanding.max(0) as usize))
+}
+
+pub fn prepare_login_review_on_conn(
+    conn: &Connection,
+    user_id: &str,
+    owner_space_id: &str,
+    guest_only: bool,
+    remote_head_version: u64,
+    remote_file_id: Option<String>,
+    remote_bundle: Option<super::models::CloudSyncBundle>,
+) -> Result<(PreparedReview, CloudSpaceDataSummary, CloudSpaceDataSummary), String> {
+    let prefs = review_prefs();
+    let local_bundle =
+        build_full_whitelist_bundle_for_space_on_conn(conn, owner_space_id, &prefs)?;
+    let guest_bundle = build_full_whitelist_bundle_for_space_on_conn(conn, "local", &prefs)?;
+    let sync_prefs = load_cloud_preferences_on_conn(conn)?;
+    let mut local_entities = collect_entities(&local_bundle);
+    let mut remote_entities = remote_bundle
+        .as_ref()
+        .map(collect_entities)
+        .unwrap_or_default();
+    if !guest_only && !sync_prefs.preferences {
+        local_entities.retain(|entity| entity.category != "navigation_layout");
+        remote_entities.retain(|entity| entity.category != "navigation_layout");
+    }
+    let items = if guest_only {
+        compare_entities(&collect_entities(&guest_bundle), &local_entities, "local", false)
+    } else {
+        compare_entities(&local_entities, &remote_entities, "account", true)
+    };
+    let local_summary = summarize_bundle(&local_bundle);
+    let guest_summary = summarize_bundle(&guest_bundle);
+    let local_fingerprint = bundle_fingerprint(&local_bundle, &guest_bundle);
+    let now = Instant::now();
+    let prepared = PreparedReview {
+        user_id: user_id.to_string(),
+        owner_space_id: owner_space_id.to_string(),
+        remote_head_version,
+        remote_file_id,
+        guest_only,
+        local_bundle,
+        remote_bundle,
+        guest_bundle,
+        local_fingerprint,
+        items,
+        expires_at: now + Duration::from_secs(PREVIEW_TTL_SECONDS),
+    };
+    Ok((prepared, local_summary, guest_summary))
 }
 
 pub async fn prepare_login_review(state: &AppState, guest_only: bool) -> ApiResponse<LoginReviewPreview> {
@@ -768,49 +899,29 @@ pub async fn prepare_login_review(state: &AppState, guest_only: bool) -> ApiResp
             }
         }
     }
-    let prefs = review_prefs();
-    let owner_space = session.owner_space_id.clone();
-    let (local_bundle, guest_bundle) = match state
+    let user_id_for_read = session.user_id.clone();
+    let owner_space_for_read = session.owner_space_id.clone();
+    let remote_file_id_for_read = remote_file_id.clone();
+    let (prepared, local_summary, guest_summary) = match state
         .db
         .read(move |conn| {
-            let local =
-                build_full_whitelist_bundle_for_space_on_conn(conn, &owner_space, &prefs)?;
-            let guest = build_full_whitelist_bundle_for_space_on_conn(conn, "local", &prefs)?;
-            Ok((local, guest))
+            prepare_login_review_on_conn(
+                conn,
+                &user_id_for_read,
+                &owner_space_for_read,
+                guest_only,
+                remote_head_version,
+                remote_file_id_for_read,
+                remote_bundle,
+            )
         })
         .await
     {
         Ok(value) => value,
         Err(error) => return ApiResponse::internal_error(error),
     };
-    let local_entities = collect_entities(&local_bundle);
-    let remote_entities = remote_bundle
-        .as_ref()
-        .map(collect_entities)
-        .unwrap_or_default();
-    let items = if guest_only {
-        compare_entities(&collect_entities(&guest_bundle), &local_entities, "local", false)
-    } else {
-        compare_entities(&local_entities, &remote_entities, "account", true)
-    };
     let token = format!("{:032x}", rand::random::<u128>());
-    let local_summary = summarize_bundle(&local_bundle);
-    let guest_summary = summarize_bundle(&guest_bundle);
-    let local_fingerprint = bundle_fingerprint(&local_bundle, &guest_bundle);
-    let now = Instant::now();
-    let prepared = PreparedReview {
-        user_id: session.user_id.clone(),
-        owner_space_id: session.owner_space_id.clone(),
-        remote_head_version,
-        remote_file_id: remote_file_id.clone(),
-        guest_only,
-        local_bundle: local_bundle.clone(),
-        remote_bundle: remote_bundle.clone(),
-        guest_bundle: guest_bundle.clone(),
-        local_fingerprint: local_fingerprint.clone(),
-        items: items.clone(),
-        expires_at: now + Duration::from_secs(PREVIEW_TTL_SECONDS),
-    };
+    let items = prepared.items.clone();
     if let Ok(mut map) = previews().lock() {
         map.clear();
         map.insert(token.clone(), prepared);
@@ -859,8 +970,15 @@ pub fn confirm_version(
     }
     let mut prefs = review_prefs();
     prefs.exams = remote.exams.is_some();
+    let user_sync_prefs = load_cloud_preferences_on_conn(tx)?;
+    prefs.preferences = if restored {
+        user_sync_prefs.preferences && remote.preferences.is_some()
+    } else {
+        remote.preferences.is_some()
+    };
     let local = build_full_whitelist_bundle_for_space_on_conn(tx, space, &prefs)?;
     let (mut index, _) = delta::changes(&json!(remote), Default::default(), None, prefs.exams)?;
+    let remote_pref_hashes = index.get("preferences").cloned();
     let (mut present, _) = delta::changes(&json!(local), Default::default(), None, prefs.exams)?;
     if restored {
         // 还原后日期、派生学习状态等以本机实际写入的格式为准。
@@ -877,9 +995,17 @@ pub fn confirm_version(
             }
         }
         delta::retain_present(&mut present, &index);
+        if !user_sync_prefs.preferences {
+            present.remove("preferences");
+        }
         index = present;
     } else {
         delta::retain_present(&mut index, &present);
+        // 保留远端偏好各键的已确认基线哈希：选用远端时与本机哈希相等跳过重复上传，
+        // 选用本机或保留本机独有布局键时与远端基线不等，下次普通同步准确上传改动。
+        if let Some(remote_prefs) = remote_pref_hashes {
+            index.insert("preferences".into(), remote_prefs);
+        }
         let adopt = |index: &mut delta::RecordIndex, path: &str, key: String| {
             if let Some(hash) = present.get(path).and_then(|rows| rows.get(&key)) {
                 index.entry(path.to_owned()).or_default().insert(key, hash.clone());
@@ -946,6 +1072,7 @@ pub fn confirm_version(
                     }
                 }
                 "task" => adopt(&mut index, "tasks.items", json!([entity_id]).to_string()),
+                "navigation_layout" => adopt(&mut index, "preferences", entity_id.clone()),
                 _ => {}
             }
         }
@@ -961,6 +1088,193 @@ pub fn confirm_version(
     tx.execute("UPDATE sync_conflicts SET status='resolved', resolution=?1, resolved_at=?2
                 WHERE owner_space_id=?3 AND entity_type='cloud_snapshot' AND status='open'",
         params![resolution, now, space]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn apply_login_review_decisions_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    prepared: &PreparedReview,
+    decisions: &[LoginMergeDecision],
+) -> Result<(), String> {
+    let space = &prepared.owner_space_id;
+    let prefs = review_prefs();
+    let account = build_full_whitelist_bundle_for_space_on_conn(tx, space, &prefs)?;
+    let guest = build_full_whitelist_bundle_for_space_on_conn(tx, "local", &prefs)?;
+    if crate::shared::db::active_owner_space_id(tx)? != *space
+        || bundle_fingerprint(&account, &guest) != prepared.local_fingerprint
+    {
+        return Err("账号或本机数据已发生变化，请重新核对".into());
+    }
+    let current_school = &active_school_manifest().school_id;
+    let mut seen = HashSet::new();
+    let mut replay = false;
+    let mut restored_entities = Vec::new();
+    let account_keys: HashSet<(String, String)> = collect_entities(&prepared.local_bundle)
+        .into_iter()
+        .map(|entity| (entity.category.to_string(), entity.entity_id))
+        .collect();
+    for decision in decisions {
+        let Some(item) = prepared
+            .items
+            .iter()
+            .find(|item| item.item_id == decision.item_id)
+        else {
+            return Err("核对项已失效，请重新核对".to_string());
+        };
+        if !seen.insert(&decision.item_id) {
+            return Err("请勿重复提交核对项".into());
+        }
+        let resolution = decision.resolution.as_str();
+        if item.source_space == "account" {
+            match resolution {
+                "use_remote" | "keep_both" => {
+                    let Some(remote) = &prepared.remote_bundle else {
+                        return Err("当前没有可用的云端数据".to_string());
+                    };
+                    let clone_keys = resolution == "keep_both";
+                    if item.category == "navigation_layout" {
+                        if resolution == "keep_both" {
+                            return Err(
+                                "导航布局不支持保留双份，请选择保留本机或采用云端".to_string()
+                            );
+                        }
+                        if &remote.school_id != current_school {
+                            return Err(format!(
+                                "SCHOOL_MISMATCH: 备份归属学校（{}）与当前应用（{}）不匹配",
+                                remote.school_id, current_school
+                            ));
+                        }
+                        let entity = find_entity(remote, &item.category, &item.entity_id)
+                            .ok_or_else(|| "待合并的云端导航布局不存在".to_string())?;
+                        upsert_navigation_preference_on_tx(
+                            tx,
+                            space,
+                            &item.entity_id,
+                            &entity.raw,
+                            &remote.exported_at,
+                        )?;
+                        restored_entities.push((item.category.clone(), item.entity_id.clone()));
+                        continue;
+                    }
+                    let mini = mini_bundle_for_entity(
+                        remote,
+                        &item.category,
+                        &item.entity_id,
+                        clone_keys,
+                    )?;
+                    if resolution == "use_remote" {
+                        delete_entity_on_tx(
+                            tx,
+                            &prepared.owner_space_id,
+                            &item.category,
+                            &item.entity_id,
+                        )?;
+                        restored_entities.push((item.category.clone(), item.entity_id.clone()));
+                    }
+                    replay |= !mini.learning_events.is_empty();
+                    apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
+                }
+                "keep_local" | "skip" => {}
+                _ => return Err("无效的核对决策".to_string()),
+            }
+        } else if item.source_space == "local" {
+            match resolution {
+                "keep_local" | "keep_both" => {
+                    let conflict = account_keys.contains(&(
+                        item.category.clone(),
+                        item.entity_id.clone(),
+                    ));
+                    if item.category == "bank" && !conflict {
+                        // 访客题库与已登录用户共享全局主键，直接调整归属可保留练习位置和复习历史。
+                        for table in ["qb_questions", "qb_learning_events", "qb_question_states", "qb_exam_sessions",
+                            "qb_practice_sessions", "qb_review_logs", "qb_bank_exam_links", "qb_banks"] {
+                            let key = if table == "qb_banks" { "id" } else { "bank_id" };
+                            tx.execute(&format!("UPDATE {table} SET owner_space_id=?1
+                                WHERE owner_space_id='local' AND {key}=?2"), params![space, item.entity_id])
+                                .map_err(|e| format!("认领题库失败：{e}"))?;
+                        }
+                        tx.execute("UPDATE qb_learning_events SET synced_batch_id=NULL
+                                    WHERE owner_space_id=?1 AND bank_id=?2", params![space, item.entity_id])
+                            .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    let existing_banks: HashSet<String> = if item.category == "bank" {
+                        let mut stmt = tx.prepare("SELECT id FROM qb_banks WHERE owner_space_id=?1")
+                            .map_err(|e| e.to_string())?;
+                        let ids = stmt.query_map([space], |r| r.get::<_, String>(0))
+                            .map_err(|e| e.to_string())?
+                            .collect::<Result<HashSet<_>, _>>()
+                            .map_err(|e| e.to_string())?;
+                        ids
+                    } else {
+                        HashSet::new()
+                    };
+                    if item.category == "navigation_layout" {
+                        if resolution == "keep_both" {
+                            return Err("导航布局不支持保留双份，请选择认领或暂不认领".to_string());
+                        }
+                        let entity = find_entity(&prepared.guest_bundle, &item.category, &item.entity_id)
+                            .ok_or_else(|| "待认领的游客导航布局不存在".to_string())?;
+                        upsert_navigation_preference_on_tx(
+                            tx,
+                            space,
+                            &item.entity_id,
+                            &entity.raw,
+                            &prepared.guest_bundle.exported_at,
+                        )?;
+                        delete_entity_on_tx(tx, "local", &item.category, &item.entity_id)?;
+                        continue;
+                    }
+                    let mini = mini_bundle_for_entity(
+                        &prepared.guest_bundle,
+                        &item.category,
+                        &item.entity_id,
+                        conflict || resolution == "keep_both",
+                    )?;
+                    delete_entity_on_tx(tx, "local", &item.category, &item.entity_id)?;
+                    apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
+                    if item.category == "bank" {
+                        let mut stmt = tx.prepare("SELECT id FROM qb_banks WHERE owner_space_id=?1")
+                            .map_err(|e| e.to_string())?;
+                        let after_banks: Vec<String> = stmt.query_map([space], |r| r.get::<_, String>(0))
+                            .map_err(|e| e.to_string())?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| e.to_string())?;
+                        for bank_id in after_banks {
+                            if !existing_banks.contains(&bank_id) {
+                                tx.execute(
+                                    "UPDATE qb_learning_events SET synced_batch_id=NULL
+                                     WHERE owner_space_id=?1 AND bank_id=?2 AND synced_batch_id='restored'",
+                                    params![space, bank_id],
+                                ).map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }
+                }
+                "use_remote" | "skip" => {}
+                _ => return Err("无效的核对决策".to_string()),
+            }
+        }
+    }
+    if replay {
+        super::progress::replay_states_on_conn(tx)?;
+    }
+    let complete = prepared.items.iter().all(|item| {
+        decisions
+            .iter()
+            .any(|d| d.item_id == item.item_id && d.resolution != "skip")
+    });
+    if let Some(remote) = prepared.remote_bundle.as_ref().filter(|_| complete) {
+        confirm_version(
+            tx,
+            space,
+            remote,
+            prepared.remote_head_version,
+            "review",
+            false,
+            &restored_entities,
+        )?;
+    }
     Ok(())
 }
 
@@ -996,143 +1310,7 @@ pub async fn apply_login_review(
     let decisions = input.decisions;
     let applied = state
         .db
-        .write_tx(move |tx| {
-            let space = &prepared_for_tx.owner_space_id;
-            let prefs = review_prefs();
-            let account = build_full_whitelist_bundle_for_space_on_conn(tx, space, &prefs)?;
-            let guest = build_full_whitelist_bundle_for_space_on_conn(tx, "local", &prefs)?;
-            if crate::shared::db::active_owner_space_id(tx)? != *space ||
-                bundle_fingerprint(&account, &guest) != prepared_for_tx.local_fingerprint {
-                return Err("账号或本机数据已发生变化，请重新核对".into());
-            }
-            let mut seen = HashSet::new();
-            let mut replay = false;
-            let mut restored_entities = Vec::new();
-            let account_keys: HashSet<(String, String)> = collect_entities(&prepared_for_tx.local_bundle)
-                .into_iter()
-                .map(|entity| (entity.category.to_string(), entity.entity_id))
-                .collect();
-            for decision in &decisions {
-                let Some(item) = prepared_for_tx
-                    .items
-                    .iter()
-                    .find(|item| item.item_id == decision.item_id)
-                else {
-                    return Err("核对项已失效，请重新核对".to_string());
-                };
-                if !seen.insert(&decision.item_id) {
-                    return Err("请勿重复提交核对项".into());
-                }
-                let resolution = decision.resolution.as_str();
-                if item.source_space == "account" {
-                    match resolution {
-                        "use_remote" | "keep_both" => {
-                            let Some(remote) = &prepared_for_tx.remote_bundle else {
-                                return Err("当前没有可用的云端数据".to_string());
-                            };
-                            let clone_keys = resolution == "keep_both";
-                            let mini = mini_bundle_for_entity(
-                                remote,
-                                &item.category,
-                                &item.entity_id,
-                                clone_keys,
-                            )?;
-                            if resolution == "use_remote" {
-                                delete_entity_on_tx(
-                                    tx,
-                                    &prepared_for_tx.owner_space_id,
-                                    &item.category,
-                                    &item.entity_id,
-                                )?;
-                                restored_entities.push((item.category.clone(), item.entity_id.clone()));
-                            }
-                            replay |= !mini.learning_events.is_empty();
-                            apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
-                        }
-                        "keep_local" | "skip" => {}
-                        _ => return Err("无效的核对决策".to_string()),
-                    }
-                } else if item.source_space == "local" {
-                    match resolution {
-                        "keep_local" | "keep_both" => {
-                            let conflict = account_keys.contains(&(
-                                item.category.clone(),
-                                item.entity_id.clone(),
-                            ));
-                            if item.category == "bank" && !conflict {
-                                // 访客题库与已登录用户共享全局主键，直接调整归属可保留练习位置和复习历史。
-                                for table in ["qb_questions", "qb_learning_events", "qb_question_states", "qb_exam_sessions",
-                                    "qb_practice_sessions", "qb_review_logs", "qb_bank_exam_links", "qb_banks"] {
-                                    let key = if table == "qb_banks" { "id" } else { "bank_id" };
-                                    tx.execute(&format!("UPDATE {table} SET owner_space_id=?1
-                                        WHERE owner_space_id='local' AND {key}=?2"), params![space, item.entity_id])
-                                        .map_err(|e| format!("认领题库失败：{e}"))?;
-                                }
-                                tx.execute("UPDATE qb_learning_events SET synced_batch_id=NULL
-                                            WHERE owner_space_id=?1 AND bank_id=?2", params![space, item.entity_id])
-                                    .map_err(|e| e.to_string())?;
-                                continue;
-                            }
-                            let existing_banks: HashSet<String> = if item.category == "bank" {
-                                let mut stmt = tx.prepare("SELECT id FROM qb_banks WHERE owner_space_id=?1")
-                                    .map_err(|e| e.to_string())?;
-                                let ids = stmt.query_map([space], |r| r.get::<_, String>(0))
-                                    .map_err(|e| e.to_string())?
-                                    .collect::<Result<HashSet<_>, _>>()
-                                    .map_err(|e| e.to_string())?;
-                                ids
-                            } else {
-                                HashSet::new()
-                            };
-                            let mini = mini_bundle_for_entity(
-                                &prepared_for_tx.guest_bundle,
-                                &item.category,
-                                &item.entity_id,
-                                conflict || resolution == "keep_both",
-                            )?;
-                            delete_entity_on_tx(tx, "local", &item.category, &item.entity_id)?;
-                            apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
-                            if item.category == "bank" {
-                                let mut stmt = tx.prepare("SELECT id FROM qb_banks WHERE owner_space_id=?1")
-                                    .map_err(|e| e.to_string())?;
-                                let after_banks: Vec<String> = stmt.query_map([space], |r| r.get::<_, String>(0))
-                                    .map_err(|e| e.to_string())?
-                                    .collect::<Result<Vec<_>, _>>()
-                                    .map_err(|e| e.to_string())?;
-                                for bank_id in after_banks {
-                                    if !existing_banks.contains(&bank_id) {
-                                        tx.execute(
-                                            "UPDATE qb_learning_events SET synced_batch_id=NULL
-                                             WHERE owner_space_id=?1 AND bank_id=?2 AND synced_batch_id='restored'",
-                                            params![space, bank_id],
-                                        ).map_err(|e| e.to_string())?;
-                                    }
-                                }
-                            }
-                        }
-                        "use_remote" | "skip" => {}
-                        _ => return Err("无效的核对决策".to_string()),
-                    }
-                }
-            }
-            if replay {
-                super::progress::replay_states_on_conn(tx)?;
-            }
-            let complete = prepared_for_tx.items.iter().all(|item| decisions.iter().any(|d|
-                d.item_id == item.item_id && d.resolution != "skip"));
-            if let Some(remote) = prepared_for_tx.remote_bundle.filter(|_| complete) {
-                confirm_version(
-                    tx,
-                    space,
-                    &remote,
-                    prepared_for_tx.remote_head_version,
-                    "review",
-                    false,
-                    &restored_entities,
-                )?;
-            }
-            Ok(())
-        })
+        .write_tx(move |tx| apply_login_review_decisions_on_tx(tx, &prepared_for_tx, &decisions))
         .await;
     if let Err(error) = applied {
         return ApiResponse::validation_error(error);

@@ -1,5 +1,9 @@
 use crate::features::cloud::models::{CloudSyncBundle, RestorePreview, SensitiveScanFinding};
-pub use super::restore::apply_restore_bundle_on_tx;
+pub use super::restore::{apply_restore_bundle_on_tx, apply_restore_bundle_with_options_on_tx};
+use crate::features::navigation::models::{NAV_DESKTOP_PREF_KEY, NAV_MOBILE_PREF_KEY};
+use crate::features::navigation::repository::{
+    is_local_only_pref_key, parse_navigation_pref_value,
+};
 use crate::features::sync_center::models::CloudSyncScopePreferences;
 use crate::features::sync_center::repository::CLOUD_PREFS_KEY;
 use crate::shared::db::{active_owner_space_id, local_device_id};
@@ -898,6 +902,9 @@ fn export_preferences_section(conn: &Connection, space: &str) -> Result<Value, S
         .map_err(|e| e.to_string())?
     {
         let (k, v) = r.map_err(|e| e.to_string())?;
+        if is_local_only_pref_key(&k) {
+            continue;
+        }
         if let Ok(parsed) = serde_json::from_str::<Value>(&v) {
             prefs.insert(k, parsed);
         }
@@ -1233,6 +1240,17 @@ pub fn decode_and_verify_backup(
         .map(|a| a.len())
         .unwrap_or(0);
 
+    let extract_nav_preview = |key: &str| -> Option<Vec<String>> {
+        let prefs = bundle.preferences.as_ref()?.as_object()?;
+        let val = prefs.get(key)?;
+        let parsed = parse_navigation_pref_value(val, 0, None);
+        if matches!(parsed.state.as_str(), "valid" | "unsupported") {
+            Some(parsed.pinned)
+        } else {
+            None
+        }
+    };
+
     let preview = RestorePreview {
         file_id: file_id.to_string(),
         schema_version: bundle.schema_version,
@@ -1248,6 +1266,8 @@ pub fn decode_and_verify_backup(
         task_count,
         has_electricity_summary: bundle.electricity_summary.is_some(),
         has_library_seat_summary: bundle.library_seat_summary.is_some(),
+        navigation_mobile_pinned: extract_nav_preview(NAV_MOBILE_PREF_KEY),
+        navigation_desktop_pinned: extract_nav_preview(NAV_DESKTOP_PREF_KEY),
         school_matches: &bundle.school_id == current_school,
     };
 

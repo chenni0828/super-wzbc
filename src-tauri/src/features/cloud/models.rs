@@ -281,6 +281,10 @@ pub struct RestorePreview {
     pub task_count: usize,
     pub has_electricity_summary: bool,
     pub has_library_seat_summary: bool,
+    #[serde(default)]
+    pub navigation_mobile_pinned: Option<Vec<String>>,
+    #[serde(default)]
+    pub navigation_desktop_pinned: Option<Vec<String>>,
     pub school_matches: bool,
 }
 

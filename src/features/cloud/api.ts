@@ -225,6 +225,8 @@ export interface RestorePreview {
   taskCount: number;
   hasElectricitySummary: boolean;
   hasLibrarySeatSummary: boolean;
+  navigationMobilePinned?: string[] | null;
+  navigationDesktopPinned?: string[] | null;
   schoolMatches: boolean;
 }
 

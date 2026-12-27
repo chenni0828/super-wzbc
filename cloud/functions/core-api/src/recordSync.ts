@@ -73,6 +73,28 @@ function normalizeLegacy(bundle: Bundle) {
   bundle.examItems = items;
 }
 
+function validatePreferenceEntry(prefKey: string, prefVal: unknown): void {
+  if (prefKey.startsWith("cloud.") || prefKey === "sync.cloud_scope_prefs") {
+    throw new Error("禁止上传本机同步配置字段");
+  }
+  if (prefKey === "navigationMobileV1" || prefKey === "navigationDesktopV1") {
+    if (!isObject(prefVal)) throw new Error("导航布局偏好格式无效");
+    const ver = prefVal.schemaVersion ?? prefVal.version;
+    if (ver !== undefined) {
+      if (typeof ver !== "number" || !Number.isInteger(ver) || ver < 1) {
+        throw new Error("导航布局偏好版本格式无效");
+      }
+      if (ver > 1) return;
+    }
+    if (
+      !Array.isArray(prefVal.pinned) ||
+      !prefVal.pinned.every((item) => typeof item === "string")
+    ) {
+      throw new Error("导航布局列表格式无效");
+    }
+  }
+}
+
 export function applyChanges(bundle: Bundle, raw: unknown, schoolId: string, deviceId: string): boolean {
   const parsed = changeSet.safeParse(raw);
   if (!parsed.success || parsed.data.schoolId !== schoolId || parsed.data.deviceId !== deviceId) {
@@ -100,6 +122,22 @@ export function applyChanges(bundle: Bundle, raw: unknown, schoolId: string, dev
     if (!Object.hasOwn(keys, path) || clear.includes(path.split(".")[0])) throw new Error("未知或冲突的同步分类");
     const previous = section(bundle, path);
     const [parent, key] = target(bundle, path);
+    if (path === "preferences") {
+      if (!isObject(values[path]) || upsert[path] || remove[path]) {
+        throw new Error("同步字段格式无效");
+      }
+      const basePrefs: Bundle = isObject(previous) ? { ...previous } : {};
+      for (const [prefKey, prefVal] of Object.entries(values[path])) {
+        if (prefVal === undefined) continue;
+        validatePreferenceEntry(prefKey, prefVal);
+        if (canonical(basePrefs[prefKey]) !== canonical(prefVal)) {
+          basePrefs[prefKey] = prefVal;
+          changed = true;
+        }
+      }
+      parent[key] = basePrefs;
+      continue;
+    }
     if (!keys[path].length) {
       if (!isObject(values[path]) || upsert[path] || remove[path]) throw new Error("同步字段格式无效");
       if (canonical(previous) !== canonical(values[path])) changed = true;
@@ -218,6 +256,13 @@ export async function materialize(
       (initial && bundle.deviceId !== deviceId) || !Array.isArray(bundle.banks) ||
       !Array.isArray(bundle.questions) || !Array.isArray(bundle.countdowns)) {
     throw new Error("完整备份缺失、版本不支持或学校不一致");
+  }
+  if (initial && bundle.preferences != null) {
+    if (!isObject(bundle.preferences)) throw new Error("备份偏好设置格式无效");
+    for (const [prefKey, prefVal] of Object.entries(bundle.preferences)) {
+      if (prefVal === undefined) continue;
+      validatePreferenceEntry(prefKey, prefVal);
+    }
   }
   if (!initial) normalizeLegacy(bundle);
   const files = head ? await appendProgress(store, head, bundle, ref?.version ?? 0) : new Map<string, number>();
