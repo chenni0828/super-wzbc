@@ -199,7 +199,7 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       c,
       apiOk({
         service: "superwzbc-core-api",
-        version: "0.3.5",
+        version: "0.3.6",
         timestamp: getNow().toISOString(),
       })
     )
