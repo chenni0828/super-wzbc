@@ -8,11 +8,142 @@ use chrono::{DateTime, FixedOffset};
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::HashSet;
 
+pub(crate) const DAILY_SESSION_EXPIRED_MSG: &str =
+    "昨日学习时间已到，本轮练习已自动归档，请查看今日学习计划";
+
+/// 将过期未完成的每日学习计划（ebbinghaus，study_day != today）真正归档为 completed。
+pub(crate) async fn archive_expired_daily_sessions(
+    db: &Database,
+    bank_id: Option<&str>,
+) -> Result<usize, String> {
+    let bank_id_owned = bank_id.map(ToString::to_string);
+    let now = now_shanghai();
+    let today = now.date_naive().to_string();
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let bank_id_for_read = bank_id_owned.clone();
+    let today_for_read = today.clone();
+    let has_expired: bool = db
+        .read(move |conn| {
+            let space = active_owner_space_id(conn)?;
+            let exists: bool = if let Some(ref bid) = bank_id_for_read {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM qb_practice_sessions
+                        WHERE owner_space_id = ?1 AND bank_id = ?2 AND mode = 'ebbinghaus'
+                          AND status = 'active' AND (study_day IS NULL OR study_day <> ?3)
+                     )",
+                    params![&space, bid, &today_for_read],
+                    |row| row.get(0),
+                )
+            } else {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM qb_practice_sessions
+                        WHERE owner_space_id = ?1 AND mode = 'ebbinghaus'
+                          AND status = 'active' AND (study_day IS NULL OR study_day <> ?2)
+                     )",
+                    params![&space, &today_for_read],
+                    |row| row.get(0),
+                )
+            }
+            .map_err(|e| format!("检查过期每日练习失败：{e}"))?;
+            Ok(exists)
+        })
+        .await?;
+    if !has_expired {
+        return Ok(0);
+    }
+    db.write_tx(move |tx| {
+        let space = active_owner_space_id(tx)?;
+        let changed = if let Some(ref bid) = bank_id_owned {
+            tx.execute(
+                "UPDATE qb_practice_sessions SET status = 'completed', updated_at = ?1
+                 WHERE owner_space_id = ?2 AND bank_id = ?3 AND mode = 'ebbinghaus'
+                   AND status = 'active' AND (study_day IS NULL OR study_day <> ?4)",
+                params![&now_iso, &space, bid, &today],
+            )
+        } else {
+            tx.execute(
+                "UPDATE qb_practice_sessions SET status = 'completed', updated_at = ?1
+                 WHERE owner_space_id = ?2 AND mode = 'ebbinghaus'
+                   AND status = 'active' AND (study_day IS NULL OR study_day <> ?3)",
+                params![&now_iso, &space, &today],
+            )
+        }
+        .map_err(|e| format!("归档过期每日练习失败：{e}"))?;
+        Ok(changed)
+    })
+    .await
+}
+
+/// 若指定会话是已跨天的每日学习计划（ebbinghaus 且 study_day != today），立即提交归档并返回 true。
+pub(crate) async fn archive_if_expired_daily_session(
+    db: &Database,
+    session_id: &str,
+) -> Result<bool, String> {
+    let sid = session_id.to_string();
+    let now = now_shanghai();
+    let today = now.date_naive().to_string();
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let sid_for_read = sid.clone();
+    let today_for_read = today.clone();
+    let expired_state: Option<bool> = db
+        .read(move |conn| {
+            let space = active_owner_space_id(conn)?;
+            let row: Option<(String, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT mode, study_day, status FROM qb_practice_sessions
+                     WHERE id = ?1 AND owner_space_id = ?2",
+                    params![&sid_for_read, &space],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| format!("检查每日练习日期失败：{e}"))?;
+            Ok(row.and_then(|(mode, study_day, status)| {
+                if mode == PracticeMode::Ebbinghaus.as_db_str()
+                    && study_day.as_deref() != Some(today_for_read.as_str())
+                {
+                    Some(status == "active")
+                } else {
+                    None
+                }
+            }))
+        })
+        .await?;
+    let Some(needs_archive_write) = expired_state else {
+        return Ok(false);
+    };
+    if needs_archive_write {
+        db.write_tx(move |tx| {
+            let space = active_owner_space_id(tx)?;
+            tx.execute(
+                "UPDATE qb_practice_sessions SET status = 'completed', updated_at = ?1
+                 WHERE id = ?2 AND owner_space_id = ?3 AND status = 'active'",
+                params![&now_iso, &sid, &space],
+            )
+            .map_err(|e| format!("归档昨日每日练习失败：{e}"))?;
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(true)
+}
+
 /// 每个专项范围独立续做。保存选项顺序、题序和光标，重开时不重新抽题。
 pub async fn start_or_resume_practice_session(
     db: &Database,
     input: StartPracticeInput,
 ) -> Result<PracticeSessionDetail, String> {
+    if input.mode == PracticeMode::Ebbinghaus {
+        let _ = archive_expired_daily_sessions(db, Some(&input.bank_id)).await?;
+        if !input.force_new.unwrap_or(false) {
+            if let Some(ref requested_id) = input.resume_session_id {
+                if archive_if_expired_daily_session(db, requested_id).await? {
+                    return Err(DAILY_SESSION_EXPIRED_MSG.into());
+                }
+            }
+        }
+    }
     db.write_tx(move |tx| {
         let now = now_shanghai();
         let timestamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
@@ -194,6 +325,7 @@ pub async fn start_or_resume_practice_session(
             bank_name,
             target_exam_date,
             mode,
+            study_day: Some(day),
             shuffle_options,
             current_index,
             current_slot_id,

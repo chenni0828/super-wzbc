@@ -382,6 +382,8 @@ pub struct PracticeSessionDetail {
     pub bank_name: String,
     pub target_exam_date: Option<String>,
     pub mode: PracticeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_day: Option<String>,
     pub shuffle_options: bool,
     pub current_index: usize,
     pub answered_count: usize,

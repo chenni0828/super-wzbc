@@ -321,7 +321,7 @@ export function BankWorkspaceView({
                 <div className="qb-resume-bar" data-testid="qb-workspace-official-update-bar">
                   <div className="qb-resume-bar__text">
                     <span className="qb-resume-bar__title tabular">
-                      云题库有新版本 v{officialUpdate.version}
+                      官方题库有新版本 v{officialUpdate.version}
                     </span>
                     <span className="qb-resume-bar__meta tabular">
                       {officialUpdate.questionCount != null

@@ -170,7 +170,7 @@ export function listOfficialBanks(
   return invokeBackend<OfficialBankCatalogResponse>(
     "qb_list_official_banks",
     { input: { forceRefresh } },
-    () => previewUnavailable("获取云题库列表")
+    () => previewUnavailable("获取官方题库列表")
   );
 }
 
@@ -180,7 +180,7 @@ export function downloadOfficialBankPublic(
   return invokeBackend<OfficialBankDownloadPayload>(
     "qb_download_official_bank",
     { input },
-    () => previewUnavailable("下载云题库")
+    () => previewUnavailable("下载官方题库")
   );
 }
 

@@ -2004,7 +2004,7 @@ async function fetchPublicOfficialBanksFromWeb(
 ): Promise<ApiResponse<OfficialBankCatalogResponse>> {
   const base = cfg.coreApiUrl.trim().replace(/\/+$/, "");
   if (!base) {
-    return err("VALIDATION_ERROR", "尚未配置云服务节点地址，暂无法获取云题库");
+    return err("VALIDATION_ERROR", "尚未配置云服务节点地址，暂无法获取官方题库");
   }
   const schoolId = SCHOOL_MANIFEST.schoolId;
   const nowMs = Date.now();
@@ -2022,7 +2022,7 @@ async function fetchPublicOfficialBanksFromWeb(
         fromCache: true,
         items: matchedCache.items,
       },
-      "已加载云题库列表"
+      "已加载官方题库列表"
     );
   }
 
@@ -2058,7 +2058,7 @@ async function fetchPublicOfficialBanksFromWeb(
           fromCache: true,
           items: refreshed.items,
         },
-        "云题库已是最新列表"
+        "官方题库已是最新列表"
       );
     }
 
@@ -2069,7 +2069,7 @@ async function fetchPublicOfficialBanksFromWeb(
       items?: unknown;
     }> | null;
     if (!json || typeof json.ok !== "boolean") {
-      return err("INTERNAL_ERROR", `云题库服务返回异常（HTTP ${resp.status}）`);
+      return err("INTERNAL_ERROR", `官方题库服务返回异常（HTTP ${resp.status}）`);
     }
     if (!json.ok || resp.status < 200 || resp.status >= 300) {
       const safeCode: ApiCode =
@@ -2078,11 +2078,11 @@ async function fetchPublicOfficialBanksFromWeb(
           : json.code === "VALIDATION_ERROR" || resp.status === 400
             ? "VALIDATION_ERROR"
             : "INTERNAL_ERROR";
-      return err(safeCode, json.message || "获取云题库列表失败");
+      return err(safeCode, json.message || "获取官方题库列表失败");
     }
     const data = json.data;
     if (!data || data.schoolId !== schoolId || !Array.isArray(data.items)) {
-      return err("INTERNAL_ERROR", "云题库目录格式异常");
+      return err("INTERNAL_ERROR", "官方题库目录格式异常");
     }
     const items: PublicOfficialBankItem[] = data.items
       .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
@@ -2134,10 +2134,10 @@ async function fetchPublicOfficialBanksFromWeb(
         fromCache: false,
         items,
       },
-      items.length ? "已刷新云题库列表" : "本校暂未发布云题库"
+      items.length ? "已刷新官方题库列表" : "本校暂未发布官方题库"
     );
   } catch {
-    return err("INTERNAL_ERROR", "连接云题库服务失败，请检查网络后重试");
+    return err("INTERNAL_ERROR", "连接官方题库服务失败，请检查网络后重试");
   }
 }
 
@@ -2205,7 +2205,7 @@ async function downloadPublicOfficialBankFromWeb(
 
   const base = cfg.coreApiUrl.trim().replace(/\/+$/, "");
   if (!base) {
-    return err("VALIDATION_ERROR", "尚未配置云服务节点地址，暂无法下载云题库");
+    return err("VALIDATION_ERROR", "尚未配置云服务节点地址，暂无法下载官方题库");
   }
 
   try {
@@ -3425,9 +3425,25 @@ async function handleWebCommandInner<T>(
         count,
       }));
       const dailyStudyPlan = study.plan;
+      const todayKey = studyDay(nowIso());
+      let archivedExpiredDaily = false;
+      for (const s of Object.values(space.practiceSessions)) {
+        if (
+          s.bankId === bankId &&
+          s.mode === "ebbinghaus" &&
+          s.status === "active" &&
+          s.studyDay !== todayKey
+        ) {
+          s.status = "completed";
+          archivedExpiredDaily = true;
+        }
+      }
+      if (archivedExpiredDaily) {
+        saveSpace(spaceId, space);
+      }
       const activeSessions = Object.values(space.practiceSessions)
         .filter((s) => s.bankId === bankId && s.status === "active" &&
-          (s.mode !== "ebbinghaus" || s.studyDay === studyDay(nowIso())))
+          (s.mode !== "ebbinghaus" || s.studyDay === todayKey))
         .map((s) => ({
           id: s.id,
           mode: s.mode,
@@ -3518,7 +3534,7 @@ async function handleWebCommandInner<T>(
         parsed.items.some(q => !q.fingerprint.startsWith("official:")) ||
         new Set(parsed.items.map(q => q.fingerprint)).size !== parsed.items.length
       )) {
-        return err("VALIDATION_ERROR", "云题库解析不完整，已取消导入，本地数据未更改");
+        return err("VALIDATION_ERROR", "官方题库解析不完整，已取消导入，本地数据未更改");
       }
       const now = nowIso();
       const isExistingBank = Boolean(req.bankId);
@@ -3927,10 +3943,28 @@ async function handleWebCommandInner<T>(
       const now = nowIso();
       const today = studyDay(now);
       const daily = req.mode === "ebbinghaus";
+      if (daily) {
+        let archivedAny = false;
+        for (const s of Object.values(space.practiceSessions)) {
+          if (s.bankId === bank.id && s.mode === "ebbinghaus" && s.status === "active" && s.studyDay !== today) {
+            s.status = "completed";
+            archivedAny = true;
+          }
+        }
+        if (archivedAny) saveSpace(spaceId, space);
+      }
       const previous = req.forceNew ? undefined : Object.values(space.practiceSessions).find(s =>
         s.status === "active" && s.bankId === bank.id && s.mode === req.mode &&
         (!daily || s.studyDay === today) && (req.resumeSessionId ? req.resumeSessionId === s.id : daily));
       if (!req.forceNew && req.resumeSessionId && !previous) {
+        const expiredDaily = space.practiceSessions[req.resumeSessionId];
+        if (expiredDaily && expiredDaily.mode === "ebbinghaus" && expiredDaily.studyDay !== today) {
+          if (expiredDaily.status === "active") {
+            expiredDaily.status = "completed";
+            saveSpace(spaceId, space);
+          }
+          return err("VALIDATION_ERROR", "昨日学习时间已到，本轮练习已自动归档，请查看今日学习计划");
+        }
         return err("VALIDATION_ERROR", "该练习已结束，请重新开始");
       }
       if (previous && !daily) return ok({ ...previous, resumed: true } as T, "已恢复练习");
@@ -4012,6 +4046,19 @@ async function handleWebCommandInner<T>(
           (input.sourceMode && input.sourceMode !== session.mode)) {
         return err("VALIDATION_ERROR", "练习会话或题目不存在");
       }
+      const isReplacingExistingRating =
+        command === "qb_rate_memory" && input.replaceLogId != null;
+      if (
+        !isReplacingExistingRating &&
+        session.mode === "ebbinghaus" &&
+        session.studyDay !== studyDay(nowIso())
+      ) {
+        if (session.status === "active") {
+          session.status = "completed";
+          saveSpace(spaceId, space);
+        }
+        return err("VALIDATION_ERROR", "昨日学习时间已到，本轮练习已自动归档，请查看今日学习计划");
+      }
       const common = { retry: !!input.enqueueRetry, canOverride: false };
       let issue: string | null;
       if (command === "qb_submit_answer") {
@@ -4067,6 +4114,13 @@ async function handleWebCommandInner<T>(
       const req = input as unknown as SavePracticeSlotInput;
       const session = space.practiceSessions[req.sessionId];
       const slot = session?.slots.find((s) => s.id === req.slotId);
+      if (session && session.mode === "ebbinghaus" && session.studyDay !== studyDay(nowIso())) {
+        if (session.status === "active") {
+          session.status = "completed";
+          saveSpace(spaceId, space);
+        }
+        return err("VALIDATION_ERROR", "昨日学习时间已到，本轮练习已自动归档，请查看今日学习计划");
+      }
       if (!slot || session.status !== "active") return err("VALIDATION_ERROR", "练习槽位不存在或已结束");
       if (slot.result) return ok(slot as T, "该题已经作答");
       if (req.userAnswer !== undefined) slot.userAnswer = req.userAnswer;

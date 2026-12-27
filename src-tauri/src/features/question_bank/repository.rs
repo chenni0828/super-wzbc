@@ -267,6 +267,7 @@ pub async fn get_bank_detail(
     db: &Database,
     bank_id: String,
 ) -> Result<Option<BankDetailResponse>, String> {
+    let _ = practice_session::archive_expired_daily_sessions(db, Some(&bank_id)).await?;
     let now = now_shanghai();
     let now_iso = now.format("%Y-%m-%dT%H:%M:%S+08:00").to_string();
 
@@ -875,7 +876,7 @@ pub async fn commit_import_questions(
                     "SELECT EXISTS(SELECT 1 FROM qb_banks
                      WHERE owner_space_id = ?1 AND official_item_id = ?2 AND deleted_at IS NULL)",
                     params![&space, item_id], |row| row.get(0),
-                ).map_err(|e| format!("检查云题库是否已导入失败：{e}"))?;
+                ).map_err(|e| format!("检查官方题库是否已导入失败：{e}"))?;
                 if installed {
                     return Err("题库已导入，请刷新后重试".into());
                 }

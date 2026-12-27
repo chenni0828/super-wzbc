@@ -19,6 +19,10 @@ import { useViewportMode } from "../../platform/viewport";
 import { registerBackLayer } from "../../shared/backStack";
 import { ModalSheet } from "../../shared/ModalSheet";
 import {
+  getShanghaiDateKey,
+  msUntilNextShanghaiMidnight,
+} from "../../shared/time";
+import {
   markPracticeUnknown,
   rateQuestionMemory,
   removeQuestionFromWrong,
@@ -182,6 +186,8 @@ export function PracticeSessionView({
   const { book: scratchpads, pause: pauseScratchpads } = useScratchpadBook(session.bankId, `practice:${session.id}`);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
+  const [dailyExpiredOpen, setDailyExpiredOpen] = useState(false);
+  const sessionDayRef = useRef<string>(session.studyDay || getShanghaiDateKey());
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState("");
   const [savingNote, setSavingNote] = useState(false);
@@ -208,6 +214,35 @@ export function PracticeSessionView({
       }
     };
   }, []);
+
+  // 每日学习计划（ebbinghaus）停在做题页跨天时，明确提示已到期归档并引导返回今日计划。
+  useEffect(() => {
+    if (session.mode !== "ebbinghaus") return;
+    let timer: number | null = null;
+    const checkExpired = () => {
+      if (getShanghaiDateKey() !== sessionDayRef.current) {
+        setDailyExpiredOpen(true);
+      }
+    };
+    const scheduleMidnight = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        checkExpired();
+      }, msUntilNextShanghaiMidnight());
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") checkExpired();
+    };
+    checkExpired();
+    scheduleMidnight();
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("focus", checkExpired);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("focus", checkExpired);
+    };
+  }, [session.mode]);
 
   const updatePref = useCallback(
     <K extends keyof PracticePreferences>(
@@ -389,12 +424,15 @@ export function PracticeSessionView({
       if (unsavedDrafts.current.get(slotId) !== changes) return true;
       if (res.ok) {
         unsavedDrafts.current.delete(slotId);
+      } else if (session.mode === "ebbinghaus" && res.message?.includes("已自动归档")) {
+        unsavedDrafts.current.delete(slotId);
+        setDailyExpiredOpen(true);
       } else {
         onNotice(res.message || "保存答题草稿失败", "error");
       }
       return res.ok;
     },
-    [session.id, onNotice]
+    [session.id, session.mode, onNotice]
   );
 
   const saveDraft = useCallback(
@@ -506,6 +544,10 @@ export function PracticeSessionView({
       onSaved?: (data: T) => void
     ) => {
       if (busyRef.current) return;
+      if (session.mode === "ebbinghaus" && getShanghaiDateKey() !== sessionDayRef.current) {
+        setDailyExpiredOpen(true);
+        return;
+      }
       clearAutoNext();
       busyRef.current = true;
       setSubmitting(true);
@@ -516,6 +558,10 @@ export function PracticeSessionView({
         });
         if (!res) return;
         if (!res.ok || !res.data?.slots) {
+          if (session.mode === "ebbinghaus" && res.message?.includes("已自动归档")) {
+            setDailyExpiredOpen(true);
+            return;
+          }
           onNotice(res.message || errorMessage, "error");
           return;
         }
@@ -529,7 +575,7 @@ export function PracticeSessionView({
         setSubmitting(false);
       }
     },
-    [clearAutoNext, flushDrafts, queueWrite, replaceSlots, patchQuestion, onDataMutated, onNotice]
+    [clearAutoNext, flushDrafts, queueWrite, replaceSlots, patchQuestion, onDataMutated, onNotice, session.mode]
   );
 
   const handleSubmitObjective = useCallback(
@@ -1781,6 +1827,44 @@ export function PracticeSessionView({
           onNotice("已从题库删除本题", "info");
         }}
       />
+
+      {/* 每日计划跨天自动归档提示弹窗 */}
+      <ModalSheet
+        open={dailyExpiredOpen}
+        onClose={() => {
+          onDataMutated();
+          onExit();
+        }}
+        disableDismiss
+        labelledBy="qb-daily-expired-title"
+        panelTestId="qb-daily-expired-modal"
+        variant={viewport === "mobile" ? "sheet" : "dialog"}
+      >
+        <div className="shared-modal__head">
+          <div className="shared-modal__head-text">
+            <h2 id="qb-daily-expired-title" className="shared-modal__title">
+              昨日学习时间已到
+            </h2>
+            <p className="shared-modal__subtitle">
+              本轮每日练习已随跨天自动归档，你已完成题目的进度与笔记均已安全保存。
+            </p>
+          </div>
+        </div>
+        <div className="shared-modal__actions">
+          <button
+            type="button"
+            className="btn-primary"
+            data-testid="qb-daily-expired-confirm"
+            onClick={() => {
+              setDailyExpiredOpen(false);
+              onDataMutated();
+              onExit();
+            }}
+          >
+            查看今日计划
+          </button>
+        </div>
+      </ModalSheet>
     </div>
   );
 }

@@ -1,3 +1,4 @@
+use super::practice_session::{archive_if_expired_daily_session, DAILY_SESSION_EXPIRED_MSG};
 use super::{
     append_learning_event_on_tx, ensure_question_state_row, study_history,
     load_practice_slots, load_question_by_id_on_conn, load_question_state_on_conn,
@@ -39,6 +40,9 @@ pub async fn save_practice_slot(
     db: &Database,
     input: SavePracticeSlotInput,
 ) -> Result<PracticeSessionSlot, String> {
+    if archive_if_expired_daily_session(db, &input.session_id).await? {
+        return Err(DAILY_SESSION_EXPIRED_MSG.into());
+    }
     db.write_tx(move |tx| {
         let mut slot = active_slot(tx, &input.session_id, &input.slot_id)?.view;
         if slot.result.is_some() {
@@ -75,6 +79,9 @@ pub async fn submit_answer(
     db: &Database,
     input: SubmitAnswerInput,
 ) -> Result<SubmitAnswerResult, String> {
+    if archive_if_expired_daily_session(db, &input.session_id).await? {
+        return Err(DAILY_SESSION_EXPIRED_MSG.into());
+    }
     db.write_tx(move |tx| {
         let now = now_shanghai();
         let now_iso = review_timestamp(now);
@@ -129,6 +136,9 @@ pub async fn mark_practice_unknown(
     db: &Database,
     input: MarkPracticeUnknownInput,
 ) -> Result<PracticeMutationResult, String> {
+    if archive_if_expired_daily_session(db, &input.session_id).await? {
+        return Err(DAILY_SESSION_EXPIRED_MSG.into());
+    }
     db.write_tx(move |tx| {
         let now = now_shanghai();
         let slot = active_slot(tx, &input.session_id, &input.slot_id)?;
@@ -161,6 +171,11 @@ pub async fn rate_memory(
     db: &Database,
     input: RateMemoryInput,
 ) -> Result<RateMemoryResult, String> {
+    if input.replace_log_id.is_none()
+        && archive_if_expired_daily_session(db, &input.session_id).await?
+    {
+        return Err(DAILY_SESSION_EXPIRED_MSG.into());
+    }
     db.write_tx(move |tx| {
         let now = now_shanghai();
         let session_id = &input.session_id;
@@ -232,6 +247,9 @@ pub async fn undo_practice_answer(
     db: &Database,
     input: UndoPracticeAnswerInput,
 ) -> Result<PracticeMutationResult, String> {
+    if archive_if_expired_daily_session(db, &input.session_id).await? {
+        return Err(DAILY_SESSION_EXPIRED_MSG.into());
+    }
     db.write_tx(move |tx| {
         let now_iso = review_timestamp(now_shanghai());
         let slot = active_slot(tx, &input.session_id, &input.slot_id)?;

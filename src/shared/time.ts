@@ -101,6 +101,24 @@ export function getShanghaiCurrentYear(nowMs: number = Date.now()): number {
 }
 
 /**
+ * 返回东八区（Asia/Shanghai）自然日键 `YYYY-MM-DD`，与 Rust `now_shanghai().date_naive()`
+ * 及 Web `studyDay()` 严格一致。
+ */
+export function getShanghaiDateKey(nowMs: number = Date.now()): string {
+  const p = getShanghaiParts(nowMs);
+  return `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+}
+
+/**
+ * 计算距离下一个东八区零点后 1 秒（00:00:01）的毫秒数，用于桌面端挂机过夜场景的一次性精确定时器。
+ */
+export function msUntilNextShanghaiMidnight(nowMs: number = Date.now()): number {
+  const shiftedMs = nowMs + SHANGHAI_OFFSET_MS;
+  const elapsedToday = ((shiftedMs % DAY_MS) + DAY_MS) % DAY_MS;
+  return Math.max(1000, DAY_MS - elapsedToday + 1000);
+}
+
+/**
  * 按东八区格式化 ISO 时间串为 `MM-DD HH:mm`。
  */
 export function formatShanghaiMonthDayTime(iso: string | null): string | null {

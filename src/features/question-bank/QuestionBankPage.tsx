@@ -24,6 +24,10 @@ import {
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import {
+  getShanghaiDateKey,
+  msUntilNextShanghaiMidnight,
+} from "../../shared/time";
+import {
   abandonMockExam,
   abandonPracticeSession,
   getMockExamDetail,
@@ -197,6 +201,11 @@ export function QuestionBankPage({
   const searchSeqRef = useRef(0);
   const workspaceSeqRef = useRef(0);
   const consumedInitialBankRef = useRef<string | null>(null);
+  const loadedDayRef = useRef<string>(getShanghaiDateKey());
+  const screenRef = useRef<ActiveScreen>(screen);
+  screenRef.current = screen;
+  const workspaceDetailRef = useRef<BankDetailResponse | null>(workspaceDetail);
+  workspaceDetailRef.current = workspaceDetail;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -226,6 +235,7 @@ export function QuestionBankPage({
       return;
     }
     const list = res.data ?? [];
+    loadedDayRef.current = getShanghaiDateKey();
     setBanks(list);
     writeMemorySnapshot(QB_BANKS_CACHE_KEY, list, refreshKey);
   }, [refreshKey]);
@@ -241,12 +251,70 @@ export function QuestionBankPage({
       setWorkspaceError(res.message || "读取题库详情失败");
       return;
     }
+    loadedDayRef.current = getShanghaiDateKey();
     setWorkspaceDetail(res.data);
   }, []);
 
   useEffect(() => {
     void loadBanks();
   }, [loadBanks]);
+
+  // 题库概览/工作台/分析页跨天自动归档刷新（支持切后台回前台与桌面端常亮跨零点）
+  useEffect(() => {
+    let midnightTimer: number | null = null;
+
+    const checkDayRollover = () => {
+      const today = getShanghaiDateKey();
+      if (today === loadedDayRef.current) return;
+      const currentScreen = screenRef.current;
+      // 正在刷题或模拟考试中不打断（每日模式做题页由 PracticeSessionView 独立提示归档）
+      if (currentScreen.kind === "practice" || currentScreen.kind === "exam") {
+        return;
+      }
+      const hadUnfinishedDaily =
+        currentScreen.kind === "workspace" &&
+        Boolean(
+          workspaceDetailRef.current?.activeSessions.some(
+            (s) => s.mode === "ebbinghaus"
+          )
+        );
+      loadedDayRef.current = today;
+      invalidateQuestionBankSnapshots();
+      void loadBanks();
+      if (currentScreen.kind === "workspace") {
+        void loadWorkspace(currentScreen.bankId);
+        if (hadUnfinishedDaily) {
+          showNotice("昨日学习时间已到，已自动归档并切换为今日计划", "info");
+        }
+      }
+    };
+
+    const scheduleMidnightCheck = () => {
+      if (midnightTimer !== null) window.clearTimeout(midnightTimer);
+      midnightTimer = window.setTimeout(() => {
+        checkDayRollover();
+        scheduleMidnightCheck();
+      }, msUntilNextShanghaiMidnight());
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        checkDayRollover();
+      }
+    };
+    const handleFocus = () => {
+      checkDayRollover();
+    };
+
+    scheduleMidnightCheck();
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      if (midnightTimer !== null) window.clearTimeout(midnightTimer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("focus", handleFocus);
+    };
+  }, [loadBanks, loadWorkspace, showNotice]);
 
   const loadOfficialCatalog = useCallback(
     async (forceRefresh = false) => {
@@ -257,7 +325,7 @@ export function QuestionBankPage({
       if (!mountedRef.current || seq !== officialCatalogSeqRef.current) return;
       setLoadingOfficial(false);
       if (!res.ok || !res.data) {
-        const msg = res.message || "获取云题库列表失败";
+        const msg = res.message || "获取官方题库列表失败";
         setOfficialError(msg);
         if (readMemorySnapshot(QB_OFFICIAL_CATALOG_CACHE_KEY)) {
           showNotice(msg, "error");
@@ -267,7 +335,7 @@ export function QuestionBankPage({
       setOfficialCatalog(res.data);
       writeMemorySnapshot(QB_OFFICIAL_CATALOG_CACHE_KEY, res.data);
       if (forceRefresh) {
-        showNotice(res.message || "已刷新云题库列表", "info");
+        showNotice(res.message || "已刷新官方题库列表", "info");
       }
     },
     [showNotice]
@@ -546,6 +614,16 @@ export function QuestionBankPage({
       returnTo: "workspace" | "overview" = "workspace"
     ) => {
       if (startingPracticeRef.current) return;
+      // 点击前跨天守卫：防止停留在昨日工作台手快点击「继续加练 / 顺序加练 +N / 提前复习」误建或报错
+      const today = getShanghaiDateKey();
+      if (mode === "ebbinghaus" && today !== loadedDayRef.current) {
+        loadedDayRef.current = today;
+        invalidateQuestionBankSnapshots();
+        void loadWorkspace(bankId);
+        void loadBanks();
+        showNotice("昨日学习时间已到，已自动归档并刷新今日计划", "info");
+        return;
+      }
       startingPracticeRef.current = true;
       try {
         const res = await startOrResumePractice({
@@ -562,13 +640,26 @@ export function QuestionBankPage({
           }
           setScreen({ kind: "practice", bankId, returnTo, session: res.data });
         } else {
-          showNotice(res.message || "无法开始练习", "error");
+          const archivedByDay = Boolean(res.message?.includes("已自动归档"));
+          const staleResume = Boolean(
+            resumeSessionId || archivedByDay || res.message?.includes("已结束")
+          );
+          if (staleResume) {
+            loadedDayRef.current = getShanghaiDateKey();
+            invalidateQuestionBankSnapshots();
+            void loadWorkspace(bankId);
+            void loadBanks();
+          }
+          showNotice(
+            res.message || "无法开始练习",
+            archivedByDay ? "info" : "error"
+          );
         }
       } finally {
         startingPracticeRef.current = false;
       }
     },
-    [showNotice]
+    [loadBanks, loadWorkspace, showNotice]
   );
 
   const handleAbandonSession = useCallback(
@@ -870,7 +961,7 @@ export function QuestionBankPage({
                   onClick={() => setOverviewTab("cloud")}
                   data-testid="qb-tab-cloud"
                 >
-                  云题库
+                  官方题库
                   {updatableByBankId.size > 0 && (
                     <span
                       className="qb-segmented__dot"
@@ -931,10 +1022,10 @@ export function QuestionBankPage({
                   icon={<BookOpen size={17} strokeWidth={1.8} />}
                   testId="qb-empty-state"
                   title="还没有本地题库"
-                  description="可直接从本校云题库免登录一键导入，或用 AI 提示词整理个人复习资料"
+                  description="可直接从本校官方题库免登录一键导入，或用 AI 提示词整理个人复习资料"
                   actions={[
                     {
-                      label: "浏览云题库",
+                      label: "浏览官方题库",
                       variant: "primary",
                       onClick: () => setOverviewTab("cloud"),
                       testId: "qb-empty-cloud-btn",

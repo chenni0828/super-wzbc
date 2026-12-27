@@ -106,7 +106,7 @@ fn build_http_client() -> Result<reqwest::Client, String> {
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|err| format!("初始化云题库网络客户端失败：{err}"))
+        .map_err(|err| format!("初始化官方题库网络客户端失败：{err}"))
 }
 
 fn parse_error_response(status: u16, body: &str, fallback: &str) -> (ApiCode, String) {
@@ -183,15 +183,15 @@ async fn save_cached_catalog(state: &AppState, doc: &CachedCatalogDoc) {
 fn parse_catalog_items(data: &Value, expected_school_id: &str) -> Result<(u64, String, Vec<PublicOfficialBankItem>), String> {
     let school_id = data["schoolId"]
         .as_str()
-        .ok_or_else(|| "云题库目录响应缺少学校标识".to_string())?;
+        .ok_or_else(|| "官方题库目录响应缺少学校标识".to_string())?;
     if school_id != expected_school_id {
-        return Err("云题库目录学校标识与当前应用不匹配".to_string());
+        return Err("官方题库目录学校标识与当前应用不匹配".to_string());
     }
     let revision = data["revision"].as_u64().unwrap_or(0);
     let updated_at = data["updatedAt"].as_str().unwrap_or("").to_string();
     let raw_items = data["items"]
         .as_array()
-        .ok_or_else(|| "云题库目录格式无效".to_string())?;
+        .ok_or_else(|| "官方题库目录格式无效".to_string())?;
     let mut items = Vec::with_capacity(raw_items.len());
     for entry in raw_items {
         let Some(item_id) = entry["itemId"].as_str() else {
@@ -236,7 +236,7 @@ pub async fn list_official_banks(
         Err(err) => return ApiResponse::internal_error(err),
     };
     if core_api_url.is_empty() {
-        return ApiResponse::validation_error("尚未配置云服务节点地址，暂无法获取云题库");
+        return ApiResponse::validation_error("尚未配置云服务节点地址，暂无法获取官方题库");
     }
 
     let now_ms = now_shanghai_ms();
@@ -256,7 +256,7 @@ pub async fn list_official_banks(
                         from_cache: true,
                         items: doc.items.clone(),
                     },
-                    "已加载云题库列表",
+                    "已加载官方题库列表",
                 );
             }
         }
@@ -265,7 +265,7 @@ pub async fn list_official_banks(
     let endpoint = format!("{core_api_url}/official-banks");
     let mut url = match Url::parse(&endpoint) {
         Ok(u) if u.scheme() == "https" || u.scheme() == "http" => u,
-        _ => return ApiResponse::validation_error("云题库服务地址格式无效"),
+        _ => return ApiResponse::validation_error("官方题库服务地址格式无效"),
     };
     url.query_pairs_mut().append_pair("schoolId", &school_id);
 
@@ -281,7 +281,7 @@ pub async fn list_official_banks(
 
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(_) => return ApiResponse::internal_error("连接云题库服务失败，请检查网络后重试"),
+        Err(_) => return ApiResponse::internal_error("连接官方题库服务失败，请检查网络后重试"),
     };
 
     let status = resp.status().as_u16();
@@ -310,28 +310,28 @@ pub async fn list_official_banks(
                     from_cache: true,
                     items: doc.items,
                 },
-                "云题库已是最新列表",
+                "官方题库已是最新列表",
             );
         }
-        return ApiResponse::internal_error("云题库目录缓存状态异常，请刷新重试");
+        return ApiResponse::internal_error("官方题库目录缓存状态异常，请刷新重试");
     }
 
     let body_text = match resp.text().await {
         Ok(text) => text,
-        Err(_) => return ApiResponse::internal_error("读取云题库目录失败，请稍后重试"),
+        Err(_) => return ApiResponse::internal_error("读取官方题库目录失败，请稍后重试"),
     };
 
     if !(200..300).contains(&status) {
-        let (code, message) = parse_error_response(status, &body_text, "获取云题库列表失败");
+        let (code, message) = parse_error_response(status, &body_text, "获取官方题库列表失败");
         return ApiResponse::err(code, message);
     }
 
     let parsed: Value = match serde_json::from_str(&body_text) {
         Ok(v) => v,
-        Err(_) => return ApiResponse::internal_error("云题库服务返回了无效响应"),
+        Err(_) => return ApiResponse::internal_error("官方题库服务返回了无效响应"),
     };
     if !parsed["ok"].as_bool().unwrap_or(false) {
-        let (code, message) = parse_error_response(status, &body_text, "获取云题库列表失败");
+        let (code, message) = parse_error_response(status, &body_text, "获取官方题库列表失败");
         return ApiResponse::err(code, message);
     }
 
@@ -354,9 +354,9 @@ pub async fn list_official_banks(
     save_cached_catalog(state, &doc).await;
 
     let msg = if items.is_empty() {
-        "本校暂未发布云题库"
+        "本校暂未发布官方题库"
     } else {
-        "已刷新云题库列表"
+        "已刷新官方题库列表"
     };
     ApiResponse::ok(
         OfficialBankCatalogResponse {
@@ -505,13 +505,13 @@ pub async fn download_official_bank(
         Err(err) => return ApiResponse::internal_error(err),
     };
     if core_api_url.is_empty() {
-        return ApiResponse::validation_error("尚未配置云服务节点地址，暂无法下载云题库");
+        return ApiResponse::validation_error("尚未配置云服务节点地址，暂无法下载官方题库");
     }
 
     let endpoint = format!("{core_api_url}/official-banks/{item_id}/download");
     let mut url = match Url::parse(&endpoint) {
         Ok(u) if u.scheme() == "https" || u.scheme() == "http" => u,
-        _ => return ApiResponse::validation_error("云题库下载地址格式无效"),
+        _ => return ApiResponse::validation_error("官方题库下载地址格式无效"),
     };
     url.query_pairs_mut()
         .append_pair("schoolId", &school_id)
@@ -524,7 +524,7 @@ pub async fn download_official_bank(
         .await
     {
         Ok(r) => r,
-        Err(_) => return ApiResponse::internal_error("连接云题库服务失败，请检查网络后重试"),
+        Err(_) => return ApiResponse::internal_error("连接官方题库服务失败，请检查网络后重试"),
     };
 
     let status = resp.status().as_u16();

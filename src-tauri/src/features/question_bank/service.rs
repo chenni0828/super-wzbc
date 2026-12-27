@@ -290,7 +290,7 @@ pub async fn commit_import(
             || input.expected_question_count.is_some_and(|count| count != parsed.questions.len())
             || parsed.questions.iter().any(|q| !q.fingerprint.starts_with("official:")))
     {
-        return ApiResponse::validation_error("云题库解析不完整，已取消导入，本地数据未更改");
+        return ApiResponse::validation_error("官方题库解析不完整，已取消导入，本地数据未更改");
     }
     match repository::commit_import_questions(
         &state.db,

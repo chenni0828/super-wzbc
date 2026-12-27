@@ -65,9 +65,9 @@ export function OfficialBankTab({
         <span className="qb-section-title tabular">
           {catalog
             ? items.length > 0
-              ? `共 ${items.length} 套云题库${checkedTime ? ` · 检查于 ${checkedTime}` : ""}`
-              : `本校公开云题库${checkedTime ? ` · 检查于 ${checkedTime}` : ""}`
-            : "本校公开云题库"}
+              ? `共 ${items.length} 套官方题库${checkedTime ? ` · 检查于 ${checkedTime}` : ""}`
+              : `本校官方题库${checkedTime ? ` · 检查于 ${checkedTime}` : ""}`
+            : "本校官方题库"}
         </span>
         <button
           type="button"
@@ -88,7 +88,7 @@ export function OfficialBankTab({
 
       {anyBusy && (
         <InlineSyncProgress
-          message={busyLabel || "正在下载并导入云题库…"}
+          message={busyLabel || "正在下载并导入官方题库…"}
           testId="qb-official-progress"
         />
       )}
@@ -106,7 +106,7 @@ export function OfficialBankTab({
         <EmptyStateCard
           busy
           icon={<Cloud size={17} strokeWidth={1.8} />}
-          title="正在获取云题库"
+          title="正在获取官方题库"
           description="正在拉取本校公开题库目录，无需登录云账号"
         />
       ) : error && !catalog ? (
@@ -114,7 +114,7 @@ export function OfficialBankTab({
           tone="error"
           role="alert"
           icon={<AlertCircle size={17} strokeWidth={1.9} />}
-          title="云题库目录读取失败"
+          title="官方题库目录读取失败"
           description={error}
           actions={[
             {
@@ -128,7 +128,7 @@ export function OfficialBankTab({
         <EmptyStateCard
           icon={<Cloud size={17} strokeWidth={1.8} />}
           testId="qb-official-empty"
-          title="本校暂未发布云题库"
+          title="本校暂未发布官方题库"
           description="管理员发布官方题库后将在此展示，您也可以通过右上角「导入」添加个人题库"
           actions={[
             {
@@ -248,7 +248,7 @@ export function OfficialBankTab({
       )}
 
       <p className="qb-official-footnote">
-        本校公开云题库，无需登录云账号即可下载导入；更新时保留个人笔记与刷题进度。
+        本校公开官方题库，无需登录云账号即可下载导入；更新时保留个人笔记与刷题进度。
       </p>
     </div>
   );

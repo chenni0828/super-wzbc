@@ -162,7 +162,7 @@ export async function downloadAndApplyOfficialBank(params: {
 }): Promise<OfficialBankApplyResult> {
   const { item, localBank, removeObsoleteOfficial } = params;
   if (!item.fileId || !item.contentSha256) {
-    return { ok: false, message: "该云题库尚未绑定有效文件，请联系管理员检查" };
+    return { ok: false, message: "该官方题库尚未绑定有效文件，请联系管理员检查" };
   }
 
   const download = await downloadOfficialBankPublic({
@@ -172,7 +172,7 @@ export async function downloadAndApplyOfficialBank(params: {
     externalUrl: item.externalUrl,
   });
   if (!download.ok || !download.data) {
-    return { ok: false, message: download.message || "下载云题库失败，请稍后重试" };
+    return { ok: false, message: download.message || "下载官方题库失败，请稍后重试" };
   }
   if (
     !download.data.contentSha256 ||
@@ -189,7 +189,7 @@ export async function downloadAndApplyOfficialBank(params: {
     return { ok: false, message: `官方题库格式校验失败：${checked.error}` };
   }
   if (item.questionCount != null && checked.count !== item.questionCount) {
-    return { ok: false, message: "题量与云题库目录不一致，已取消导入，请刷新目录后重试" };
+    return { ok: false, message: "题量与官方题库目录不一致，已取消导入，请刷新目录后重试" };
   }
   const importText = checked.importText ?? download.data.content;
 
