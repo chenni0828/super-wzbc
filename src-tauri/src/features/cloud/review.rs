@@ -27,10 +27,43 @@ use std::time::{Duration, Instant};
 
 const PREVIEW_TTL_SECONDS: u64 = 600;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewMode {
+    GuestOnly,
+    AccountOnly,
+    Unified,
+}
+
+impl ReviewMode {
+    pub fn resolve(mode: Option<&str>, guest_only: Option<bool>) -> Self {
+        match mode.map(str::trim) {
+            Some("unified") => Self::Unified,
+            Some("account_only") => Self::AccountOnly,
+            Some("guest_only") => Self::GuestOnly,
+            _ => {
+                if guest_only.unwrap_or(true) {
+                    Self::GuestOnly
+                } else {
+                    Self::AccountOnly
+                }
+            }
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GuestOnly => "guest_only",
+            Self::AccountOnly => "account_only",
+            Self::Unified => "unified",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PreparedReview {
     pub user_id: String,
     pub owner_space_id: String,
+    pub mode: ReviewMode,
     pub remote_head_version: u64,
     pub remote_file_id: Option<String>,
     pub guest_only: bool,
@@ -38,6 +71,8 @@ pub struct PreparedReview {
     remote_bundle: Option<super::models::CloudSyncBundle>,
     guest_bundle: super::models::CloudSyncBundle,
     local_fingerprint: String,
+    /// 统一比对且账号空间为空时，游客与云端完全一致的实体（自动采纳并去重，不打扰用户）。
+    identical_guest_remote: Vec<(String, String)>,
     pub items: Vec<LoginReviewItem>,
     expires_at: Instant,
 }
@@ -388,7 +423,9 @@ fn compare_entities(
     remote: &[EntitySnapshot],
     source_space: &str,
     include_remote_only: bool,
-) -> Vec<LoginReviewItem> {
+    remote_only_source_space: Option<&str>,
+    default_local_only_recommendation: Option<&str>,
+) -> (Vec<LoginReviewItem>, Vec<(String, String)>) {
     let remote_map: HashMap<(&str, &str), &EntitySnapshot> = remote
         .iter()
         .map(|entity| ((entity.category, entity.entity_id.as_str()), entity))
@@ -398,6 +435,12 @@ fn compare_entities(
         .map(|entity| (entity.category, entity.entity_id.as_str()))
         .collect();
     let mut items = Vec::new();
+    let mut identical = Vec::new();
+    let local_only_rec = default_local_only_recommendation.unwrap_or(if source_space == "local" {
+        "skip"
+    } else {
+        "keep_local"
+    });
     let mut push = |entity: &EntitySnapshot,
                     status: &str,
                     remote_entity: Option<&EntitySnapshot>,
@@ -409,11 +452,7 @@ fn compare_entities(
             title: entity.title.clone(),
             source_space: source_space.to_string(),
             status: status.to_string(),
-            local_updated_at: if source_space == "account" {
-                entity.updated_at.clone()
-            } else {
-                None
-            },
+            local_updated_at: entity.updated_at.clone(),
             remote_updated_at: remote_entity.and_then(|value| value.updated_at.clone()),
             local_hash: Some(entity.hash.clone()),
             remote_hash: remote_entity.map(|value| value.hash.clone()),
@@ -426,23 +465,26 @@ fn compare_entities(
 
     for entity in local {
         match remote_map.get(&(entity.category, entity.entity_id.as_str())) {
-            None => push(entity, "local_only", None, if source_space == "local" { "skip" } else { "keep_local" }),
-            Some(remote_entity) if remote_entity.hash == entity.hash => {}
+            None => push(entity, "local_only", None, local_only_rec),
+            Some(remote_entity) if remote_entity.hash == entity.hash => {
+                identical.push((entity.category.to_string(), entity.entity_id.clone()));
+            }
             Some(remote_entity) => push(entity, "different", Some(remote_entity), "skip"),
         }
     }
 
     if include_remote_only {
+        let remote_space = remote_only_source_space.unwrap_or(source_space);
         for entity in remote {
             if local_keys.contains(&(entity.category, entity.entity_id.as_str())) {
                 continue;
             }
             items.push(LoginReviewItem {
-                item_id: format!("{}:{}:{}", source_space, entity.category, entity.entity_id),
+                item_id: format!("{}:{}:{}", remote_space, entity.category, entity.entity_id),
                 category: entity.category.to_string(),
                 entity_id: entity.entity_id.clone(),
                 title: entity.title.clone(),
-                source_space: source_space.to_string(),
+                source_space: remote_space.to_string(),
                 status: "remote_only".to_string(),
                 local_updated_at: None,
                 remote_updated_at: entity.updated_at.clone(),
@@ -454,7 +496,7 @@ fn compare_entities(
         }
     }
 
-    items
+    (items, identical)
 }
 
 fn bundle_fingerprint(
@@ -826,6 +868,98 @@ pub(crate) fn pending_count(
     Ok(pending.max(outstanding.max(0) as usize))
 }
 
+const GUEST_CLEARABLE_TABLES: &[&str] = &[
+    "task_local_actions",
+    "qb_review_logs",
+    "qb_exam_sessions",
+    "qb_practice_sessions",
+    "qb_learning_events",
+    "qb_question_states",
+    "qb_bank_exam_links",
+    "qb_questions",
+    "qb_banks",
+    "countdown_items",
+    "schedule_settings",
+    "schedule_period_times",
+    "schedule_courses",
+    "schedule_unscheduled_courses",
+    "schedule_hidden_courses",
+    "schedule_pending_diffs",
+    "schedule_attempts",
+    "schedule_terms",
+    "exam_items",
+    "exam_terms",
+    "task_sync_meta",
+    "task_items",
+    "task_ignored_tasks",
+    "task_ignored_courses",
+    "campus_snapshots",
+];
+
+fn clear_guest_business_data_on_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    for table in GUEST_CLEARABLE_TABLES {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE owner_space_id = 'local'"),
+            [],
+        )
+        .map_err(|e| format!("清理本机游客数据 {table} 失败：{e}"))?;
+    }
+    tx.execute(
+        "DELETE FROM app_preferences
+         WHERE owner_space_id = 'local'
+           AND pref_key IN (?1, ?2)",
+        params![NAV_MOBILE_PREF_KEY, NAV_DESKTOP_PREF_KEY],
+    )
+    .map_err(|e| format!("清理本机游客导航偏好失败：{e}"))?;
+    Ok(())
+}
+
+/// 迁移游客课表课程时，若目标账号尚无课表作息设置则一并迁移，避免开学日期与节次时间丢失。
+fn migrate_guest_schedule_meta_if_missing_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    space: &str,
+) -> Result<(), String> {
+    let target_has_settings: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schedule_settings WHERE owner_space_id = ?1)",
+            [space],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !target_has_settings {
+        tx.execute(
+            "UPDATE OR IGNORE schedule_settings SET owner_space_id = ?1 WHERE owner_space_id = 'local'",
+            [space],
+        )
+        .map_err(|e| format!("迁移课表学期设置失败：{e}"))?;
+        tx.execute(
+            "UPDATE OR IGNORE schedule_period_times SET owner_space_id = ?1 WHERE owner_space_id = 'local'",
+            [space],
+        )
+        .map_err(|e| format!("迁移课表节次时间失败：{e}"))?;
+    }
+    tx.execute(
+        "UPDATE OR IGNORE schedule_hidden_courses SET owner_space_id = ?1 WHERE owner_space_id = 'local'",
+        [space],
+    )
+    .map_err(|e| format!("迁移隐藏课程设置失败：{e}"))?;
+    Ok(())
+}
+
+fn migrate_guest_task_aux_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    space: &str,
+    task_id: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "UPDATE OR IGNORE task_local_actions SET owner_space_id = ?1
+         WHERE owner_space_id = 'local' AND task_id = ?2",
+        params![space, task_id],
+    )
+    .map_err(|e| format!("迁移待办跳转链接失败：{e}"))?;
+    Ok(())
+}
+
 pub fn prepare_login_review_on_conn(
     conn: &Connection,
     user_id: &str,
@@ -835,6 +969,40 @@ pub fn prepare_login_review_on_conn(
     remote_file_id: Option<String>,
     remote_bundle: Option<super::models::CloudSyncBundle>,
 ) -> Result<(PreparedReview, CloudSpaceDataSummary, CloudSpaceDataSummary), String> {
+    let mode = if guest_only {
+        ReviewMode::GuestOnly
+    } else {
+        ReviewMode::AccountOnly
+    };
+    let (prepared, local_summary, guest_summary, _) = prepare_login_review_mode_on_conn(
+        conn,
+        user_id,
+        owner_space_id,
+        mode,
+        remote_head_version,
+        remote_file_id,
+        remote_bundle,
+    )?;
+    Ok((prepared, local_summary, guest_summary))
+}
+
+pub fn prepare_login_review_mode_on_conn(
+    conn: &Connection,
+    user_id: &str,
+    owner_space_id: &str,
+    mode: ReviewMode,
+    remote_head_version: u64,
+    remote_file_id: Option<String>,
+    remote_bundle: Option<super::models::CloudSyncBundle>,
+) -> Result<
+    (
+        PreparedReview,
+        CloudSpaceDataSummary,
+        CloudSpaceDataSummary,
+        Option<CloudSpaceDataSummary>,
+    ),
+    String,
+> {
     let prefs = review_prefs();
     let local_bundle =
         build_full_whitelist_bundle_for_space_on_conn(conn, owner_space_id, &prefs)?;
@@ -845,36 +1013,114 @@ pub fn prepare_login_review_on_conn(
         .as_ref()
         .map(collect_entities)
         .unwrap_or_default();
-    if !guest_only && !sync_prefs.preferences {
+    let mut guest_entities = collect_entities(&guest_bundle);
+    if mode == ReviewMode::AccountOnly && !sync_prefs.preferences {
         local_entities.retain(|entity| entity.category != "navigation_layout");
         remote_entities.retain(|entity| entity.category != "navigation_layout");
     }
-    let items = if guest_only {
-        compare_entities(&collect_entities(&guest_bundle), &local_entities, "local", false)
-    } else {
-        compare_entities(&local_entities, &remote_entities, "account", true)
+
+    let mut identical_guest_remote = Vec::new();
+    let items = match mode {
+        ReviewMode::GuestOnly => {
+            compare_entities(&guest_entities, &local_entities, "local", false, None, Some("skip")).0
+        }
+        ReviewMode::AccountOnly => {
+            compare_entities(&local_entities, &remote_entities, "account", true, None, Some("keep_local")).0
+        }
+        ReviewMode::Unified => {
+            if remote_bundle.is_none() {
+                // 场景 1：云端尚无备份，直接呈现本机游客空间待迁入内容（默认推荐迁入）。
+                compare_entities(
+                    &guest_entities,
+                    &local_entities,
+                    "local",
+                    false,
+                    None,
+                    Some("keep_local"),
+                )
+                .0
+            } else if local_entities.is_empty() && !guest_entities.is_empty() {
+                // 场景 2：账号本机为空、游客空间有数据、云端也有备份 -> 直接将游客空间与云端备份一次统筹比对。
+                if !sync_prefs.preferences {
+                    guest_entities.retain(|entity| entity.category != "navigation_layout");
+                    remote_entities.retain(|entity| entity.category != "navigation_layout");
+                }
+                let (compared, identical) = compare_entities(
+                    &guest_entities,
+                    &remote_entities,
+                    "local",
+                    true,
+                    Some("account"),
+                    Some("keep_local"),
+                );
+                identical_guest_remote = identical;
+                compared
+            } else {
+                // 场景 2b / 4：账号本机已有数据（可能同时存在游客数据）-> 先比账号本机与云端，再补充游客空间待处理项。
+                if !sync_prefs.preferences {
+                    local_entities.retain(|entity| entity.category != "navigation_layout");
+                    remote_entities.retain(|entity| entity.category != "navigation_layout");
+                }
+                let (mut account_items, _) = compare_entities(
+                    &local_entities,
+                    &remote_entities,
+                    "account",
+                    true,
+                    None,
+                    Some("keep_local"),
+                );
+                if !guest_entities.is_empty() {
+                    let (guest_items, _) = compare_entities(
+                        &guest_entities,
+                        &local_entities,
+                        "local",
+                        false,
+                        None,
+                        Some("keep_local"),
+                    );
+                    account_items.extend(guest_items);
+                }
+                account_items
+            }
+        }
     };
+
     let local_summary = summarize_bundle(&local_bundle);
     let guest_summary = summarize_bundle(&guest_bundle);
+    let remote_summary = remote_bundle.as_ref().map(summarize_bundle);
     let local_fingerprint = bundle_fingerprint(&local_bundle, &guest_bundle);
     let now = Instant::now();
     let prepared = PreparedReview {
         user_id: user_id.to_string(),
         owner_space_id: owner_space_id.to_string(),
+        mode,
         remote_head_version,
         remote_file_id,
-        guest_only,
+        guest_only: mode == ReviewMode::GuestOnly,
         local_bundle,
         remote_bundle,
         guest_bundle,
         local_fingerprint,
+        identical_guest_remote,
         items,
         expires_at: now + Duration::from_secs(PREVIEW_TTL_SECONDS),
     };
-    Ok((prepared, local_summary, guest_summary))
+    Ok((prepared, local_summary, guest_summary, remote_summary))
 }
 
 pub async fn prepare_login_review(state: &AppState, guest_only: bool) -> ApiResponse<LoginReviewPreview> {
+    let mode = if guest_only {
+        ReviewMode::GuestOnly
+    } else {
+        ReviewMode::AccountOnly
+    };
+    prepare_login_review_with_mode(state, mode).await
+}
+
+pub async fn prepare_login_review_with_mode(
+    state: &AppState,
+    mode: ReviewMode,
+) -> ApiResponse<LoginReviewPreview> {
     let session = match current_session(state).await {
         Ok(session) => session,
         Err(message) => return ApiResponse::validation_error(message),
@@ -882,7 +1128,7 @@ pub async fn prepare_login_review(state: &AppState, guest_only: bool) -> ApiResp
     let mut remote_bundle = None;
     let mut remote_file_id = None;
     let mut remote_head_version = 0;
-    if !guest_only {
+    if mode != ReviewMode::GuestOnly {
         let status = service::get_status(state, true).await;
         let Some(overview) = status.data else {
             return ApiResponse::err(status.code, status.message);
@@ -902,14 +1148,14 @@ pub async fn prepare_login_review(state: &AppState, guest_only: bool) -> ApiResp
     let user_id_for_read = session.user_id.clone();
     let owner_space_for_read = session.owner_space_id.clone();
     let remote_file_id_for_read = remote_file_id.clone();
-    let (prepared, local_summary, guest_summary) = match state
+    let (prepared, local_summary, guest_summary, remote_summary) = match state
         .db
         .read(move |conn| {
-            prepare_login_review_on_conn(
+            prepare_login_review_mode_on_conn(
                 conn,
                 &user_id_for_read,
                 &owner_space_for_read,
-                guest_only,
+                mode,
                 remote_head_version,
                 remote_file_id_for_read,
                 remote_bundle,
@@ -931,11 +1177,13 @@ pub async fn prepare_login_review(state: &AppState, guest_only: bool) -> ApiResp
             token,
             user_id: session.user_id,
             owner_space_id: session.owner_space_id,
+            mode: Some(mode.as_str().to_string()),
             remote_head_version,
             remote_file_id,
             generated_at: now_iso_shanghai(),
             local_summary,
             guest_summary,
+            remote_summary,
             items,
         },
         "已生成登录数据核对预览",
@@ -1096,6 +1344,15 @@ pub fn apply_login_review_decisions_on_tx(
     prepared: &PreparedReview,
     decisions: &[LoginMergeDecision],
 ) -> Result<(), String> {
+    apply_login_review_decisions_with_options_on_tx(tx, prepared, decisions, false)
+}
+
+pub fn apply_login_review_decisions_with_options_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    prepared: &PreparedReview,
+    decisions: &[LoginMergeDecision],
+    clear_guest_after_apply: bool,
+) -> Result<(), String> {
     let space = &prepared.owner_space_id;
     let prefs = review_prefs();
     let account = build_full_whitelist_bundle_for_space_on_conn(tx, space, &prefs)?;
@@ -1109,10 +1366,48 @@ pub fn apply_login_review_decisions_on_tx(
     let mut seen = HashSet::new();
     let mut replay = false;
     let mut restored_entities = Vec::new();
+    let mut migrated_schedule_from_guest = false;
     let account_keys: HashSet<(String, String)> = collect_entities(&prepared.local_bundle)
         .into_iter()
         .map(|entity| (entity.category.to_string(), entity.entity_id))
         .collect();
+    let remote_keys: HashSet<(String, String)> = prepared
+        .remote_bundle
+        .as_ref()
+        .map(collect_entities)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entity| (entity.category.to_string(), entity.entity_id))
+        .collect();
+
+    // 统一比对且账号空间为空时，自动采纳游客与云端完全一致的实体并移除游客侧重复副本。
+    if !prepared.identical_guest_remote.is_empty() {
+        if let Some(remote) = &prepared.remote_bundle {
+            for (category, entity_id) in &prepared.identical_guest_remote {
+                if category == "navigation_layout" {
+                    if let Some(entity) = find_entity(remote, category, entity_id) {
+                        upsert_navigation_preference_on_tx(
+                            tx,
+                            space,
+                            entity_id,
+                            &entity.raw,
+                            &remote.exported_at,
+                        )?;
+                        restored_entities.push((category.clone(), entity_id.clone()));
+                        delete_entity_on_tx(tx, "local", category, entity_id)?;
+                    }
+                    continue;
+                }
+                if let Ok(mini) = mini_bundle_for_entity(remote, category, entity_id, false) {
+                    replay |= !mini.learning_events.is_empty();
+                    delete_entity_on_tx(tx, "local", category, entity_id)?;
+                    apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
+                    restored_entities.push((category.clone(), entity_id.clone()));
+                }
+            }
+        }
+    }
+
     for decision in decisions {
         let Some(item) = prepared
             .items
@@ -1179,12 +1474,70 @@ pub fn apply_login_review_decisions_on_tx(
             }
         } else if item.source_space == "local" {
             match resolution {
+                "use_remote" => {
+                    // 统一比对中，游客与云端存在同 ID 差异且用户选择采用云端。
+                    let Some(remote) = &prepared.remote_bundle else {
+                        return Err("当前没有可用的云端数据".to_string());
+                    };
+                    if item.category == "navigation_layout" {
+                        if &remote.school_id != current_school {
+                            return Err(format!(
+                                "SCHOOL_MISMATCH: 备份归属学校（{}）与当前应用（{}）不匹配",
+                                remote.school_id, current_school
+                            ));
+                        }
+                        let entity = find_entity(remote, &item.category, &item.entity_id)
+                            .ok_or_else(|| "待合并的云端导航布局不存在".to_string())?;
+                        upsert_navigation_preference_on_tx(
+                            tx,
+                            space,
+                            &item.entity_id,
+                            &entity.raw,
+                            &remote.exported_at,
+                        )?;
+                        restored_entities.push((item.category.clone(), item.entity_id.clone()));
+                        continue;
+                    }
+                    let mini = mini_bundle_for_entity(remote, &item.category, &item.entity_id, false)?;
+                    delete_entity_on_tx(tx, space, &item.category, &item.entity_id)?;
+                    replay |= !mini.learning_events.is_empty();
+                    apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
+                    restored_entities.push((item.category.clone(), item.entity_id.clone()));
+                }
                 "keep_local" | "keep_both" => {
-                    let conflict = account_keys.contains(&(
+                    let conflict_with_account = account_keys.contains(&(
                         item.category.clone(),
                         item.entity_id.clone(),
                     ));
-                    if item.category == "bank" && !conflict {
+                    let conflict_with_remote = !conflict_with_account
+                        && resolution == "keep_both"
+                        && item.remote_hash.is_some()
+                        && remote_keys.contains(&(item.category.clone(), item.entity_id.clone()));
+
+                    // 若账号空间为空但与云端同 ID 冲突且用户选「保留双份」，先落盘云端原版再以副本迁入游客版。
+                    if conflict_with_remote {
+                        if let Some(remote) = &prepared.remote_bundle {
+                            let remote_mini = mini_bundle_for_entity(
+                                remote,
+                                &item.category,
+                                &item.entity_id,
+                                false,
+                            )?;
+                            replay |= !remote_mini.learning_events.is_empty();
+                            apply_restore_bundle_on_tx(tx, &remote_mini, "copy", None)?;
+                            restored_entities.push((item.category.clone(), item.entity_id.clone()));
+                        }
+                    }
+
+                    if item.category == "schedule_course" || item.category == "schedule_unscheduled" {
+                        migrated_schedule_from_guest = true;
+                    }
+                    if item.category == "task" {
+                        migrate_guest_task_aux_on_tx(tx, space, &item.entity_id)?;
+                    }
+
+                    let conflict = conflict_with_account || conflict_with_remote;
+                    if item.category == "bank" && !conflict && resolution != "keep_both" {
                         // 访客题库与已登录用户共享全局主键，直接调整归属可保留练习位置和复习历史。
                         for table in ["qb_questions", "qb_learning_events", "qb_question_states", "qb_exam_sessions",
                             "qb_practice_sessions", "qb_review_logs", "qb_bank_exam_links", "qb_banks"] {
@@ -1251,19 +1604,30 @@ pub fn apply_login_review_decisions_on_tx(
                         }
                     }
                 }
-                "use_remote" | "skip" => {}
+                "skip" => {}
                 _ => return Err("无效的核对决策".to_string()),
             }
         }
     }
+    if migrated_schedule_from_guest {
+        migrate_guest_schedule_meta_if_missing_on_tx(tx, space)?;
+    }
+    if clear_guest_after_apply {
+        clear_guest_business_data_on_tx(tx)?;
+    }
     if replay {
         super::progress::replay_states_on_conn(tx)?;
     }
-    let complete = prepared.items.iter().all(|item| {
-        decisions
-            .iter()
-            .any(|d| d.item_id == item.item_id && d.resolution != "skip")
-    });
+    // 所有涉及云端的项均已明确处理（非 skip）时才推进已确认版本，避免把未下载的云端项误记为已删除。
+    let complete = prepared
+        .items
+        .iter()
+        .filter(|item| prepared.mode != ReviewMode::Unified || item.remote_hash.is_some())
+        .all(|item| {
+            decisions
+                .iter()
+                .any(|d| d.item_id == item.item_id && d.resolution != "skip")
+        });
     if let Some(remote) = prepared.remote_bundle.as_ref().filter(|_| complete) {
         confirm_version(
             tx,
@@ -1295,7 +1659,7 @@ pub async fn apply_login_review(
     {
         return ApiResponse::session_expired("账号已切换，请重新核对登录数据");
     }
-    if !prepared.guest_only {
+    if prepared.remote_bundle.is_some() || prepared.mode == ReviewMode::AccountOnly {
         let current = service::get_status(state, true).await;
         let Some(data) = current.data else {
             return ApiResponse::err(current.code, current.message);
@@ -1308,9 +1672,17 @@ pub async fn apply_login_review(
     }
     let prepared_for_tx = prepared;
     let decisions = input.decisions;
+    let clear_guest = input.clear_guest_after_apply;
     let applied = state
         .db
-        .write_tx(move |tx| apply_login_review_decisions_on_tx(tx, &prepared_for_tx, &decisions))
+        .write_tx(move |tx| {
+            apply_login_review_decisions_with_options_on_tx(
+                tx,
+                &prepared_for_tx,
+                &decisions,
+                clear_guest,
+            )
+        })
         .await;
     if let Err(error) = applied {
         return ApiResponse::validation_error(error);

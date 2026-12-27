@@ -8,6 +8,7 @@ import {
   EyeOff,
   KeyRound,
   LogOut,
+  RefreshCw,
   Server,
   ShieldAlert,
   Trash2,
@@ -25,21 +26,30 @@ import {
   deleteCloudAccount,
   executeCloudRestore,
   getCloudStatus,
+  isCloudStatusLocalDirty,
   loginCloudAccount,
   logoutCloudAccount,
   prepareLoginReview,
   prepareLogout,
+  readCloudStatusSnapshot,
   registerCloudAccount,
   saveCloudRuntimeConfig,
   syncCloudNow,
+  writeCloudStatusSnapshot,
+  type BackupPointView,
   type CloudLogoutPreview,
   type CloudRuntimeConfig,
   type CloudStatusOverview,
   type LoginMergeDecision,
+  type LoginReviewMode,
   type LoginReviewPreview,
   type SensitiveScanFinding,
 } from "./api";
-import { LoginReviewDialog, LogoutDialog } from "./CloudDataReview";
+import {
+  CloudRestorePromptDialog,
+  LoginReviewDialog,
+  LogoutDialog,
+} from "./CloudDataReview";
 import "./cloud.css";
 import appIcon from "../../../src-tauri/icons/128x128.png";
 
@@ -47,6 +57,8 @@ type CloudAccountPageProps = {
   onOpenBank?: (bankId: string) => void;
   onDataChanged?: () => void;
   onOpenSync?: (tab: "cloud" | "logs") => void;
+  autoReconcileOnce?: boolean;
+  onAutoReconcileConsumed?: () => void;
 } & (
   | { webEntry: true; onBack?: never; onOpenSubPage?: never }
   | { webEntry?: false; onBack: () => void; onOpenSubPage: (page: AccountSubPageId) => void }
@@ -54,9 +66,24 @@ type CloudAccountPageProps = {
 
 type AuthTabId = "login" | "register";
 
-function CloudLink({ title, detail, onClick }: { title: string; detail?: string; onClick?: () => void }) {
+function CloudLink({
+  title,
+  detail,
+  disabled,
+  onClick,
+}: {
+  title: string;
+  detail?: string;
+  disabled?: boolean;
+  onClick?: () => void;
+}) {
   return (
-    <button type="button" className="cloud-list-row cloud-management-row" disabled={!onClick} onClick={onClick}>
+    <button
+      type="button"
+      className="cloud-list-row cloud-management-row"
+      disabled={disabled || !onClick}
+      onClick={onClick}
+    >
       <span className="cloud-management-row__title">{title}</span>
       {detail && <span className="cloud-management-row__status tabular">{detail}</span>}
       {onClick && <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />}
@@ -114,11 +141,23 @@ export function CloudAccountPage({
   onOpenSubPage,
   onDataChanged,
   onOpenSync,
+  autoReconcileOnce,
+  onAutoReconcileConsumed,
 }: CloudAccountPageProps) {
   const viewport = useViewportMode();
-  const [status, setStatus] = useState<CloudStatusOverview | null>(null);
-  const [statusLoading, setStatusLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [status, setStatus] = useState<CloudStatusOverview | null>(() =>
+    webEntry ? null : readCloudStatusSnapshot()
+  );
+  const [localReady, setLocalReady] = useState<boolean>(
+    () => !webEntry && readCloudStatusSnapshot() !== null
+  );
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [showColdLoader, setShowColdLoader] = useState(false);
+  const [refreshing, setRefreshing] = useState<boolean>(() => {
+    if (webEntry) return false;
+    const cached = readCloudStatusSnapshot();
+    return Boolean(cached?.session && cached.configured);
+  });
   const [authTab, setAuthTab] = useState<AuthTabId>("login");
   const [busy, setBusy] = useState(false);
   const [remoteStatusError, setRemoteStatusError] = useState(false);
@@ -127,6 +166,7 @@ export function CloudAccountPage({
   );
   const [reviewPreview, setReviewPreview] = useState<LoginReviewPreview | null>(null);
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [restorePromptBackup, setRestorePromptBackup] = useState<BackupPointView | null>(null);
   const [logoutPreview, setLogoutPreview] = useState<CloudLogoutPreview | null>(null);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutSyncing, setLogoutSyncing] = useState(false);
@@ -149,7 +189,7 @@ export function CloudAccountPage({
     mcpUrl: SCHOOL_MANIFEST.cloud.mcpUrl || "",
     webAppUrl: SCHOOL_MANIFEST.cloud.webAppUrl || "",
   });
-  const login = useBrowserLogin(Boolean(webEntry && !statusLoading),
+  const login = useBrowserLogin(Boolean(webEntry && localReady),
     status?.runtimeConfig.appwriteEndpoint ?? "", status?.runtimeConfig.appwriteProjectId ?? "");
   const [sensitiveFindings, setSensitiveFindings] = useState<SensitiveScanFinding[] | null>(
     null
@@ -157,34 +197,118 @@ export function CloudAccountPage({
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
   const statusRequestSeqRef = useRef(0);
+  const statusRef = useRef<CloudStatusOverview | null>(status);
+  const startedWarmRef = useRef(status !== null);
+
+  useEffect(() => {
+    if (webEntry || localReady) {
+      setShowColdLoader(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowColdLoader(true), 120);
+    return () => window.clearTimeout(timer);
+  }, [webEntry, localReady]);
+
+  const cancelPendingStatusRefresh = useCallback(() => {
+    statusRequestSeqRef.current++;
+    setRefreshing(false);
+  }, []);
 
   const applyStatus = useCallback((next: CloudStatusOverview) => {
+    statusRef.current = next;
     setStatus(next);
+    setLocalReady(true);
+    setLocalError(null);
     setRemoteStatusError(false);
   }, []);
 
-  const updateLocal = (next: CloudStatusOverview) => {
-    setStatus(current => current?.session && current.activeOwnerSpaceId === next.activeOwnerSpaceId
-      ? { ...next, quota: current.quota, backups: current.backups,
-          officialBanks: current.officialBanks, remoteCloudVersion: current.remoteCloudVersion }
-      : next);
+  const updateLocal = useCallback((next: CloudStatusOverview) => {
+    const current = statusRef.current;
+    const merged =
+      current?.session && current.activeOwnerSpaceId === next.activeOwnerSpaceId
+        ? {
+            ...next,
+            quota: current.quota,
+            backups: current.backups,
+            officialBanks: current.officialBanks,
+            remoteCloudVersion: current.remoteCloudVersion,
+          }
+        : next;
+    writeCloudStatusSnapshot(merged, "remote");
+    statusRef.current = merged;
+    setStatus(merged);
+  }, []);
+
+  const openConfigModal = () => {
+    const cfg = statusRef.current?.runtimeConfig;
+    setCfgDraft({
+      appwriteEndpoint:
+        cfg?.appwriteEndpoint || SCHOOL_MANIFEST.cloud.appwriteEndpoint || "https://sgp.cloud.appwrite.io/v1",
+      appwriteProjectId: cfg?.appwriteProjectId || SCHOOL_MANIFEST.cloud.appwriteProjectId || "",
+      coreApiUrl: cfg?.coreApiUrl || SCHOOL_MANIFEST.cloud.coreApiUrl || "",
+      mcpUrl: cfg?.mcpUrl || SCHOOL_MANIFEST.cloud.mcpUrl || "",
+      webAppUrl: cfg?.webAppUrl || SCHOOL_MANIFEST.cloud.webAppUrl || "",
+    });
+    setConfigModalOpen(true);
   };
 
-  const loadStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (options?: { skipLocal?: boolean }) => {
     const seq = ++statusRequestSeqRef.current;
+    let current = webEntry ? statusRef.current : readCloudStatusSnapshot();
+    const shouldReadLocal =
+      webEntry || (!options?.skipLocal && (!current || isCloudStatusLocalDirty()));
+
+    if (shouldReadLocal) {
+      const localRes = await getCloudStatus(false);
+      if (seq !== statusRequestSeqRef.current) return;
+      if (localRes.ok && localRes.data) {
+        current = webEntry ? localRes.data : (readCloudStatusSnapshot() ?? localRes.data);
+        statusRef.current = current;
+        setStatus(current);
+        setLocalReady(true);
+        setLocalError(null);
+      } else {
+        setLocalReady(true);
+        if (!current) {
+          setLocalError(localRes.message || "暂时无法读取本机云服务状态");
+          setRefreshing(false);
+          return;
+        }
+        setNotice({ message: localRes.message, tone: "error" });
+      }
+    }
+
+    if (webEntry || !current?.session || !current.configured) {
+      if (seq === statusRequestSeqRef.current) {
+        setRemoteStatusError(false);
+        setRefreshing(false);
+        setLocalReady(true);
+      }
+      return;
+    }
+
+    setRemoteStatusError(false);
     setRefreshing(true);
     try {
-      const res = await getCloudStatus(!webEntry);
+      const res = await getCloudStatus(true);
       if (seq !== statusRequestSeqRef.current) return;
       if (res.ok && res.data) {
         applyStatus(res.data);
-        setCfgDraft(res.data.runtimeConfig);
       } else {
         const local = await getCloudStatus(false);
         if (seq !== statusRequestSeqRef.current) return;
         if (local.ok && local.data) {
-          setStatus(local.data);
-          setCfgDraft(local.data.runtimeConfig);
+          const cleared: CloudStatusOverview = {
+            ...local.data,
+            remoteCloudVersion: null,
+            quota: null,
+            backups: [],
+            officialBanks: [],
+          };
+          statusRef.current = cleared;
+          setStatus(cleared);
+          setLocalReady(true);
+          setLocalError(null);
         }
         setRemoteStatusError(true);
         setNotice({ message: res.message, tone: "error" });
@@ -192,7 +316,7 @@ export function CloudAccountPage({
     } finally {
       if (seq === statusRequestSeqRef.current) {
         setRefreshing(false);
-        setStatusLoading(false);
+        setLocalReady(true);
       }
     }
   }, [applyStatus, webEntry]);
@@ -207,6 +331,7 @@ export function CloudAccountPage({
   }, [loadStatus]);
 
   const handleSaveConfig = async () => {
+    cancelPendingStatusRefresh();
     setBusy(true);
     try {
       const res = await saveCloudRuntimeConfig(cfgDraft);
@@ -262,7 +387,84 @@ export function CloudAccountPage({
     }
   };
 
+  const openLoginReview = useCallback(async (modeOrGuestOnly: LoginReviewMode | boolean) => {
+    const mode: LoginReviewMode =
+      typeof modeOrGuestOnly === "boolean"
+        ? modeOrGuestOnly
+          ? "guest_only"
+          : "account_only"
+        : modeOrGuestOnly;
+    setReviewBusy(true);
+    try {
+      const res = await prepareLoginReview({ mode });
+      if (res.ok && res.data) {
+        const hasRemote = Boolean(res.data.remoteFileId || res.data.remoteSummary);
+        if (hasRemote || res.data.items.length > 0) {
+          setReviewPreview(res.data);
+        } else {
+          setNotice({ message: "本机没有可合并的游客数据", tone: "info" });
+        }
+      } else {
+        setNotice({ message: res.message, tone: "error" });
+      }
+    } finally {
+      setReviewBusy(false);
+    }
+  }, []);
+
+  const triggerPostLoginReconciliation = useCallback(
+    async (overview: CloudStatusOverview) => {
+      const latestBackup = overview.backups[0] ?? null;
+      const hasRemoteBackup = Boolean(latestBackup);
+      const needsCloudCompare =
+        hasRemoteBackup &&
+        (overview.localCloudVersion === 0 ||
+          (latestBackup != null && latestBackup.version > overview.localCloudVersion));
+
+      if (overview.hasUnclaimedLocalData) {
+        // 场景 1 / 2：本机游客空间有数据，自动弹出统一比对/迁入引导。
+        await openLoginReview("unified");
+        return;
+      }
+      if (!overview.hasLocalData && latestBackup && overview.localCloudVersion === 0) {
+        // 场景 3：新设备登录老账号，自动弹出简洁的云端恢复确认弹窗。
+        setRestorePromptBackup(latestBackup);
+        return;
+      }
+      if (overview.hasLocalData && needsCloudCompare) {
+        // 场景 4：账号本机已有缓存且与云端版本不一致，自动弹出分组差异比对。
+        await openLoginReview("unified");
+      }
+    },
+    [openLoginReview]
+  );
+
+  const autoReconciledRef = useRef(false);
+  useEffect(() => {
+    if (
+      webEntry ||
+      !autoReconcileOnce ||
+      autoReconciledRef.current ||
+      !status?.session ||
+      refreshing ||
+      status.remoteCloudVersion === null
+    ) {
+      return;
+    }
+    autoReconciledRef.current = true;
+    onAutoReconcileConsumed?.();
+    void triggerPostLoginReconciliation(status);
+  }, [
+    webEntry,
+    autoReconcileOnce,
+    status,
+    refreshing,
+    onAutoReconcileConsumed,
+    triggerPostLoginReconciliation,
+  ]);
+
   const handleLogin = async (otp?: string, recovery?: boolean) => {
+    cancelPendingStatusRefresh();
     setBusy(true);
     try {
       const res = await loginCloudAccount({
@@ -281,6 +483,9 @@ export function CloudAccountPage({
         setLoginPassword("");
         onDataChanged?.();
         setNotice({ message: res.message, tone: "info" });
+        if (!webEntry) {
+          void triggerPostLoginReconciliation(res.data);
+        }
       } else {
         setNotice({ message: res.message, tone: "error" });
       }
@@ -289,34 +494,22 @@ export function CloudAccountPage({
     }
   };
 
-  const openLoginReview = async (guestOnly: boolean) => {
-    setReviewBusy(true);
-    try {
-      const res = await prepareLoginReview(guestOnly);
-      if (res.ok && res.data) {
-        if (!guestOnly || res.data.items.length) setReviewPreview(res.data);
-        else setNotice({ message: "本机没有可认领的访客数据", tone: "info" });
-      } else {
-        setNotice({ message: res.message, tone: "error" });
-      }
-    } finally {
-      setReviewBusy(false);
-    }
-  };
-
   const handleRestoreLatest = async () => {
-    const fileId = status?.backups[0]?.fileId;
+    const fileId = restorePromptBackup?.fileId ?? status?.backups[0]?.fileId;
     if (!fileId || busy) return;
+    cancelPendingStatusRefresh();
     setBusy(true);
     try {
       const res = await executeCloudRestore(fileId, "latest");
       if (res.ok && res.data?.verifiedOk) {
+        setRestorePromptBackup(null);
         onDataChanged?.();
         const local = await getCloudStatus(false);
         if (local.ok && local.data) updateLocal(local.data);
-        else await loadStatus();
+        else await loadStatus({ skipLocal: true });
       } else if (res.code === "VERSION_CONFLICT") {
-        await loadStatus();
+        setRestorePromptBackup(null);
+        await loadStatus({ skipLocal: true });
       }
       setNotice({ message: res.message, tone: res.ok ? "info" : "error" });
     } finally {
@@ -324,17 +517,22 @@ export function CloudAccountPage({
     }
   };
 
-  const handleApplyReview = async (decisions: LoginMergeDecision[]) => {
+  const handleApplyReview = async (
+    decisions: LoginMergeDecision[],
+    options?: { clearGuestAfterApply?: boolean }
+  ) => {
     if (!reviewPreview) return;
+    cancelPendingStatusRefresh();
     setReviewBusy(true);
     try {
       const res = await applyLoginReview({
         token: reviewPreview.token,
         decisions,
+        clearGuestAfterApply: Boolean(options?.clearGuestAfterApply),
       });
       if (res.ok && res.data) {
         if (reviewPreview.remoteFileId && reviewPreview.remoteHeadVersion !== status?.remoteCloudVersion) {
-          await loadStatus();
+          await loadStatus({ skipLocal: true });
         } else {
           updateLocal(res.data);
         }
@@ -344,7 +542,7 @@ export function CloudAccountPage({
       } else {
         setReviewPreview(null);
         if (res.code === "VERSION_CONFLICT" || res.code === "SESSION_EXPIRED") {
-          await loadStatus();
+          await loadStatus({ skipLocal: true });
         }
         const guidance = res.message.includes("重新核对")
           ? res.message
@@ -371,6 +569,7 @@ export function CloudAccountPage({
   };
 
   const chooseLogout = async (choice: "keep_local" | "follow_account") => {
+    cancelPendingStatusRefresh();
     setLogoutBusy(true);
     try {
       const res = await logoutCloudAccount({ choice });
@@ -406,6 +605,7 @@ export function CloudAccountPage({
     lane: "full_backup" | "progress_events",
     ignoreSensitiveWarnings = false
   ) => {
+    cancelPendingStatusRefresh();
     setBusy(true);
     try {
       const res = await syncCloudNow({ lane, ignoreSensitiveWarnings });
@@ -414,7 +614,7 @@ export function CloudAccountPage({
         setNotice({ message: res.message, tone: "info" });
         if (res.data.headVersion !== status?.localCloudVersion) onDataChanged?.();
         if (!res.data.skipped || res.data.headVersion !== status?.localCloudVersion) {
-          await loadStatus();
+          await loadStatus({ skipLocal: true });
         } else {
           const local = await getCloudStatus(false);
           if (local.ok && local.data) updateLocal(local.data);
@@ -427,7 +627,7 @@ export function CloudAccountPage({
         setSensitiveFindings(res.data.sensitiveWarnings);
       } else {
         setNotice({ message: res.message, tone: "error" });
-        if (res.code === "VERSION_CONFLICT") await loadStatus();
+        if (res.code === "VERSION_CONFLICT") await loadStatus({ skipLocal: true });
       }
     } finally {
       setBusy(false);
@@ -436,6 +636,7 @@ export function CloudAccountPage({
 
   const handleDeleteAccount = async () => {
     if (deleteConfirmText.trim() !== "注销") return;
+    cancelPendingStatusRefresh();
     setBusy(true);
     try {
       const res = await deleteCloudAccount();
@@ -455,6 +656,8 @@ export function CloudAccountPage({
 
   const session = webEntry ? null : status?.session ?? null;
   const working = busy || reviewBusy || logoutBusy || logoutSyncing;
+  const webAuthChecking = Boolean(webEntry && (!localReady || login.checking));
+  const revealClass = startedWarmRef.current ? "" : " cloud-soft-reveal";
   const canSyncBeforeLogout = status?.session && status.syncPreferences.cloudSyncEnabled &&
     status.localCloudVersion > 0 && status.localCloudVersion === status.remoteCloudVersion &&
     status.openConflictCount === 0 && !remoteStatusError;
@@ -476,8 +679,8 @@ export function CloudAccountPage({
           <button
             type="button"
             className="subpage-topbar__action"
-            disabled={working || refreshing}
-            onClick={() => setConfigModalOpen(true)}
+            disabled={working}
+            onClick={openConfigModal}
           >
             <Server size={14} strokeWidth={2} aria-hidden="true" />
             <span>节点</span>
@@ -492,31 +695,41 @@ export function CloudAccountPage({
         onClose={() => setNotice(null)}
       />
 
-      {!webEntry && !statusLoading && !status?.configured && (
+      {!webEntry && status && !status.configured && (
         <div className="cloud-warning-strip">
           <strong>尚未配置云端 Core API 地址：</strong>
           当前已绑定 Appwrite 项目{" "}
-          <code>{status?.runtimeConfig.appwriteProjectId || "未设置"}</code>，请点击右上角「节点」填入部署后的
+          <code>{status.runtimeConfig.appwriteProjectId || "未设置"}</code>，请点击右上角「节点」填入部署后的
           Core API / MCP 函数地址后启用同步。本机访客功能不受影响。
         </div>
       )}
 
-      {statusLoading || login.checking ? (
-        <section className="cloud-card" aria-label="云服务加载状态">
+      {!webEntry && localError && !status ? (
+        <EmptyStateCard
+          tone="error"
+          icon={<Cloud size={17} strokeWidth={1.8} />}
+          title="无法读取云服务状态"
+          description={localError}
+          actions={[{ label: "重新加载", onClick: () => void loadStatus() }]}
+        />
+      ) : !webEntry && !localReady && !status ? (
+        showColdLoader ? (
           <EmptyStateCard
             busy
             icon={<Cloud size={17} strokeWidth={1.8} />}
-            title="正在读取云服务状态"
-            description="正在核对云账号、额度与同步状态"
+            title="正在打开云服务"
+            description="正在读取本机账号信息"
           />
-        </section>
+        ) : null
       ) : !session || !status ? (
-        <section className="cloud-card" aria-label="云账号认证">
+        <section className={`cloud-card${revealClass}`} aria-label="云账号认证">
           {webEntry ? (
             <header className="web-auth__heading">
               <img src={appIcon} width="54" height="54" alt="" />
               <h1>{login.challenge ? "双重验证" : authTab === "login" ? "登录" : "注册"} {SCHOOL_MANIFEST.appName}</h1>
-              <p>{login.challenge ? "完成验证后即可登录。" : login.existing ? "已在此浏览器登录云账号。" : authTab === "login"
+              <p>{webAuthChecking
+                ? "正在核对当前浏览器登录状态…"
+                : login.challenge ? "完成验证后即可登录。" : login.existing ? "已在此浏览器登录云账号。" : authTab === "login"
                 ? "请使用云账号登录，教务和学习通账号无法直接使用。"
                 : `请使用${SCHOOL_MANIFEST.schoolName}的邀请码创建云账号。`}</p>
             </header>
@@ -541,7 +754,12 @@ export function CloudAccountPage({
             </button>
           </div>}
 
-          {login.challenge ? (
+          {webAuthChecking ? (
+            <div className="cloud-inline-checking" role="status" aria-live="polite">
+              <RefreshCw size={15} strokeWidth={2} className="cloud-refresh-spin" aria-hidden="true" />
+              <span>正在检查登录状态…</span>
+            </div>
+          ) : login.challenge ? (
             <SecondFactor busy={busy} onVerify={handleLogin} onCancel={cancelLogin} />
           ) : login.existing ? (
             <ContinueLogin email={login.existing} busy={busy} onContinue={() => void handleLogin()} onSwitch={cancelLogin} />
@@ -595,7 +813,7 @@ export function CloudAccountPage({
             </form>
           )}
 
-          {!login.challenge && !login.existing && authTab === "register" && (
+          {!webAuthChecking && !login.challenge && !login.existing && authTab === "register" && (
             <form className="cloud-form" onSubmit={(e) => void handleRegister(e)}>
               <div className="cloud-field">
                 <label className="cloud-field__label" htmlFor="cloud-reg-email">
@@ -670,7 +888,7 @@ export function CloudAccountPage({
               </button>
             </form>
           )}
-          {webEntry && !login.challenge && !login.existing && (
+          {webEntry && !webAuthChecking && !login.challenge && !login.existing && (
             <div className="web-auth__switch">
               {authTab === "login" ? "还没有云账号？" : "已有云账号？"}
               <button type="button" className="cloud-link-button" disabled={busy}
@@ -684,34 +902,70 @@ export function CloudAccountPage({
           )}
         </section>
       ) : (
-        <>
+        <div className={`cloud-page__body${revealClass}`}>
+          {status.hasUnclaimedLocalData && (
+            <section
+              className="cloud-guest-banner"
+              aria-label="本机游客数据待处理"
+              data-testid="cloud-guest-banner"
+            >
+              <div className="cloud-guest-banner__body">
+                <h2 className="cloud-guest-banner__title">本机游客空间还有未合并的数据</h2>
+                <p className="cloud-guest-banner__desc">
+                  {status.backups.length > 0
+                    ? "登录前的数据仍在游客空间，可与云端备份一键比对合并。"
+                    : "登录前的数据安全保留在游客空间，可一键迁入当前云账号。"}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="cloud-guest-banner__btn"
+                disabled={working || refreshing}
+                data-testid="cloud-guest-banner-btn"
+                onClick={() => void openLoginReview("unified")}
+              >
+                <span>{status.backups.length > 0 ? "去比对合并" : "一键迁入"}</span>
+                <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
+              </button>
+            </section>
+          )}
           <CloudSyncPanel
             status={status}
             refreshing={refreshing}
             busy={working}
             error={remoteStatusError}
-            onRefresh={() => void loadStatus()}
+            onRefresh={() => void loadStatus({ skipLocal: true })}
             onSync={lane => void handleSync(lane, lane === "progress_events")}
             onRestore={() => void handleRestoreLatest()}
-            onReview={() => void openLoginReview(false)}
+            onReview={() => void openLoginReview("unified")}
             onSettings={() => onOpenSync?.("cloud")}
             onConflicts={() => onOpenSubPage?.("sync-conflicts")}
           />
-          <fieldset className="cloud-card cloud-card--flush cloud-management" disabled={working || refreshing}
-            aria-label="云服务管理">
+          <section className="cloud-card cloud-card--flush cloud-management" aria-label="云服务管理">
             <CloudLink title="同步范围与自动同步"
               detail={status.syncPreferences.cloudSyncEnabled ? "已开启" : "已关闭"}
+              disabled={working}
               onClick={() => onOpenSync?.("cloud")} />
-            <CloudLink title="最近记录" onClick={() => onOpenSync?.("logs")} />
+            <CloudLink title="最近记录" disabled={working} onClick={() => onOpenSync?.("logs")} />
             <CloudLink title="云端备份与恢复"
-              detail={remoteStatusError ? "状态待确认" : `${status.backups.length} 个恢复点`}
+              detail={
+                remoteStatusError
+                  ? "状态待确认"
+                  : status.remoteCloudVersion == null
+                    ? (refreshing ? "核对中…" : "状态待确认")
+                    : `${status.backups.length} 个恢复点`
+              }
+              disabled={working}
               onClick={() => onOpenSubPage?.("backup-restore")} />
             {status.openConflictCount > 0 &&
               <CloudLink title="同步冲突" detail={`${status.openConflictCount} 项`}
+                disabled={working}
                 onClick={() => onOpenSubPage?.("sync-conflicts")} />}
-            {status.hasUnclaimedLocalData && <CloudLink title="认领本机访客数据" onClick={() => void openLoginReview(true)} />}
+            {status.hasUnclaimedLocalData &&
+              <CloudLink title="处理本机游客数据" detail="待合并" disabled={working || refreshing}
+                onClick={() => void openLoginReview("unified")} />}
             {SCHOOL_MANIFEST.capabilities.mcp && <CloudLink title="AI MCP 授权" detail="暂未开放" />}
-          </fieldset>
+          </section>
 
           <section className="cloud-card cloud-account-session-actions" aria-label="退出云账号">
             <div className="cloud-card__head">
@@ -755,12 +1009,12 @@ export function CloudAccountPage({
               </button>
             </div>
           </section>
-        </>
+        </div>
       )}
 
       {webEntry && (
         <button type="button" className="cloud-link-button web-auth__settings"
-          onClick={() => setConfigModalOpen(true)}>
+          onClick={openConfigModal}>
           <Server size={14} aria-hidden="true" />
           {status?.configured === false ? "请先配置云服务节点" : "云服务节点设置"}
         </button>
@@ -972,7 +1226,15 @@ export function CloudAccountPage({
         preview={reviewPreview}
         busy={reviewBusy}
         onClose={() => setReviewPreview(null)}
-        onApply={(decisions) => void handleApplyReview(decisions)}
+        onApply={(decisions, options) => void handleApplyReview(decisions, options)}
+      />
+      <CloudRestorePromptDialog
+        backup={restorePromptBackup}
+        busy={busy}
+        onClose={() => {
+          if (!busy) setRestorePromptBackup(null);
+        }}
+        onRestore={() => void handleRestoreLatest()}
       />
       <LogoutDialog
         preview={logoutPreview}

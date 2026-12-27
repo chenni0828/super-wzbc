@@ -135,11 +135,15 @@ pub struct LoginReviewPreview {
     pub token: String,
     pub user_id: String,
     pub owner_space_id: String,
+    #[serde(default)]
+    pub mode: Option<String>,
     pub remote_head_version: u64,
     pub remote_file_id: Option<String>,
     pub generated_at: String,
     pub local_summary: CloudSpaceDataSummary,
     pub guest_summary: CloudSpaceDataSummary,
+    #[serde(default)]
+    pub remote_summary: Option<CloudSpaceDataSummary>,
     pub items: Vec<LoginReviewItem>,
 }
 
@@ -155,6 +159,8 @@ pub struct LoginMergeDecision {
 pub struct CloudLoginReviewApplyInput {
     pub token: String,
     pub decisions: Vec<LoginMergeDecision>,
+    #[serde(default)]
+    pub clear_guest_after_apply: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

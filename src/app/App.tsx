@@ -7,6 +7,7 @@ import {
 import {
   BackupRestorePage,
   CloudAccountPage,
+  getCloudStatus,
   McpAccessPage,
   SyncConflictsPage,
 } from "../features/cloud";
@@ -25,6 +26,7 @@ import { ToolboxPage } from "../features/toolbox";
 import { isToolboxFeatureEnabled } from "../features/toolbox/registry";
 import { UpdateModal, useUpdater } from "../features/updater";
 import { useNativeSafeAreaInsets } from "../platform/safeArea";
+import { isTauriRuntime } from "../platform/tauriBridge";
 import { useViewportMode } from "../platform/viewport";
 import { setRouteBackHandler, setRouteHistory } from "../shared/backStack";
 import { AppShell } from "./AppShell";
@@ -103,6 +105,7 @@ export function App() {
   const [syncTab, setSyncTab] = useState<"cloud" | "logs" | undefined>();
   const [conflictReturnTo, setConflictReturnTo] =
     useState<AccountSubPageId>("cloud-account");
+  const [autoReconcileCloud, setAutoReconcileCloud] = useState(false);
 
   const [sessionRevision, setSessionRevision] = useState(0);
   const [refreshRevision, setRefreshRevision] = useState(0);
@@ -147,6 +150,44 @@ export function App() {
   }, []);
 
   useEffect(() => setRouteBackHandler(showRoute), [showRoute]);
+
+  // 网页端从登录壳进入主应用后，自动检查是否需要引导恢复云端备份或比对合并数据。
+  useEffect(() => {
+    if (isTauriRuntime() || typeof window === "undefined") return;
+    let flagged = false;
+    try {
+      if (window.sessionStorage?.getItem("superwzbc_post_login_reconcile") === "1") {
+        window.sessionStorage.removeItem("superwzbc_post_login_reconcile");
+        flagged = true;
+      }
+    } catch {
+      return;
+    }
+    if (!flagged) return;
+    let active = true;
+    void getCloudStatus(true).then((res) => {
+      if (!active || !res.ok || !res.data?.session) return;
+      const ov = res.data;
+      const latest = ov.backups[0] ?? null;
+      const needsGuide =
+        ov.hasUnclaimedLocalData ||
+        (!ov.hasLocalData && Boolean(latest) && ov.localCloudVersion === 0) ||
+        (ov.hasLocalData &&
+          Boolean(latest) &&
+          (ov.localCloudVersion === 0 || (latest != null && latest.version > ov.localCloudVersion)));
+      if (!needsGuide) return;
+      setAutoReconcileCloud(true);
+      showRoute({
+        tab: "account",
+        toolboxFeature: null,
+        accountSubPage: "cloud-account",
+        toolboxOrigin: null,
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [showRoute]);
 
   const navigate = useCallback(
     (next: AppRoute, fromToolbox = false) => {
@@ -430,6 +471,8 @@ export function App() {
             {route.tab === "account" &&
               route.accountSubPage === "cloud-account" && (
                 <CloudAccountPage
+                  autoReconcileOnce={autoReconcileCloud}
+                  onAutoReconcileConsumed={() => setAutoReconcileCloud(false)}
                   onOpenSync={(tab) => {
                     setSyncTab(tab);
                     handleOpenAccountSubPage("sync-settings");

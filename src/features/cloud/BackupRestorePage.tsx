@@ -10,6 +10,7 @@ import { ModalSheet } from "../../shared/ModalSheet";
 import { formatNavigationPinnedSummary } from "../navigation";
 import {
   clearCampusCloudCategory,
+  clearCloudRemoteSnapshot,
   executeCloudRestore,
   getCloudStatus,
   previewCloudRestore,
@@ -81,7 +82,10 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
       const result = await checkSnapshot(true);
       setRollbackConfirmOpen(false);
       setNotice({ message: result.message, tone: result.ok ? "info" : "error" });
-      if (result.ok) onRestored?.();
+      if (result.ok) {
+        clearCloudRemoteSnapshot(true);
+        onRestored?.();
+      }
     } finally {
       setBusy(false);
       setBusyLabel(null);

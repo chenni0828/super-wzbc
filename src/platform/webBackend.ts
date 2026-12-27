@@ -2551,11 +2551,13 @@ async function checkWebSession() {
 
 interface PreparedWebReview {
   token: string;
+  mode: "unified" | "guest_only" | "account_only";
   remote?: WebSpaceStore;
   fileId?: string;
   userId: string;
   ownerSpaceId: string;
   items: LoginReviewItem[];
+  identicalGuestRemote: Array<{ category: string; entityId: string }>;
   fingerprint: string;
   expiresAt: number;
 }
@@ -4593,20 +4595,41 @@ async function handleWebCommandInner<T>(
       if (!meta.session) return err("UNAUTHENTICATED", "请先登录云账号");
       const guest = loadSpace("local");
       const account = loadSpace(spaceId);
+      const rawMode = typeof args?.mode === "string" ? args.mode.trim() : "";
+      const mode: "unified" | "guest_only" | "account_only" =
+        rawMode === "unified" || rawMode === "guest_only" || rawMode === "account_only"
+          ? rawMode
+          : args?.guestOnly === false
+            ? "account_only"
+            : "guest_only";
       let remote: WebSpaceStore | undefined;
       let fileId: string | undefined;
+      let remoteHeadVersion = account.cloudVersion;
       let items: LoginReviewItem[];
-      if (args?.guestOnly === false) {
+      const identicalGuestRemote: Array<{ category: string; entityId: string }> = [];
+
+      if (mode !== "guest_only") {
         const res = await readWebHead(meta);
         if (!res.ok) return err(res.code, res.message);
         const ref = res.data?.head?.backupRefs[0];
-        if (!ref || !res.data?.head) return err("BACKUP_INVALID", "没有可核对的云端备份");
-        remote = emptySpace();
-        fileId = ref.fileId;
-        remote.cloudVersion = res.data.head.headVersion;
-        restoreWebBundle(remote, await readWebBackup(meta, ref, remote.cloudVersion), "overwrite", true);
-        replayWebStudy(remote);
-        const includePrefs = account.cloudPreferences.preferences;
+        if (ref && res.data?.head) {
+          remote = emptySpace();
+          fileId = ref.fileId;
+          remote.cloudVersion = res.data.head.headVersion;
+          remoteHeadVersion = remote.cloudVersion;
+          restoreWebBundle(remote, await readWebBackup(meta, ref, remote.cloudVersion), "overwrite", true);
+          replayWebStudy(remote);
+        } else if (mode === "account_only") {
+          return err("BACKUP_INVALID", "没有可核对的云端备份");
+        } else {
+          remoteHeadVersion = res.data?.head?.headVersion ?? 0;
+        }
+      }
+
+      const includePrefs = account.cloudPreferences.preferences;
+      if (mode === "guest_only") {
+        items = await buildWebReviewItems(guest, account);
+      } else if (mode === "account_only" && remote) {
         const local = await buildWebReviewItems(account, remote, includePrefs);
         const onlyRemote = (await buildWebReviewItems(remote, account, includePrefs)).filter(item => item.status === "local_only");
         items = local.map(item => ({
@@ -4618,17 +4641,99 @@ async function handleWebCommandInner<T>(
           status: "remote_only", recommended: "use_remote", localHash: null, remoteHash: item.localHash,
           remoteUpdatedAt: item.localUpdatedAt, localUpdatedAt: null,
         });
+      } else if (!remote) {
+        // unified 场景 1：云端暂无备份，直接列出本机游客数据并默认推荐迁入。
+        items = (await buildWebReviewItems(guest, account)).map((item) => ({
+          ...item,
+          recommended: item.status === "local_only" ? "keep_local" : "skip",
+        }));
+      } else if (!webHasAnyData(account) && webHasAnyData(guest)) {
+        // unified 场景 2：账号本机为空、游客与云端均有数据 -> 直接游客 vs 云端一次统筹比对。
+        const compared = await buildWebReviewItems(guest, remote, includePrefs);
+        const onlyRemote = (await buildWebReviewItems(remote, guest, includePrefs)).filter(
+          (item) => item.status === "local_only"
+        );
+        const comparedKeys = new Set(compared.map((item) => `${item.category}:${item.entityId}`));
+        for (const bank of guest.banks.filter((b) => !b.deletedAt)) {
+          if (!comparedKeys.has(`bank:${bank.id}`) && remote.banks.some((b) => b.id === bank.id && !b.deletedAt)) {
+            identicalGuestRemote.push({ category: "bank", entityId: bank.id });
+          }
+        }
+        for (const cd of guest.countdowns) {
+          if (!comparedKeys.has(`countdown:${cd.id}`) && remote.countdowns.some((c) => c.id === cd.id)) {
+            identicalGuestRemote.push({ category: "countdown", entityId: cd.id });
+          }
+        }
+        if (includePrefs) {
+          for (const key of Object.keys(exportableWebPreferences(guest))) {
+            if (!comparedKeys.has(`navigation_layout:${key}`) && remote.preferences?.[key] !== undefined) {
+              identicalGuestRemote.push({ category: "navigation_layout", entityId: key });
+            }
+          }
+        }
+        items = compared.map((item) => ({
+          ...item,
+          recommended: item.status === "local_only" ? "keep_local" : "skip",
+        }));
+        for (const item of onlyRemote) {
+          items.push({
+            ...item,
+            itemId: item.itemId.replace(/^local:/, "account:"),
+            sourceSpace: "account",
+            status: "remote_only",
+            recommended: "use_remote",
+            localHash: null,
+            remoteHash: item.localHash,
+            remoteUpdatedAt: item.localUpdatedAt,
+            localUpdatedAt: null,
+          });
+        }
       } else {
-        items = await buildWebReviewItems(guest, account);
+        // unified 场景 2b / 4：账号本机已有数据，先对比账号本机与云端，再附带游客项。
+        const local = await buildWebReviewItems(account, remote, includePrefs);
+        const onlyRemote = (await buildWebReviewItems(remote, account, includePrefs)).filter(
+          (item) => item.status === "local_only"
+        );
+        items = local.map((item) => ({
+          ...item,
+          itemId: item.itemId.replace(/^local:/, "account:"),
+          sourceSpace: "account",
+          recommended: item.status === "local_only" ? "keep_local" : "skip",
+        }));
+        for (const item of onlyRemote) {
+          items.push({
+            ...item,
+            itemId: item.itemId.replace(/^local:/, "account:"),
+            sourceSpace: "account",
+            status: "remote_only",
+            recommended: "use_remote",
+            localHash: null,
+            remoteHash: item.localHash,
+            remoteUpdatedAt: item.localUpdatedAt,
+            localUpdatedAt: null,
+          });
+        }
+        if (webHasAnyData(guest)) {
+          const guestItems = (await buildWebReviewItems(guest, account)).map((item) => ({
+            ...item,
+            recommended: item.status === "local_only" ? "keep_local" : "skip",
+          }));
+          items.push(...guestItems);
+        }
       }
+
       const now = Date.now();
       webReviewPreviews.clear();
       const token = randomId("review");
       webReviewPreviews.set(token, {
-        token, remote, fileId,
+        token,
+        mode,
+        remote,
+        fileId,
         userId: meta.session.userId,
         ownerSpaceId: spaceId,
         items,
+        identicalGuestRemote,
         fingerprint: await webReviewFingerprint(account, guest),
         expiresAt: now + 600_000,
       });
@@ -4636,11 +4741,13 @@ async function handleWebCommandInner<T>(
         token,
         userId: meta.session.userId,
         ownerSpaceId: spaceId,
-        remoteHeadVersion: remote?.cloudVersion ?? account.cloudVersion,
+        mode,
+        remoteHeadVersion,
         remoteFileId: fileId ?? null,
         generatedAt: nowIso(),
         localSummary: webSpaceSummary(account),
         guestSummary: webSpaceSummary(guest),
+        remoteSummary: remote ? webSpaceSummary(remote) : null,
         items,
       };
       return ok(preview as T, "已生成登录数据核对预览");
@@ -4676,64 +4783,148 @@ async function handleWebCommandInner<T>(
           return err("VERSION_CONFLICT", "云端内容已变化，请重新核对");
         }
       }
+
+      let guestMutated = false;
+      const applyFromSource = (
+        from: WebSpaceStore,
+        category: string,
+        entityId: string,
+        modeKind: "copy" | "guest",
+        replaceExisting: boolean,
+        removeFromGuest: boolean
+      ): string | null => {
+        if (category === "bank") {
+          const bank = from.banks.find((b) => b.id === entityId);
+          if (!bank) return "待合并的题库不存在";
+          if (replaceExisting) removeWebBank(account, bank.id);
+          const guestSessions = removeFromGuest
+            ? Object.entries(guest.practiceSessions).filter(([, s]) => s.bankId === bank.id)
+            : [];
+          if (
+            guestSessions.length &&
+            (account.banks.some((b) => b.id === bank.id) ||
+              guestSessions.some(([id]) => account.practiceSessions[id]) ||
+              from.questions.some(
+                (q) => q.bankId === bank.id && account.questions.some((existing) => existing.id === q.id)
+              ))
+          ) {
+            return "访客练习与当前题库编号重复，已保留访客数据";
+          }
+          restoreWebBundle(account, bankRecords(from, bank), modeKind);
+          if (removeFromGuest) {
+            for (const [id, practice] of guestSessions) account.practiceSessions[id] = practice;
+            removeWebBank(guest, bank.id);
+            guestMutated = true;
+          }
+          return null;
+        }
+        if (category === "countdown") {
+          const countdown = from.countdowns.find((entry) => entry.id === entityId);
+          if (!countdown) return "待合并的倒计时不存在";
+          if (replaceExisting) account.countdowns = account.countdowns.filter((c) => c.id !== countdown.id);
+          restoreWebBundle(account, { countdowns: [countdown] }, "copy");
+          if (removeFromGuest) {
+            guest.countdowns = guest.countdowns.filter((c) => c.id !== countdown.id);
+            guestMutated = true;
+          }
+          return null;
+        }
+        if (category === "navigation_layout") {
+          const sourceVal = from.preferences?.[entityId];
+          if (sourceVal === undefined || !isValidNavigationPreferencePayload(sourceVal)) {
+            return "待合并的导航布局不存在或格式无效";
+          }
+          account.preferences[entityId] = structuredClone(sourceVal);
+          account.preferenceRevisions[entityId] =
+            Number(account.preferenceRevisions[entityId] ?? 0) + 1;
+          account.preferenceUpdatedAt[entityId] = nowIso();
+          if (removeFromGuest) {
+            delete guest.preferences[entityId];
+            delete guest.preferenceRevisions[entityId];
+            delete guest.preferenceUpdatedAt[entityId];
+            guestMutated = true;
+          }
+          return null;
+        }
+        return null;
+      };
+
+      // 统一比对且账号空间为空时，自动采纳游客与云端完全一致的实体并移除游客重复项。
+      if (remote && prepared.identicalGuestRemote.length > 0) {
+        for (const identical of prepared.identicalGuestRemote) {
+          const failMsg = applyFromSource(remote, identical.category, identical.entityId, "copy", true, false);
+          if (!failMsg) {
+            if (identical.category === "bank") removeWebBank(guest, identical.entityId);
+            else if (identical.category === "countdown") guest.countdowns = guest.countdowns.filter((c) => c.id !== identical.entityId);
+            else if (identical.category === "navigation_layout") {
+              delete guest.preferences[identical.entityId];
+              delete guest.preferenceRevisions[identical.entityId];
+              delete guest.preferenceUpdatedAt[identical.entityId];
+            }
+            guestMutated = true;
+          }
+        }
+      }
+
       const seen = new Set<string>();
-      let complete = true;
       for (const decision of req.decisions) {
         const item = prepared.items.find(entry => entry.itemId === decision.itemId);
         if (!item || seen.has(item.itemId)) return err("VALIDATION_ERROR", "核对项重复或不存在");
         seen.add(item.itemId);
         const choice = decision.resolution;
-        if (choice === "skip") {
-          complete = false;
-          continue;
-        }
-        if (remote && choice === "keep_local") continue;
-        if (choice !== "keep_both" && choice !== (remote ? "use_remote" : "keep_local")) {
-          return err("VALIDATION_ERROR", "核对方式无效");
-        }
-        const from = remote ?? guest;
-        if (item.category === "bank") {
-          const bank = from.banks.find(b => b.id === item.entityId);
-          if (!bank) return err("VALIDATION_ERROR", "待合并的题库不存在");
-          if (choice === "use_remote") removeWebBank(account, bank.id);
-          const guestSessions = !remote ? Object.entries(guest.practiceSessions).filter(([, s]) => s.bankId === bank.id) : [];
-          if (guestSessions.length && (account.banks.some(b => b.id === bank.id)
-              || guestSessions.some(([id]) => account.practiceSessions[id])
-              || from.questions.some(q => q.bankId === bank.id && account.questions.some(existing => existing.id === q.id)))) {
-            return err("VERSION_CONFLICT", "访客练习与当前题库编号重复，已保留访客数据");
+        if (choice === "skip") continue;
+
+        if (item.sourceSpace === "account") {
+          if (choice === "keep_local") continue;
+          if (!remote || (choice !== "use_remote" && choice !== "keep_both")) {
+            return err("VALIDATION_ERROR", "核对方式无效");
           }
-          restoreWebBundle(account, bankRecords(from, bank), remote ? "copy" : "guest");
-          if (!remote) {
-            for (const [id, practice] of guestSessions) account.practiceSessions[id] = practice;
-            removeWebBank(guest, bank.id);
-          }
-        } else if (item.category === "countdown") {
-          const countdown = from.countdowns.find(entry => entry.id === item.entityId);
-          if (!countdown) return err("VALIDATION_ERROR", "待合并的倒计时不存在");
-          if (choice === "use_remote") account.countdowns = account.countdowns.filter(c => c.id !== countdown.id);
-          restoreWebBundle(account, { countdowns: [countdown] }, "copy");
-          if (!remote) guest.countdowns = guest.countdowns.filter(c => c.id !== countdown.id);
-        } else if (item.category === "navigation_layout") {
-          if (choice === "keep_both") {
+          if (item.category === "navigation_layout" && choice === "keep_both") {
             return err("VALIDATION_ERROR", "导航布局不支持保留双份，请选择保留本机或采用云端");
           }
-          const prefKey = item.entityId;
-          const sourceVal = from.preferences?.[prefKey];
-          if (sourceVal === undefined || !isValidNavigationPreferencePayload(sourceVal)) {
-            return err("VALIDATION_ERROR", "待合并的导航布局不存在或格式无效");
-          }
-          account.preferences[prefKey] = structuredClone(sourceVal);
-          account.preferenceRevisions[prefKey] =
-            Number(account.preferenceRevisions[prefKey] ?? 0) + 1;
-          account.preferenceUpdatedAt[prefKey] = nowIso();
-          if (!remote) {
-            delete guest.preferences[prefKey];
-            delete guest.preferenceRevisions[prefKey];
-            delete guest.preferenceUpdatedAt[prefKey];
+          const failMsg = applyFromSource(remote, item.category, item.entityId, "copy", choice === "use_remote", false);
+          if (failMsg) return err("VALIDATION_ERROR", failMsg);
+        } else {
+          // sourceSpace === "local"（游客项）
+          if (choice === "use_remote") {
+            if (!remote) return err("VALIDATION_ERROR", "当前没有可用的云端数据");
+            const failMsg = applyFromSource(remote, item.category, item.entityId, "copy", true, false);
+            if (failMsg) return err("VALIDATION_ERROR", failMsg);
+          } else if (choice === "keep_local" || choice === "keep_both") {
+            if (item.category === "navigation_layout" && choice === "keep_both") {
+              return err("VALIDATION_ERROR", "导航布局不支持保留双份，请选择认领或暂不认领");
+            }
+            if (choice === "keep_both" && remote && item.remoteHash && !account.banks.some((b) => b.id === item.entityId)) {
+              const remoteErr = applyFromSource(remote, item.category, item.entityId, "copy", false, false);
+              if (remoteErr) return err("VALIDATION_ERROR", remoteErr);
+            }
+            const failMsg = applyFromSource(
+              guest,
+              item.category,
+              item.entityId,
+              choice === "keep_both" ? "copy" : "guest",
+              false,
+              true
+            );
+            if (failMsg) return err(failMsg.includes("编号重复") ? "VERSION_CONFLICT" : "VALIDATION_ERROR", failMsg);
+          } else {
+            return err("VALIDATION_ERROR", "核对方式无效");
           }
         }
       }
-      if (remote && complete && seen.size === prepared.items.length) {
+
+      if (req.clearGuestAfterApply) {
+        const empty = emptySpace();
+        Object.assign(guest, empty);
+        guestMutated = true;
+      }
+
+      const remoteComplete = prepared.items
+        .filter((item) => prepared.mode !== "unified" || Boolean(item.remoteHash))
+        .every((item) =>
+          req.decisions.some((d) => d.itemId === item.itemId && d.resolution !== "skip")
+        );
+      if (remote && remoteComplete) {
         account.campusReplicas = remote.campusReplicas;
         delete account.pendingCommit;
         const remoteIndex = await webIndex(meta, remote, true);
@@ -4753,7 +4944,7 @@ async function handleWebCommandInner<T>(
         return err("VERSION_CONFLICT", "核对期间账号或数据已变化，请重试");
       }
       saveSpace(spaceId, account);
-      if (!remote) {
+      if (guestMutated) {
         await flushSpaceWrites();
         saveSpace("local", guest);
       }
@@ -4810,6 +5001,11 @@ async function handleWebCommandInner<T>(
       await ensureSpaceLoaded(nextSpaceId);
       loginHead = headRes.data;
       previewFile = null;
+      try {
+        window.sessionStorage?.setItem("superwzbc_post_login_reconcile", "1");
+      } catch {
+        // 隐私模式可能禁用 sessionStorage
+      }
       window.dispatchEvent(new Event("web-login"));
       return handleWebCommand<T>("cloud_get_status", { refreshRemote: false });
     }

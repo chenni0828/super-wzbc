@@ -20,10 +20,11 @@ export function CloudSyncPanel({
 }: Props) {
   const { session, syncPreferences: prefs, localCloudVersion, remoteCloudVersion, quota, backups } = status;
   if (!session) return null;
-  const unknown = error || remoteCloudVersion == null;
-  const first = !unknown && !backups.length && (remoteCloudVersion ?? 0) >= localCloudVersion;
-  const restore = !!backups.length && !localCloudVersion;
-  const newer = (backups[0]?.version ?? 0) > localCloudVersion;
+  const checking = refreshing && !error && remoteCloudVersion == null;
+  const unknown = error || (!refreshing && remoteCloudVersion == null);
+  const first = !checking && !unknown && !backups.length && (remoteCloudVersion ?? 0) >= localCloudVersion;
+  const restore = !checking && !unknown && !!backups.length && !localCloudVersion;
+  const newer = !checking && !unknown && (backups[0]?.version ?? 0) > localCloudVersion;
   const conflict = status.openConflictCount > 0;
   const blocked = quota?.writePaused || quota?.globalLevel === "block";
   const fullLimit = !first && quota?.fullLimit != null && quota.fullUsed >= quota.fullLimit;
@@ -34,6 +35,17 @@ export function CloudSyncPanel({
     prefs.librarySeatSummary && "座位摘要", prefs.preferences && "个性化设置",
   ].filter(Boolean).join("、");
   const action = () => {
+    if (checking) return {
+      title: localCloudVersion
+        ? (status.pendingOutboxCount ? `本机有 ${status.pendingOutboxCount} 项改动待同步` : "本机数据已就绪")
+        : "正在核对云端同步状态",
+      label: "正在核对云端…",
+      run: onRefresh,
+      disabled: true,
+      note: localCloudVersion
+        ? "正在后台核对云端版本与今日额度，确认后可继续同步。"
+        : "正在后台检查云端备份与今日额度，请稍候。",
+    };
     if (unknown) return { title: "暂时无法确认云端版本", label: "重新检查", run: onRefresh,
       note: "本机数据已保留。连接恢复后可继续同步。" };
     if (conflict) return { title: "有待处理的同步冲突", label: backups.length ? "逐项核对" : "处理冲突",
@@ -65,7 +77,7 @@ export function CloudSyncPanel({
     };
   };
   const primary = action();
-  const progress = !unknown && !first && !restore && !newer && !conflict &&
+  const progress = !checking && !unknown && !first && !restore && !newer && !conflict &&
     prefs.cloudSyncEnabled && prefs.questionBank;
   const displayName = session.displayName?.trim();
   return (
@@ -79,16 +91,27 @@ export function CloudSyncPanel({
           {!!displayName && displayName !== session.email && <p className="cloud-card__subtitle">{session.email}</p>}
           <p className="cloud-card__subtitle tabular">
             {localCloudVersion ? `本机 v${localCloudVersion}` : "本机尚未同步"}
-            {" · "}{unknown ? "云端状态待确认" : remoteCloudVersion ? `云端 v${remoteCloudVersion}` : "云端暂无备份"}
+            {" · "}
+            {checking
+              ? "云端状态核对中…"
+              : unknown
+                ? "云端状态待确认"
+                : remoteCloudVersion
+                  ? `云端 v${remoteCloudVersion}`
+                  : "云端暂无备份"}
           </p>
         </div>
-        {!unknown && (
-          <button type="button" className="btn-ghost cloud-refresh-btn" aria-label="刷新云服务状态"
-            disabled={refreshing || busy} aria-busy={refreshing} onClick={onRefresh}>
-            <RefreshCw size={16} className={refreshing ? "cloud-refresh-spin" : undefined} aria-hidden="true" />
-            刷新
-          </button>
-        )}
+        <button
+          type="button"
+          className={`btn-ghost cloud-refresh-btn${refreshing ? " is-refreshing" : ""}`}
+          aria-label={refreshing ? "正在后台更新云服务状态" : "刷新云服务状态"}
+          disabled={refreshing || busy}
+          aria-busy={refreshing}
+          onClick={onRefresh}
+        >
+          <RefreshCw size={15} strokeWidth={2} className={refreshing ? "cloud-refresh-spin" : undefined} aria-hidden="true" />
+          <span>{refreshing ? "更新中" : "刷新"}</span>
+        </button>
       </div>
       <div className="cloud-summary__action">
         <h3>{primary.title}</h3>
@@ -108,10 +131,19 @@ export function CloudSyncPanel({
           </div>
         )}
       </div>
-      {quota && !unknown && (
-        <dl className="cloud-usage tabular" aria-label="今日已用同步额度">
-          <div><dt>今日普通同步</dt><dd>{quota.fullUsed} / {quota.fullLimit ?? "不限"}</dd></div>
-          <div><dt>今日学习进度</dt><dd>{quota.progressUsed} / {quota.progressLimit ?? "不限"}</dd></div>
+      {(quota || checking) && !unknown && (
+        <dl
+          className={`cloud-usage tabular${checking && !quota ? " is-pending" : ""}`}
+          aria-label="今日已用同步额度"
+        >
+          <div>
+            <dt>今日普通同步</dt>
+            <dd>{quota ? `${quota.fullUsed} / ${quota.fullLimit ?? "不限"}` : "—"}</dd>
+          </div>
+          <div>
+            <dt>今日学习进度</dt>
+            <dd>{quota ? `${quota.progressUsed} / ${quota.progressLimit ?? "不限"}` : "—"}</dd>
+          </div>
         </dl>
       )}
     </section>

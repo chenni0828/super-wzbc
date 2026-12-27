@@ -16,7 +16,11 @@ import {
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
 import { AnnouncementBellButton } from "../announcements/AnnouncementBellButton";
-import { getCloudStatus, type CloudStatusOverview } from "../cloud";
+import {
+  getCloudStatus,
+  readCloudStatusSnapshot,
+  type CloudStatusOverview,
+} from "../cloud";
 import {
   DataAndLogsSectionCard,
   FriendLinksSectionCard,
@@ -76,7 +80,9 @@ export function AccountPage({
 }: AccountPageProps) {
   const native = isTauri();
   const hasCloud = SCHOOL_MANIFEST.capabilities.cloudSync;
-  const [cloudOverview, setCloudOverview] = useState<CloudStatusOverview | null>(null);
+  const [cloudOverview, setCloudOverview] = useState<CloudStatusOverview | null>(() =>
+    readCloudStatusSnapshot()
+  );
   const [statesMap, setStatesMap] = useState<
     Record<AccountProviderId, AccountState>
   >(() => {
@@ -199,7 +205,7 @@ export function AccountPage({
     let active = true;
     if (hasCloud) {
       void getCloudStatus(false).then(res => {
-        if (active) setCloudOverview(res.ok ? res.data : null);
+        if (active) setCloudOverview(res.ok ? (readCloudStatusSnapshot() ?? res.data) : null);
       });
     }
     if (!native) return () => { active = false; };
@@ -340,6 +346,7 @@ export function AccountPage({
     if (!cloudOverview) return "查看账号、备份与恢复";
     if (!cloudSession) return "登录后可在多台设备间同步数据";
     if (cloudOverview.openConflictCount) return `${cloudOverview.openConflictCount} 项同步冲突待处理`;
+    if (cloudOverview.hasUnclaimedLocalData) return "有本机游客数据待合并";
     if (!cloudOverview.syncPreferences.cloudSyncEnabled) return "云端同步已关闭";
     if (!cloudOverview.localCloudVersion) return "首次上传或从云端恢复";
     return cloudOverview.pendingOutboxCount ? `${cloudOverview.pendingOutboxCount} 项改动待同步` : "本机暂无待传改动";

@@ -1,6 +1,11 @@
 import type { CloudSyncScopePreferences } from "../sync-center/api";
 import type { ApiResponse } from "../../platform/contracts";
 import { invokeBackend } from "../../platform/tauriBridge";
+import {
+  readMemorySnapshot,
+  snapshotGeneration,
+  writeMemorySnapshot,
+} from "../../shared/snapshotCache";
 
 export interface CloudRuntimeConfig {
   appwriteEndpoint: string;
@@ -111,15 +116,19 @@ export interface LoginReviewItem {
   recommended: "keep_local" | "use_remote" | "keep_both" | string;
 }
 
+export type LoginReviewMode = "unified" | "guest_only" | "account_only";
+
 export interface LoginReviewPreview {
   token: string;
   userId: string;
   ownerSpaceId: string;
+  mode?: LoginReviewMode;
   remoteHeadVersion: number;
   remoteFileId: string | null;
   generatedAt: string;
   localSummary: CloudSpaceDataSummary;
   guestSummary: CloudSpaceDataSummary;
+  remoteSummary?: CloudSpaceDataSummary | null;
   items: LoginReviewItem[];
 }
 
@@ -131,6 +140,7 @@ export interface LoginMergeDecision {
 export interface CloudLoginReviewApplyInput {
   token: string;
   decisions: LoginMergeDecision[];
+  clearGuestAfterApply?: boolean;
 }
 
 export interface CloudLogoutPreview {
@@ -268,22 +278,158 @@ const NOT_AVAILABLE = <T,>(message = "云服务暂不可用"): ApiResponse<T> =>
   data: null,
 });
 
+export const CLOUD_STATUS_SNAPSHOT_KEY = "cloud.status";
+let cloudLocalDirty = false;
+let cloudSnapshotEpoch = 0;
+let pendingLocalStatusRequest: Promise<ApiResponse<CloudStatusOverview>> | null = null;
+let pendingLocalStatusGen = -1;
+let pendingLocalStatusEpoch = -1;
+
+function mergeLocalIntoSnapshot(
+  next: CloudStatusOverview,
+  prev: CloudStatusOverview | null
+): CloudStatusOverview {
+  if (next.remoteCloudVersion !== null) return next;
+  const sameAccount = Boolean(
+    prev?.session &&
+      next.session &&
+      prev.session.userId === next.session.userId &&
+      prev.activeOwnerSpaceId === next.activeOwnerSpaceId &&
+      prev.configured === next.configured &&
+      prev.runtimeConfig.coreApiUrl === next.runtimeConfig.coreApiUrl &&
+      prev.runtimeConfig.appwriteProjectId === next.runtimeConfig.appwriteProjectId
+  );
+  if (
+    sameAccount &&
+    prev &&
+    prev.remoteCloudVersion !== null &&
+    next.localCloudVersion <= prev.remoteCloudVersion
+  ) {
+    return {
+      ...next,
+      remoteCloudVersion: prev.remoteCloudVersion,
+      quota: prev.quota,
+      backups: prev.backups,
+      officialBanks: prev.officialBanks,
+    };
+  }
+  return next;
+}
+
+export function readCloudStatusSnapshot(): CloudStatusOverview | null {
+  return readMemorySnapshot<CloudStatusOverview>(CLOUD_STATUS_SNAPSHOT_KEY);
+}
+
+export function isCloudStatusLocalDirty(): boolean {
+  return cloudLocalDirty;
+}
+
+export function writeCloudStatusSnapshot(
+  next: CloudStatusOverview,
+  mode: "remote" | "local" = "remote"
+): CloudStatusOverview {
+  const merged =
+    mode === "local" ? mergeLocalIntoSnapshot(next, readCloudStatusSnapshot()) : next;
+  cloudLocalDirty = false;
+  writeMemorySnapshot(CLOUD_STATUS_SNAPSHOT_KEY, merged);
+  return merged;
+}
+
+export function clearCloudRemoteSnapshot(markLocalDirty = false): void {
+  if (markLocalDirty) {
+    cloudSnapshotEpoch++;
+    cloudLocalDirty = true;
+    pendingLocalStatusRequest = null;
+  }
+  const prev = readCloudStatusSnapshot();
+  if (!prev) return;
+  if (
+    prev.remoteCloudVersion === null &&
+    prev.quota === null &&
+    prev.backups.length === 0 &&
+    prev.officialBanks.length === 0
+  ) {
+    return;
+  }
+  writeMemorySnapshot(CLOUD_STATUS_SNAPSHOT_KEY, {
+    ...prev,
+    remoteCloudVersion: null,
+    quota: null,
+    backups: [],
+    officialBanks: [],
+  });
+}
+
+export function patchCloudSyncPreferencesSnapshot(
+  syncPreferences: CloudSyncScopePreferences
+): void {
+  cloudSnapshotEpoch++;
+  pendingLocalStatusRequest = null;
+  const prev = readCloudStatusSnapshot();
+  if (!prev) return;
+  writeMemorySnapshot(CLOUD_STATUS_SNAPSHOT_KEY, {
+    ...prev,
+    syncPreferences,
+  });
+}
+
 export function getCloudStatus(refreshRemote = false): Promise<ApiResponse<CloudStatusOverview>> {
-  return invokeBackend<CloudStatusOverview>(
+  const gen = snapshotGeneration(CLOUD_STATUS_SNAPSHOT_KEY);
+  const epoch = cloudSnapshotEpoch;
+  if (
+    !refreshRemote &&
+    pendingLocalStatusRequest &&
+    pendingLocalStatusGen === gen &&
+    pendingLocalStatusEpoch === epoch &&
+    !cloudLocalDirty
+  ) {
+    return pendingLocalStatusRequest;
+  }
+  const request = invokeBackend<CloudStatusOverview>(
     "cloud_get_status",
     { refreshRemote },
     () => NOT_AVAILABLE()
-  );
+  ).then((res) => {
+    if (
+      epoch === cloudSnapshotEpoch &&
+      gen === snapshotGeneration(CLOUD_STATUS_SNAPSHOT_KEY)
+    ) {
+      if (res.ok && res.data) {
+        writeCloudStatusSnapshot(res.data, refreshRemote ? "remote" : "local");
+      } else if (refreshRemote) {
+        clearCloudRemoteSnapshot(false);
+      }
+    }
+    return res;
+  });
+  if (!refreshRemote) {
+    pendingLocalStatusGen = gen;
+    pendingLocalStatusEpoch = epoch;
+    const tracked = request.finally(() => {
+      if (pendingLocalStatusRequest === tracked) {
+        pendingLocalStatusRequest = null;
+      }
+    });
+    pendingLocalStatusRequest = tracked;
+    return tracked;
+  }
+  return request;
 }
 
 export async function saveCloudRuntimeConfig(
   config: CloudRuntimeConfig
 ): Promise<ApiResponse<CloudStatusOverview>> {
+  cloudSnapshotEpoch++;
   const res = await invokeBackend<CloudStatusOverview>(
     "cloud_save_runtime_config",
     { config },
     () => NOT_AVAILABLE()
   );
+  if (res.ok && res.data) {
+    writeCloudStatusSnapshot(res.data, "remote");
+  } else {
+    clearCloudRemoteSnapshot(true);
+  }
   if (res.ok && typeof window !== "undefined") {
     window.dispatchEvent(new Event("announcements-scope-changed"));
   }
@@ -300,33 +446,54 @@ export function registerCloudAccount(
   );
 }
 
-export function loginCloudAccount(
+export async function loginCloudAccount(
   input: CloudLoginInput
 ): Promise<ApiResponse<CloudStatusOverview>> {
-  return invokeBackend<CloudStatusOverview>(
+  cloudSnapshotEpoch++;
+  const res = await invokeBackend<CloudStatusOverview>(
     "cloud_login",
     { input },
     () => NOT_AVAILABLE()
   );
+  if (res.ok && res.data) {
+    writeCloudStatusSnapshot(res.data, "remote");
+  }
+  return res;
 }
 
 
-export function prepareLoginReview(guestOnly = true): Promise<ApiResponse<LoginReviewPreview>> {
+export function prepareLoginReview(
+  guestOnlyOrOptions: boolean | { mode?: LoginReviewMode; guestOnly?: boolean } = true
+): Promise<ApiResponse<LoginReviewPreview>> {
+  const payload =
+    typeof guestOnlyOrOptions === "boolean"
+      ? { guestOnly: guestOnlyOrOptions }
+      : {
+          mode: guestOnlyOrOptions.mode,
+          guestOnly:
+            guestOnlyOrOptions.guestOnly ??
+            (guestOnlyOrOptions.mode === "guest_only"),
+        };
   return invokeBackend<LoginReviewPreview>(
     "cloud_prepare_login_review",
-    { guestOnly },
+    payload,
     () => NOT_AVAILABLE()
   );
 }
 
-export function applyLoginReview(
+export async function applyLoginReview(
   input: CloudLoginReviewApplyInput
 ): Promise<ApiResponse<CloudStatusOverview>> {
-  return invokeBackend<CloudStatusOverview>(
+  cloudSnapshotEpoch++;
+  const res = await invokeBackend<CloudStatusOverview>(
     "cloud_apply_login_review",
     { input },
     () => NOT_AVAILABLE()
   );
+  if (res.ok && res.data) {
+    writeCloudStatusSnapshot(res.data, "local");
+  }
+  return res;
 }
 
 export function prepareLogout(): Promise<ApiResponse<CloudLogoutPreview>> {
@@ -337,22 +504,32 @@ export function prepareLogout(): Promise<ApiResponse<CloudLogoutPreview>> {
   );
 }
 
-export function logoutCloudAccount(
+export async function logoutCloudAccount(
   input?: CloudLogoutInput
 ): Promise<ApiResponse<CloudStatusOverview>> {
-  return invokeBackend<CloudStatusOverview>(
+  cloudSnapshotEpoch++;
+  const res = await invokeBackend<CloudStatusOverview>(
     "cloud_logout",
     input ? { input } : undefined,
     () => NOT_AVAILABLE()
   );
+  if (res.ok && res.data) {
+    writeCloudStatusSnapshot(res.data, "remote");
+  }
+  return res;
 }
 
-export function claimLocalDataToCloud(): Promise<ApiResponse<CloudStatusOverview>> {
-  return invokeBackend<CloudStatusOverview>(
+export async function claimLocalDataToCloud(): Promise<ApiResponse<CloudStatusOverview>> {
+  cloudSnapshotEpoch++;
+  const res = await invokeBackend<CloudStatusOverview>(
     "cloud_claim_local_data",
     undefined,
     () => NOT_AVAILABLE()
   );
+  if (res.ok && res.data) {
+    writeCloudStatusSnapshot(res.data, "local");
+  }
+  return res;
 }
 
 export function scanSensitiveBeforeSync(): Promise<ApiResponse<SensitiveScanFinding[]>> {
@@ -363,14 +540,18 @@ export function scanSensitiveBeforeSync(): Promise<ApiResponse<SensitiveScanFind
   );
 }
 
-export function syncCloudNow(
+export async function syncCloudNow(
   input: CloudSyncNowInput
 ): Promise<ApiResponse<CloudSyncResult>> {
-  return invokeBackend<CloudSyncResult>(
+  const res = await invokeBackend<CloudSyncResult>(
     "cloud_sync_now",
     { input },
     () => NOT_AVAILABLE()
   );
+  if (res.ok && res.data && !res.data.skipped) {
+    clearCloudRemoteSnapshot(true);
+  }
+  return res;
 }
 
 export function listSyncConflicts(): Promise<ApiResponse<SyncConflictView[]>> {
@@ -381,15 +562,19 @@ export function listSyncConflicts(): Promise<ApiResponse<SyncConflictView[]>> {
   );
 }
 
-export function resolveSyncConflict(
+export async function resolveSyncConflict(
   conflictId: string,
   resolution: "keep_local" | "keep_remote" | "keep_both"
 ): Promise<ApiResponse<SyncConflictView[]>> {
-  return invokeBackend<SyncConflictView[]>(
+  const res = await invokeBackend<SyncConflictView[]>(
     "cloud_resolve_conflict",
     { input: { conflictId, resolution } },
     () => NOT_AVAILABLE()
   );
+  if (res.ok) {
+    clearCloudRemoteSnapshot(true);
+  }
+  return res;
 }
 
 export function previewCloudRestore(fileId: string): Promise<ApiResponse<RestorePreview>> {
@@ -400,26 +585,34 @@ export function previewCloudRestore(fileId: string): Promise<ApiResponse<Restore
   );
 }
 
-export function executeCloudRestore(
+export async function executeCloudRestore(
   fileId: string,
   mode: "copy" | "overwrite" | "latest",
   confirmedOverwrite = false
 ): Promise<ApiResponse<ExecuteRestoreResult>> {
-  return invokeBackend<ExecuteRestoreResult>(
+  const res = await invokeBackend<ExecuteRestoreResult>(
     "cloud_execute_restore",
     { input: { fileId, mode, confirmedOverwrite } },
     () => NOT_AVAILABLE()
   );
+  if (res.ok && res.data?.verifiedOk) {
+    clearCloudRemoteSnapshot(true);
+  }
+  return res;
 }
 
-export function clearCampusCloudCategory(
+export async function clearCampusCloudCategory(
   category: "schedule" | "exams" | "tasks" | "electricity_summary" | "library_seat_summary"
 ): Promise<ApiResponse<CloudSyncResult>> {
-  return invokeBackend<CloudSyncResult>(
+  const res = await invokeBackend<CloudSyncResult>(
     "cloud_clear_campus_category",
     { category },
     () => NOT_AVAILABLE()
   );
+  if (res.ok && res.data && !res.data.skipped) {
+    clearCloudRemoteSnapshot(true);
+  }
+  return res;
 }
 
 export function getMcpGrants(): Promise<ApiResponse<McpGrantView>> {
@@ -436,16 +629,21 @@ export function updateMcpGrants(
   );
 }
 
-export function deleteCloudAccount(): Promise<ApiResponse<CloudStatusOverview>> {
-  return invokeBackend<CloudStatusOverview>(
+export async function deleteCloudAccount(): Promise<ApiResponse<CloudStatusOverview>> {
+  cloudSnapshotEpoch++;
+  const res = await invokeBackend<CloudStatusOverview>(
     "cloud_delete_account",
     undefined,
     () => NOT_AVAILABLE()
   );
+  if (res.ok && res.data) {
+    writeCloudStatusSnapshot(res.data, "remote");
+  }
+  return res;
 }
 
-export function runDueCloudSyncs(): Promise<ApiResponse<AutoCloudSyncReport>> {
-  return invokeBackend<AutoCloudSyncReport>(
+export async function runDueCloudSyncs(): Promise<ApiResponse<AutoCloudSyncReport>> {
+  const res = await invokeBackend<AutoCloudSyncReport>(
     "cloud_run_due_syncs",
     undefined,
     () => ({
@@ -462,6 +660,10 @@ export function runDueCloudSyncs(): Promise<ApiResponse<AutoCloudSyncReport>> {
       },
     })
   );
+  if (res.ok && res.data && (res.data.fullExecuted || res.data.progressExecuted)) {
+    clearCloudRemoteSnapshot(true);
+  }
+  return res;
 }
 
 export function downloadOfficialBank(

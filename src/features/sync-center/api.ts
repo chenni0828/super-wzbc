@@ -1,5 +1,6 @@
 import type { ApiResponse } from "../../platform/contracts";
 import { invokeBackend } from "../../platform/tauriBridge";
+import { patchCloudSyncPreferencesSnapshot } from "../cloud/api";
 
 export type FetchFrequency =
   | "daily_midnight"
@@ -129,10 +130,10 @@ export function updateFetchPolicy(
   );
 }
 
-export function updateCloudSyncPreferences(
+export async function updateCloudSyncPreferences(
   prefs: CloudSyncScopePreferences
 ): Promise<ApiResponse<SyncCenterSnapshot>> {
-  return invokeBackend<SyncCenterSnapshot>(
+  const res = await invokeBackend<SyncCenterSnapshot>(
     "sync_center_update_cloud_preferences",
     { prefs },
     () => ({
@@ -142,6 +143,10 @@ export function updateCloudSyncPreferences(
       data: null,
     })
   );
+  if (res.ok && res.data) {
+    patchCloudSyncPreferencesSnapshot(res.data.cloudPreferences);
+  }
+  return res;
 }
 
 export function runDueLocalFetches(
