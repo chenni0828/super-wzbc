@@ -103,26 +103,30 @@ jobs:
       - name: Archive unsigned Release iOS app (arm64 device)
         run: |
           set -euo pipefail
-          ARCHIVE_PATH="${RUNNER_TEMP}/SuperWZBC.xcarchive"
-          rm -rf "${ARCHIVE_PATH}"
-          xcodebuild archive \
-            -project "${{ steps.xcode.outputs.xcodeproj }}" \
-            -scheme "${{ steps.xcode.outputs.scheme }}" \
-            -configuration Release \
-            -destination "generic/platform=iOS" \
-            -archivePath "${ARCHIVE_PATH}" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM=""
+          unset FORCE_COLOR
+          rm -rf src-tauri/gen/apple/build
+          npx tauri ios build \
+            --target aarch64 \
+            --no-sign \
+            --archive-only \
+            --ci \
+            --config '{"build":{"beforeBuildCommand":""}}'
 
       - name: Package unsigned IPA and generate sideload manifests
         run: |
           set -euo pipefail
-          ARCHIVE_PATH="${RUNNER_TEMP}/SuperWZBC.xcarchive"
+          ARCHIVE_PATH="src-tauri/gen/apple/build/${{ steps.xcode.outputs.scheme }}.xcarchive"
+          if [[ ! -d "${ARCHIVE_PATH}" ]]; then
+            ARCHIVE_PATH="$(find src-tauri/gen/apple/build -maxdepth 2 -name '*.xcarchive' -type d 2>/dev/null | head -n 1)"
+          fi
+          if [[ -z "${ARCHIVE_PATH}" || ! -d "${ARCHIVE_PATH}" ]]; then
+            echo "::error::未在 src-tauri/gen/apple/build 中找到 .xcarchive 产物"
+            exit 1
+          fi
+
           APP_BUNDLE="$(find "${ARCHIVE_PATH}/Products/Applications" -maxdepth 1 -name '*.app' -type d | head -n 1)"
           if [[ -z "${APP_BUNDLE}" || ! -d "${APP_BUNDLE}" ]]; then
-            echo "::error::未在 Archive 中找到 .app 产物"
+            echo "::error::未在 Archive (${ARCHIVE_PATH}) 中找到 .app 产物"
             exit 1
           fi
 
@@ -182,7 +186,7 @@ jobs:
               name: "SuperWZBC Official Source",
               subtitle: "温州商学院校园效率与刷题助手（个人免费签名侧载源）",
               description: "用于 SideStore / AltStore 添加源并一键更新 SuperWZBC iOS 客户端。",
-              website: "https://github.com/chenni0828/superwzbc",
+              website: "https://github.com/chenni0828/super-wzbc",
               tintColor: "#141414",
               featuredApps: [$bundleId],
               apps: [
@@ -214,22 +218,21 @@ jobs:
         if: ${{ inputs.run_simulator_smoke != false }}
         run: |
           set -euo pipefail
-          DERIVED_DIR="${RUNNER_TEMP}/ios-sim-derived"
+          unset FORCE_COLOR
           OUT_DIR="${RUNNER_TEMP}/ios-ci-assets"
-          rm -rf "${DERIVED_DIR}"
+          rm -rf src-tauri/gen/apple/build
 
-          xcodebuild build \
-            -project "${{ steps.xcode.outputs.xcodeproj }}" \
-            -scheme "${{ steps.xcode.outputs.scheme }}" \
-            -configuration Debug \
-            -destination "generic/platform=iOS Simulator" \
-            -derivedDataPath "${DERIVED_DIR}" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM=""
+          npx tauri ios build \
+            --target aarch64-sim \
+            --debug \
+            --no-sign \
+            --ci \
+            --config '{"build":{"beforeBuildCommand":""}}'
 
-          SIM_APP="$(find "${DERIVED_DIR}/Build/Products" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+          SIM_APP="$(find src-tauri/gen/apple/build/arm64-sim -maxdepth 1 -name '*.app' -type d 2>/dev/null | head -n 1)"
+          if [[ -z "${SIM_APP}" || ! -d "${SIM_APP}" ]]; then
+            SIM_APP="$(find src-tauri/gen/apple/build -maxdepth 4 -name '*.app' -type d 2>/dev/null | head -n 1)"
+          fi
           if [[ -z "${SIM_APP}" || ! -d "${SIM_APP}" ]]; then
             echo "::error::未找到 iOS Simulator .app 产物"
             exit 1

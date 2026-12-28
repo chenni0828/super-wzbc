@@ -1,4 +1,4 @@
-name: Release SuperWZBC (Windows + Android -> CrabNebula Cloud)
+name: Release SuperWZBC (Windows + Android + iOS -> CrabNebula Cloud)
 
 on:
   push:
@@ -12,17 +12,22 @@ on:
         default: ""
         type: string
       release_notes:
-        description: "本次发布说明（展示在 Windows 与 Android 更新弹窗中）"
+        description: "本次发布说明（展示在 Windows、Android 与 iOS 更新弹窗中）"
         required: false
         default: ""
         type: string
       skip_windows:
-        description: "跳过 Windows 构建与上传（仅用于复用同一 Draft 补跑 Android）"
+        description: "跳过 Windows 构建与上传（仅用于复用同一 Draft 补跑其他平台）"
         required: false
         default: false
         type: boolean
       skip_android:
-        description: "跳过 Android 构建与上传（仅用于复用同一 Draft 补跑 Windows）"
+        description: "跳过 Android 构建与上传（仅用于复用同一 Draft 补跑其他平台）"
+        required: false
+        default: false
+        type: boolean
+      skip_ios:
+        description: "跳过 iOS 无签名构建与上传（仅用于复用同一 Draft 补跑其他平台）"
         required: false
         default: false
         type: boolean
@@ -40,6 +45,10 @@ env:
   CN_APPLICATION: chenni0828/superwzbc
   ANDROID_APK_FILENAME: SuperWZBC-android.apk
   ANDROID_MANIFEST_FILENAME: android-latest.json
+  IOS_IPA_FILENAME: SuperWZBC-ios-unsigned.ipa
+  IOS_MANIFEST_FILENAME: ios-latest.json
+  ALTSTORE_SOURCE_FILENAME: altstore-source.json
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
   NDK_VERSION: 27.2.12479018
 
 jobs:
@@ -516,13 +525,233 @@ jobs:
           fi
           gh release upload "${RELEASE_TAG}" "${APK_FILE}" --clobber --repo "${{ github.repository }}"
 
+  build-ios:
+    name: Build & Upload iOS (Unsigned IPA + Manifest)
+    needs: draft
+    if: ${{ inputs.skip_ios != true }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install Rust stable toolchain with iOS arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Ensure XcodeGen and CocoaPods are installed
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
+          fi
+          xcodebuild -version
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize iOS Xcode project
+        run: npx tauri ios init --ci
+
+      - name: Sync SuperWZBC iOS Info.plist, opaque icons, and LaunchScreen
+        run: npm run ios:config
+
+      - name: Build frontend dist for Tauri iOS
+        run: npm run build
+        env:
+          TAURI_ENV_PLATFORM: ios
+
+      - name: Discover generated Xcode project and iOS scheme
+        id: xcode
+        run: |
+          set -euo pipefail
+          XCODEPROJ="$(find src-tauri/gen/apple -maxdepth 1 -name '*.xcodeproj' -type d | head -n 1)"
+          if [[ -z "${XCODEPROJ}" ]]; then
+            echo "::error::未在 src-tauri/gen/apple 下找到生成的 .xcodeproj"
+            exit 1
+          fi
+          SCHEME="$(xcodebuild -list -project "${XCODEPROJ}" -json | jq -r '.project.schemes[] | select(endswith("_iOS"))' | head -n 1)"
+          if [[ -z "${SCHEME}" ]]; then
+            echo "::error::未在 ${XCODEPROJ} 中找到 *_iOS scheme"
+            exit 1
+          fi
+          BUNDLE_ID="$(jq -r '.identifier' src-tauri/tauri.conf.json)"
+          echo "xcodeproj=${XCODEPROJ}" >> "${GITHUB_OUTPUT}"
+          echo "scheme=${SCHEME}" >> "${GITHUB_OUTPUT}"
+          echo "bundle_id=${BUNDLE_ID}" >> "${GITHUB_OUTPUT}"
+          echo "Discovered project=${XCODEPROJ}, scheme=${SCHEME}, bundle_id=${BUNDLE_ID}"
+
+      - name: Archive unsigned Release iOS app (arm64 device)
+        run: |
+          set -euo pipefail
+          unset FORCE_COLOR
+          rm -rf src-tauri/gen/apple/build
+          npx tauri ios build \
+            --target aarch64 \
+            --no-sign \
+            --archive-only \
+            --ci \
+            --config '{"build":{"beforeBuildCommand":""}}'
+
+      - name: Package unsigned IPA, ios-latest.json, and altstore-source.json
+        env:
+          NOTES_B64: ${{ needs.draft.outputs.notes_b64 }}
+          RELEASE_VERSION: ${{ needs.draft.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.draft.outputs.channel }}
+          BUNDLE_ID: ${{ steps.xcode.outputs.bundle_id }}
+          IOS_SCHEME: ${{ steps.xcode.outputs.scheme }}
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="src-tauri/gen/apple/build/${IOS_SCHEME}.xcarchive"
+          if [[ ! -d "${ARCHIVE_PATH}" ]]; then
+            ARCHIVE_PATH="$(find src-tauri/gen/apple/build -maxdepth 2 -name '*.xcarchive' -type d 2>/dev/null | head -n 1)"
+          fi
+          if [[ -z "${ARCHIVE_PATH}" || ! -d "${ARCHIVE_PATH}" ]]; then
+            echo "::error::未在 src-tauri/gen/apple/build 中找到 .xcarchive 产物"
+            exit 1
+          fi
+
+          APP_BUNDLE="$(find "${ARCHIVE_PATH}/Products/Applications" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          if [[ -z "${APP_BUNDLE}" || ! -d "${APP_BUNDLE}" ]]; then
+            echo "::error::未在 Archive (${ARCHIVE_PATH}) 中找到 .app 产物"
+            exit 1
+          fi
+
+          # 校验 Info.plist 中关键的 qd.wzbc.edu.cn ATS 例外配置已写入最终包体
+          if ! plutil -convert xml1 -o - "${APP_BUNDLE}/Info.plist" | grep -q "qd.wzbc.edu.cn"; then
+            echo "::error::最终 .app/Info.plist 缺少 qd.wzbc.edu.cn ATS 例外配置"
+            exit 1
+          fi
+
+          OUT_DIR="${RUNNER_TEMP}/ios-release-assets"
+          WORK_DIR="${RUNNER_TEMP}/ipa-payload"
+          rm -rf "${OUT_DIR}" "${WORK_DIR}"
+          mkdir -p "${OUT_DIR}" "${WORK_DIR}/Payload"
+
+          cp -R "${APP_BUNDLE}" "${WORK_DIR}/Payload/"
+          (cd "${WORK_DIR}" && zip -qry "${OUT_DIR}/${IOS_IPA_FILENAME}" Payload)
+
+          IPA_FILE="${OUT_DIR}/${IOS_IPA_FILENAME}"
+          SHA256="$(shasum -a 256 "${IPA_FILE}" | awk '{print $1}')"
+          FILE_SIZE="$(stat -f%z "${IPA_FILE}")"
+          PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          PUB_DAY="$(date -u +"%Y-%m-%d")"
+
+          DOWNLOAD_URL="https://cdn.crabnebula.app/download/${CN_ORG_SLUG}/${CN_APP_SLUG}/latest/${IOS_IPA_FILENAME}"
+          if [[ -n "${RELEASE_CHANNEL}" ]]; then
+            DOWNLOAD_URL="${DOWNLOAD_URL}?channel=${RELEASE_CHANNEL}"
+          fi
+
+          RELEASE_NOTES="$(python3 -c 'import base64, os, sys; sys.stdout.write(base64.b64decode(os.environ["NOTES_B64"]).decode("utf-8"))')"
+
+          jq -n \
+            --arg version "${RELEASE_VERSION}" \
+            --arg notes "${RELEASE_NOTES}" \
+            --arg pubDate "${PUB_DATE}" \
+            --arg url "${DOWNLOAD_URL}" \
+            --arg sha256 "${SHA256}" \
+            --arg abi "arm64" \
+            --argjson fileSize "${FILE_SIZE}" \
+            '{
+              version: $version,
+              notes: $notes,
+              pubDate: $pubDate,
+              url: $url,
+              sha256: $sha256,
+              abi: $abi,
+              fileSize: $fileSize
+            }' > "${OUT_DIR}/${IOS_MANIFEST_FILENAME}"
+
+          jq -n \
+            --arg version "${RELEASE_VERSION}" \
+            --arg date "${PUB_DAY}" \
+            --arg bundleId "${BUNDLE_ID}" \
+            --arg downloadUrl "${DOWNLOAD_URL}" \
+            --argjson size "${FILE_SIZE}" \
+            '{
+              name: "SuperWZBC Official Source",
+              subtitle: "温州商学院校园效率与刷题助手（个人免费签名侧载源）",
+              description: "用于 SideStore / AltStore 添加源并一键更新 SuperWZBC iOS 客户端。",
+              website: "https://github.com/chenni0828/super-wzbc",
+              tintColor: "#141414",
+              featuredApps: [$bundleId],
+              apps: [
+                {
+                  name: "SuperWZBC",
+                  bundleIdentifier: $bundleId,
+                  developerName: "SuperWZBC",
+                  subtitle: "课表、考试、电费、图书馆座位、学习通待办与本地刷题",
+                  localizedDescription: "SuperWZBC 跨端校园与学习平台 iOS 客户端，支持原生智慧门户/学习通 WebView 授权、Keychain 加密会话与云同步。",
+                  tintColor: "#141414",
+                  versions: [
+                    {
+                      version: $version,
+                      date: $date,
+                      localizedDescription: ("SuperWZBC v" + $version + " 无签名侧载版"),
+                      downloadURL: $downloadUrl,
+                      size: $size,
+                      minOSVersion: "15.0"
+                    }
+                  ]
+                }
+              ]
+            }' > "${OUT_DIR}/${ALTSTORE_SOURCE_FILENAME}"
+
+          ls -lh "${OUT_DIR}"
+          cat "${OUT_DIR}/${IOS_MANIFEST_FILENAME}"
+
+      - name: Upload unsigned iOS IPA to CrabNebula Cloud
+        uses: crabnebula-dev/cloud-release@v0
+        with:
+          command: release upload ${{ env.CN_APPLICATION }} ${{ needs.draft.outputs.version }} --file ${{ runner.temp }}/ios-release-assets/${{ env.IOS_IPA_FILENAME }} ${{ needs.draft.outputs.channel_flag }}
+          api-key: ${{ secrets.CN_API_KEY }}
+
+      - name: Upload ios-latest.json manifest to CrabNebula Cloud
+        uses: crabnebula-dev/cloud-release@v0
+        with:
+          command: release upload ${{ env.CN_APPLICATION }} ${{ needs.draft.outputs.version }} --file ${{ runner.temp }}/ios-release-assets/${{ env.IOS_MANIFEST_FILENAME }} ${{ needs.draft.outputs.channel_flag }}
+          api-key: ${{ secrets.CN_API_KEY }}
+
+      - name: Upload altstore-source.json to CrabNebula Cloud
+        uses: crabnebula-dev/cloud-release@v0
+        with:
+          command: release upload ${{ env.CN_APPLICATION }} ${{ needs.draft.outputs.version }} --file ${{ runner.temp }}/ios-release-assets/${{ env.ALTSTORE_SOURCE_FILENAME }} ${{ needs.draft.outputs.channel_flag }}
+          api-key: ${{ secrets.CN_API_KEY }}
+
+      - name: Upload unsigned iOS IPA (.ipa) to GitHub Release
+        if: needs.draft.outputs.sync_github_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: v${{ needs.draft.outputs.version }}
+        run: |
+          set -euo pipefail
+          IPA_FILE="${RUNNER_TEMP}/ios-release-assets/${IOS_IPA_FILENAME}"
+          if [[ ! -f "${IPA_FILE}" ]]; then
+            echo "::error::未找到待上传的 iOS IPA：${IPA_FILE}"
+            exit 1
+          fi
+          gh release upload "${RELEASE_TAG}" "${IPA_FILE}" --clobber --repo "${{ github.repository }}"
+
   publish:
     name: Publish CrabNebula Cloud Release
     needs:
       - draft
       - build-windows
       - build-android
-    if: ${{ always() && needs.draft.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') }}
+      - build-ios
+    if: ${{ always() && needs.draft.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') && (needs.build-ios.result == 'success' || needs.build-ios.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Publish Release atomically
