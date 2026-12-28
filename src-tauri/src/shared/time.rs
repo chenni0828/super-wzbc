@@ -18,6 +18,11 @@ pub fn now_iso_shanghai() -> String {
     now_shanghai().format("%Y-%m-%dT%H:%M:%S+08:00").to_string()
 }
 
+/// 毫秒级 ISO 8601 北京时间字符串，用于学习事件等需要同秒因果排序的场景。
+pub fn now_iso_shanghai_ms() -> String {
+    now_shanghai().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
+}
+
 pub fn today_shanghai() -> NaiveDate {
     now_shanghai().date_naive()
 }

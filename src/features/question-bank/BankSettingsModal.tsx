@@ -537,6 +537,11 @@ export function BankSettingsModal({
                 </button>
               )}
             </div>
+            {confirmDelete && (
+              <p className="qb-field__hint">
+                确认后将立即擦除本地题目与个人笔记，下次同步也会从最新云端副本移除；此前生成的历史恢复点会随备份轮转淘汰。
+              </p>
+            )}
           </div>
         </div>
       </div>

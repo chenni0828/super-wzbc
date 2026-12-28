@@ -23,6 +23,11 @@ type Bank = Pick<QuestionBankSummary, "id" | "name" | "targetExamDate" | "wrongA
 interface Question {
   id: string;
   bankId: string;
+  gradingRevision?: number;
+  questionType?: string;
+  stem?: string;
+  options?: unknown;
+  answer?: unknown;
   state: QuestionStateView;
   deletedAt: string | null;
 }
@@ -136,7 +141,21 @@ function recordWebAnswers(space: Space, submissions: WebSubmission[]): void {
 }
 
 export function recordWebExam(
-  space: Space, deviceId: string, examId: string, items: Array<{ question: { id: string; state: QuestionStateView }; isCorrect: boolean | null }>,
+  space: Space,
+  deviceId: string,
+  examId: string,
+  items: Array<{
+    gradingRevision?: number;
+    question: {
+      id: string;
+      questionType?: string;
+      stem?: string;
+      options?: unknown;
+      answer?: unknown;
+      state: QuestionStateView;
+    };
+    isCorrect: boolean | null;
+  }>,
 ): void {
   const stored = new Map(space.questions.filter(q => !q.deletedAt).map(q => [q.id, q]));
   const existing = new Set(space.learningEvents.map(e => e.eventId));
@@ -146,6 +165,26 @@ export function recordWebExam(
     const question = stored.get(item.question.id);
     const eventId = "exam_" + examId + "_" + item.question.id;
     if (!question || item.isCorrect === null || existing.has(eventId)) continue;
+    // 对齐原生 exam.rs：仅当试卷快照的判分版本与当前题目一致时，才写入学习事件与 SRS 状态
+    const currentRev = question.gradingRevision ?? 1;
+    if (item.gradingRevision != null) {
+      if (item.gradingRevision !== currentRev) continue;
+    } else if (
+      (item.question.questionType != null &&
+        question.questionType != null &&
+        item.question.questionType !== question.questionType) ||
+      (item.question.stem != null &&
+        question.stem != null &&
+        item.question.stem !== question.stem) ||
+      (item.question.options !== undefined &&
+        question.options !== undefined &&
+        JSON.stringify(item.question.options) !== JSON.stringify(question.options)) ||
+      (item.question.answer !== undefined &&
+        question.answer !== undefined &&
+        JSON.stringify(item.question.answer) !== JSON.stringify(question.answer))
+    ) {
+      continue;
+    }
     existing.add(eventId);
     submissions.push({ question, event: {
       eventId, deviceId, bankId: question.bankId, questionId: question.id,

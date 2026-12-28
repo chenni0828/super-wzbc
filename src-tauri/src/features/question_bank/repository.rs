@@ -21,7 +21,7 @@ use superwzbc_qb_core::{history::StudyHistory, study::{daily_plan, memory_analyt
 
 pub(crate) mod study_history;
 use crate::shared::db::{active_owner_space_id, local_device_id, Database};
-use crate::shared::time::{now_iso_shanghai, now_shanghai, now_shanghai_ms};
+use crate::shared::time::{now_iso_shanghai, now_iso_shanghai_ms, now_shanghai, now_shanghai_ms};
 use chrono::{DateTime, Duration, FixedOffset};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1324,26 +1324,54 @@ pub async fn update_bank(
     .await
 }
 
-/// 软删除整个题库（触发器精确清理 FTS5，但保留 `qb_learning_events` 历史记录避免资产级联丢失）。
+/// 永久删除题库：立即擦除题干/选项/答案/解析/个人笔记，清空关联练习、模拟考、状态与学习事件，
+/// 并通过触发器精确移除 FTS5 索引；新云端备份将排除已删题库并经增量同步从最新云端副本移除。
 pub async fn delete_bank(db: &Database, bank_id: String) -> Result<bool, String> {
     let now_iso = now_iso_shanghai();
     db.write_tx(move |tx| {
         let space = active_owner_space_id(tx)?;
         tx.execute(
             "UPDATE qb_questions
-             SET deleted_at = ?1, updated_at = ?1, revision = revision + 1
+             SET stem = '', options_json = '[]', answer_json = '{}',
+                 explanation = NULL, user_note = NULL, media_json = NULL,
+                 deleted_at = ?1, updated_at = ?1, revision = revision + 1
              WHERE bank_id = ?2 AND owner_space_id = ?3 AND deleted_at IS NULL",
             params![&now_iso, &bank_id, &space],
         )
-        .map_err(|e| format!("软删除题库题目失败：{}", e))?;
+        .map_err(|e| format!("擦除并删除题库题目失败：{}", e))?;
+        tx.execute(
+            "DELETE FROM qb_practice_sessions WHERE bank_id = ?1 AND owner_space_id = ?2",
+            params![&bank_id, &space],
+        )
+        .map_err(|e| format!("清理题库练习会话失败：{}", e))?;
+        tx.execute(
+            "DELETE FROM qb_question_states WHERE bank_id = ?1 AND owner_space_id = ?2",
+            params![&bank_id, &space],
+        )
+        .map_err(|e| format!("清理题库记忆状态失败：{}", e))?;
+        tx.execute(
+            "DELETE FROM qb_exam_sessions WHERE bank_id = ?1 AND owner_space_id = ?2",
+            params![&bank_id, &space],
+        )
+        .map_err(|e| format!("清理题库模拟考记录失败：{}", e))?;
+        tx.execute(
+            "DELETE FROM qb_bank_exam_links WHERE bank_id = ?1 AND owner_space_id = ?2",
+            params![&bank_id, &space],
+        )
+        .map_err(|e| format!("清理题库考试关联失败：{}", e))?;
+        tx.execute(
+            "DELETE FROM qb_learning_events WHERE bank_id = ?1 AND owner_space_id = ?2",
+            params![&bank_id, &space],
+        )
+        .map_err(|e| format!("清理题库学习事件失败：{}", e))?;
         let deleted = tx
             .execute(
                 "UPDATE qb_banks
-                 SET deleted_at = ?1, updated_at = ?1, revision = revision + 1
+                 SET description = NULL, deleted_at = ?1, updated_at = ?1, revision = revision + 1
                  WHERE id = ?2 AND owner_space_id = ?3 AND deleted_at IS NULL",
                 params![&now_iso, &bank_id, &space],
             )
-            .map_err(|e| format!("软删除题库失败：{}", e))?;
+            .map_err(|e| format!("删除题库失败：{}", e))?;
         Ok(deleted > 0)
     })
     .await
@@ -1355,7 +1383,7 @@ pub async fn reset_bank_progress(
     bank_id: String,
     wrong_only: bool,
 ) -> Result<usize, String> {
-    let now_iso = now_shanghai().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+    let now_iso = now_iso_shanghai_ms();
     db.write_tx(move |tx| {
         if !is_active_bank(tx, &bank_id)? {
             return Err("题库不存在".into());
@@ -1606,7 +1634,7 @@ pub async fn toggle_favorite(
     question_id: String,
     desired: Option<bool>,
 ) -> Result<QuestionStateView, String> {
-    let now_iso = now_iso_shanghai();
+    let now_iso = now_iso_shanghai_ms();
     db.write_tx(move |tx| {
         let bank_id = active_question_bank_id(tx, &question_id)?;
 
@@ -1676,7 +1704,7 @@ pub async fn remove_from_wrong(
     db: &Database,
     question_id: String,
 ) -> Result<QuestionStateView, String> {
-    let now_iso = now_iso_shanghai();
+    let now_iso = now_iso_shanghai_ms();
     db.write_tx(move |tx| {
         let bank_id = active_question_bank_id(tx, &question_id)?;
         ensure_question_state_row(tx, &question_id, &bank_id)?;

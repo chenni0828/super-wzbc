@@ -642,6 +642,7 @@ export interface ExamSessionSummary {
 export interface ExamItemDetail {
   itemOrder: number;
   maxScore: number;
+  gradingRevision?: number;
   userAnswer: UserAnswer | null;
   isFlagged: boolean;
   isCorrect: boolean | null;

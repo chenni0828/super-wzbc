@@ -759,12 +759,13 @@ fn infer_question_type(options: &[QuestionOption], answer_val: Option<&Value>) -
                 return QuestionType::MultipleChoice;
             }
             if let Some(s) = val.as_str() {
-                let letters = extract_option_letters(s);
-                if letters.len() > 1 {
-                    return QuestionType::MultipleChoice;
-                }
-                if letters.len() == 1 {
-                    return QuestionType::SingleChoice;
+                if let Some(letters) = parse_strict_option_keys(s, options) {
+                    if letters.len() > 1 {
+                        return QuestionType::MultipleChoice;
+                    }
+                    if letters.len() == 1 {
+                        return QuestionType::SingleChoice;
+                    }
                 }
             }
             return QuestionType::SingleChoice;
@@ -876,47 +877,16 @@ fn extract_answer_from_json(
     match question_type {
         QuestionType::SingleChoice => {
             let raw = value_to_string(v);
-            let letters = extract_option_letters(&raw);
-            if let Some(first) = letters.into_iter().next() {
-                return Ok(QuestionAnswer::Single { choice: first });
-            }
-            // 若答案写的是选项文本，尝试反查选项 key
-            let norm = normalize_blank_token(&raw);
-            if let Some(opt) = options
-                .iter()
-                .find(|o| normalize_blank_token(&o.text) == norm)
-            {
-                return Ok(QuestionAnswer::Single {
-                    choice: opt.key.clone(),
-                });
-            }
-            Err(format!("单选题答案无法识别：{}", raw))
+            resolve_single_choice_answer(&raw, options)
+                .map(|choice| QuestionAnswer::Single { choice })
         }
         QuestionType::MultipleChoice => {
-            let mut choices: Vec<String> = Vec::new();
-            match v {
-                Value::Array(arr) => {
-                    for item in arr {
-                        for letter in extract_option_letters(&value_to_string(item)) {
-                            if !choices.contains(&letter) {
-                                choices.push(letter);
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    for letter in extract_option_letters(&value_to_string(v)) {
-                        if !choices.contains(&letter) {
-                            choices.push(letter);
-                        }
-                    }
-                }
-            }
-            choices.sort();
-            if choices.is_empty() {
-                return Err("多选题答案为空或无法识别".to_string());
-            }
-            Ok(QuestionAnswer::Multiple { choices })
+            let raw_items: Vec<String> = match v {
+                Value::Array(arr) => arr.iter().map(value_to_string).collect(),
+                _ => vec![value_to_string(v)],
+            };
+            resolve_multiple_choice_answer(&raw_items, options)
+                .map(|choices| QuestionAnswer::Multiple { choices })
         }
         QuestionType::TrueFalse => {
             if let Some(b) = v.as_bool() {
@@ -993,19 +963,185 @@ fn value_to_string(v: &Value) -> String {
     }
 }
 
-fn extract_option_letters(raw: &str) -> Vec<String> {
+fn strip_answer_wrappers(raw: &str) -> String {
     let hw = to_halfwidth_common(raw);
-    let mut out = Vec::new();
-    for ch in hw.chars() {
-        let up = ch.to_ascii_uppercase();
-        if ('A'..='H').contains(&up) {
-            let s = up.to_string();
-            if !out.contains(&s) {
-                out.push(s);
-            }
+    let mut s = hw.trim();
+    for prefix in ["正确答案:", "正确答案：", "参考答案:", "参考答案：", "答案:", "答案：", "选"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
         }
     }
-    out
+    loop {
+        let trimmed = s
+            .strip_prefix('(')
+            .and_then(|v| v.strip_suffix(')'))
+            .or_else(|| s.strip_prefix('[').and_then(|v| v.strip_suffix(']')))
+            .or_else(|| s.strip_prefix('【').and_then(|v| v.strip_suffix('】')))
+            .or_else(|| s.strip_prefix('（').and_then(|v| v.strip_suffix('）')));
+        match trimmed {
+            Some(inner) => s = inner.trim(),
+            None => break,
+        }
+    }
+    s.to_string()
+}
+
+fn find_option_keys_by_text(raw: &str, options: &[QuestionOption]) -> Vec<String> {
+    if options.is_empty() {
+        return Vec::new();
+    }
+    let norm = normalize_blank_token(raw);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    options
+        .iter()
+        .filter(|o| normalize_blank_token(&o.text) == norm)
+        .map(|o| o.key.trim().to_ascii_uppercase())
+        .collect()
+}
+
+/// 严格解析独立选项字母标记（如 `"A"`、`"选 B"`、`"A, C, D"`、`"ACD"`）。
+/// 绝不从普通英文单词或中文正文（如 `"Apple"`）中误抓字母，且优先避让与某选项文本精确一致的词。
+fn parse_strict_option_keys(raw: &str, options: &[QuestionOption]) -> Option<Vec<String>> {
+    let cleaned = strip_answer_wrappers(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let valid_keys: Vec<char> = if options.is_empty() {
+        ('A'..='H').collect()
+    } else {
+        options
+            .iter()
+            .filter_map(|o| o.key.trim().chars().next().map(|c| c.to_ascii_uppercase()))
+            .filter(|c| ('A'..='H').contains(c))
+            .collect()
+    };
+    if valid_keys.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let mut has_delim = false;
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphabetic() {
+            let up = ch.to_ascii_uppercase();
+            if !valid_keys.contains(&up) {
+                return None;
+            }
+            let key = up.to_string();
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        } else if ch.is_whitespace()
+            || matches!(
+                ch,
+                ',' | '，' | '、' | ';' | '；' | '/' | '|' | '+' | '&' | '-' | '.' | '。' | '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】'
+            )
+        {
+            has_delim = true;
+        } else {
+            return None;
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    // 无分隔符的多字母串（如 "BED"）若与某个选项的完整文本精确匹配，则交由文本匹配分支处理
+    if !has_delim && out.len() > 1 && !find_option_keys_by_text(&cleaned, options).is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn resolve_single_choice_answer(raw: &str, options: &[QuestionOption]) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("单选题答案为空".to_string());
+    }
+    // 1. 严格独立选项字母语法（如 "A" / "（B）" / "选 C"）
+    if let Some(keys) = parse_strict_option_keys(trimmed, options) {
+        if keys.len() == 1 {
+            return Ok(keys.into_iter().next().unwrap());
+        }
+        // 多字母串先看是否恰好精确命中某选项文本，否则视为歧义而非盲选首字母
+        let text_hits = find_option_keys_by_text(trimmed, options);
+        if text_hits.len() == 1 {
+            return Ok(text_hits.into_iter().next().unwrap());
+        }
+        return Err(format!("单选题答案包含多个选项或存在歧义：{}", trimmed));
+    }
+    // 2. 精确匹配选项文本（如选项 B 文本为 "Apple"，答案写 "Apple"）
+    let text_hits = find_option_keys_by_text(trimmed, options);
+    if text_hits.len() == 1 {
+        return Ok(text_hits.into_iter().next().unwrap());
+    }
+    if text_hits.len() > 1 {
+        return Err(format!("单选题答案文本匹配到多个选项，请改用选项字母：{}", trimmed));
+    }
+    // 3. 兼容 "B. Apple" / "B、Apple" 同时写明字母与对应文本
+    let hw = to_halfwidth_common(trimmed);
+    let (lead_key, rest_text) = split_option_prefix(&hw, "");
+    if !lead_key.is_empty() && !rest_text.is_empty() {
+        let rest_norm = normalize_blank_token(&rest_text);
+        if let Some(opt) = options.iter().find(|o| {
+            o.key.eq_ignore_ascii_case(&lead_key) && normalize_blank_token(&o.text) == rest_norm
+        }) {
+            return Ok(opt.key.trim().to_ascii_uppercase());
+        }
+    }
+    Err(format!("单选题答案无法识别：{}", trimmed))
+}
+
+fn resolve_multiple_choice_answer(
+    raw_items: &[String],
+    options: &[QuestionOption],
+) -> Result<Vec<String>, String> {
+    let mut choices: Vec<String> = Vec::new();
+    let push_key = |choices: &mut Vec<String>, key: String| {
+        if !choices.contains(&key) {
+            choices.push(key);
+        }
+    };
+    for raw in raw_items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(keys) = parse_strict_option_keys(trimmed, options) {
+            for k in keys {
+                push_key(&mut choices, k);
+            }
+            continue;
+        }
+        let text_hits = find_option_keys_by_text(trimmed, options);
+        if text_hits.len() == 1 {
+            push_key(&mut choices, text_hits.into_iter().next().unwrap());
+            continue;
+        }
+        // 尝试按常见分隔符拆分为多个选项文本或字母项
+        let parts: Vec<&str> = trimmed
+            .split(['\n', ',', '，', '、', ';', '；', '|'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() > 1 {
+            for part in parts {
+                let resolved = resolve_single_choice_answer(part, options)?;
+                push_key(&mut choices, resolved);
+            }
+            continue;
+        }
+        // 单项兼容 "B. Apple"
+        let resolved = resolve_single_choice_answer(trimmed, options)?;
+        push_key(&mut choices, resolved);
+    }
+    choices.sort();
+    choices.dedup();
+    if choices.is_empty() {
+        return Err("多选题答案为空或无法识别".to_string());
+    }
+    Ok(choices)
 }
 
 pub fn parse_bool_answer(raw: &str) -> Option<bool> {
@@ -1264,7 +1400,7 @@ fn parse_structured_text(text: &str) -> ParsedImportBundle {
 
         let qtype = item.qtype.unwrap_or_else(|| {
             if !item.options.is_empty() {
-                if extract_option_letters(&ans_raw).len() > 1 {
+                if parse_strict_option_keys(&ans_raw, &item.options).is_some_and(|keys| keys.len() > 1) {
                     QuestionType::MultipleChoice
                 } else {
                     QuestionType::SingleChoice
@@ -1595,30 +1731,11 @@ fn build_answer_from_text(
         return Err("未找到答案行".to_string());
     }
     match qtype {
-        QuestionType::SingleChoice => {
-            let letters = extract_option_letters(trimmed);
-            if let Some(first) = letters.into_iter().next() {
-                Ok(QuestionAnswer::Single { choice: first })
-            } else if let Some(opt) = options
-                .iter()
-                .find(|o| normalize_blank_token(&o.text) == normalize_blank_token(trimmed))
-            {
-                Ok(QuestionAnswer::Single {
-                    choice: opt.key.clone(),
-                })
-            } else {
-                Err(format!("单选题答案无效：{}", trimmed))
-            }
-        }
+        QuestionType::SingleChoice => resolve_single_choice_answer(trimmed, options)
+            .map(|choice| QuestionAnswer::Single { choice }),
         QuestionType::MultipleChoice => {
-            let mut letters = extract_option_letters(trimmed);
-            letters.sort();
-            letters.dedup();
-            if letters.is_empty() {
-                Err(format!("多选题答案无效：{}", trimmed))
-            } else {
-                Ok(QuestionAnswer::Multiple { choices: letters })
-            }
+            resolve_multiple_choice_answer(&[trimmed.to_string()], options)
+                .map(|choices| QuestionAnswer::Multiple { choices })
         }
         QuestionType::TrueFalse => parse_bool_answer(trimmed)
             .map(|value| QuestionAnswer::TrueFalse { value })
