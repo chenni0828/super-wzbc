@@ -57,7 +57,7 @@ export function refreshTasks(): Promise<ApiResponse<TasksListResponse>> {
   return invokeBackend<TasksListResponse>("tasks_refresh", undefined, () => ({
     ok: false,
     code: "NOT_IMPLEMENTED",
-    message: "请在 Windows 或 Android 客户端中同步学习通待办",
+    message: "请在 Windows、Android 或 iOS 客户端中同步学习通待办",
     data: null,
   }));
 }
@@ -71,7 +71,7 @@ export function updateTaskIgnore(
     () => ({
       ok: false,
       code: "NOT_IMPLEMENTED",
-      message: "请在 Windows 或 Android 客户端中保存任务忽略设置",
+      message: "请在 Windows、Android 或 iOS 客户端中保存任务忽略设置",
       data: null,
     })
   );
@@ -83,7 +83,7 @@ export function openTaskActionUrl(
   return invokeBackend<null>("tasks_open_action_url", { input }, () => ({
     ok: false,
     code: "NOT_IMPLEMENTED",
-    message: "请在 Windows 或 Android 客户端内直接打开学习通任务页面",
+    message: "请在 Windows、Android 或 iOS 客户端内直接打开学习通任务页面",
     data: null,
   }));
 }

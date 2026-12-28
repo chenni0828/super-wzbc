@@ -1,0 +1,267 @@
+name: Build SuperWZBC iOS (Unsigned IPA + Simulator Smoke)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_simulator_smoke:
+        description: "是否额外在 macOS iOS Simulator 上构建、启动并截取首屏验证图"
+        required: false
+        default: true
+        type: boolean
+      channel:
+        description: "可选发布通道（留空表示 stable，仅用于预览生成的 ios-latest.json）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CN_ORG_SLUG: chenni0828
+  CN_APP_SLUG: superwzbc
+  IOS_IPA_FILENAME: SuperWZBC-ios-unsigned.ipa
+  IOS_MANIFEST_FILENAME: ios-latest.json
+  ALTSTORE_SOURCE_FILENAME: altstore-source.json
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+  build-ios:
+    name: Build Unsigned iOS IPA & Verify on Simulator
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install Rust stable toolchain with iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Ensure XcodeGen and CocoaPods are installed
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
+          fi
+          xcodebuild -version
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize iOS Xcode project
+        run: npx tauri ios init --ci
+
+      - name: Sync SuperWZBC iOS Info.plist, opaque icons, and LaunchScreen
+        run: npm run ios:config
+
+      - name: Build frontend dist for Tauri iOS
+        run: npm run build
+        env:
+          TAURI_ENV_PLATFORM: ios
+
+      - name: Cross-check Rust backend for aarch64-apple-ios
+        run: cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios
+
+      - name: Discover generated Xcode project and iOS scheme
+        id: xcode
+        run: |
+          set -euo pipefail
+          XCODEPROJ="$(find src-tauri/gen/apple -maxdepth 1 -name '*.xcodeproj' -type d | head -n 1)"
+          if [[ -z "${XCODEPROJ}" ]]; then
+            echo "::error::未在 src-tauri/gen/apple 下找到生成的 .xcodeproj"
+            exit 1
+          fi
+          SCHEME="$(xcodebuild -list -project "${XCODEPROJ}" -json | jq -r '.project.schemes[] | select(endswith("_iOS"))' | head -n 1)"
+          if [[ -z "${SCHEME}" ]]; then
+            echo "::error::未在 ${XCODEPROJ} 中找到 *_iOS scheme"
+            exit 1
+          fi
+          VERSION="$(jq -r '.version' src-tauri/tauri.conf.json)"
+          BUNDLE_ID="$(jq -r '.identifier' src-tauri/tauri.conf.json)"
+          echo "xcodeproj=${XCODEPROJ}" >> "${GITHUB_OUTPUT}"
+          echo "scheme=${SCHEME}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "bundle_id=${BUNDLE_ID}" >> "${GITHUB_OUTPUT}"
+          echo "Discovered project=${XCODEPROJ}, scheme=${SCHEME}, version=${VERSION}, bundle_id=${BUNDLE_ID}"
+
+      - name: Archive unsigned Release iOS app (arm64 device)
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="${RUNNER_TEMP}/SuperWZBC.xcarchive"
+          rm -rf "${ARCHIVE_PATH}"
+          xcodebuild archive \
+            -project "${{ steps.xcode.outputs.xcodeproj }}" \
+            -scheme "${{ steps.xcode.outputs.scheme }}" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "${ARCHIVE_PATH}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package unsigned IPA and generate sideload manifests
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="${RUNNER_TEMP}/SuperWZBC.xcarchive"
+          APP_BUNDLE="$(find "${ARCHIVE_PATH}/Products/Applications" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          if [[ -z "${APP_BUNDLE}" || ! -d "${APP_BUNDLE}" ]]; then
+            echo "::error::未在 Archive 中找到 .app 产物"
+            exit 1
+          fi
+
+          # 校验 Info.plist 中关键的 qd.wzbc.edu.cn ATS 例外配置已写入最终包体
+          if ! plutil -convert xml1 -o - "${APP_BUNDLE}/Info.plist" | grep -q "qd.wzbc.edu.cn"; then
+            echo "::error::最终 .app/Info.plist 缺少 qd.wzbc.edu.cn ATS 例外配置"
+            exit 1
+          fi
+
+          OUT_DIR="${RUNNER_TEMP}/ios-ci-assets"
+          WORK_DIR="${RUNNER_TEMP}/ipa-payload"
+          rm -rf "${OUT_DIR}" "${WORK_DIR}"
+          mkdir -p "${OUT_DIR}" "${WORK_DIR}/Payload"
+
+          cp -R "${APP_BUNDLE}" "${WORK_DIR}/Payload/"
+          (cd "${WORK_DIR}" && zip -qry "${OUT_DIR}/${IOS_IPA_FILENAME}" Payload)
+
+          IPA_FILE="${OUT_DIR}/${IOS_IPA_FILENAME}"
+          SHA256="$(shasum -a 256 "${IPA_FILE}" | awk '{print $1}')"
+          FILE_SIZE="$(stat -f%z "${IPA_FILE}")"
+          PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          PUB_DAY="$(date -u +"%Y-%m-%d")"
+          VERSION="${{ steps.xcode.outputs.version }}"
+          BUNDLE_ID="${{ steps.xcode.outputs.bundle_id }}"
+          CHANNEL="$(echo "${{ inputs.channel }}" | xargs)"
+
+          DOWNLOAD_URL="https://cdn.crabnebula.app/download/${CN_ORG_SLUG}/${CN_APP_SLUG}/latest/${IOS_IPA_FILENAME}"
+          if [[ -n "${CHANNEL}" ]]; then
+            DOWNLOAD_URL="${DOWNLOAD_URL}?channel=${CHANNEL}"
+          fi
+
+          jq -n \
+            --arg version "${VERSION}" \
+            --arg notes "SuperWZBC v${VERSION} iOS 无签名侧载构建（需通过 SideStore / AltStore / Sideloadly 个人免费签名安装）" \
+            --arg pubDate "${PUB_DATE}" \
+            --arg url "${DOWNLOAD_URL}" \
+            --arg sha256 "${SHA256}" \
+            --arg abi "arm64" \
+            --argjson fileSize "${FILE_SIZE}" \
+            '{
+              version: $version,
+              notes: $notes,
+              pubDate: $pubDate,
+              url: $url,
+              sha256: $sha256,
+              abi: $abi,
+              fileSize: $fileSize
+            }' > "${OUT_DIR}/${IOS_MANIFEST_FILENAME}"
+
+          jq -n \
+            --arg version "${VERSION}" \
+            --arg date "${PUB_DAY}" \
+            --arg bundleId "${BUNDLE_ID}" \
+            --arg downloadUrl "${DOWNLOAD_URL}" \
+            --argjson size "${FILE_SIZE}" \
+            '{
+              name: "SuperWZBC Official Source",
+              subtitle: "温州商学院校园效率与刷题助手（个人免费签名侧载源）",
+              description: "用于 SideStore / AltStore 添加源并一键更新 SuperWZBC iOS 客户端。",
+              website: "https://github.com/chenni0828/superwzbc",
+              tintColor: "#141414",
+              featuredApps: [$bundleId],
+              apps: [
+                {
+                  name: "SuperWZBC",
+                  bundleIdentifier: $bundleId,
+                  developerName: "SuperWZBC",
+                  subtitle: "课表、考试、电费、图书馆座位、学习通待办与本地刷题",
+                  localizedDescription: "SuperWZBC 跨端校园与学习平台 iOS 客户端，支持原生智慧门户/学习通 WebView 授权、Keychain 加密会话与云同步。",
+                  tintColor: "#141414",
+                  versions: [
+                    {
+                      version: $version,
+                      date: $date,
+                      localizedDescription: ("SuperWZBC v" + $version + " 无签名侧载版"),
+                      downloadURL: $downloadUrl,
+                      size: $size,
+                      minOSVersion: "15.0"
+                    }
+                  ]
+                }
+              ]
+            }' > "${OUT_DIR}/${ALTSTORE_SOURCE_FILENAME}"
+
+          ls -lh "${OUT_DIR}"
+          cat "${OUT_DIR}/${IOS_MANIFEST_FILENAME}"
+
+      - name: Build & smoke-test on iOS Simulator (headless launch + screenshot)
+        if: ${{ inputs.run_simulator_smoke != false }}
+        run: |
+          set -euo pipefail
+          DERIVED_DIR="${RUNNER_TEMP}/ios-sim-derived"
+          OUT_DIR="${RUNNER_TEMP}/ios-ci-assets"
+          rm -rf "${DERIVED_DIR}"
+
+          xcodebuild build \
+            -project "${{ steps.xcode.outputs.xcodeproj }}" \
+            -scheme "${{ steps.xcode.outputs.scheme }}" \
+            -configuration Debug \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "${DERIVED_DIR}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+          SIM_APP="$(find "${DERIVED_DIR}/Build/Products" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+          if [[ -z "${SIM_APP}" || ! -d "${SIM_APP}" ]]; then
+            echo "::error::未找到 iOS Simulator .app 产物"
+            exit 1
+          fi
+
+          UDID="$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.isAvailable == true and (.name | startswith("iPhone")))] | last | .udid // empty')"
+          if [[ -z "${UDID}" ]]; then
+            echo "::error::当前 macOS Runner 未检测到可用的 iPhone 模拟器设备"
+            exit 1
+          fi
+
+          echo "Booting iOS Simulator UDID=${UDID}"
+          xcrun simctl boot "${UDID}" || true
+          xcrun simctl bootstatus "${UDID}" -b
+          xcrun simctl install "${UDID}" "${SIM_APP}"
+          LAUNCH_OUT="$(xcrun simctl launch "${UDID}" "${{ steps.xcode.outputs.bundle_id }}")"
+          echo "Launch output: ${LAUNCH_OUT}"
+          APP_PID="$(echo "${LAUNCH_OUT}" | awk '{print $2}')"
+
+          sleep 8
+
+          if [[ -n "${APP_PID}" ]] && ! xcrun simctl spawn "${UDID}" launchctl list | grep -q "${{ steps.xcode.outputs.bundle_id }}"; then
+            echo "::warning::未能通过 launchctl 确认常驻进程，请结合截图排查是否存在启动异常"
+          fi
+
+          xcrun simctl io "${UDID}" screenshot "${OUT_DIR}/ios-simulator-launch.png"
+          xcrun simctl shutdown "${UDID}" || true
+          ls -lh "${OUT_DIR}/ios-simulator-launch.png"
+
+      - name: Upload unsigned IPA, manifests, and simulator screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: superwzbc-ios-ci-${{ steps.xcode.outputs.version }}
+          path: ${{ runner.temp }}/ios-ci-assets/*
+          if-no-files-found: error

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum UpdaterPlatform {
     Windows,
     Android,
+    Ios,
     Other,
 }
 
@@ -17,7 +18,9 @@ pub enum InstallStrategy {
     InApp,
     /// Android 端：应用内流式下载 APK、自动校验 SHA-256 并通过 FileProvider 调起系统安装器。
     AndroidApkInstaller,
-    /// 兜底策略：调用系统浏览器下载 APK。
+    /// iOS 端（个人免费签名侧载）：打开无签名 IPA 下载链接或引导通过 SideStore / AltStore / Sideloadly 覆盖重签升级。
+    IosSideload,
+    /// 兜底策略：调用系统浏览器下载安装包。
     ExternalBrowser,
     /// 其他暂未接入自动更新的平台。
     Unsupported,
@@ -92,6 +95,9 @@ pub struct AndroidUpdateManifest {
     #[serde(default)]
     pub file_size: Option<u64>,
 }
+
+/// CrabNebula Cloud 通用资产托管的 `ios-latest.json` 清单结构（与 Android 保持字段兼容）。
+pub type IosUpdateManifest = AndroidUpdateManifest;
 
 /// 更新下载/安装进度事件载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]

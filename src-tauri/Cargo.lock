@@ -3994,6 +3994,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-android-auth",
+ "tauri-plugin-ios-auth",
  "tauri-plugin-opener",
  "tauri-plugin-updater",
  "tokio",
@@ -4308,6 +4309,17 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-android-auth"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+]
+
+[[package]]
+name = "tauri-plugin-ios-auth"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",

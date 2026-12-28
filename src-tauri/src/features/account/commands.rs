@@ -14,6 +14,8 @@ use tauri::Manager;
 use tauri::{AppHandle, Emitter, State};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::AndroidAuthExt;
+#[cfg(target_os = "ios")]
+use tauri_plugin_ios_auth::IosAuthExt;
 
 /// 获取所有已注册账号的实时状态
 #[tauri::command]
@@ -94,6 +96,13 @@ pub async fn account_logout(
     {
         if matches!(provider_id.as_str(), "portal" | "chaoxing") {
             let _ = app.android_auth().clear_web_view_data().await;
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        if matches!(provider_id.as_str(), "portal" | "chaoxing") {
+            let _ = app.ios_auth().clear_web_view_data().await;
         }
     }
 

@@ -10,6 +10,8 @@ use tauri::{AppHandle, Emitter, State};
 use tauri::{webview::NewWindowResponse, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::{AndroidAuthExt, OpenAuthSessionRequest};
+#[cfg(target_os = "ios")]
+use tauri_plugin_ios_auth::{IosAuthExt, OpenAuthSessionRequest};
 
 #[cfg(desktop)]
 pub const LIBRARY_SEAT_VIEWER_LABEL: &str = "library-seat-viewer";
@@ -209,7 +211,34 @@ pub async fn library_seat_open_official_page(
         };
     }
 
-    #[cfg(not(any(desktop, target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        let plugin = app.ios_auth().clone();
+        return match plugin
+            .open_auth_session(OpenAuthSessionRequest {
+                title: clean_title,
+                url: target_url.to_string(),
+                clear_browsing_data: should_clear_webview,
+                intercept_hosts: crate::shared::school::active_school_manifest()
+                    .providers
+                    .portal
+                    .intercept_hosts
+                    .clone(),
+            })
+            .await
+        {
+            Ok(()) => {
+                if should_clear_webview {
+                    let _ = crate::features::account::service::mark_portal_webview_cleared(&state)
+                        .await;
+                }
+                Ok(ApiResponse::ok((), "已在应用内打开官方座位预约页"))
+            }
+            Err(err) => Ok(ApiResponse::internal_error(err)),
+        };
+    }
+
+    #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     {
         let _ = (app, state, target_url, clean_title);
         Ok(ApiResponse::not_implemented(

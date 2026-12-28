@@ -14,7 +14,7 @@ use crate::features::question_bank::models::{
 };
 use crate::features::question_bank::{official_banks, service};
 use crate::shared::logger::log_info;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::shared::logger::log_warn;
 use crate::shared::storage::AppState;
 use crate::shared::ApiResponse;
@@ -24,6 +24,8 @@ use tauri_plugin_opener::OpenerExt;
 
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::AndroidAuthExt;
+#[cfg(target_os = "ios")]
+use tauri_plugin_ios_auth::IosAuthExt;
 
 #[tauri::command]
 pub async fn qb_get_overview_summary(
@@ -415,7 +417,71 @@ pub async fn qb_export_bank(
         return Ok(ApiResponse::ok(result, msg));
     }
 
-    #[cfg(not(any(desktop, target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        let export_dir = app
+            .path()
+            .app_cache_dir()
+            .unwrap_or_else(|_| state.base_dir.clone())
+            .join("exports");
+        let export_path = match service::write_exported_bank_file(&export_dir, &file_name, &content)
+        {
+            Ok(path) => path,
+            Err(err) => return Ok(ApiResponse::internal_error(err)),
+        };
+
+        let should_share = input.share_on_mobile.unwrap_or(true);
+        let mut shared_via_system = false;
+        if should_share {
+            let path_str = export_path.to_string_lossy().to_string();
+            let mime = match format {
+                ExportFormat::Json => "application/json",
+                ExportFormat::Jsonl => "text/plain",
+                ExportFormat::MarkdownWrong => "text/markdown",
+            };
+            match app
+                .ios_auth()
+                .share_file(
+                    path_str,
+                    mime.to_string(),
+                    format!("分享题库：{}", bank_name),
+                )
+                .await
+            {
+                Ok(()) => shared_via_system = true,
+                Err(err) => {
+                    log_warn("question_bank", format!("iOS 调起系统分享题库失败：{}", err));
+                }
+            }
+        }
+
+        log_info(
+            "question_bank",
+            format!(
+                "已生成 iOS 题库导出文件（questions={}, bytes={}, shared={}）",
+                question_count,
+                content.len(),
+                shared_via_system
+            ),
+        );
+        let result = service::build_export_bank_result(
+            bank_name,
+            file_name,
+            export_path,
+            content,
+            question_count,
+            false,
+            shared_via_system,
+        );
+        let msg = if shared_via_system {
+            "已导出题库并调起系统分享面板"
+        } else {
+            "已生成题库导出内容，可直接复制分享"
+        };
+        return Ok(ApiResponse::ok(result, msg));
+    }
+
+    #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     {
         let export_dir = state.base_dir.join("exports");
         let export_path = match service::write_exported_bank_file(&export_dir, &file_name, &content)

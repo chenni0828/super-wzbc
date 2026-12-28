@@ -37,7 +37,7 @@ export async function checkForAppUpdate(): Promise<
   return invokeBackend<UpdateCheckResult>("updater_check", undefined, () => ({
     ok: true,
     code: "EMPTY",
-    message: "请在 Windows 或 Android 客户端中检查更新",
+    message: "请在 Windows、Android 或 iOS 客户端中检查更新",
     data: {
       status: "unsupported",
       hasUpdate: false,

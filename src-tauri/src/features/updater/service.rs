@@ -3,7 +3,8 @@ use crate::features::updater::models::{
 };
 use crate::features::updater::parser::{
     build_android_manifest_url, is_newer_version, is_placeholder_config, is_placeholder_value,
-    parse_android_manifest, sanitize_apk_filename, validate_download_url, verify_sha256_matches,
+    parse_android_manifest, parse_ios_manifest, sanitize_apk_filename, validate_download_url,
+    verify_sha256_matches,
 };
 use crate::shared::http::HttpClient;
 use crate::shared::time::now_iso_shanghai;
@@ -23,6 +24,8 @@ pub const CRABNEBULA_ORG_SLUG: &str = "chenni0828";
 pub const CRABNEBULA_APP_SLUG: &str = "superwzbc";
 /// Android 通用资产更新清单文件名（同一 Release 内与 APK 同步上传）。
 pub const ANDROID_MANIFEST_FILENAME: &str = "android-latest.json";
+/// iOS 通用资产更新清单文件名（同一 Release 内与无签名 IPA 同步上传）。
+pub const IOS_MANIFEST_FILENAME: &str = "ios-latest.json";
 /// 默认发布通道（`None` 表示稳定主通道，测试通道可改为 `Some("beta")`）。
 pub const DEFAULT_UPDATE_CHANNEL: Option<&str> = None;
 /// 受信任的更新包下载主机白名单。
@@ -39,7 +42,11 @@ pub fn current_platform() -> UpdaterPlatform {
     {
         UpdaterPlatform::Android
     }
-    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        UpdaterPlatform::Ios
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android", target_os = "ios")))]
     {
         UpdaterPlatform::Other
     }
@@ -54,7 +61,11 @@ pub fn current_install_strategy() -> InstallStrategy {
     {
         InstallStrategy::AndroidApkInstaller
     }
-    #[cfg(not(any(desktop, target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        InstallStrategy::IosSideload
+    }
+    #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     {
         InstallStrategy::Unsupported
     }
@@ -87,6 +98,22 @@ pub fn default_android_manifest_url() -> String {
         CRABNEBULA_ORG_SLUG,
         CRABNEBULA_APP_SLUG,
         ANDROID_MANIFEST_FILENAME,
+        DEFAULT_UPDATE_CHANNEL,
+    )
+}
+
+/// 判断 iOS 端 CrabNebula Cloud 托管参数是否已完成真实替换。
+pub fn is_ios_updater_configured() -> bool {
+    !is_placeholder_config(CRABNEBULA_ORG_SLUG, CRABNEBULA_APP_SLUG, None)
+}
+
+/// 获取默认 iOS 清单拉取 URL。
+pub fn default_ios_manifest_url() -> String {
+    build_android_manifest_url(
+        CRABNEBULA_CDN_BASE,
+        CRABNEBULA_ORG_SLUG,
+        CRABNEBULA_APP_SLUG,
+        IOS_MANIFEST_FILENAME,
         DEFAULT_UPDATE_CHANNEL,
     )
 }
@@ -229,6 +256,72 @@ pub async fn check_android_update(
             sha256: manifest.sha256,
             file_size: manifest.file_size,
             install_strategy: InstallStrategy::AndroidApkInstaller,
+            checked_at: now_iso_shanghai(),
+        },
+        format!("发现新版本 v{}", latest_version),
+    )
+}
+
+/// iOS 端纯业务检查更新逻辑：请求 `ios-latest.json` 并完成版本比较与链接白名单校验。
+pub async fn check_ios_update(
+    http: &HttpClient,
+    current_version: &str,
+    manifest_url: &str,
+    allowed_hosts: &[&str],
+) -> ApiResponse<UpdateCheckResult> {
+    let resp = match http.get_text(manifest_url, &[], None).await {
+        Ok(data) => data,
+        Err(err) => {
+            return ApiResponse::internal_error(format!("检查 iOS 更新失败：{}", err));
+        }
+    };
+
+    if resp.status == 404 {
+        return ApiResponse::internal_error(
+            "未找到 iOS 更新清单（ios-latest.json），请确认最新发布已上传 iOS 侧载包",
+        );
+    }
+
+    if resp.status == 429 {
+        return ApiResponse::internal_error(
+            "更新服务请求过于频繁（HTTP 429），请稍后重试或切换网络环境",
+        );
+    }
+
+    if resp.status < 200 || resp.status >= 300 {
+        return ApiResponse::internal_error(format!(
+            "更新服务返回异常状态码 HTTP {}",
+            resp.status
+        ));
+    }
+
+    let manifest = match parse_ios_manifest(&resp.body, allowed_hosts) {
+        Ok(parsed) => parsed,
+        Err(err) => return ApiResponse::validation_error(err),
+    };
+
+    let has_update = match is_newer_version(current_version, &manifest.version) {
+        Ok(newer) => newer,
+        Err(err) => return ApiResponse::validation_error(err),
+    };
+
+    if !has_update {
+        return build_up_to_date_response(current_version, InstallStrategy::IosSideload);
+    }
+
+    let latest_version = manifest.version.clone();
+    ApiResponse::ok(
+        UpdateCheckResult {
+            status: UpdateCheckStatus::Available,
+            has_update: true,
+            current_version: current_version.to_string(),
+            latest_version: Some(latest_version.clone()),
+            notes: manifest.notes,
+            pub_date: manifest.pub_date,
+            download_url: Some(manifest.url),
+            sha256: manifest.sha256,
+            file_size: manifest.file_size,
+            install_strategy: InstallStrategy::IosSideload,
             checked_at: now_iso_shanghai(),
         },
         format!("发现新版本 v{}", latest_version),

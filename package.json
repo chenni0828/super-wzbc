@@ -12,6 +12,7 @@
     "test:smoke": "vitest run test/smoke.test.tsx",
     "android:icons": "node scripts/sync-android-icons.mjs",
     "android:theme": "node scripts/sync-android-theme.mjs",
+    "ios:config": "node scripts/sync-ios-config.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

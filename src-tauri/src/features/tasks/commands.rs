@@ -11,6 +11,8 @@ use tauri::{AppHandle, Emitter, State};
 use tauri::{webview::NewWindowResponse, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::{AndroidAuthExt, OpenAuthSessionRequest};
+#[cfg(target_os = "ios")]
+use tauri_plugin_ios_auth::{IosAuthExt, OpenAuthSessionRequest};
 
 #[cfg(desktop)]
 const CHAOXING_TASK_VIEWER_LABEL: &str = "chaoxing-task-viewer";
@@ -190,7 +192,25 @@ pub async fn tasks_open_action_url(
         };
     }
 
-    #[cfg(not(any(desktop, target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = state;
+        let plugin = app.ios_auth().clone();
+        return match plugin
+            .open_auth_session(OpenAuthSessionRequest {
+                title: clean_title,
+                url: valid_url,
+                clear_browsing_data: false,
+                intercept_hosts: vec!["chaoxing.com".to_string()],
+            })
+            .await
+        {
+            Ok(()) => Ok(ApiResponse::ok((), "已在应用内打开学习通任务")),
+            Err(err) => Ok(ApiResponse::internal_error(err)),
+        };
+    }
+
+    #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     {
         let _ = (app, state, valid_url, clean_title);
         Ok(ApiResponse::not_implemented(

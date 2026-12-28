@@ -428,7 +428,7 @@ export function SyncSettingsPage({
                 </section>
               )}
               <p className="sync-note">
-                {isWeb ? "网页版只查看已恢复的校园数据。请在 Windows 或 Android 设置校园数据的获取和上传。" :
+                {isWeb ? "网页版只查看已恢复的校园数据。请在 Windows、Android 或 iOS 设置校园数据的获取和上传。" :
                   "校园账号、密码和登录凭证不上传。关闭分类只会停止同步，已有数据可在备份与恢复中清除。"}
               </p>
               {snapshot.openConflictCount > 0 && <button type="button" className="btn-secondary"

@@ -57,7 +57,8 @@ export function UpdateModal({
 
   const isAndroidInApp = updateInfo.installStrategy === "androidApkInstaller";
   const isAndroidBrowser = updateInfo.installStrategy === "externalBrowser";
-  const showAndroidHint = isAndroidInApp || isAndroidBrowser;
+  const isIosSideload = updateInfo.installStrategy === "iosSideload";
+  const showMobileHint = isAndroidInApp || isAndroidBrowser || isIosSideload;
   const isDownloading = progress?.stage === "downloading";
   const isInstalling = progress?.stage === "installing";
   const isInProgress = updating || isDownloading || isInstalling;
@@ -187,14 +188,16 @@ export function UpdateModal({
             </div>
           </div>
 
-          {showAndroidHint && (
+          {showMobileHint && (
             <div className="updater-modal__hint" data-testid="updater-android-hint">
               <div className="updater-modal__hint-row">
                 <ShieldCheck size={15} strokeWidth={1.9} aria-hidden="true" />
                 <span>
                   {isAndroidInApp
                     ? "应用内直接下载新版 APK 并自动校验 SHA-256，校验通过后调起系统安装器完成覆盖升级。"
-                    : "将调起系统浏览器下载新版 APK，下载完成后点击安装包即可覆盖升级。"}
+                    : isIosSideload
+                      ? "将打开新版无签名 IPA 下载地址，请使用 SideStore / AltStore / Sideloadly 以同一 Apple ID 覆盖签名升级（保留本地数据）。"
+                      : "将调起系统浏览器下载新版安装包，下载完成后即可覆盖升级。"}
                 </span>
               </div>
               {updateInfo.sha256 && (
@@ -281,6 +284,11 @@ export function UpdateModal({
                 <>
                   <ExternalLink size={15} strokeWidth={1.9} aria-hidden="true" />
                   <span>{updating ? "正在打开浏览器..." : "前往浏览器下载 APK"}</span>
+                </>
+              ) : isIosSideload ? (
+                <>
+                  <ExternalLink size={15} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{updating ? "正在打开浏览器..." : "下载新版 IPA"}</span>
                 </>
               ) : isAndroidInApp ? (
                 <>

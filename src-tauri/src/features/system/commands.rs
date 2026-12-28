@@ -12,6 +12,8 @@ use tauri_plugin_opener::OpenerExt;
 
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::AndroidAuthExt;
+#[cfg(target_os = "ios")]
+use tauri_plugin_ios_auth::IosAuthExt;
 
 fn runtime_platform_label() -> &'static str {
     #[cfg(target_os = "windows")]
@@ -21,6 +23,10 @@ fn runtime_platform_label() -> &'static str {
     #[cfg(target_os = "android")]
     {
         "Android"
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "iOS"
     }
     #[cfg(target_os = "macos")]
     {
@@ -33,6 +39,7 @@ fn runtime_platform_label() -> &'static str {
     #[cfg(not(any(
         target_os = "windows",
         target_os = "android",
+        target_os = "ios",
         target_os = "macos",
         target_os = "linux"
     )))]
@@ -66,7 +73,7 @@ pub async fn system_clear_local_data(
         }
     }
 
-    // 3. Android 端立即清理系统 WebView CookieManager 与 WebStorage
+    // 3. 移动端立即清理内置 WebView 登录态与缓存
     #[cfg(target_os = "android")]
     let android_webview_cleared = match app.android_auth().clear_web_view_data().await {
         Ok(()) => Some(true),
@@ -76,7 +83,16 @@ pub async fn system_clear_local_data(
         }
     };
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    let android_webview_cleared = match app.ios_auth().clear_web_view_data().await {
+        Ok(()) => Some(true),
+        Err(err) => {
+            log_warn("system", format!("iOS WebView 即时清理失败：{}", err));
+            Some(false)
+        }
+    };
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let android_webview_cleared: Option<bool> = None;
 
     let cache_dir = app.path().app_cache_dir().ok();
@@ -220,7 +236,65 @@ pub async fn system_export_logs(
         return Ok(ApiResponse::ok(result, msg));
     }
 
-    #[cfg(not(any(desktop, target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        let export_dir = app
+            .path()
+            .app_cache_dir()
+            .unwrap_or_else(|_| state.base_dir.clone())
+            .join("exports");
+        let export_path =
+            match service::write_exported_log_file(&export_dir, &file_name, &content, false) {
+                Ok(path) => path,
+                Err(err) => return Ok(ApiResponse::internal_error(err)),
+            };
+
+        let should_share = req.share_on_mobile.unwrap_or(true);
+        let mut shared_via_system = false;
+        if should_share {
+            let path_str = export_path.to_string_lossy().to_string();
+            match app
+                .ios_auth()
+                .share_file(
+                    path_str,
+                    "text/plain".to_string(),
+                    "导出 SuperWZBC 诊断日志".to_string(),
+                )
+                .await
+            {
+                Ok(()) => shared_via_system = true,
+                Err(err) => {
+                    log_warn("system", format!("iOS 调起系统分享日志失败：{}", err));
+                }
+            }
+        }
+
+        log_info(
+            "system",
+            format!(
+                "已生成 iOS 诊断日志（lines={}, bytes={}, shared={}）",
+                line_count,
+                content.len(),
+                shared_via_system
+            ),
+        );
+        let result = service::build_export_result(
+            file_name,
+            export_path,
+            content,
+            line_count,
+            false,
+            shared_via_system,
+        );
+        let msg = if shared_via_system {
+            "已生成脱敏日志并调起系统分享面板"
+        } else {
+            "已生成脱敏日志，可直接复制内容进行反馈"
+        };
+        return Ok(ApiResponse::ok(result, msg));
+    }
+
+    #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     {
         let export_dir = state.base_dir.join("exports");
         let export_path =

@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use tauri::Manager;
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::AndroidAuthExt;
+#[cfg(target_os = "ios")]
+use tauri_plugin_opener::OpenerExt;
 
 #[cfg(desktop)]
 use crate::shared::time::now_iso_shanghai;
@@ -35,6 +37,13 @@ struct PendingAndroidUpdate {
     downloaded_apk_path: Option<PathBuf>,
 }
 
+#[cfg(target_os = "ios")]
+#[derive(Debug, Clone)]
+struct PendingIosUpdate {
+    version: String,
+    download_url: String,
+}
+
 /// 跨命令暂存最近一次检查到的待安装更新对象，避免安装时重复请求远端。
 #[derive(Default)]
 pub struct PendingUpdateState {
@@ -44,6 +53,8 @@ pub struct PendingUpdateState {
     desktop_installing: tokio::sync::Mutex<()>,
     #[cfg(target_os = "android")]
     android_pending: tokio::sync::Mutex<Option<PendingAndroidUpdate>>,
+    #[cfg(target_os = "ios")]
+    ios_pending: tokio::sync::Mutex<Option<PendingIosUpdate>>,
 }
 
 impl PendingUpdateState {
@@ -57,6 +68,11 @@ impl PendingUpdateState {
         #[cfg(target_os = "android")]
         {
             let mut guard = self.android_pending.lock().await;
+            *guard = None;
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mut guard = self.ios_pending.lock().await;
             *guard = None;
         }
     }
@@ -98,7 +114,12 @@ fn is_current_platform_configured(app: &AppHandle) -> bool {
         let _ = app;
         service::is_android_updater_configured()
     }
-    #[cfg(not(any(desktop, target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        service::is_ios_updater_configured()
+    }
+    #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     {
         let _ = app;
         false
@@ -245,7 +266,44 @@ pub async fn updater_check(
         Ok(response)
     }
 
-    #[cfg(not(any(desktop, target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        let manifest_url = service::default_ios_manifest_url();
+        let response = service::check_ios_update(
+            &state.http,
+            &current_version,
+            &manifest_url,
+            service::ALLOWED_UPDATE_HOSTS,
+        )
+        .await;
+
+        let next_pending = response
+            .data
+            .as_ref()
+            .filter(|d| d.has_update)
+            .and_then(|d| {
+                let version = d.latest_version.clone()?;
+                let download_url = d.download_url.clone()?;
+                Some(PendingIosUpdate {
+                    version,
+                    download_url,
+                })
+            });
+
+        {
+            let mut guard = pending.ios_pending.lock().await;
+            *guard = next_pending;
+        }
+
+        if response.ok {
+            log_info("updater", format!("iOS 检查更新完成：{}", response.message));
+        } else {
+            log_warn("updater", format!("iOS 检查更新失败：{}", response.message));
+        }
+        Ok(response)
+    }
+
+    #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     {
         let _ = (&state, &pending);
         Ok(service::build_unsupported_response(&current_version))
@@ -533,7 +591,61 @@ pub async fn updater_install_or_open(
         }
     }
 
-    #[cfg(not(any(desktop, target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = &state;
+        let target = {
+            let guard = pending.ios_pending.lock().await;
+            guard.clone()
+        };
+
+        let Some(target) = target else {
+            return Ok(ApiResponse::validation_error(
+                "当前没有待下载的 iOS 更新，请先点击「检查更新」",
+            ));
+        };
+
+        let validated = match crate::features::updater::parser::validate_download_url(
+            &target.download_url,
+            service::ALLOWED_UPDATE_HOSTS,
+        ) {
+            Ok(url) => url,
+            Err(err) => return Ok(ApiResponse::validation_error(err)),
+        };
+
+        match app.opener().open_url(validated.as_str(), None::<&str>) {
+            Ok(()) => {
+                let msg = format!(
+                    "已在系统浏览器打开 SuperWZBC v{} 无签名 IPA 下载地址，请使用 SideStore / AltStore / Sideloadly 覆盖签名升级（保留本地数据）。",
+                    target.version
+                );
+                let payload = UpdateProgressPayload {
+                    stage: UpdateProgressStage::OpenedBrowser,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    percent: None,
+                    message: msg.clone(),
+                };
+                let _ = app.emit(service::UPDATE_PROGRESS_EVENT, payload.clone());
+                log_info("updater", format!("iOS 已调起浏览器下载新版 IPA v{}", target.version));
+                Ok(ApiResponse::ok(payload, msg))
+            }
+            Err(err) => {
+                let msg = format!("调起系统浏览器下载 IPA 失败：{}", err);
+                let payload = UpdateProgressPayload {
+                    stage: UpdateProgressStage::Error,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    percent: None,
+                    message: msg.clone(),
+                };
+                let _ = app.emit(service::UPDATE_PROGRESS_EVENT, payload);
+                Ok(ApiResponse::internal_error(msg))
+            }
+        }
+    }
+
+    #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     {
         let _ = (&app, &state, &pending);
         Ok(ApiResponse::not_implemented("当前平台暂不支持执行更新"))

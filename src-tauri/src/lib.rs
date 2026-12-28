@@ -4,13 +4,15 @@ pub mod shared;
 use crate::features::updater::commands::PendingUpdateState;
 use crate::shared::logger::{init_app_logger, log_info};
 use crate::shared::storage::AppState;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::shared::vault::ByteSealer;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use std::sync::Arc;
 use tauri::Manager;
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::{AndroidAuth, AndroidAuthExt};
+#[cfg(target_os = "ios")]
+use tauri_plugin_ios_auth::{IosAuth, IosAuthExt};
 
 #[cfg(target_os = "android")]
 struct AndroidKeystoreSealer {
@@ -28,12 +30,31 @@ impl ByteSealer for AndroidKeystoreSealer {
     }
 }
 
+#[cfg(target_os = "ios")]
+struct IosKeychainSealer {
+    plugin: IosAuth<tauri::Wry>,
+}
+
+#[cfg(target_os = "ios")]
+impl ByteSealer for IosKeychainSealer {
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+        self.plugin.protect_bytes(plain)
+    }
+
+    fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        self.plugin.unprotect_bytes(sealed)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
 
     #[cfg(target_os = "android")]
     let builder = builder.plugin(tauri_plugin_android_auth::init());
+
+    #[cfg(target_os = "ios")]
+    let builder = builder.plugin(tauri_plugin_ios_auth::init());
 
     builder
         .setup(|app| {
@@ -60,7 +81,15 @@ pub fn run() {
                 AppState::new_with_sealer(base_dir, sealer)?
             };
 
-            #[cfg(not(target_os = "android"))]
+            #[cfg(target_os = "ios")]
+            let state = {
+                let sealer = Arc::new(IosKeychainSealer {
+                    plugin: app.ios_auth().clone(),
+                });
+                AppState::new_with_sealer(base_dir, sealer)?
+            };
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let state = AppState::new(base_dir)?;
 
             let mut state = state;

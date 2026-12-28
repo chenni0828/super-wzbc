@@ -1,4 +1,4 @@
-use crate::features::updater::models::AndroidUpdateManifest;
+use crate::features::updater::models::{AndroidUpdateManifest, IosUpdateManifest};
 use semver::Version;
 use url::Url;
 
@@ -124,6 +124,57 @@ pub fn parse_android_manifest(
         }
         None => {
             return Err("Android 更新清单缺少有效的 SHA-256 完整性摘要，已中止更新".to_string());
+        }
+    };
+
+    manifest.notes = manifest
+        .notes
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    manifest.pub_date = manifest
+        .pub_date
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    manifest.abi = manifest
+        .abi
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok(manifest)
+}
+
+/// 解析并校验 iOS 更新清单 JSON（`ios-latest.json`）。
+pub fn parse_ios_manifest(
+    body: &str,
+    allowed_hosts: &[&str],
+) -> Result<IosUpdateManifest, String> {
+    let mut manifest: IosUpdateManifest =
+        serde_json::from_str(body).map_err(|e| format!("解析 iOS 更新清单失败：{}", e))?;
+
+    let parsed_ver = normalize_and_parse_semver(&manifest.version)?;
+    manifest.version = parsed_ver.to_string();
+
+    let validated_url = validate_download_url(&manifest.url, allowed_hosts)?;
+    manifest.url = validated_url.to_string();
+
+    manifest.sha256 = match manifest.sha256.take() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("iOS 更新清单缺少有效的 SHA-256 完整性摘要，已中止更新".to_string());
+            } else if is_valid_sha256_hex(trimmed) {
+                Some(trimmed.to_ascii_lowercase())
+            } else {
+                return Err("iOS 更新清单中的 sha256 格式非法（需为 64 位十六进制）".to_string());
+            }
+        }
+        None => {
+            return Err("iOS 更新清单缺少有效的 SHA-256 完整性摘要，已中止更新".to_string());
         }
     };
 

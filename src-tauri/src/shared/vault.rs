@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// 字节级加密抽象：Windows 端默认走 DPAPI，Android 端注入 AndroidKeyStore（AES-256-GCM）。
+/// 字节级加密抽象：Windows 端默认走 DPAPI，Android 端注入 AndroidKeyStore，iOS 端注入 Keychain + CryptoKit（AES-256-GCM）。
 /// 不引入任何 Tauri 框架类型，保持 shared/vault 纯 Rust 可测与解耦。
 pub trait ByteSealer: Send + Sync {
     fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String>;
@@ -241,22 +241,22 @@ fn unprotect_bytes(sealed: &[u8]) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn protect_bytes(_plain: &[u8]) -> Result<Vec<u8>, String> {
-    Err("Android 加密器未初始化，禁止以明文保存会话 Cookie".to_string())
+    Err("移动端加密器未初始化，禁止以明文保存会话 Cookie".to_string())
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn unprotect_bytes(_sealed: &[u8]) -> Result<Vec<u8>, String> {
-    Err("Android 解密器未初始化，无法读取加密会话".to_string())
+    Err("移动端解密器未初始化，无法读取加密会话".to_string())
 }
 
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
 fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
     Ok(plain.to_vec())
 }
 
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
 fn unprotect_bytes(sealed: &[u8]) -> Result<Vec<u8>, String> {
     Ok(sealed.to_vec())
 }

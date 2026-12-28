@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::AndroidAuthExt;
+#[cfg(target_os = "ios")]
+use tauri_plugin_ios_auth::IosAuthExt;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,7 +38,25 @@ pub async fn app_get_safe_area_insets(app: tauri::AppHandle) -> ApiResponse<AppS
         }
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        match app.ios_auth().get_safe_area_insets().await {
+            Ok(insets) => {
+                return ApiResponse::ok(
+                    AppSafeAreaInsets {
+                        top: insets.top,
+                        right: insets.right,
+                        bottom: insets.bottom,
+                        left: insets.left,
+                    },
+                    "安全区边距已读取",
+                );
+            }
+            Err(err) => return ApiResponse::internal_error(err),
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = &app;
         ApiResponse::ok(AppSafeAreaInsets::default(), "桌面端无需额外安全区边距")
@@ -77,7 +97,14 @@ pub async fn app_set_native_theme(app: tauri::AppHandle, theme: String) -> ApiRe
         }
     }
 
-    #[cfg(not(any(desktop, target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        if let Err(err) = app.ios_auth().set_system_bars_theme(is_dark).await {
+            return ApiResponse::internal_error(err);
+        }
+    }
+
+    #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     let _ = (&app, is_dark);
 
     ApiResponse::ok((), "原生主题已同步")

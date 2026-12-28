@@ -1,8 +1,9 @@
-export type UpdaterPlatform = "windows" | "android" | "other";
+export type UpdaterPlatform = "windows" | "android" | "ios" | "other";
 
 export type InstallStrategy =
   | "inApp"
   | "androidApkInstaller"
+  | "iosSideload"
   | "externalBrowser"
   | "unsupported";
 

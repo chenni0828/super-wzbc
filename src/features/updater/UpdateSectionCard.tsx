@@ -50,7 +50,7 @@ function buildStatusSummary(updater: UpdaterController): string {
       case "not_configured":
         return "尚未配置 CrabNebula Cloud 托管参数（当前为占位配置）";
       case "unsupported":
-        return "请在 Windows 或 Android 客户端中使用更新功能";
+        return "请在 Windows、Android 或 iOS 客户端中使用更新功能";
     }
   }
   if (runtimeStatus && !runtimeStatus.configured) {
@@ -141,7 +141,8 @@ export function UpdateSectionCard({
               data-testid="updater-open-modal-button"
               onClick={openModal}
             >
-              {lastCheck?.installStrategy === "externalBrowser" ? (
+              {lastCheck?.installStrategy === "externalBrowser" ||
+              lastCheck?.installStrategy === "iosSideload" ? (
                 <ExternalLink size={15} strokeWidth={1.9} aria-hidden="true" />
               ) : (
                 <Download size={15} strokeWidth={1.9} aria-hidden="true" />

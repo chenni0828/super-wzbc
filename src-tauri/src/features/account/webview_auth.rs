@@ -1,18 +1,18 @@
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 use crate::features::electricity::service::{
     self as electricity_service, ElectricityProbeStatus,
 };
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 use crate::features::library_seat::service::{
     self as library_seat_service, LibrarySeatProbeStatus,
 };
 use crate::features::schedule::parser::StudentProfileInfo;
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 use crate::features::schedule::service::{self as schedule_service, JwxtFetchOutcome};
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 use crate::features::tasks::service::{self as tasks_service, ChaoxingProbeStatus};
 use crate::shared::storage::AppState;
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 use crate::shared::vault::find_cookie_value;
 use crate::shared::vault::StoredCookie;
 use std::collections::HashMap;
@@ -26,6 +26,10 @@ use tauri::{AppHandle, Url};
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::{AndroidAuth, AndroidAuthExt, OpenAuthSessionRequest};
+#[cfg(target_os = "ios")]
+use tauri_plugin_ios_auth::{
+    IosAuth, IosAuthExt, OpenAuthSessionRequest as IosOpenAuthSessionRequest,
+};
 
 pub const PORTAL_AUTH_WINDOW_LABEL: &str = "auth-portal";
 pub const CHAOXING_AUTH_WINDOW_LABEL: &str = "auth-chaoxing";
@@ -42,17 +46,17 @@ pub const LIBRARY_SEAT_SSO_URL: &str = "http://qd.wzbc.edu.cn/index.php/auth2/li
 pub const CHAOXING_LOGIN_URL: &str =
     "https://passport2.chaoxing.com/login?fid=&newversion=true&refer=https%3A%2F%2Fwww.chaoxing.com%2F";
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 const JWXT_COOKIE_URLS: &[&str] = &[
     "https://eas.wzbc.edu.cn/jwglxt/",
     "https://eas.wzbc.edu.cn/",
 ];
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 const ELECTRICITY_COOKIE_URLS: &[&str] = &[
     "http://qd.wzbc.edu.cn/",
     "http://qd.wzbc.edu.cn/index.php/data/service/electric/index",
 ];
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 const CHAOXING_COOKIE_URLS: &[&str] = &[
     "https://stat2-ans.chaoxing.com/",
     "https://mooc2-ans.chaoxing.com/",
@@ -61,20 +65,20 @@ const CHAOXING_COOKIE_URLS: &[&str] = &[
     "https://i.chaoxing.com/",
 ];
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 const POLL_INTERVAL: Duration = Duration::from_millis(800);
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 const PORTAL_STABLE_TICKS_REQUIRED: u8 = 2;
 /// CAS 静默换票 302 往往短暂停留 cas.wzbc.edu.cn 几百毫秒，连续命中达到该阈值才判定为需要人工重新登录。
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 const CAS_BOUNCE_TICKS_REQUIRED: u8 = 4;
 /// 同一 Cookie 指纹探测失败后的复测冷却时间（兼容 PHP/Java 登录前后不更换 SessionID 的场景）。
 pub const COOKIE_REPROBE_COOLDOWN: Duration = Duration::from_secs(2);
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 const JWXT_SSO_TIMEOUT: Duration = Duration::from_secs(12);
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 const ELECTRICITY_SSO_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Default)]
@@ -258,13 +262,13 @@ fn url_matches_host_suffix(url_str: &str, host_suffix: &str) -> bool {
     !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{}", suffix)))
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 fn format_auth_title(short_title: &str) -> String {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         short_title.to_string()
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         format!("SuperWZBC · {}", short_title)
     }
@@ -310,7 +314,7 @@ pub fn parse_cookie_header_for_url(raw_header: &str, url_str: &str) -> Vec<Store
     result
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 fn merge_cookies_for_urls(
     cookies_by_url: &HashMap<String, Vec<StoredCookie>>,
     urls: &[&str],
@@ -331,7 +335,7 @@ fn merge_cookies_for_urls(
     map.into_values().collect()
 }
 
-#[cfg(not(any(desktop, target_os = "android")))]
+#[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
 pub async fn run_portal_webview_login(
     _app: &AppHandle,
     _state: &AppState,
@@ -341,7 +345,7 @@ pub async fn run_portal_webview_login(
     Err("当前平台暂不支持内置 WebView Cookie 读取".to_string())
 }
 
-#[cfg(not(any(desktop, target_os = "android")))]
+#[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
 pub async fn run_chaoxing_webview_login(
     _app: &AppHandle,
     _state: &AppState,
@@ -421,14 +425,14 @@ fn open_desktop_auth_window(
         .map_err(|e| format!("创建 WebView 登录窗口失败：{}", e))
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 struct AuthPollSnapshot {
     alive: bool,
     current_url: String,
     cookies_by_url: HashMap<String, Vec<StoredCookie>>,
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 enum AuthSession {
     #[cfg(desktop)]
     Desktop {
@@ -438,9 +442,11 @@ enum AuthSession {
     },
     #[cfg(target_os = "android")]
     Android { plugin: AndroidAuth<tauri::Wry> },
+    #[cfg(target_os = "ios")]
+    Ios { plugin: IosAuth<tauri::Wry> },
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 impl AuthSession {
     #[allow(clippy::too_many_arguments)]
     async fn open(
@@ -501,6 +507,32 @@ impl AuthSession {
                 .await?;
             Ok(Self::Android { plugin })
         }
+
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (state, label, profile_subdir, width, height);
+            let plugin = app.ios_auth().clone();
+            let mut intercept_hosts = crate::shared::school::active_school_manifest()
+                .providers
+                .portal
+                .intercept_hosts
+                .clone();
+            if !intercept_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("chaoxing.com"))
+            {
+                intercept_hosts.push("chaoxing.com".to_string());
+            }
+            plugin
+                .open_auth_session(IosOpenAuthSessionRequest {
+                    title: title.to_string(),
+                    url: initial_url.to_string(),
+                    clear_browsing_data,
+                    intercept_hosts,
+                })
+                .await?;
+            Ok(Self::Ios { plugin })
+        }
     }
 
     async fn poll(&self, cookie_urls: &[&str]) -> Result<AuthPollSnapshot, String> {
@@ -544,6 +576,33 @@ impl AuthSession {
                     cookies_by_url,
                 })
             }
+            #[cfg(target_os = "ios")]
+            Self::Ios { plugin } => {
+                let req_urls: Vec<String> = cookie_urls.iter().map(|u| (*u).to_string()).collect();
+                let resp = plugin.poll_auth_session(req_urls).await?;
+                let mut cookies_by_url = HashMap::with_capacity(resp.cookies_by_url.len());
+                for (url, items) in resp.cookies_by_url {
+                    let converted: Vec<StoredCookie> = items
+                        .into_iter()
+                        .map(|c| StoredCookie {
+                            name: c.name,
+                            value: c.value,
+                            domain: c.domain,
+                            path: c.path,
+                            secure: c.secure,
+                            http_only: c.http_only,
+                        })
+                        .collect();
+                    if !converted.is_empty() {
+                        cookies_by_url.insert(url, converted);
+                    }
+                }
+                Ok(AuthPollSnapshot {
+                    alive: resp.alive,
+                    current_url: resp.current_url,
+                    cookies_by_url,
+                })
+            }
         }
     }
 
@@ -555,6 +614,10 @@ impl AuthSession {
             }
             #[cfg(target_os = "android")]
             Self::Android { plugin } => {
+                let _ = plugin.set_auth_title(title.to_string()).await;
+            }
+            #[cfg(target_os = "ios")]
+            Self::Ios { plugin } => {
                 let _ = plugin.set_auth_title(title.to_string()).await;
             }
         }
@@ -572,6 +635,10 @@ impl AuthSession {
             Self::Android { plugin } => {
                 let _ = plugin.navigate_auth_session(url_str.to_string()).await;
             }
+            #[cfg(target_os = "ios")]
+            Self::Ios { plugin } => {
+                let _ = plugin.navigate_auth_session(url_str.to_string()).await;
+            }
         }
     }
 
@@ -587,13 +654,17 @@ impl AuthSession {
             Self::Android { plugin } => {
                 let _ = plugin.close_auth_session().await;
             }
+            #[cfg(target_os = "ios")]
+            Self::Ios { plugin } => {
+                let _ = plugin.close_auth_session().await;
+            }
         }
     }
 }
 
 /// 跨端智慧门户授权登录（Windows WebView2 / Android 原生模态 WebView 统一状态机）：
 /// 所有入口 URL、子服务域名与能力开关均由当前生效的 `SchoolManifest` 提供，外校二次开发无需修改状态机。
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 pub async fn run_portal_webview_login(
     app: &AppHandle,
     state: &AppState,
@@ -902,7 +973,7 @@ pub async fn run_portal_webview_login(
 }
 
 /// 跨端学习通 WebView 授权登录（目标域名轮询 + 真实聚合接口验真）。
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(desktop, target_os = "android", target_os = "ios"))]
 pub async fn run_chaoxing_webview_login(
     app: &AppHandle,
     state: &AppState,
