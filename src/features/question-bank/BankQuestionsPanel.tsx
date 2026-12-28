@@ -290,8 +290,16 @@ export function BankQuestionsPanel({
                     <span className="qb-pill qb-pill--type">
                       {getQuestionTypeDisplayLabel(item)}
                     </span>
-                    {item.chapter && <span>{item.chapter}</span>}
-                    {item.section && <span>· {item.section}</span>}
+                    {(item.chapter || item.section) && (() => {
+                      const pathText = [item.chapter, item.section]
+                        .filter(Boolean)
+                        .join(" · ");
+                      return (
+                        <span className="qb-search-row__path" title={pathText}>
+                          {pathText}
+                        </span>
+                      );
+                    })()}
                     {item.state.isWrong && (
                       <span className="qb-pill">{item.state.wrongReason === "unknown" ? "不会" : "错题"}</span>
                     )}

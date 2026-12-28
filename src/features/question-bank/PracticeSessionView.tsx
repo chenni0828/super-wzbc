@@ -1058,7 +1058,14 @@ export function PracticeSessionView({
                       <span className="qb-pill qb-pill--notice">
                         {getQuestionTypeDisplayLabel(item)}
                       </span>
-                      {item.chapter && <span>{item.chapter}</span>}
+                      {item.chapter && (
+                        <span
+                          className="qb-search-row__path"
+                          title={item.chapter}
+                        >
+                          {item.chapter}
+                        </span>
+                      )}
                     </div>
                     <div className="qb-search-row__stem">{item.stem}</div>
                   </div>
@@ -1299,13 +1306,7 @@ export function PracticeSessionView({
                   {getQuestionTypeDisplayLabel(currentQuestion)}
                 </span>
                 {currentSlot.isRetry && (
-                  <span className="qb-pill qb-pill--notice">本轮巩固复测</span>
-                )}
-                {currentQuestion.chapter && (
-                  <span className="qb-pill">{currentQuestion.chapter}</span>
-                )}
-                {currentQuestion.section && (
-                  <span className="qb-pill">{currentQuestion.section}</span>
+                  <span className="qb-pill qb-pill--notice">本轮复测</span>
                 )}
                 {currentQuestion.state.isWrong && (
                   <span className="qb-pill">
@@ -1329,6 +1330,24 @@ export function PracticeSessionView({
                 />
               </div>
             </div>
+
+            {(currentQuestion.chapter || currentQuestion.section) && (() => {
+              const locationText = [
+                currentQuestion.chapter,
+                currentQuestion.section,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <div
+                  className="qb-question-context"
+                  title={locationText}
+                  data-testid="qb-question-context"
+                >
+                  {locationText}
+                </div>
+              );
+            })()}
 
             <p ref={questionStemRef} tabIndex={-1} className="qb-question-stem" data-testid="qb-question-stem">
               {currentQuestion.stem}

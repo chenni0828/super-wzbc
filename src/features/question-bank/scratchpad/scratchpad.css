@@ -1,7 +1,8 @@
 .qb-question-tools {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
   justify-content: flex-end;
   margin-left: auto;
   gap: var(--space-2);
@@ -162,9 +163,20 @@
 }
 
 @media (max-width: 767px) {
+  .qb-question-tools {
+    gap: 6px;
+  }
+
+  .qb-question-tools .qb-light-btn {
+    min-height: 30px;
+    padding: 0 9px;
+    gap: 4px;
+    font-size: var(--text-xs);
+  }
+
   .qb-question-tools .qb-exam-flag {
-    width: 34px;
-    height: 34px;
+    width: 30px;
+    height: 30px;
     padding: 0;
     justify-content: center;
     border-radius: var(--radius-control);
