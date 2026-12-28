@@ -16,9 +16,8 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
-    "baseUrl": ".",
     "paths": {
-      "@school-manifest": ["schools/wzbc/school.manifest.json"]
+      "@school-manifest": ["./schools/wzbc/school.manifest.json"]
     }
   },
   "include": ["src"]
