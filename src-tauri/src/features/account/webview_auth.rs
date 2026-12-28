@@ -27,6 +27,9 @@ use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_auth::{AndroidAuth, AndroidAuthExt, OpenAuthSessionRequest};
 
+pub const PORTAL_AUTH_WINDOW_LABEL: &str = "auth-portal";
+pub const CHAOXING_AUTH_WINDOW_LABEL: &str = "auth-chaoxing";
+
 pub const PORTAL_LOGIN_URL: &str = "https://portal.wzbc.edu.cn/";
 /// 门户服务磁贴页，仅在自动 SSO 异常时作为人工兜底回退页。
 pub const PORTAL_FALLBACK_URL: &str = "https://portal.wzbc.edu.cn/main.html#/ManageCenter";
@@ -640,7 +643,7 @@ pub async fn run_portal_webview_login(
     let session = AuthSession::open(
         app,
         state,
-        "auth-portal",
+        PORTAL_AUTH_WINDOW_LABEL,
         "portal",
         &initial_title,
         portal_login_url,
@@ -909,7 +912,7 @@ pub async fn run_chaoxing_webview_login(
     let session = AuthSession::open(
         app,
         state,
-        "auth-chaoxing",
+        CHAOXING_AUTH_WINDOW_LABEL,
         "chaoxing",
         &chaoxing_title,
         CHAOXING_LOGIN_URL,

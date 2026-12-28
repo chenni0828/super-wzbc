@@ -14,6 +14,14 @@ pub const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) A
 pub const UPDATER_UA: &str = "SuperWZBC-Updater/1.0";
 const MAX_REDIRECTS: usize = 10;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectPolicy {
+    /// 常规查询/幂等请求：允许逐跳跟随 3xx 并按目标计算 Cookie
+    FollowAll,
+    /// 非幂等写操作（如预约/取消座位）：禁止 307/308 自动重发 POST、禁止 HTTPS->HTTP 降级及跨主机重定向
+    StrictWriteOnce,
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpResponseData {
     pub status: u16,
@@ -51,7 +59,8 @@ impl HttpClient {
         let url = Url::parse(url_str).map_err(|e| format!("无效 URL：{}", e))?;
 
         with_retry(|| async {
-            self.send_with_redirects(&url, cookies, referer, None).await
+            self.send_with_redirects(&url, cookies, referer, None, RedirectPolicy::FollowAll)
+                .await
         })
         .await
     }
@@ -70,13 +79,19 @@ impl HttpClient {
             .collect();
 
         with_retry(|| async {
-            self.send_with_redirects(&url, cookies, referer, Some(&owned_form))
-                .await
+            self.send_with_redirects(
+                &url,
+                cookies,
+                referer,
+                Some(&owned_form),
+                RedirectPolicy::FollowAll,
+            )
+            .await
         })
         .await
     }
 
-    /// 单次表单 POST（绝不自动重试），专供非幂等写操作（如图书馆预约/取消座位）。
+    /// 单次表单 POST（绝不自动重试、禁止 307/308 重发 POST 与协议降级），专供非幂等写操作（如图书馆预约/取消座位）。
     pub async fn post_form_once(
         &self,
         url_str: &str,
@@ -90,14 +105,20 @@ impl HttpClient {
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
 
-        self.send_with_redirects(&url, cookies, referer, Some(&owned_form))
-            .await
+        self.send_with_redirects(
+            &url,
+            cookies,
+            referer,
+            Some(&owned_form),
+            RedirectPolicy::StrictWriteOnce,
+        )
+        .await
     }
 
     /// 手动逐跳跟随 3xx 重定向（上限 MAX_REDIRECTS 跳）：
     /// - 每一跳按新目标 URL 重新通过 `build_cookie_header` 计算并附加匹配 Cookie，防止跨 host 丢 Cookie；
-    /// - 301/302/303 按规范将 POST 转为 GET；307/308 保留原方法；
-    /// - 同安全级别下自动更新 Referer 为上一跳 URL，HTTPS -> HTTP 降级时剥离 Referer；
+    /// - 301/302/303 按规范将 POST 转为 GET；307/308 仅在 `FollowAll` 下保留原方法，`StrictWriteOnce` 下直接中止；
+    /// - 同安全级别下自动更新 Referer 为上一跳 URL，HTTPS -> HTTP 降级时剥离 Referer（`StrictWriteOnce` 下直接拒绝降级）；
     /// - 返回最终落地 `final_url` 供业务层做登录页判定。
     async fn send_with_redirects(
         &self,
@@ -105,6 +126,7 @@ impl HttpClient {
         cookies: &[StoredCookie],
         initial_referer: Option<&str>,
         initial_form: Option<&[(String, String)]>,
+        policy: RedirectPolicy,
     ) -> Result<HttpResponseData, String> {
         let mut current_url = initial_url.clone();
         let mut current_referer = initial_referer.map(ToOwned::to_owned);
@@ -166,6 +188,53 @@ impl HttpClient {
 
                     let downgraded = current_url.scheme().eq_ignore_ascii_case("https")
                         && !next_url.scheme().eq_ignore_ascii_case("https");
+                    if policy == RedirectPolicy::StrictWriteOnce {
+                        if matches!(status, 307 | 308) {
+                            log_warn(
+                                "http",
+                                format!(
+                                    "非幂等 {} {} 收到 HTTP {}，已拒绝自动重发表单",
+                                    method, initial_safe_url, status
+                                ),
+                            );
+                            return Err(format!(
+                                "非幂等写操作收到 HTTP {} 重定向，已停止自动重发请求；请先刷新核实当前状态后再操作",
+                                status
+                            ));
+                        }
+                        if downgraded {
+                            log_warn(
+                                "http",
+                                format!(
+                                    "非幂等 {} {} 拒绝 HTTPS->HTTP 降级重定向",
+                                    method, initial_safe_url
+                                ),
+                            );
+                            return Err(
+                                "非幂等写操作拒绝从 HTTPS 降级重定向至 HTTP，请先刷新核实状态"
+                                    .to_string(),
+                            );
+                        }
+                        let same_origin = current_url.scheme().eq_ignore_ascii_case(next_url.scheme())
+                            && current_url.host_str().map(str::to_ascii_lowercase)
+                                == next_url.host_str().map(str::to_ascii_lowercase)
+                            && current_url.port_or_known_default() == next_url.port_or_known_default();
+                        if !same_origin {
+                            log_warn(
+                                "http",
+                                format!(
+                                    "非幂等 {} {} 拒绝跨源重定向至 {}",
+                                    method,
+                                    initial_safe_url,
+                                    sanitize_url_for_log(next_url.as_str())
+                                ),
+                            );
+                            return Err(
+                                "非幂等写操作收到跨源重定向（可能因会话失效），请先刷新核实状态或重新登录"
+                                    .to_string(),
+                            );
+                        }
+                    }
                     current_referer = if downgraded {
                         None
                     } else {

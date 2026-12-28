@@ -125,6 +125,8 @@ fn build_snapshot_from_loaded(loaded: LoadedLibrarySeatState) -> LibrarySeatSnap
         active_zone: loaded.active_zone,
         open_window: compute_service_window(now_shanghai()),
         last_synced_at: loaded.last_synced_at,
+        verification_status: Some("verified".to_string()),
+        verification_hint: None,
     }
 }
 
@@ -135,6 +137,8 @@ pub fn empty_snapshot() -> LibrarySeatSnapshot {
         active_zone: None,
         open_window: compute_service_window(now_shanghai()),
         last_synced_at: None,
+        verification_status: None,
+        verification_hint: None,
     }
 }
 
@@ -872,10 +876,10 @@ pub async fn reserve_seat(
             code, msg
         )),
         LibrarySeatApiOutcome::Ok((server_msg, inline_seat)) => {
-            // 成功后立刻以 `读取我的座位` 复查作为权威来源，缓解写接口成功返回体字段未实测风险
-            let authoritative_seat = match fetch_my_seat_raw(state, &cookies).await {
-                Ok(LibrarySeatApiOutcome::Ok(res)) if res.my_seat.has_seat => Some(res.my_seat),
-                _ => inline_seat,
+            // 成功后立刻以 `读取我的座位` 复查作为权威来源，绝不将复查失败掩盖为已核实最终状态
+            let (recheck_verified, authoritative_seat) = match fetch_my_seat_raw(state, &cookies).await {
+                Ok(LibrarySeatApiOutcome::Ok(res)) if res.my_seat.has_seat => (true, Some(res.my_seat)),
+                _ => (false, inline_seat),
             };
 
             let target_zone = zone_hint
@@ -897,12 +901,22 @@ pub async fn reserve_seat(
                 None => None,
             };
 
-            let next_my_seat = authoritative_seat.map(|mut seat| {
-                if seat.seat_id.is_none() {
-                    seat.seat_id = Some(seat_id.clone());
-                }
-                seat
-            });
+            let next_my_seat = if recheck_verified {
+                authoritative_seat.map(|mut seat| {
+                    if seat.seat_id.is_none() {
+                        seat.seat_id = Some(seat_id.clone());
+                    }
+                    seat
+                })
+            } else {
+                // 复查失败时不伪造已权威核实的我的座位缓存，仅在响应体携带 inline_seat 时作为待核实预览保存
+                authoritative_seat.map(|mut seat| {
+                    if seat.seat_id.is_none() {
+                        seat.seat_id = Some(seat_id.clone());
+                    }
+                    seat
+                })
+            };
             let loaded = match commit_mutation_if_session_matches(
                 state,
                 version,
@@ -911,7 +925,11 @@ pub async fn reserve_seat(
                     zones: refreshed_zone.into_iter().collect(),
                     last_selected_zone: target_zone.clone(),
                     set_selected_if_none: false,
-                    last_synced_at: Some(synced_at),
+                    last_synced_at: if recheck_verified {
+                        Some(synced_at)
+                    } else {
+                        None
+                    },
                 },
                 target_zone.as_deref(),
             )
@@ -923,18 +941,31 @@ pub async fn reserve_seat(
 
             mark_qd_session_authenticated(state).await;
 
-            let label = loaded
-                .my_seat
-                .seat_label
-                .clone()
-                .unwrap_or_else(|| format!("座位 #{}", seat_id));
-            ApiResponse::ok(
-                build_snapshot_from_loaded(loaded),
-                format!(
-                    "{}（{}）。请于每日 07:00~21:00 在对应区域现场扫码签到，30 天内需出勤满 22 天",
-                    server_msg, label
-                ),
-            )
+            let mut snap = build_snapshot_from_loaded(loaded);
+            if recheck_verified {
+                snap.verification_status = Some("verified".to_string());
+                snap.verification_hint = None;
+                let label = snap
+                    .my_seat
+                    .seat_label
+                    .clone()
+                    .unwrap_or_else(|| format!("座位 #{}", seat_id));
+                ApiResponse::ok(
+                    snap,
+                    format!(
+                        "{}（{}）。请于每日 07:00~21:00 在对应区域现场扫码签到，30 天内需出勤满 22 天",
+                        server_msg, label
+                    ),
+                )
+            } else {
+                let hint = format!(
+                    "服务端已接受预约请求（{}），但复查最新座位状态失败；请点击「刷新核实」确认结果，切勿重复预约",
+                    server_msg
+                );
+                snap.verification_status = Some("pending_recheck".to_string());
+                snap.verification_hint = Some(hint.clone());
+                ApiResponse::ok(snap, hint)
+            }
         }
     }
 }
@@ -1057,10 +1088,11 @@ pub async fn cancel_seat(
             code, msg
         )),
         LibrarySeatApiOutcome::Ok((server_msg, _)) => {
-            let authoritative_seat = match fetch_my_seat_raw(state, &cookies).await {
-                Ok(LibrarySeatApiOutcome::Ok(res)) => res.my_seat,
-                _ => empty_my_seat(Some(synced_at.clone())),
+            let rechecked_seat = match fetch_my_seat_raw(state, &cookies).await {
+                Ok(LibrarySeatApiOutcome::Ok(res)) => Some(res.my_seat),
+                _ => None,
             };
+            let recheck_verified = rechecked_seat.is_some();
 
             let refreshed_zone = match resolved_zone.as_deref() {
                 Some(z) => match fetch_zone_seats_raw(state, &cookies, z).await {
@@ -1070,15 +1102,20 @@ pub async fn cancel_seat(
                 None => None,
             };
 
+            // 取消复查失败时绝不构造空座位覆盖本地缓存，而是保留原缓存并标 pending_recheck 引导用户仅刷新核实
             let loaded = match commit_mutation_if_session_matches(
                 state,
                 version,
                 LibrarySeatMutation {
-                    my_seat: Some(authoritative_seat),
+                    my_seat: rechecked_seat,
                     zones: refreshed_zone.into_iter().collect(),
                     last_selected_zone: None,
                     set_selected_if_none: false,
-                    last_synced_at: Some(synced_at),
+                    last_synced_at: if recheck_verified {
+                        Some(synced_at)
+                    } else {
+                        None
+                    },
                 },
                 resolved_zone.as_deref(),
             )
@@ -1090,10 +1127,23 @@ pub async fn cancel_seat(
 
             mark_qd_session_authenticated(state).await;
 
-            ApiResponse::ok(
-                build_snapshot_from_loaded(loaded),
-                format!("{}。提示：今天主动取消的座位当日无法再次预约", server_msg),
-            )
+            let mut snap = build_snapshot_from_loaded(loaded);
+            if recheck_verified {
+                snap.verification_status = Some("verified".to_string());
+                snap.verification_hint = None;
+                ApiResponse::ok(
+                    snap,
+                    format!("{}。提示：今天主动取消的座位当日无法再次预约", server_msg),
+                )
+            } else {
+                let hint = format!(
+                    "服务端已接受取消请求（{}），但复查座位状态失败；请点击「刷新核实」确认座位是否已释放，切勿重复操作",
+                    server_msg
+                );
+                snap.verification_status = Some("pending_recheck".to_string());
+                snap.verification_hint = Some(hint.clone());
+                ApiResponse::ok(snap, hint)
+            }
         }
     }
 }

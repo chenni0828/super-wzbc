@@ -21,6 +21,7 @@ import {
   openLibrarySeatOfficialPage,
   refreshAllLibrarySeatZones,
   refreshLibrarySeatZone,
+  refreshMyLibrarySeat,
   reserveLibrarySeat,
   subscribeLibrarySeatSyncProgress,
   VALID_LIBRARY_ZONE_CATALOG,
@@ -88,6 +89,7 @@ export function LibrarySeatDetailPage({
     useState<PendingSeatModalAction | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [feedbackTone, setFeedbackTone] = useState<FloatingNoticeTone>("info");
+  const [pendingRecheck, setPendingRecheck] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [syncProgress, setSyncProgress] =
     useState<LibrarySeatSyncProgress | null>(null);
@@ -223,10 +225,19 @@ export function LibrarySeatDetailPage({
         setSelectedZone(res.data.activeZone.zone);
       }
     }
+    const needsRecheck = res.data?.verificationStatus === "pending_recheck";
+    setPendingRecheck(needsRecheck);
     setLoadError(null);
-    setFeedbackTone(res.ok ? "info" : "error");
-    setFeedback(res.message);
+    setFeedbackTone(!res.ok || needsRecheck ? "error" : "info");
+    setFeedback(res.data?.verificationHint || res.message);
   };
+
+  const handleRecheckMySeat = () =>
+    runAction("refresh-zone", async () => {
+      const res = await refreshMyLibrarySeat();
+      if (!mountedRef.current) return;
+      applySnapshotResult(res, selectedZone);
+    });
 
   const handleRefreshZone = (zoneName: string) =>
     runAction("refresh-zone", async () => {
@@ -420,11 +431,22 @@ export function LibrarySeatDetailPage({
                   },
                 },
               ]
-            : undefined
+            : pendingRecheck
+              ? [
+                  {
+                    label: "刷新核实",
+                    disabled: busy,
+                    onClick: () => {
+                      void handleRecheckMySeat();
+                    },
+                  },
+                ]
+              : undefined
         }
         onClose={() => {
           setFeedback(null);
           setLoadError(null);
+          setPendingRecheck(false);
         }}
       />
 

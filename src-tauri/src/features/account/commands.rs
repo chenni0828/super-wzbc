@@ -2,10 +2,18 @@ use crate::features::account::models::{
     AccountState, AccountSyncInput, AccountSyncProgress, LogoutAccountInput, WebViewLoginInput,
 };
 use crate::features::account::service::{self, ACCOUNT_SYNC_PROGRESS_EVENT};
+#[cfg(desktop)]
+use crate::features::account::webview_auth::{CHAOXING_AUTH_WINDOW_LABEL, PORTAL_AUTH_WINDOW_LABEL};
+#[cfg(desktop)]
+use crate::features::library_seat::commands::LIBRARY_SEAT_VIEWER_LABEL;
 use crate::shared::storage::AppState;
 use crate::shared::ApiResponse;
 use std::sync::Arc;
+#[cfg(desktop)]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter, State};
+#[cfg(target_os = "android")]
+use tauri_plugin_android_auth::AndroidAuthExt;
 
 /// 获取所有已注册账号的实时状态
 #[tauri::command]
@@ -45,15 +53,50 @@ pub async fn account_sync_provider(
     Ok(service::sync_provider_data_with_progress(&state, input, emitter).await)
 }
 
-/// 退出指定平台账号并清除加密 Cookie Jar 与对应业务缓存
+/// 退出指定平台账号并清除加密 Cookie Jar、关联 WebView 会话与对应业务缓存
 #[tauri::command]
 pub async fn account_logout(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: LogoutAccountInput,
 ) -> Result<ApiResponse<AccountState>, String> {
-    if input.provider_id.trim().is_empty() {
+    let provider_id = input.provider_id.trim().to_string();
+    if provider_id.is_empty() {
         return Ok(ApiResponse::validation_error("平台标识不能为空"));
     }
+
+    // 退出前先关闭关联副窗口并尽力清理隔离数据目录，避免官方座位页等窗口继续复用旧校园会话
+    #[cfg(desktop)]
+    {
+        let (labels, subdir): (&[&str], Option<&str>) = match provider_id.as_str() {
+            "portal" => (
+                &[PORTAL_AUTH_WINDOW_LABEL, LIBRARY_SEAT_VIEWER_LABEL],
+                Some("portal"),
+            ),
+            "chaoxing" => (&[CHAOXING_AUTH_WINDOW_LABEL], Some("chaoxing")),
+            _ => (&[], None),
+        };
+        for label in labels {
+            if let Some(win) = app.get_webview_window(label) {
+                let _ = win.clear_all_browsing_data();
+                let _ = win.close();
+            }
+        }
+        if let Some(dir_name) = subdir {
+            let profile_dir = state.base_dir.join("auth_profiles").join(dir_name);
+            if profile_dir.exists() {
+                let _ = std::fs::remove_dir_all(&profile_dir);
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if matches!(provider_id.as_str(), "portal" | "chaoxing") {
+            let _ = app.android_auth().clear_web_view_data().await;
+        }
+    }
+
     Ok(service::logout(&state, input).await)
 }
 

@@ -12,7 +12,7 @@ use tauri::{webview::NewWindowResponse, Manager, Url, WebviewUrl, WebviewWindowB
 use tauri_plugin_android_auth::{AndroidAuthExt, OpenAuthSessionRequest};
 
 #[cfg(desktop)]
-const LIBRARY_SEAT_VIEWER_LABEL: &str = "library-seat-viewer";
+pub const LIBRARY_SEAT_VIEWER_LABEL: &str = "library-seat-viewer";
 
 /// 读取本地缓存的图书馆座位快照（我的座位考勤概要 + 6 大有效区域汇总）。
 #[tauri::command]
@@ -87,6 +87,9 @@ pub async fn library_seat_open_official_page(
     };
     let clean_title = "图书馆固定座位预约 · 官方页面".to_string();
 
+    let should_clear_webview =
+        crate::features::account::service::needs_portal_webview_clear(&state).await;
+
     #[cfg(desktop)]
     {
         let parsed = match Url::parse(target_url) {
@@ -95,6 +98,17 @@ pub async fn library_seat_open_official_page(
         };
 
         if let Some(existing) = app.get_webview_window(LIBRARY_SEAT_VIEWER_LABEL) {
+            if should_clear_webview {
+                if let Err(err) = existing.clear_all_browsing_data() {
+                    let _ = existing.close();
+                    return Ok(ApiResponse::internal_error(format!(
+                        "退出后清理旧校园会话失败，已拒绝打开官方页：{}",
+                        err
+                    )));
+                }
+                let _ =
+                    crate::features::account::service::mark_portal_webview_cleared(&state).await;
+            }
             let _ = existing.set_title(&clean_title);
             if let Err(err) = existing.navigate(parsed) {
                 return Ok(ApiResponse::internal_error(format!(
@@ -108,13 +122,21 @@ pub async fn library_seat_open_official_page(
         }
 
         let profile_dir = state.base_dir.join("auth_profiles").join("portal");
+        if should_clear_webview && profile_dir.exists() {
+            let _ = std::fs::remove_dir_all(&profile_dir);
+        }
         let _ = std::fs::create_dir_all(&profile_dir);
         let app_for_new_win = app.clone();
+        let initial_url = if should_clear_webview {
+            Url::parse("about:blank").unwrap_or_else(|_| parsed.clone())
+        } else {
+            parsed.clone()
+        };
 
         let build_res = WebviewWindowBuilder::new(
             &app,
             LIBRARY_SEAT_VIEWER_LABEL,
-            WebviewUrl::External(parsed),
+            WebviewUrl::External(initial_url),
         )
         .title(&clean_title)
         .data_directory(profile_dir)
@@ -133,7 +155,26 @@ pub async fn library_seat_open_official_page(
         .build();
 
         return match build_res {
-            Ok(_) => Ok(ApiResponse::ok((), "已在应用内窗口打开官方座位预约页")),
+            Ok(win) => {
+                if should_clear_webview {
+                    if let Err(err) = win.clear_all_browsing_data() {
+                        let _ = win.close();
+                        return Ok(ApiResponse::internal_error(format!(
+                            "退出后清理旧校园会话失败，已拒绝打开官方页：{}",
+                            err
+                        )));
+                    }
+                    let _ = crate::features::account::service::mark_portal_webview_cleared(&state)
+                        .await;
+                    if let Err(err) = win.navigate(parsed) {
+                        return Ok(ApiResponse::internal_error(format!(
+                            "打开官方座位预约页失败：{}",
+                            err
+                        )));
+                    }
+                }
+                Ok(ApiResponse::ok((), "已在应用内窗口打开官方座位预约页"))
+            }
             Err(err) => Ok(ApiResponse::internal_error(format!(
                 "创建官方座位预约窗口失败：{}",
                 err
@@ -143,13 +184,12 @@ pub async fn library_seat_open_official_page(
 
     #[cfg(target_os = "android")]
     {
-        let _ = state;
         let plugin = app.android_auth().clone();
         return match plugin
             .open_auth_session(OpenAuthSessionRequest {
                 title: clean_title,
                 url: target_url.to_string(),
-                clear_browsing_data: false,
+                clear_browsing_data: should_clear_webview,
                 intercept_hosts: crate::shared::school::active_school_manifest()
                     .providers
                     .portal
@@ -158,7 +198,13 @@ pub async fn library_seat_open_official_page(
             })
             .await
         {
-            Ok(()) => Ok(ApiResponse::ok((), "已在应用内打开官方座位预约页")),
+            Ok(()) => {
+                if should_clear_webview {
+                    let _ = crate::features::account::service::mark_portal_webview_cleared(&state)
+                        .await;
+                }
+                Ok(ApiResponse::ok((), "已在应用内打开官方座位预约页"))
+            }
             Err(err) => Ok(ApiResponse::internal_error(err)),
         };
     }

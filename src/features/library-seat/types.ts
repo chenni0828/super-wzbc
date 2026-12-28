@@ -78,6 +78,8 @@ export interface LibrarySeatSnapshot {
   activeZone: ZoneSeatsSnapshot | null;
   openWindow: ServiceWindowStatus;
   lastSyncedAt: string | null;
+  verificationStatus?: "verified" | "pending_recheck" | null;
+  verificationHint?: string | null;
 }
 
 export interface LibrarySeatSyncProgress {

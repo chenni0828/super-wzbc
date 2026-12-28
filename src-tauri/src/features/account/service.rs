@@ -779,6 +779,21 @@ pub async fn mark_all_webviews_clear_next(state: &AppState) -> Result<(), String
     save_meta(state, &meta).await
 }
 
+/// 查询智慧门户关联 WebView（含官方座位页）是否需要在下次加载前强制清理旧会话。
+pub async fn needs_portal_webview_clear(state: &AppState) -> bool {
+    load_meta(state).await.clear_portal_webview_next
+}
+
+/// 在智慧门户关联 WebView 完成强制清理后复位待清理标记。
+pub async fn mark_portal_webview_cleared(state: &AppState) -> Result<(), String> {
+    let mut meta = load_meta(state).await;
+    if !meta.clear_portal_webview_next {
+        return Ok(());
+    }
+    meta.clear_portal_webview_next = false;
+    save_meta(state, &meta).await
+}
+
 fn apply_student_profile(portal: &mut AccountState, profile: Option<&StudentProfileInfo>) {
     if let Some(p) = profile {
         if let Some(ref xh) = p.student_id {

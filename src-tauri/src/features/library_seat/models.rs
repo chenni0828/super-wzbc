@@ -124,6 +124,11 @@ pub struct LibrarySeatSnapshot {
     pub active_zone: Option<ZoneSeatsSnapshot>,
     pub open_window: ServiceWindowStatus,
     pub last_synced_at: Option<String>,
+    /// 写操作后的权威复查状态：`"verified"` 表示已独立查询核实，`"pending_recheck"` 表示服务端已接受写请求但复查失败、页面数据可能过期。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_hint: Option<String>,
 }
 
 /// 全 6 区批量刷新实时进度事件负载（边扫边回传单区余座汇总）。

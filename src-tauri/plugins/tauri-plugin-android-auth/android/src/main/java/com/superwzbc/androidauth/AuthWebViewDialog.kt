@@ -264,12 +264,19 @@ class AuthWebViewDialog(
         targetWebView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(true)
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
             useWideViewPort = true
+            // 保留 MIXED_CONTENT_COMPATIBILITY_MODE 以兼容温州商学院校园旧页（如 http://qd.wzbc.edu.cn）
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             cacheMode = WebSettings.LOAD_DEFAULT
         }
