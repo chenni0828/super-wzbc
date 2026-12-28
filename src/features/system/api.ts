@@ -14,7 +14,20 @@ import type {
   FriendLinkItem,
 } from "./types";
 
-const PRESERVED_STORAGE_KEYS = new Set<string>(["superwzbc.theme"]);
+const PRESERVED_STORAGE_KEYS = new Set<string>([
+  "superwzbc.theme",
+  // 网页端持久层元信息与降级空间由 webBackend.ts 按用户勾选范围精确管理，避免误删保留题库
+  "superwzbc_v3_web_meta",
+]);
+const PRESERVED_STORAGE_PREFIXES = [
+  "superwzbc_v3_web_space:",
+  "superwzbc_v3_space_rev:",
+];
+
+function shouldPreserveStorageKey(key: string): boolean {
+  if (PRESERVED_STORAGE_KEYS.has(key)) return true;
+  return PRESERVED_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
 
 /** 清理前端非主题的 localStorage、内存快照与前端日志缓冲。 */
 export function clearFrontendLocalStorage(includeLogs = true): void {
@@ -27,7 +40,7 @@ export function clearFrontendLocalStorage(includeLogs = true): void {
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i);
-      if (key && !PRESERVED_STORAGE_KEYS.has(key)) {
+      if (key && !shouldPreserveStorageKey(key)) {
         keysToRemove.push(key);
       }
     }

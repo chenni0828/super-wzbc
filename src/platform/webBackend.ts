@@ -168,6 +168,7 @@ interface WebCampusReplicas {
 }
 
 interface WebSpaceStore {
+  localRevision?: number;
   studyScheduleVersion?: number;
   banks: StoredBank[];
   questions: StoredQuestion[];
@@ -207,13 +208,148 @@ interface WebGlobalMeta {
 
 const META_STORAGE_KEY = "superwzbc_v3_web_meta";
 const SPACE_STORAGE_PREFIX = "superwzbc_v3_web_space:";
+const SPACE_REV_STORAGE_PREFIX = "superwzbc_v3_space_rev:";
+const SPACE_SYNC_CHANNEL_NAME = "superwzbc_v3_space_sync";
 const IDB_NAME = "superwzbc_v3_web";
 const IDB_STORE = "spaces";
 
 
 const memoryFallback = new Map<string, string>();
 const memorySpaces = new Map<string, string>();
+const memorySpaceRevisions = new Map<string, number>();
+const localSpaceLocks = new Map<string, Promise<unknown>>();
+const WEB_TAB_ID = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+let spaceSyncChannel: BroadcastChannel | null = null;
+let crossTabSyncInstalled = false;
 let writeChain: Promise<void> = Promise.resolve();
+
+function extractSpaceRevision(raw: string | null): number {
+  if (!raw) return 0;
+  try {
+    const parsed = JSON.parse(raw) as { localRevision?: unknown };
+    return typeof parsed.localRevision === "number" && Number.isFinite(parsed.localRevision)
+      ? parsed.localRevision
+      : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function readPublishedSpaceRevision(spaceId: string): number {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const raw = window.localStorage.getItem(`${SPACE_REV_STORAGE_PREFIX}${spaceId}`);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+      }
+    }
+  } catch {
+    // ignore storage read restrictions
+  }
+  return 0;
+}
+
+function invalidateCachedSpace(spaceId: string): void {
+  memorySpaces.delete(spaceId);
+  memorySpaceRevisions.delete(spaceId);
+  memoryFallback.delete(`${SPACE_STORAGE_PREFIX}${spaceId}`);
+}
+
+function notifySpaceChanged(spaceId: string, revision: number): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(`${SPACE_REV_STORAGE_PREFIX}${spaceId}`, String(revision));
+    }
+  } catch {
+    // ignore quota / privacy errors for revision signal
+  }
+  try {
+    ensureCrossTabSync();
+    spaceSyncChannel?.postMessage({ spaceId, revision, sender: WEB_TAB_ID });
+  } catch {
+    // BroadcastChannel unavailable or closed
+  }
+}
+
+function dispatchSpaceChangedEvent(spaceId: string, revision?: number): void {
+  if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
+  try {
+    const evt =
+      typeof CustomEvent === "function"
+        ? new CustomEvent("web-space-changed", { detail: { spaceId, revision } })
+        : new Event("web-space-changed");
+    window.dispatchEvent(evt);
+  } catch {
+    // ignore in minimal test shims
+  }
+}
+
+function ensureCrossTabSync(): void {
+  if (crossTabSyncInstalled || typeof window === "undefined") return;
+  crossTabSyncInstalled = true;
+  if (typeof BroadcastChannel !== "undefined") {
+    try {
+      spaceSyncChannel = new BroadcastChannel(SPACE_SYNC_CHANNEL_NAME);
+      spaceSyncChannel.onmessage = (event: MessageEvent) => {
+        const data = event.data as { spaceId?: unknown; revision?: unknown; sender?: unknown } | null;
+        if (!data || data.sender === WEB_TAB_ID || typeof data.spaceId !== "string") return;
+        const incomingRev = typeof data.revision === "number" ? data.revision : 0;
+        const knownRev = memorySpaceRevisions.get(data.spaceId) ?? 0;
+        if (incomingRev === 0 || incomingRev > knownRev) {
+          invalidateCachedSpace(data.spaceId);
+          dispatchSpaceChangedEvent(data.spaceId, incomingRev);
+        }
+      };
+    } catch {
+      spaceSyncChannel = null;
+    }
+  }
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event: StorageEvent) => {
+      if (!event.key) {
+        memorySpaces.clear();
+        memorySpaceRevisions.clear();
+        dispatchSpaceChangedEvent("*");
+        return;
+      }
+      if (event.key.startsWith(SPACE_REV_STORAGE_PREFIX)) {
+        const spaceId = event.key.slice(SPACE_REV_STORAGE_PREFIX.length);
+        const incomingRev = Number(event.newValue ?? "0");
+        const knownRev = memorySpaceRevisions.get(spaceId) ?? 0;
+        if (!Number.isFinite(incomingRev) || incomingRev === 0 || incomingRev > knownRev) {
+          invalidateCachedSpace(spaceId);
+          dispatchSpaceChangedEvent(spaceId, Number.isFinite(incomingRev) ? incomingRev : 0);
+        }
+      } else if (event.key.startsWith(SPACE_STORAGE_PREFIX)) {
+        const spaceId = event.key.slice(SPACE_STORAGE_PREFIX.length);
+        invalidateCachedSpace(spaceId);
+        dispatchSpaceChangedEvent(spaceId);
+      }
+    });
+  }
+}
+
+async function withSpaceLock<T>(spaceId: string, fn: () => Promise<T>): Promise<T> {
+  ensureCrossTabSync();
+  const lockName = `superwzbc_v3_space:${spaceId}`;
+  const runLocal = async (): Promise<T> => {
+    const prev = localSpaceLocks.get(spaceId) ?? Promise.resolve();
+    const task = prev.catch(() => undefined).then(fn);
+    localSpaceLocks.set(spaceId, task);
+    try {
+      return await task;
+    } finally {
+      if (localSpaceLocks.get(spaceId) === task) {
+        localSpaceLocks.delete(spaceId);
+      }
+    }
+  };
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    return await navigator.locks.request(lockName, runLocal);
+  }
+  return await runLocal();
+}
 
 function readStorage(key: string): string | null {
   if (memoryFallback.has(key)) return memoryFallback.get(key) ?? null;
@@ -278,12 +414,36 @@ async function idbGetSpace(spaceId: string): Promise<string | null> {
   }
 }
 
-async function idbSetSpace(spaceId: string, value: string): Promise<void> {
+async function idbSetSpace(spaceId: string, value: string, expectedRevision?: number): Promise<void> {
   const db = await openWebDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, "readwrite");
-      tx.objectStore(IDB_STORE).put(value, spaceId);
+      const store = tx.objectStore(IDB_STORE);
+      if (expectedRevision !== undefined) {
+        const readReq = store.get(spaceId);
+        readReq.onsuccess = () => {
+          const existingRaw = typeof readReq.result === "string" ? readReq.result : null;
+          const existingRev = extractSpaceRevision(existingRaw);
+          if (existingRev > expectedRevision) {
+            if (existingRaw !== null) {
+              memorySpaces.set(spaceId, existingRaw);
+              memorySpaceRevisions.set(spaceId, existingRev);
+            }
+            try {
+              tx.abort();
+            } catch {
+              // ignore abort error
+            }
+            reject(new Error("SPACE_VERSION_CONFLICT"));
+            return;
+          }
+          store.put(value, spaceId);
+        };
+        readReq.onerror = () => reject(readReq.error ?? new Error("校验浏览器数据库版本失败"));
+      } else {
+        store.put(value, spaceId);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error("写入浏览器数据库失败"));
       tx.onabort = () => reject(tx.error ?? new Error("浏览器数据库写入事务已中止"));
@@ -342,29 +502,80 @@ async function idbListSpaces(): Promise<Map<string, string>> {
   }
 }
 
-async function ensureSpaceLoaded(spaceId: string): Promise<void> {
-  if (memorySpaces.has(spaceId)) return;
+async function readAuthoritativeSpaceRaw(spaceId: string): Promise<string | null> {
+  const key = `${SPACE_STORAGE_PREFIX}${spaceId}`;
+  try {
+    const stored = await idbGetSpace(spaceId);
+    if (stored !== null) return stored;
+  } catch {
+    // IndexedDB unavailable or blocked, fall back to localStorage
+  }
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const raw = window.localStorage.getItem(key);
+      if (raw !== null) return raw;
+    }
+  } catch {
+    // ignore storage read restrictions
+  }
+  return memoryFallback.get(key) ?? null;
+}
+
+async function ensureSpaceLoaded(spaceId: string, forceReload = false): Promise<void> {
+  ensureCrossTabSync();
+  const cachedRev = memorySpaceRevisions.get(spaceId) ?? 0;
+  const publishedRev = readPublishedSpaceRevision(spaceId);
+  if (!forceReload && memorySpaces.has(spaceId) && publishedRev <= cachedRev) return;
   const key = `${SPACE_STORAGE_PREFIX}${spaceId}`;
   try {
     const stored = await idbGetSpace(spaceId);
     if (stored !== null) {
       memorySpaces.set(spaceId, stored);
+      memorySpaceRevisions.set(spaceId, extractSpaceRevision(stored));
       return;
     }
     const legacy = readStorage(key);
     if (legacy !== null) {
       memorySpaces.set(spaceId, legacy);
+      memorySpaceRevisions.set(spaceId, extractSpaceRevision(legacy));
       await idbSetSpace(spaceId, legacy);
       try {
         window.localStorage.removeItem(key);
       } catch {
         // 清理旧键失败不影响 IndexedDB 中的新数据
       }
+      return;
+    }
+    if (forceReload) {
+      memorySpaces.delete(spaceId);
+      memorySpaceRevisions.delete(spaceId);
     }
   } catch {
     const legacy = readStorage(key);
-    if (legacy !== null) memorySpaces.set(spaceId, legacy);
+    if (legacy !== null) {
+      memorySpaces.set(spaceId, legacy);
+      memorySpaceRevisions.set(spaceId, extractSpaceRevision(legacy));
+    } else if (forceReload) {
+      memorySpaces.delete(spaceId);
+      memorySpaceRevisions.delete(spaceId);
+    }
   }
+}
+
+function listLocalStorageSpaceIds(): string[] {
+  const out: string[] = [];
+  if (typeof window === "undefined" || !window.localStorage) return out;
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (key && key.startsWith(SPACE_STORAGE_PREFIX)) {
+        out.push(key.slice(SPACE_STORAGE_PREFIX.length));
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return out;
 }
 
 async function flushSpaceWrites(): Promise<void> {
@@ -957,21 +1168,54 @@ function buildWebLibrarySeatSnapshot(space: WebSpaceStore): LibrarySeatSnapshot 
   };
 }
 
-function saveSpace(spaceId: string, space: WebSpaceStore): void {
+function saveSpace(spaceId: string, space: WebSpaceStore, options?: { skipCas?: boolean }): void {
+  const baseRevision = Math.max(
+    typeof space.localRevision === "number" && Number.isFinite(space.localRevision)
+      ? space.localRevision
+      : 0,
+    memorySpaceRevisions.get(spaceId) ?? 0
+  );
+  const nextRevision = baseRevision + 1;
+  space.localRevision = nextRevision;
   const serialized = JSON.stringify(space);
   memorySpaces.set(spaceId, serialized);
+  memorySpaceRevisions.set(spaceId, nextRevision);
+  const expectedRevision = options?.skipCas ? undefined : baseRevision;
   writeChain = writeChain
     .catch(() => undefined)
-    .then(() => idbSetSpace(spaceId, serialized))
-    .catch(async (error) => {
-      const key = `${SPACE_STORAGE_PREFIX}${spaceId}`;
+    .then(async () => {
       try {
-        writeStorage(key, serialized);
-        memoryFallback.delete(key);
-      } catch (fallbackError) {
-        throw fallbackError instanceof Error ? fallbackError : error;
+        await idbSetSpace(spaceId, serialized, expectedRevision);
+      } catch (error) {
+        if (error instanceof Error && error.message === "SPACE_VERSION_CONFLICT") {
+          throw error;
+        }
+        const key = `${SPACE_STORAGE_PREFIX}${spaceId}`;
+        try {
+          if (expectedRevision !== undefined && typeof window !== "undefined" && window.localStorage) {
+            const existingRaw = window.localStorage.getItem(key);
+            const existingRev = extractSpaceRevision(existingRaw);
+            if (existingRev > expectedRevision) {
+              if (existingRaw !== null) {
+                memorySpaces.set(spaceId, existingRaw);
+                memorySpaceRevisions.set(spaceId, existingRev);
+              }
+              throw new Error("SPACE_VERSION_CONFLICT");
+            }
+          }
+          writeStorage(key, serialized);
+          memoryFallback.delete(key);
+        } catch (fallbackError) {
+          throw fallbackError instanceof Error ? fallbackError : error;
+        }
       }
+      notifySpaceChanged(spaceId, nextRevision);
     });
+}
+
+async function computeWebSpaceFingerprint(space: WebSpaceStore): Promise<string> {
+  const { localRevision: _rev, logs: _logs, ...canonicalState } = space;
+  return sha256Hex(new TextEncoder().encode(JSON.stringify(canonicalState)));
 }
 
 async function clearWebAccountSpaceCache(spaceId: string): Promise<void> {
@@ -985,12 +1229,15 @@ async function clearWebAccountSpaceCache(spaceId: string): Promise<void> {
   }
   for (const key of keys) {
     memorySpaces.delete(key);
+    memorySpaceRevisions.delete(key);
     const storageKey = `${SPACE_STORAGE_PREFIX}${key}`;
+    const revKey = `${SPACE_REV_STORAGE_PREFIX}${key}`;
     memoryFallback.delete(storageKey);
     try {
       if (typeof window !== "undefined" && window.localStorage) {
         if (typeof window.localStorage.removeItem === "function") {
           window.localStorage.removeItem(storageKey);
+          window.localStorage.removeItem(revKey);
         }
       }
     } catch (error) {
@@ -1289,21 +1536,39 @@ function restoreWebBundle(
 
   let restoredEvents = 0;
   if (bankIncluded) {
+    const orderedEvents = eventsRaw
+      .map((rawValue, idx) => {
+        const raw = rawValue as Record<string, unknown>;
+        const originalEventId = String(raw.eventId ?? "");
+        const occurredAt = String(raw.occurredAt ?? "");
+        const tsMs = Date.parse(occurredAt);
+        return {
+          raw,
+          originalEventId,
+          tsMs: Number.isFinite(tsMs) ? tsMs : Number.MAX_SAFE_INTEGER,
+          idx,
+        };
+      })
+      .sort((a, b) => a.tsMs - b.tsMs || a.originalEventId.localeCompare(b.originalEventId) || a.idx - b.idx);
+
+    const existingEventIds = new Set(space.learningEvents.map((event) => event.eventId));
+    const restoreNonce = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     const eventIdMap = new Map<string, string>();
-    for (const rawValue of eventsRaw) {
-      const raw = rawValue as Record<string, unknown>;
-      const originalEventId = String(raw.eventId ?? "");
+    for (const [seq, entry] of orderedEvents.entries()) {
+      const { originalEventId } = entry;
       if (!originalEventId || eventIdMap.has(originalEventId)) throw new Error("学习记录缺少编号或编号重复");
       let targetEventId = originalEventId;
-      if (space.learningEvents.some((event) => event.eventId === targetEventId)) {
-        if (!overwrite) targetEventId = randomId("ev");
-        else continue;
+      if (existingEventIds.has(targetEventId)) {
+        if (!overwrite) {
+          targetEventId = `restored_${restoreNonce}_${String(seq).padStart(6, "0")}_${Math.random().toString(36).slice(2, 6)}`;
+        } else {
+          continue;
+        }
       }
+      existingEventIds.add(targetEventId);
       eventIdMap.set(originalEventId, targetEventId);
     }
-    for (const rawValue of eventsRaw) {
-      const raw = rawValue as Record<string, unknown>;
-      const originalEventId = String(raw.eventId ?? "");
+    for (const { raw, originalEventId } of orderedEvents) {
       const mappedEventId = eventIdMap.get(originalEventId);
       if (!mappedEventId) continue;
       const originalBankId = String(raw.bankId ?? "");
@@ -1405,6 +1670,10 @@ function restoreWebBundle(
           return {
             itemOrder: Number(item.itemOrder ?? 0),
             maxScore: Number(item.maxScore ?? 1),
+            gradingRevision:
+              typeof item.gradingRevision === "number" && Number.isFinite(item.gradingRevision)
+                ? item.gradingRevision
+                : question.gradingRevision ?? 1,
             userAnswer: parseBackupJson<UserAnswer>(item.userAnswerJson) ?? null,
             isFlagged: Boolean(item.isFlagged),
             isCorrect: typeof item.isCorrect === "boolean" ? item.isCorrect : null,
@@ -1596,8 +1865,8 @@ function normalizeFingerprint(stem: string, questionType: QuestionType): string 
   return `${questionType}:${stem.replace(/\s+/g, "").toLowerCase().slice(0, 120)}`;
 }
 
-function mapShortType(raw: string | undefined): QuestionType {
-  switch ((raw || "").toLowerCase()) {
+function mapShortType(raw: string | undefined): QuestionType | null {
+  switch ((raw || "").trim().toLowerCase()) {
     case "single":
     case "single_choice":
       return "single_choice";
@@ -1611,9 +1880,164 @@ function mapShortType(raw: string | undefined): QuestionType {
     case "blank":
     case "fill_blank":
       return "fill_blank";
-    default:
+    case "open":
+    case "open_ended":
+    case "short_answer":
       return "open_ended";
+    default:
+      return null;
   }
+}
+
+function questionTypeFromAnswerKind(kind: unknown): QuestionType | null {
+  switch (kind) {
+    case "single":
+      return "single_choice";
+    case "multiple":
+      return "multiple_choice";
+    case "true_false":
+      return "true_false";
+    case "fill_blank":
+      return "fill_blank";
+    case "text":
+      return "open_ended";
+    default:
+      return null;
+  }
+}
+
+function normalizeWebToken(raw: string): string {
+  return raw
+    .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\u3000/g, " ")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function stripWebAnswerWrappers(raw: string): string {
+  let s = raw
+    .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\u3000/g, " ")
+    .trim();
+  for (const prefix of ["正确答案:", "正确答案：", "参考答案:", "参考答案：", "答案:", "答案：", "选"]) {
+    if (s.startsWith(prefix)) s = s.slice(prefix.length).trim();
+  }
+  while (
+    (s.startsWith("(") && s.endsWith(")")) ||
+    (s.startsWith("[") && s.endsWith("]")) ||
+    (s.startsWith("【") && s.endsWith("】")) ||
+    (s.startsWith("（") && s.endsWith("）"))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function findWebOptionKeysByText(raw: string, options: QuestionOption[]): string[] {
+  if (!options.length) return [];
+  const norm = normalizeWebToken(raw);
+  if (!norm) return [];
+  return options
+    .filter((o) => normalizeWebToken(o.text) === norm)
+    .map((o) => o.key.trim().toUpperCase());
+}
+
+function parseStrictWebOptionKeys(raw: string, options: QuestionOption[]): string[] | null {
+  const cleaned = stripWebAnswerWrappers(raw);
+  if (!cleaned) return null;
+  const validKeys = new Set(
+    options.length
+      ? options.map((o) => o.key.trim().toUpperCase()).filter((k) => /^[A-H]$/.test(k))
+      : ["A", "B", "C", "D", "E", "F", "G", "H"]
+  );
+  if (validKeys.size === 0) return null;
+
+  const out: string[] = [];
+  let hasDelim = false;
+  for (const ch of cleaned) {
+    if (/[A-Za-z]/.test(ch)) {
+      const up = ch.toUpperCase();
+      if (!validKeys.has(up)) return null;
+      if (!out.includes(up)) out.push(up);
+    } else if (/[\s,，、;；/|+\-&.。()（）[\]【】]/.test(ch)) {
+      hasDelim = true;
+    } else {
+      return null;
+    }
+  }
+  if (!out.length) return null;
+  if (!hasDelim && out.length > 1 && findWebOptionKeysByText(cleaned, options).length > 0) {
+    return null;
+  }
+  return out;
+}
+
+function resolveWebSingleChoice(raw: string, options: QuestionOption[]): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const strict = parseStrictWebOptionKeys(trimmed, options);
+  if (strict) {
+    if (strict.length === 1) return strict[0];
+    const hits = findWebOptionKeysByText(trimmed, options);
+    return hits.length === 1 ? hits[0] : null;
+  }
+  const textHits = findWebOptionKeysByText(trimmed, options);
+  if (textHits.length === 1) return textHits[0];
+  if (textHits.length > 1) return null;
+  const m = trimmed.match(/^([A-Ha-h])\s*[.、:：)\）]\s*(.+)$/);
+  if (m) {
+    const leadKey = m[1].toUpperCase();
+    const restNorm = normalizeWebToken(m[2]);
+    const matched = options.find(
+      (o) => o.key.trim().toUpperCase() === leadKey && normalizeWebToken(o.text) === restNorm
+    );
+    if (matched) return matched.key.trim().toUpperCase();
+  }
+  return null;
+}
+
+function resolveWebMultipleChoices(rawItems: string[], options: QuestionOption[]): string[] | null {
+  const out = new Set<string>();
+  for (const raw of rawItems) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const strict = parseStrictWebOptionKeys(trimmed, options);
+    if (strict) {
+      for (const k of strict) out.add(k);
+      continue;
+    }
+    const textHits = findWebOptionKeysByText(trimmed, options);
+    if (textHits.length === 1) {
+      out.add(textHits[0]);
+      continue;
+    }
+    const parts = trimmed
+      .split(/[\n,，、;；|]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length > 1) {
+      for (const part of parts) {
+        const single = resolveWebSingleChoice(part, options);
+        if (!single) return null;
+        out.add(single);
+      }
+      continue;
+    }
+    const single = resolveWebSingleChoice(trimmed, options);
+    if (!single) return null;
+    out.add(single);
+  }
+  if (out.size === 0) return null;
+  return Array.from(out).sort();
+}
+
+function parseWebBoolAnswer(raw: unknown): boolean | null {
+  if (typeof raw === "boolean") return raw;
+  const cleaned = stripWebAnswerWrappers(String(raw ?? "")).toLowerCase();
+  if (/^(true|t|1|yes|y|right|correct|对|正确|是|√|✓|✔)$/.test(cleaned)) return true;
+  if (/^(false|f|0|no|n|wrong|incorrect|错|错误|否|×|✕|✖|x)$/.test(cleaned)) return false;
+  return null;
 }
 
 interface ParsedImportQuestion {
@@ -1631,14 +2055,6 @@ interface ParsedImportQuestion {
 function parseImportObject(obj: Record<string, unknown>): ParsedImportQuestion | null {
   const stem = String(obj.q ?? obj.stem ?? "").trim();
   if (!stem) return null;
-  const questionType = mapShortType(String(obj.t ?? obj.questionType ?? "single"));
-  const typeLabel = String(obj.tl ?? obj.typeLabel ?? "").trim();
-  const chapter = String(obj.c ?? obj.chapter ?? "").trim();
-  const section = String(obj.s ?? obj.section ?? "").trim();
-  const explanation =
-    obj.e !== undefined || obj.explanation !== undefined
-      ? String(obj.e ?? obj.explanation ?? "").trim() || null
-      : null;
 
   const rawOptions = obj.o ?? obj.options;
   const options: QuestionOption[] = Array.isArray(rawOptions)
@@ -1648,39 +2064,109 @@ function parseImportObject(obj: Record<string, unknown>): ParsedImportQuestion |
         }
         const rec = item as Record<string, unknown>;
         return {
-          key: String(rec.key ?? String.fromCharCode(65 + idx)),
+          key: String(rec.key ?? String.fromCharCode(65 + idx)).trim().toUpperCase(),
           text: String(rec.text ?? ""),
         };
       })
     : [];
 
   const rawAns = obj.a ?? obj.answer;
+  const rawTypeVal = obj.t ?? obj.type ?? obj.questionType;
+  const explicitType = rawTypeVal !== undefined && rawTypeVal !== null && String(rawTypeVal).trim() !== ""
+    ? mapShortType(String(rawTypeVal))
+    : null;
+  if (rawTypeVal !== undefined && rawTypeVal !== null && String(rawTypeVal).trim() !== "" && !explicitType) {
+    return null;
+  }
+
+  const taggedAnswer =
+    rawAns && typeof rawAns === "object" && !Array.isArray(rawAns) && "kind" in (rawAns as Record<string, unknown>)
+      ? (rawAns as QuestionAnswer)
+      : null;
+  const taggedType = taggedAnswer ? questionTypeFromAnswerKind(taggedAnswer.kind) : null;
+  if (taggedAnswer && !taggedType) return null;
+
+  let questionType: QuestionType;
+  if (explicitType) {
+    if (taggedType && taggedType !== explicitType) return null;
+    questionType = explicitType;
+  } else if (taggedType) {
+    questionType = taggedType;
+  } else if (options.length > 0) {
+    if (Array.isArray(rawAns)) {
+      questionType = "multiple_choice";
+    } else if (typeof rawAns === "string") {
+      const strict = parseStrictWebOptionKeys(rawAns, options);
+      questionType = strict && strict.length > 1 ? "multiple_choice" : "single_choice";
+    } else {
+      questionType = "single_choice";
+    }
+  } else if (parseWebBoolAnswer(rawAns) !== null) {
+    questionType = "true_false";
+  } else if (Array.isArray(rawAns)) {
+    questionType = "fill_blank";
+  } else {
+    questionType = "open_ended";
+  }
+
+  const typeLabel = String(obj.tl ?? obj.typeLabel ?? "").trim();
+  const chapter = String(obj.c ?? obj.chapter ?? "").trim();
+  const section = String(obj.s ?? obj.section ?? "").trim();
+  const explanation =
+    obj.e !== undefined || obj.explanation !== undefined
+      ? String(obj.e ?? obj.explanation ?? "").trim() || null
+      : null;
+
   let answer: QuestionAnswer;
-  if (rawAns && typeof rawAns === "object" && "kind" in (rawAns as Record<string, unknown>)) {
-    answer = rawAns as QuestionAnswer;
+  if (taggedAnswer) {
+    if (taggedAnswer.kind === "single") {
+      const resolved = resolveWebSingleChoice(String(taggedAnswer.choice ?? ""), options);
+      if (!resolved) return null;
+      answer = { kind: "single", choice: resolved };
+    } else if (taggedAnswer.kind === "multiple") {
+      const rawArr = Array.isArray(taggedAnswer.choices) ? taggedAnswer.choices.map(String) : [];
+      const resolved = resolveWebMultipleChoices(rawArr, options);
+      if (!resolved) return null;
+      answer = { kind: "multiple", choices: resolved };
+    } else if (taggedAnswer.kind === "true_false") {
+      if (typeof taggedAnswer.value !== "boolean") return null;
+      answer = { kind: "true_false", value: taggedAnswer.value };
+    } else if (taggedAnswer.kind === "fill_blank") {
+      if (!Array.isArray(taggedAnswer.blanks) || taggedAnswer.blanks.length === 0) return null;
+      answer = {
+        kind: "fill_blank",
+        blanks: taggedAnswer.blanks.map((slot) => (Array.isArray(slot) ? slot.map(String) : [String(slot)])),
+      };
+    } else {
+      const text = String(taggedAnswer.text ?? "").trim();
+      if (!text) return null;
+      answer = { kind: "text", text };
+    }
   } else if (questionType === "single_choice") {
-    answer = { kind: "single", choice: String(rawAns ?? "A").trim().toUpperCase() };
+    const resolved = resolveWebSingleChoice(String(rawAns ?? ""), options);
+    if (!resolved) return null;
+    answer = { kind: "single", choice: resolved };
   } else if (questionType === "multiple_choice") {
-    const arr = Array.isArray(rawAns)
-      ? rawAns.map((x) => String(x).trim().toUpperCase())
-      : String(rawAns ?? "")
-          .toUpperCase()
-          .replace(/[^A-Z]/g, "")
-          .split("");
-    answer = { kind: "multiple", choices: Array.from(new Set(arr)).sort() };
+    const rawItems = Array.isArray(rawAns) ? rawAns.map(String) : [String(rawAns ?? "")];
+    const resolved = resolveWebMultipleChoices(rawItems, options);
+    if (!resolved) return null;
+    answer = { kind: "multiple", choices: resolved };
   } else if (questionType === "true_false") {
-    const v =
-      typeof rawAns === "boolean"
-        ? rawAns
-        : /^(true|1|对|正确|t|yes)$/i.test(String(rawAns ?? "").trim());
-    answer = { kind: "true_false", value: v };
+    const parsedBool = parseWebBoolAnswer(rawAns);
+    if (parsedBool === null) return null;
+    answer = { kind: "true_false", value: parsedBool };
   } else if (questionType === "fill_blank") {
     const blanks = Array.isArray(rawAns)
       ? rawAns.map((b) => (Array.isArray(b) ? b.map(String) : [String(b)]))
-      : [[String(rawAns ?? "")]];
+      : String(rawAns ?? "").trim()
+        ? [[String(rawAns ?? "").trim()]]
+        : [];
+    if (blanks.length === 0) return null;
     answer = { kind: "fill_blank", blanks };
   } else {
-    answer = { kind: "text", text: String(rawAns ?? "") };
+    const text = String(rawAns ?? "").trim();
+    if (!text) return null;
+    answer = { kind: "text", text };
   }
 
   return {
@@ -1725,9 +2211,16 @@ function parseRawImportText(rawText: string): {
         const items = parsed.questions
           .map((q) => parseImportObject(q as Record<string, unknown>))
           .filter((x): x is ParsedImportQuestion => x !== null);
+        const bankMeta = webRecord(parsed.bank);
+        const suggestedBankName =
+          typeof bankMeta?.name === "string" && bankMeta.name.trim()
+            ? bankMeta.name.trim()
+            : typeof parsed.name === "string" && parsed.name.trim()
+              ? parsed.name.trim()
+              : null;
         return {
           detectedFormat: "json",
-          suggestedBankName: typeof parsed.name === "string" ? parsed.name : null,
+          suggestedBankName,
           items,
           warnings: [],
           truncatedTailIgnored: false,
@@ -2549,6 +3042,83 @@ async function checkWebSession() {
   return true;
 }
 
+export async function ensureOAuthWebSession(): Promise<{
+  ok: boolean;
+  reason?: "unauthenticated" | "network";
+  message?: string;
+}> {
+  try {
+    if (await verifyWebSession()) {
+      return { ok: true };
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      reason: "network",
+      message: error instanceof Error ? error.message : "暂时无法验证云账号登录态",
+    };
+  }
+
+  // 新窗口打开 /oauth/consent 时，若浏览器已持有有效 Appwrite 会话但本页 meta.session 缺失或未初始化，自动同步会话态
+  const meta = loadMeta();
+  const cfg = meta.runtimeConfig;
+  if (!cfg.appwriteEndpoint || !cfg.appwriteProjectId || !cfg.coreApiUrl) {
+    return { ok: false, reason: "unauthenticated", message: "请先登录云账号" };
+  }
+  try {
+    const client = createAppwriteClient(cfg.appwriteEndpoint, cfg.appwriteProjectId);
+    const acc = await new Account(client).get();
+    const response = await callCoreApiFromWeb<WebHead>(
+      cfg,
+      "GET",
+      `/sync/head?view=session&schoolId=${SCHOOL_MANIFEST.schoolId}`,
+      true
+    );
+    if (!response.ok) {
+      if (response.code === "SESSION_EXPIRED" || response.code === "UNAUTHENTICATED") {
+        return { ok: false, reason: "unauthenticated", message: "请先登录云账号" };
+      }
+      return { ok: false, reason: "network", message: response.message };
+    }
+    const profile = response.data?.profile;
+    if (!profile || profile.schoolId !== SCHOOL_MANIFEST.schoolId) {
+      return {
+        ok: false,
+        reason: "unauthenticated",
+        message: "当前账号未激活或所属学校不匹配，请重新登录",
+      };
+    }
+    const ownerSpaceId = `user:${profile.userId}`;
+    const updatedMeta: WebGlobalMeta = {
+      ...meta,
+      activeOwnerSpaceId: ownerSpaceId,
+      session: {
+        userId: profile.userId,
+        email: profile.email || acc.email,
+        displayName: profile.displayName ?? acc.name ?? null,
+        schoolId: profile.schoolId,
+        ownerSpaceId,
+        role: profile.isAdmin ? "admin" : "user",
+        mfaEnabled: Boolean(acc.mfa),
+        lastVerifiedAt: nowIso(),
+      },
+    };
+    saveMeta(updatedMeta);
+    verifiedSpace = ownerSpaceId;
+    return { ok: true };
+  } catch (error) {
+    const code = (error as { code?: number } | null)?.code;
+    if (code === 401 || code === 403) {
+      return { ok: false, reason: "unauthenticated", message: "请先登录云账号" };
+    }
+    return {
+      ok: false,
+      reason: "unauthenticated",
+      message: "请先登录云账号后再继续授权",
+    };
+  }
+}
+
 interface PreparedWebReview {
   token: string;
   mode: "unified" | "guest_only" | "account_only";
@@ -2599,18 +3169,26 @@ function questionRecord(question: StoredQuestion | QuestionItem) {
 
 function webFullBackupPayload(meta: WebGlobalMeta, space: WebSpaceStore): Bundle {
   const prefs = space.cloudPreferences;
-  const questions = prefs.questionBank ? space.questions : [];
-  const exams = prefs.questionBank ? Object.values(space.examSessions) : [];
+  const activeBanks = prefs.questionBank ? space.banks.filter((b) => !b.deletedAt) : [];
+  const activeBankIds = new Set(activeBanks.map((b) => b.id));
+  const questions = prefs.questionBank
+    ? space.questions.filter((q) => !q.deletedAt && activeBankIds.has(q.bankId))
+    : [];
+  const exams = prefs.questionBank
+    ? Object.values(space.examSessions).filter((e) => activeBankIds.has(e.summary.bankId))
+    : [];
   return {
     schemaVersion: 1,
     schoolId: meta.session?.schoolId ?? "",
     exportedAt: nowIso(),
     deviceId: meta.deviceId,
     questionBankIncluded: prefs.questionBank,
-    banks: prefs.questionBank ? space.banks : [],
+    banks: activeBanks,
     questions: questions.map(questionRecord),
     bankExamLinks: [],
-    learningEvents: prefs.questionBank ? space.learningEvents.map(eventRecord) : [],
+    learningEvents: prefs.questionBank
+      ? space.learningEvents.filter((ev) => activeBankIds.has(ev.bankId)).map(eventRecord)
+      : [],
     questionStates: questions.map(({ id, bankId, state }) => {
       const { isDue: _derived, ...stored } = state;
       return { ...stored, questionId: id, bankId };
@@ -3184,32 +3762,61 @@ export async function handleWebCommand<T>(
   const authorized = () => !!verifiedSpace && verifiedSpace === meta.activeOwnerSpaceId &&
     loadMeta().session?.ownerSpaceId === verifiedSpace;
   if (!publicCommand && !authorized()) return err("SESSION_EXPIRED", "请先登录云账号");
-  if (authorized()) {
-    await ensureSpaceLoaded(meta.activeOwnerSpaceId);
-    await ensureSpaceLoaded("local");
-  }
-  try {
-    if (authorized() && (command.startsWith("qb_") || [
-      "cloud_prepare_login_review", "cloud_apply_login_review", "cloud_sync_now",
-      "cloud_web_rollback", "cloud_execute_restore", "cloud_resolve_conflict",
-      "cloud_run_due_syncs", "cloud_clear_campus_category",
-    ].includes(command))) {
-      await ensureWebStudy();
-      if (!authorized()) return err("SESSION_EXPIRED", "请重新登录");
-      const current = loadSpace(meta.activeOwnerSpaceId);
-      if ((current.studyScheduleVersion ?? 0) < 2) {
-        migrateWebStudy(current);
-        saveSpace(meta.activeOwnerSpaceId, current);
-      }
+  const isLongNetworkCommand = [
+    "cloud_sync_now",
+    "cloud_execute_restore",
+    "cloud_preview_restore",
+    "cloud_resolve_conflict",
+    "cloud_prepare_login_review",
+    "cloud_apply_login_review",
+    "cloud_run_due_syncs",
+    "cloud_clear_campus_category",
+    "cloud_delete_account",
+    "cloud_get_status",
+    "cloud_login",
+    "cloud_logout",
+    "cloud_register_with_invite",
+  ].includes(command);
+
+  const execute = async (): Promise<ApiResponse<T> | null> => {
+    if (authorized()) {
+      await ensureSpaceLoaded(meta.activeOwnerSpaceId, !isLongNetworkCommand);
+      await ensureSpaceLoaded("local", !isLongNetworkCommand);
     }
-    if (!publicCommand && !authorized()) return err("SESSION_EXPIRED", "请重新登录");
-    return await handleWebCommandInner<T>(command, args);
-  } catch (error) {
-    if (!command.startsWith("cloud_")) throw error;
-    return err("INTERNAL_ERROR", error instanceof Error ? error.message : "无法完成操作，已保留本机数据");
-  } finally {
-    await flushSpaceWrites();
+    try {
+      if (authorized() && (command.startsWith("qb_") || [
+        "cloud_prepare_login_review", "cloud_apply_login_review", "cloud_sync_now",
+        "cloud_web_rollback", "cloud_execute_restore", "cloud_resolve_conflict",
+        "cloud_run_due_syncs", "cloud_clear_campus_category",
+      ].includes(command))) {
+        await ensureWebStudy();
+        if (!authorized()) return err("SESSION_EXPIRED", "请重新登录");
+        const current = loadSpace(meta.activeOwnerSpaceId);
+        if ((current.studyScheduleVersion ?? 0) < 2) {
+          migrateWebStudy(current);
+          saveSpace(meta.activeOwnerSpaceId, current);
+        }
+      }
+      if (!publicCommand && !authorized()) return err("SESSION_EXPIRED", "请重新登录");
+      const res = await handleWebCommandInner<T>(command, args);
+      await flushSpaceWrites();
+      return res;
+    } catch (error) {
+      if (error instanceof Error && error.message === "SPACE_VERSION_CONFLICT") {
+        await ensureSpaceLoaded(meta.activeOwnerSpaceId, true);
+        return err("VERSION_CONFLICT", "检测到其他浏览器标签页已修改数据，已刷新为最新状态，请重试本次操作");
+      }
+      if (!command.startsWith("cloud_")) throw error;
+      return err("INTERNAL_ERROR", error instanceof Error ? error.message : "无法完成操作，已保留本机数据");
+    } finally {
+      await flushSpaceWrites().catch(() => undefined);
+    }
+  };
+
+  if (authorized() && !isLongNetworkCommand) {
+    return await withSpaceLock(meta.activeOwnerSpaceId, execute);
   }
+  return await execute();
 }
 
 async function handleWebCommandInner<T>(
@@ -3765,14 +4372,17 @@ async function handleWebCommandInner<T>(
 
     case "qb_delete_bank": {
       const bankId = String(input.bankId ?? "");
-      const now = nowIso();
-      const bank = space.banks.find((b) => b.id === bankId);
-      if (bank) bank.deletedAt = now;
-      for (const q of space.questions) {
-        if (q.bankId === bankId) q.deletedAt = now;
+      space.banks = space.banks.filter((b) => b.id !== bankId);
+      space.questions = space.questions.filter((q) => q.bankId !== bankId);
+      space.learningEvents = space.learningEvents.filter((ev) => ev.bankId !== bankId);
+      for (const [key, session] of Object.entries(space.practiceSessions)) {
+        if (session.bankId === bankId) delete space.practiceSessions[key];
+      }
+      for (const [key, exam] of Object.entries(space.examSessions)) {
+        if (exam.summary.bankId === bankId) delete space.examSessions[key];
       }
       saveSpace(spaceId, space);
-      return ok(true as T, "已删除题库");
+      return ok(true as T, "已永久删除题库并清除本地题目与笔记");
     }
 
     case "qb_reset_bank_progress": {
@@ -3828,21 +4438,31 @@ async function handleWebCommandInner<T>(
       const bank = space.banks.find((b) => b.id === bankId);
       let q = req.id ? space.questions.find((x) => x.id === req.id) : undefined;
       if (q) {
+        const nextOptions = req.options ?? [];
+        const gradingChanged =
+          q.questionType !== req.questionType ||
+          q.stem !== req.stem ||
+          JSON.stringify(q.options) !== JSON.stringify(nextOptions) ||
+          JSON.stringify(q.answer) !== JSON.stringify(req.answer);
         q.questionType = req.questionType;
         q.typeLabel = req.typeLabel ?? "";
         q.chapter = req.chapter ?? "";
         q.section = req.section ?? "";
         q.stem = req.stem;
-        q.options = req.options ?? [];
+        q.options = nextOptions;
         q.answer = req.answer;
         q.explanation = req.explanation ?? null;
         q.userNote = req.userNote ?? q.userNote;
         q.fingerprint = normalizeFingerprint(req.stem, req.questionType);
+        if (gradingChanged) {
+          q.gradingRevision = (q.gradingRevision ?? 1) + 1;
+        }
         q.updatedAt = now;
       } else {
         q = {
           id: randomId("q"),
           bankId,
+          gradingRevision: 1,
           questionType: req.questionType,
           typeLabel: req.typeLabel ?? "",
           chapter: req.chapter ?? "",
@@ -4155,20 +4775,41 @@ async function handleWebCommandInner<T>(
       const req = input as unknown as ExamConfigInput;
       const bank = space.banks.find((b) => b.id === req.bankId && !b.deletedAt);
       if (!bank) return err("VALIDATION_ERROR", "题库不存在");
-      const pool = space.questions.filter((q) => q.bankId === bank.id && !q.deletedAt);
+      const chapterFilter = Array.isArray(req.chapters)
+        ? new Set(req.chapters.map((c) => String(c).trim()).filter(Boolean))
+        : new Set<string>();
+      const pool = space.questions.filter((q) => {
+        if (q.bankId !== bank.id || q.deletedAt) return false;
+        if (chapterFilter.size === 0) return true;
+        const ch = q.chapter.trim() || "未分章";
+        return chapterFilter.has(ch);
+      });
       const chosen: Array<{ q: StoredQuestion; score: number }> = [];
+      const chosenIds = new Set<string>();
       for (const rule of req.typeRules ?? []) {
-        const matching = pool
-          .filter(
-            (q) =>
-              (q.typeLabel || QUESTION_TYPE_LABELS[q.questionType]) === rule.typeLabel ||
-              q.questionType === rule.typeLabel
-          )
-          .sort(() => Math.random() - 0.5)
-          .slice(0, rule.count);
-        for (const q of matching) chosen.push({ q, score: rule.scorePerQuestion });
+        const count = Number(rule.count ?? 0);
+        if (!Number.isFinite(count) || count <= 0) continue;
+        const score = rule.scorePerQuestion > 0 ? rule.scorePerQuestion : 1;
+        const ruleLabel = String(rule.typeLabel ?? "").trim();
+        const matching = pool.filter(
+          (q) =>
+            !chosenIds.has(q.id) &&
+            ((q.typeLabel || QUESTION_TYPE_LABELS[q.questionType]) === ruleLabel ||
+              q.questionType === ruleLabel)
+        );
+        // Fisher-Yates 无偏洗牌
+        for (let i = matching.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const tmp = matching[i];
+          matching[i] = matching[j];
+          matching[j] = tmp;
+        }
+        for (const q of matching.slice(0, count)) {
+          chosenIds.add(q.id);
+          chosen.push({ q, score });
+        }
       }
-      if (chosen.length === 0) return err("EMPTY", "当前组卷规则未匹配到题目");
+      if (chosen.length === 0) return err("EMPTY", "当前组卷规则与章节范围内未匹配到题目");
       const examId = randomId("exam");
       const totalScore = chosen.reduce((s, x) => s + x.score, 0);
       const objectiveTotal = chosen
@@ -4198,6 +4839,7 @@ async function handleWebCommandInner<T>(
         items: chosen.map((c, idx) => ({
           itemOrder: idx + 1,
           maxScore: c.score,
+          gradingRevision: c.q.gradingRevision ?? 1,
           userAnswer: null,
           isFlagged: false,
           isCorrect: null,
@@ -4316,36 +4958,172 @@ async function handleWebCommandInner<T>(
       const req = input as unknown as ExportBankInput;
       const bank = space.banks.find((b) => b.id === req.bankId && !b.deletedAt);
       if (!bank) return err("VALIDATION_ERROR", "题库不存在");
-      const qs = space.questions.filter((q) => q.bankId === bank.id && !q.deletedAt);
-      const isJson = req.format === "json";
-      const content = isJson
-        ? JSON.stringify({ name: bank.name, questions: qs }, null, 2)
-        : qs
-            .map((q) =>
-              JSON.stringify({
-                t: q.questionType,
-                tl: q.typeLabel || undefined,
-                c: q.chapter,
-                s: q.section,
-                q: q.stem,
-                o: q.options.length ? q.options.map((o) => o.text) : undefined,
-                a: q.answer,
-                e: q.explanation ?? undefined,
+      const exportedAt = nowIso();
+      const format = req.format ?? "jsonl";
+      const activeQuestions = space.questions
+        .filter((q) => q.bankId === bank.id && !q.deletedAt)
+        .sort((a, b) => a.orderInBank - b.orderInBank || a.createdAt.localeCompare(b.createdAt));
+
+      const shortTypeTag = (qt: QuestionType): string => {
+        switch (qt) {
+          case "single_choice":
+            return "single";
+          case "multiple_choice":
+            return "multi";
+          case "true_false":
+            return "judge";
+          case "fill_blank":
+            return "blank";
+          default:
+            return "open";
+        }
+      };
+
+      const compactAnswer = (ans: QuestionAnswer): unknown => {
+        switch (ans.kind) {
+          case "single":
+            return ans.choice;
+          case "multiple":
+            return ans.choices;
+          case "true_false":
+            return ans.value;
+          case "fill_blank":
+            return ans.blanks;
+          case "text":
+            return ans.text;
+        }
+      };
+
+      const formatAnswerMd = (ans: QuestionAnswer): string => {
+        switch (ans.kind) {
+          case "single":
+            return ans.choice;
+          case "multiple":
+            return ans.choices.join("、");
+          case "true_false":
+            return ans.value ? "正确" : "错误";
+          case "fill_blank":
+            return ans.blanks
+              .map((slot, idx) => {
+                const first = slot[0] ?? "";
+                const alts = slot.slice(1).filter((s) => s && s !== first);
+                const body = alts.length ? `${first}（或 ${alts.join(" / ")}）` : first;
+                return ans.blanks.length > 1 ? `(${idx + 1}) ${body}` : body;
               })
-            )
-            .join("\n");
+              .join("；");
+          case "text":
+            return ans.text;
+        }
+      };
+
+      let exportedQuestions = activeQuestions;
+      let content = "";
+      let fileName = "";
+
+      if (format === "markdown_wrong") {
+        exportedQuestions = activeQuestions.filter((q) => q.state.isWrong);
+        if (exportedQuestions.length === 0) {
+          return err("EMPTY", "当前题库暂无错题可导出");
+        }
+        const lines: string[] = [
+          `# ${bank.name} · 错题本复盘卷`,
+          "",
+          `- 导出时间：${exportedAt}`,
+          `- 错题总数：${exportedQuestions.length} 题`,
+        ];
+        if (bank.targetExamDate) {
+          lines.push(`- 目标考试日：${bank.targetExamDate}`);
+        }
+        lines.push("", "---", "");
+        let lastChapter: string | null = null;
+        exportedQuestions.forEach((q, idx) => {
+          const chapterTitle = q.chapter.trim() || "未分章";
+          if (lastChapter !== chapterTitle) {
+            lines.push(`## ${chapterTitle}`, "");
+            lastChapter = chapterTitle;
+          }
+          const label = q.typeLabel.trim() || QUESTION_TYPE_LABELS[q.questionType];
+          const sectionSuffix = q.section.trim() ? ` · ${q.section.trim()}` : "";
+          const wrongCount = Math.max(1, q.state.wrongCount);
+          lines.push(`### ${idx + 1}. [${label}]${sectionSuffix}（错 ${wrongCount} 次）`, "");
+          lines.push(q.stem.trim(), "");
+          if (q.options.length > 0) {
+            for (const opt of q.options) {
+              lines.push(`- **${opt.key}**. ${opt.text}`);
+            }
+            lines.push("");
+          }
+          lines.push(`**参考答案**：${formatAnswerMd(q.answer)}`, "");
+          if (q.explanation?.trim()) {
+            lines.push(`> **解析**：${q.explanation.trim()}`, "");
+          }
+          if (q.userNote?.trim()) {
+            lines.push(`> **个人笔记**：${q.userNote.trim()}`, "");
+          }
+        });
+        content = lines.join("\n");
+        fileName = `${bank.name}-错题卷.md`;
+      } else if (format === "json") {
+        // 与原生 qb-core 保持一致的严格白名单共享格式，绝不泄露个人笔记、学习状态与内部 ID
+        content = JSON.stringify(
+          {
+            format: "superwzbc-question-bank-v3",
+            exportedAt,
+            bank: {
+              name: bank.name,
+              description: bank.description,
+              targetExamDate: bank.targetExamDate,
+            },
+            questions: exportedQuestions.map((q) => ({
+              type: q.questionType,
+              typeLabel: q.typeLabel,
+              chapter: q.chapter,
+              section: q.section,
+              stem: q.stem,
+              options: q.options,
+              answer: q.answer,
+              explanation: q.explanation,
+            })),
+          },
+          null,
+          2
+        );
+        fileName = `${bank.name}.json`;
+      } else {
+        content =
+          exportedQuestions
+            .map((q) => {
+              const row: Record<string, unknown> = {
+                t: shortTypeTag(q.questionType),
+              };
+              const defaultLabel = QUESTION_TYPE_LABELS[q.questionType];
+              if (q.typeLabel.trim() && q.typeLabel.trim() !== defaultLabel) {
+                row.tl = q.typeLabel.trim();
+              }
+              if (q.chapter.trim()) row.c = q.chapter.trim();
+              if (q.section.trim()) row.s = q.section.trim();
+              row.q = q.stem;
+              if (q.options.length) row.o = q.options.map((o) => o.text);
+              row.a = compactAnswer(q.answer);
+              if (q.explanation?.trim()) row.e = q.explanation.trim();
+              return JSON.stringify(row);
+            })
+            .join("\n") + (exportedQuestions.length ? "\n" : "");
+        fileName = `${bank.name}.jsonl`;
+      }
+
       const out: ExportBankResult = {
         bankName: bank.name,
-        fileName: `${bank.name}.${isJson ? "json" : "jsonl"}`,
+        fileName,
         filePath: "",
         bytes: new TextEncoder().encode(content).byteLength,
-        questionCount: qs.length,
+        questionCount: exportedQuestions.length,
         openedLocation: false,
         sharedViaSystem: false,
-        exportedAt: nowIso(),
+        exportedAt,
         content,
       };
-      return ok(out as T, `已导出 ${qs.length} 道题目`);
+      return ok(out as T, `已导出 ${exportedQuestions.length} 道题目`);
     }
 
     case "qb_get_bank_memory_analytics": {
@@ -4394,6 +5172,9 @@ async function handleWebCommandInner<T>(
         item.targetDate = req.targetDate;
         item.category = req.category ?? item.category;
         item.repeatRule = req.repeatRule ?? item.repeatRule;
+        if (req.startDate !== undefined) item.startDate = req.startDate || null;
+        if (req.includeStartDay !== undefined) item.includeStartDay = Boolean(req.includeStartDay);
+        if (req.sourceExamRef !== undefined) item.sourceExamRef = req.sourceExamRef ?? null;
         item.isPinned = req.isPinned ?? item.isPinned;
         item.note = req.note ?? null;
         item.updatedAt = now;
@@ -4458,13 +5239,13 @@ async function handleWebCommandInner<T>(
       const prefs = (args?.prefs ?? input) as CloudSyncScopePreferences;
       space.cloudPreferences = { ...createDefaultCloudSyncScope(), ...prefs };
       saveSpace(spaceId, space);
-      return handleWebCommand<T>("sync_center_get_snapshot");
+      return handleWebCommandInner<T>("sync_center_get_snapshot");
     }
 
     case "sync_center_clear_logs": {
       space.logs = [];
       saveSpace(spaceId, space);
-      return handleWebCommand<T>("sync_center_get_snapshot");
+      return handleWebCommandInner<T>("sync_center_get_snapshot");
     }
 
     case "system_clear_local_data": {
@@ -4487,26 +5268,109 @@ async function handleWebCommandInner<T>(
       saveMeta(meta);
 
       await flushSpaceWrites();
-      const stored = await idbListSpaces();
+      const stored = new Map<string, string>();
+      try {
+        for (const [id, raw] of await idbListSpaces()) {
+          stored.set(id, raw);
+        }
+      } catch {
+        // IndexedDB 不可用时继续通过内存与 localStorage 收集空间
+      }
+      for (const id of listLocalStorageSpaceIds()) {
+        if (!stored.has(id)) {
+          const raw = readStorage(`${SPACE_STORAGE_PREFIX}${id}`);
+          if (raw !== null) stored.set(id, raw);
+        }
+      }
       for (const [id, raw] of memorySpaces) {
         if (!stored.has(id)) stored.set(id, raw);
       }
-      const ids = new Set(stored.keys());
-      ids.add("local");
-      memorySpaces.clear();
-      for (const id of ids) {
-        const source = stored.has(id)
-          ? decodeWebSpace(stored.get(id)!)
-          : emptySpace();
-        saveSpace(id, clearWebSpaceData(source, includeQuestionBanks));
+
+      const preRestoreIds: string[] = [];
+      const dataSpaceIds = new Set<string>(["local"]);
+      for (const id of stored.keys()) {
+        if (id.endsWith(":pre_restore")) {
+          preRestoreIds.push(id);
+        } else {
+          dataSpaceIds.add(id);
+        }
       }
-      await flushSpaceWrites();
+
+      // 彻底清理全部恢复前旁路快照（整库快照可能含已要求清除的个人数据）
+      if (preRestoreIds.length > 0) {
+        try {
+          await idbDeleteSpaces(preRestoreIds);
+        } catch {
+          // 忽略 IDB 不可用，继续清理内存与 localStorage
+        }
+        for (const key of preRestoreIds) {
+          invalidateCachedSpace(key);
+          try {
+            window.localStorage?.removeItem(`${SPACE_STORAGE_PREFIX}${key}`);
+            window.localStorage?.removeItem(`${SPACE_REV_STORAGE_PREFIX}${key}`);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      memorySpaces.clear();
+      memorySpaceRevisions.clear();
+
+      if (includeQuestionBanks) {
+        const allToDelete = Array.from(dataSpaceIds);
+        try {
+          await idbDeleteSpaces(allToDelete);
+        } catch {
+          // 降级清理 localStorage
+        }
+        for (const id of allToDelete) {
+          invalidateCachedSpace(id);
+          try {
+            window.localStorage?.removeItem(`${SPACE_STORAGE_PREFIX}${id}`);
+            window.localStorage?.removeItem(`${SPACE_REV_STORAGE_PREFIX}${id}`);
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        const expectedCounts = new Map<string, { banks: number; questions: number }>();
+        for (const id of dataSpaceIds) {
+          const source = stored.has(id)
+            ? decodeWebSpace(stored.get(id)!)
+            : emptySpace();
+          const preserved = clearWebSpaceData(source, false);
+          preserved.localRevision = source.localRevision ?? 0;
+          expectedCounts.set(id, {
+            banks: preserved.banks.length,
+            questions: preserved.questions.length,
+          });
+          saveSpace(id, preserved, { skipCas: true });
+        }
+        await flushSpaceWrites();
+        // 读回校验已保留题库资产确实落盘（兼容 IndexedDB 与 localStorage 降级路径）
+        for (const [id, expected] of expectedCounts) {
+          if (expected.banks === 0 && expected.questions === 0) continue;
+          const verifiedRaw = await readAuthoritativeSpaceRaw(id);
+          if (!verifiedRaw) {
+            return err("INTERNAL_ERROR", "保留题库持久化校验失败，请检查浏览器存储权限后重试");
+          }
+          const verifiedSpace = decodeWebSpace(verifiedRaw);
+          if (
+            verifiedSpace.banks.length !== expected.banks ||
+            verifiedSpace.questions.length !== expected.questions
+          ) {
+            return err("INTERNAL_ERROR", "保留题库数量校验不一致，已中止清理确认");
+          }
+        }
+      }
+
       lockWeb();
       const result: ClearLocalDataResult = {
-        clearedDataFiles: ids.size,
+        clearedDataFiles: dataSpaceIds.size + preRestoreIds.length,
         clearedVaultFiles: hadSession ? 1 : 0,
-        clearedLogFiles: includeLogs ? ids.size : 0,
-        clearedCacheFiles: ids.size,
+        clearedLogFiles: includeLogs ? dataSpaceIds.size : 0,
+        clearedCacheFiles: dataSpaceIds.size + preRestoreIds.length,
         webviewCleared: true,
         webviewDeferredClear: false,
         questionBanksCleared: includeQuestionBanks,
@@ -4583,7 +5447,7 @@ async function handleWebCommandInner<T>(
         window.dispatchEvent(new Event("announcements-scope-changed"));
       }
       if (meta.session) lockWeb();
-      return handleWebCommand<T>("cloud_get_status", { refreshRemote: true });
+      return handleWebCommandInner<T>("cloud_get_status", { refreshRemote: true });
     }
 
     case "cloud_register_with_invite": {
@@ -4949,7 +5813,7 @@ async function handleWebCommandInner<T>(
         saveSpace("local", guest);
       }
       webReviewPreviews.delete(req.token);
-      return handleWebCommand<T>("cloud_get_status", { refreshRemote: false });
+      return handleWebCommandInner<T>("cloud_get_status", { refreshRemote: false });
     }
 
     case "cloud_prepare_logout": {
@@ -5007,7 +5871,7 @@ async function handleWebCommandInner<T>(
         // 隐私模式可能禁用 sessionStorage
       }
       window.dispatchEvent(new Event("web-login"));
-      return handleWebCommand<T>("cloud_get_status", { refreshRemote: false });
+      return handleWebCommandInner<T>("cloud_get_status", { refreshRemote: false });
     }
 
     case "cloud_logout": {
@@ -5050,7 +5914,7 @@ async function handleWebCommandInner<T>(
       meta.activeOwnerSpaceId = "local";
       saveMeta(meta);
       lockWeb();
-      return handleWebCommand<T>("cloud_get_status", { refreshRemote: false });
+      return handleWebCommandInner<T>("cloud_get_status", { refreshRemote: false });
     }
 
     case "cloud_claim_local_data": {
@@ -5099,7 +5963,7 @@ async function handleWebCommandInner<T>(
       };
       saveSpace(spaceId, space);
       saveSpace("local", emptySpace());
-      return handleWebCommand<T>("cloud_get_status", { refreshRemote: true });
+      return handleWebCommandInner<T>("cloud_get_status", { refreshRemote: true });
     }
 
     case "cloud_sync_now":
@@ -5125,10 +5989,13 @@ async function handleWebCommandInner<T>(
     case "cloud_resolve_conflict":
     case "cloud_preview_restore":
     case "cloud_execute_restore": {
-      const before = JSON.stringify(space);
+      await ensureSpaceLoaded(spaceId, true);
+      const freshSpace = verifiedSpace === spaceId ? loadSpace(spaceId) : emptySpace();
+      const before = JSON.stringify(freshSpace);
+      const beforeFingerprint = await computeWebSpaceFingerprint(freshSpace);
       const previewing = command === "cloud_preview_restore";
       const resolving = command === "cloud_resolve_conflict";
-      const conflict = resolving ? space.conflicts.find(item =>
+      const conflict = resolving ? freshSpace.conflicts.find(item =>
         item.conflictId === input.conflictId && item.status === "open") : undefined;
       if (resolving && !conflict) return err("VALIDATION_ERROR", "未找到对应同步冲突");
       const resolution = resolving ? String(input.resolution ?? "") : "";
@@ -5138,10 +6005,24 @@ async function handleWebCommandInner<T>(
       const expected = conflict ? parseBackupJson<{ serverVersion: number; manifestFileId: string }>(conflict.remoteJson) : null;
       const fileId = String(expected?.manifestFileId ?? args?.fileId ?? input.fileId ?? "");
       const mode = conflict ? (resolution === "keep_remote" ? "overwrite" : "copy") : String(input.mode ?? "copy");
-      const empty = !webHasAnyData(space);
+      const expectedLocalFp =
+        typeof input.expectedLocalStateFingerprint === "string" && input.expectedLocalStateFingerprint.trim()
+          ? input.expectedLocalStateFingerprint.trim()
+          : null;
+      if (!previewing && mode === "overwrite" && expectedLocalFp && expectedLocalFp !== beforeFingerprint) {
+        return err("VERSION_CONFLICT", "预览后本机数据已发生变化，请重新预览确认后再覆盖恢复");
+      }
+      const empty = !webHasAnyData(freshSpace);
+      const expectedEffectiveVersion =
+        typeof input.expectedEffectiveVersion === "number" && Number.isFinite(input.expectedEffectiveVersion)
+          ? input.expectedEffectiveVersion
+          : null;
       let bundle: Bundle;
       let version = 0;
       let latest = false;
+      let backupVersion: number | undefined;
+      let appendedProgressEventCount = 0;
+      let includesLatestProgress = false;
       if (!previewing) {
         if (!["latest", "overwrite", "copy"].includes(mode)) return err("VALIDATION_ERROR", "未知的恢复方式");
         if (!conflict && mode === "overwrite" && input.confirmedOverwrite !== true) return err("VALIDATION_ERROR", "覆盖恢复需要二次确认");
@@ -5152,7 +6033,7 @@ async function handleWebCommandInner<T>(
             (head.headVersion !== expected?.serverVersion || head.backupRefs[0].fileId !== fileId)) {
           if (webAuthorized(meta) && JSON.stringify(loadSpace(spaceId)) === before) {
             conflict.remoteJson = JSON.stringify({ serverVersion: head.headVersion, manifestFileId: head.backupRefs[0].fileId });
-            saveSpace(spaceId, space);
+            saveSpace(spaceId, freshSpace);
           }
           return err("VERSION_CONFLICT", "云端版本已变化，请重新核对后选择");
         }
@@ -5161,11 +6042,44 @@ async function handleWebCommandInner<T>(
         latest = head.backupRefs[0]?.fileId === fileId;
         if (mode === "latest" && (!empty || !latest)) return err("VERSION_CONFLICT", "本机数据或备份已变化，请先核对差异");
         version = latest ? head.headVersion : ref.version;
+        if (expectedEffectiveVersion !== null && expectedEffectiveVersion !== version) {
+          return err("VERSION_CONFLICT", "预览后云端备份或学习进度已更新，请重新预览确认后再恢复");
+        }
         bundle = await readWebBackup(meta, ref, version);
       } else {
+        const headCheck = await readWebHead(meta).catch(() => null);
+        const head = headCheck?.ok ? headCheck.data?.head : null;
+        const ref = head?.backupRefs.find((item) => item.fileId === fileId);
         const file = await downloadWebFile(meta, fileId);
         bundle = file.bundle;
         previewFile = { ...file, fileId, space: spaceId, expires: Date.now() + 600_000 };
+        if (head && ref) {
+          backupVersion = ref.version;
+          const isLatest = head.backupRefs[0]?.fileId === fileId;
+          version = isLatest ? head.headVersion : ref.version;
+          if (isLatest && version > ref.version) {
+            const baseIds = new Set<string>(
+              (Array.isArray(bundle.learningEvents) ? bundle.learningEvents : [])
+                .map((ev) => String((ev as { eventId?: unknown })?.eventId ?? ""))
+                .filter(Boolean)
+            );
+            try {
+              const extraEvents = await readWebEvents(meta, ref.version, version);
+              const merged = Array.isArray(bundle.learningEvents) ? [...bundle.learningEvents] : [];
+              for (const ev of extraEvents) {
+                if (ev?.eventId && !baseIds.has(ev.eventId)) {
+                  baseIds.add(ev.eventId);
+                  merged.push(ev);
+                  appendedProgressEventCount += 1;
+                }
+              }
+              bundle = { ...bundle, learningEvents: merged };
+              includesLatestProgress = true;
+            } catch {
+              // 拉取增量进度失败时仍返回基础备份预览并标记版本
+            }
+          }
+        }
       }
       const schoolId = String(bundle.schoolId ?? "");
       const banksArr = Array.isArray(bundle.banks) ? bundle.banks : [];
@@ -5199,6 +6113,15 @@ async function handleWebCommandInner<T>(
           navigationMobilePinned: extractWebNavPreview(bundle, NAV_MOBILE_PREF_KEY),
           navigationDesktopPinned: extractWebNavPreview(bundle, NAV_DESKTOP_PREF_KEY),
           schoolMatches,
+          localStateFingerprint: beforeFingerprint,
+          ...(backupVersion !== undefined
+            ? {
+                backupVersion,
+                effectiveVersion: version,
+                appendedProgressEventCount,
+                includesLatestProgress,
+              }
+            : {}),
         };
         return ok(preview as T, "备份校验通过");
       }
@@ -5209,93 +6132,96 @@ async function handleWebCommandInner<T>(
           `备份归属学校（${schoolId}）与当前应用（${SCHOOL_MANIFEST.schoolId}）不一致`
         );
       }
-      const applyPrefs = space.cloudPreferences.preferences;
-      let restored: { banks: number; questions: number; events: number; courses: number };
-      try {
-        restored = resolution === "keep_local" ? { banks: 0, questions: 0, events: 0, courses: 0 }
-          : restoreWebBundle(space, bundle, mode, applyPrefs);
-      } catch (error) {
-        return err(
-          "BACKUP_INVALID",
-          `备份结构无效：${error instanceof Error ? error.message : String(error)}`
-        );
-      }
-      if (restored.events) replayWebStudy(space);
-      if (conflict && resolution !== "keep_remote") {
-        const remote = emptySpace();
-        restoreWebBundle(remote, bundle, "overwrite", true);
-        replayWebStudy(remote);
-        const remoteIdx = await webIndex(meta, remote, true);
-        const nextIdx = retainWebKeys(
-          structuredClone(remoteIdx),
-          await webIndex(meta, space, true)
-        );
-        if (remoteIdx.preferences) {
-          nextIdx.preferences = { ...remoteIdx.preferences };
+      return await withSpaceLock(spaceId, async () => {
+        await ensureSpaceLoaded(spaceId, true);
+        const latestLocal = verifiedSpace === spaceId ? loadSpace(spaceId) : emptySpace();
+        if (!webAuthorized(meta) || JSON.stringify(latestLocal) !== before) {
+          return err("VERSION_CONFLICT", "恢复期间本机或其他标签页数据已变化，请重新预览");
         }
-        space.recordIndex = nextIdx;
-        space.cloudVersion = version;
-        space.lastPayloadHash = null;
-        delete space.pendingCommit;
-      } else if (latest && (empty || mode === "overwrite")) {
-        delete space.pendingCommit;
-        space.cloudVersion = version;
-        const includesStudy = bundle.questionBankIncluded === true ||
-          (bundle.questionBankIncluded !== false && !!(banksArr.length || questionsArr.length || eventsArr.length));
-        const restoredScope = {
-          ...space,
-          cloudPreferences: {
-            ...space.cloudPreferences,
-            questionBank: includesStudy,
-            preferences: applyPrefs && bundle.preferences != null,
-          },
-        };
-        space.recordIndex = await webIndex(meta, restoredScope);
-        space.lastPayloadHash = await webFullBackupFingerprint(meta, restoredScope);
-      } else {
-        space.lastPayloadHash = null;
-      }
-      if (!webAuthorized(meta) || JSON.stringify(loadSpace(spaceId)) !== before) {
-        return err("VERSION_CONFLICT", "恢复期间本机数据已变化，请重新预览");
-      }
-      if (mode === "overwrite") {
-        const key = spaceId + ":pre_restore";
+        const applyPrefs = latestLocal.cloudPreferences.preferences;
+        let restored: { banks: number; questions: number; events: number; courses: number };
         try {
+          restored = resolution === "keep_local" ? { banks: 0, questions: 0, events: 0, courses: 0 }
+            : restoreWebBundle(latestLocal, bundle, mode, applyPrefs);
+        } catch (error) {
+          return err(
+            "BACKUP_INVALID",
+            `备份结构无效：${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+        if (restored.events) replayWebStudy(latestLocal);
+        if (conflict && resolution !== "keep_remote") {
+          const remote = emptySpace();
+          restoreWebBundle(remote, bundle, "overwrite", true);
+          replayWebStudy(remote);
+          const remoteIdx = await webIndex(meta, remote, true);
+          const nextIdx = retainWebKeys(
+            structuredClone(remoteIdx),
+            await webIndex(meta, latestLocal, true)
+          );
+          if (remoteIdx.preferences) {
+            nextIdx.preferences = { ...remoteIdx.preferences };
+          }
+          latestLocal.recordIndex = nextIdx;
+          latestLocal.cloudVersion = version;
+          latestLocal.lastPayloadHash = null;
+          delete latestLocal.pendingCommit;
+        } else if (latest && (empty || mode === "overwrite")) {
+          delete latestLocal.pendingCommit;
+          latestLocal.cloudVersion = version;
+          const includesStudy = bundle.questionBankIncluded === true ||
+            (bundle.questionBankIncluded !== false && !!(banksArr.length || questionsArr.length || eventsArr.length));
+          const restoredScope = {
+            ...latestLocal,
+            cloudPreferences: {
+              ...latestLocal.cloudPreferences,
+              questionBank: includesStudy,
+              preferences: applyPrefs && bundle.preferences != null,
+            },
+          };
+          latestLocal.recordIndex = await webIndex(meta, restoredScope);
+          latestLocal.lastPayloadHash = await webFullBackupFingerprint(meta, restoredScope);
+        } else {
+          latestLocal.lastPayloadHash = null;
+        }
+        if (mode === "overwrite") {
+          const key = spaceId + ":pre_restore";
+          try {
+            await flushSpaceWrites();
+            if (typeof indexedDB === "undefined") writeStorage(SPACE_STORAGE_PREFIX + key, before);
+            else await idbSetSpace(key, before);
+            memorySpaces.set(key, before);
+          } catch {
+            return err("INTERNAL_ERROR", "无法保存安全快照，已取消覆盖恢复");
+          }
+        }
+        if (conflict) {
+          latestLocal.conflicts = latestLocal.conflicts.filter(c => c.entityType !== "cloud_snapshot");
+          appendLog(latestLocal, "cloud_sync", "conflict_resolve", "ok", `已解决同步冲突（云端 v${version}）`);
+          saveSpace(spaceId, latestLocal);
           await flushSpaceWrites();
-          if (typeof indexedDB === "undefined") writeStorage(SPACE_STORAGE_PREFIX + key, before);
-          else await idbSetSpace(key, before);
-          memorySpaces.set(key, before);
-        } catch {
-          return err("INTERNAL_ERROR", "无法保存安全快照，已取消覆盖恢复");
+          return ok(latestLocal.conflicts.filter(c => c.status === "open") as T, "冲突已处理，待传改动将在下次同步时提交");
         }
-        if (verifiedSpace !== spaceId || JSON.stringify(loadSpace(spaceId)) !== before) {
-          return err("VERSION_CONFLICT", "本机数据已变化，请重新预览");
-        }
-      }
-      if (conflict) {
-        space.conflicts = space.conflicts.filter(c => c.entityType !== "cloud_snapshot");
-        appendLog(space, "cloud_sync", "conflict_resolve", "ok", `已解决同步冲突（云端 v${version}）`);
-        saveSpace(spaceId, space);
-        return ok(space.conflicts.filter(c => c.status === "open") as T, "冲突已处理，待传改动将在下次同步时提交");
-      }
-      appendLog(
-        space,
-        "backup_restore",
-        mode,
-        "ok",
-        `网页端恢复完成（${restored.banks} 个题库、${restored.questions} 道题、${restored.events} 条学习事件）`
-      );
-      saveSpace(spaceId, space);
-      const res: ExecuteRestoreResult = {
-        mode,
-        safetyBackupPath: null,
-        restoredBanks: restored.banks,
-        restoredQuestions: restored.questions,
-        restoredEvents: restored.events,
-        restoredCourses: restored.courses,
-        verifiedOk: true,
-      };
-      return ok(res as T, "云端备份已恢复到浏览器本地空间");
+        appendLog(
+          latestLocal,
+          "backup_restore",
+          mode,
+          "ok",
+          `网页端恢复完成（${restored.banks} 个题库、${restored.questions} 道题、${restored.events} 条学习事件）`
+        );
+        saveSpace(spaceId, latestLocal);
+        await flushSpaceWrites();
+        const res: ExecuteRestoreResult = {
+          mode,
+          safetyBackupPath: null,
+          restoredBanks: restored.banks,
+          restoredQuestions: restored.questions,
+          restoredEvents: restored.events,
+          restoredCourses: restored.courses,
+          verifiedOk: true,
+        };
+        return ok(res as T, "云端备份已恢复到浏览器本地空间");
+      });
     }
 
     case "cloud_list_conflicts":
@@ -5321,7 +6247,7 @@ async function handleWebCommandInner<T>(
     case "cloud_delete_account": {
       const del = await callCoreApiFromWeb(meta.runtimeConfig, "DELETE", "/account/me", true);
       if (!del.ok) return del as ApiResponse<T>;
-      return handleWebCommand<T>("cloud_logout");
+      return handleWebCommandInner<T>("cloud_logout");
     }
 
     case "cloud_clear_campus_category": {

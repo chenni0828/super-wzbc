@@ -147,7 +147,15 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
       const res = await executeCloudRestore(
         preview.fileId,
         restoreMode,
-        restoreMode === "overwrite" && overwriteConfirmed
+        restoreMode === "overwrite" && overwriteConfirmed,
+        {
+          ...(restoreMode === "overwrite" && preview.localStateFingerprint
+            ? { expectedLocalStateFingerprint: preview.localStateFingerprint }
+            : {}),
+          ...(preview.effectiveVersion != null
+            ? { expectedEffectiveVersion: preview.effectiveVersion }
+            : {}),
+        }
       );
       if (res.ok && res.data) {
         setPreview(null);
@@ -327,7 +335,13 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
               导出时间：{preview.exportedAt.replace("T", " ").slice(0, 16)}
             </p>
             <div className="cloud-code-box tabular">
-              {`题库：${preview.bankCount} 个 · 题目：${preview.questionCount} 道\n学习事件：${preview.learningEventCount} 条 · 模拟考：${preview.examSessionCount} 场\n倒计时：${preview.countdownCount} 项 · 课表课程：${preview.scheduleCourseCount} 节\n考试安排：${preview.campusExamCount} 场 · 待办：${preview.taskCount} 条${
+              {`题库：${preview.bankCount} 个 · 题目：${preview.questionCount} 道\n学习事件：${preview.learningEventCount} 条${
+                preview.includesLatestProgress && (preview.appendedProgressEventCount ?? 0) > 0
+                  ? `（含 v${preview.backupVersion ?? "?"} 后续补录 ${preview.appendedProgressEventCount} 条，恢复至 v${preview.effectiveVersion ?? "?"}）`
+                  : preview.backupVersion != null
+                    ? `（恢复点 v${preview.backupVersion}）`
+                    : ""
+              } · 模拟考：${preview.examSessionCount} 场\n倒计时：${preview.countdownCount} 项 · 课表课程：${preview.scheduleCourseCount} 节\n考试安排：${preview.campusExamCount} 场 · 待办：${preview.taskCount} 条${
                 preview.navigationMobilePinned != null ||
                 preview.navigationDesktopPinned != null
                   ? `\n窄屏导航：${formatNavigationPinnedSummary(preview.navigationMobilePinned)}\n宽屏导航：${formatNavigationPinnedSummary(preview.navigationDesktopPinned)}${

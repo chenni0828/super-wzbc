@@ -507,14 +507,51 @@ pub fn apply_restore_bundle_with_options_on_tx(
 
     restore_exams(tx, bundle, &space, is_overwrite, &bank_id_map, &question_id_map)?;
 
-    // 重映射撤销事件的引用，防止副本撤销原题库中的作答。
+    // 重映射撤销事件的引用，防止副本撤销原题库中的作答；
+    // 独立副本恢复遇到冲突 ID 时，按原始因果顺序（occurredAt, eventId）分配单调递增的新 ID，
+    // 避免随机 ID 翻转同秒/同毫秒事件的重放顺序。
+    let mut ordered_event_indices: Vec<(i64, String, usize)> = bundle
+        .learning_events
+        .iter()
+        .enumerate()
+        .map(|(idx, ev)| {
+            let old = required(ev, "eventId")?.to_owned();
+            let ts_ms = ev["occurredAt"]
+                .as_str()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(i64::MAX);
+            Ok((ts_ms, old, idx))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    ordered_event_indices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let batch_nonce: u64 = rand::random();
     let mut events = IdMap::new();
-    for ev in &bundle.learning_events {
-        let old = required(ev, "eventId")?;
-        events.insert(old.to_owned(), target_id(tx, "qb_learning_events", "event_id", old, is_overwrite)?);
+    for (seq, (_, old, _)) in ordered_event_indices.iter().enumerate() {
+        let mapped = if !is_overwrite {
+            let exists = tx
+                .prepare_cached("SELECT 1 FROM qb_learning_events WHERE event_id = ?1")
+                .and_then(|mut s| s.exists([old.as_str()]))
+                .map_err(|e| format!("检查恢复学习事件冲突失败：{e}"))?;
+            if exists {
+                format!(
+                    "restored_{:016x}_{:06}_{:08x}",
+                    batch_nonce,
+                    seq,
+                    rand::random::<u32>()
+                )
+            } else {
+                old.clone()
+            }
+        } else {
+            old.clone()
+        };
+        events.insert(old.clone(), mapped);
     }
-    for ev in &bundle.learning_events {
-        let ev_id = &events[required(ev, "eventId")?];
+    for (_, old, idx) in &ordered_event_indices {
+        let ev = &bundle.learning_events[*idx];
+        let ev_id = &events[old.as_str()];
         let target = ev["targetEventId"].as_str().map(|v| events.get(v).map(String::as_str).unwrap_or(v));
         let orig_bid = ev["bankId"].as_str().unwrap_or_default();
         let orig_qid = ev["questionId"].as_str().unwrap_or_default();

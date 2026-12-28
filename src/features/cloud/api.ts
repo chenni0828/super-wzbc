@@ -238,6 +238,11 @@ export interface RestorePreview {
   navigationMobilePinned?: string[] | null;
   navigationDesktopPinned?: string[] | null;
   schoolMatches: boolean;
+  localStateFingerprint?: string;
+  backupVersion?: number;
+  effectiveVersion?: number;
+  appendedProgressEventCount?: number;
+  includesLatestProgress?: boolean;
 }
 
 export interface ExecuteRestoreResult {
@@ -588,11 +593,27 @@ export function previewCloudRestore(fileId: string): Promise<ApiResponse<Restore
 export async function executeCloudRestore(
   fileId: string,
   mode: "copy" | "overwrite" | "latest",
-  confirmedOverwrite = false
+  confirmedOverwrite = false,
+  options?: {
+    expectedLocalStateFingerprint?: string;
+    expectedEffectiveVersion?: number;
+  }
 ): Promise<ApiResponse<ExecuteRestoreResult>> {
   const res = await invokeBackend<ExecuteRestoreResult>(
     "cloud_execute_restore",
-    { input: { fileId, mode, confirmedOverwrite } },
+    {
+      input: {
+        fileId,
+        mode,
+        confirmedOverwrite,
+        ...(options?.expectedLocalStateFingerprint
+          ? { expectedLocalStateFingerprint: options.expectedLocalStateFingerprint }
+          : {}),
+        ...(options?.expectedEffectiveVersion != null
+          ? { expectedEffectiveVersion: options.expectedEffectiveVersion }
+          : {}),
+      },
+    },
     () => NOT_AVAILABLE()
   );
   if (res.ok && res.data?.verifiedOk) {

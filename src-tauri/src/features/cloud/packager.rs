@@ -239,7 +239,7 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
                         wrong_auto_resolve_streak, daily_new_limit, daily_plan_mode,
                         exam_finish_buffer_days, created_at, updated_at, revision, deleted_at,
                         official_item_id, official_version, official_content_sha256
-                 FROM qb_banks WHERE owner_space_id = ?1 ORDER BY id ASC",
+                 FROM qb_banks WHERE owner_space_id = ?1 AND deleted_at IS NULL ORDER BY id ASC",
             )
             .map_err(|e| format!("打包题库失败：{}", e))?;
         let rows = stmt
@@ -280,10 +280,13 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
 
         let mut q_stmt = conn
             .prepare(
-                "SELECT id, bank_id, grading_revision, question_type, type_label, chapter, section,
-                        order_in_bank, stem, options_json, answer_json, explanation, user_note,
-                        media_json, fingerprint, created_at, updated_at, revision, deleted_at
-                 FROM qb_questions WHERE owner_space_id = ?1 ORDER BY bank_id ASC, order_in_bank ASC, id ASC",
+                "SELECT q.id, q.bank_id, q.grading_revision, q.question_type, q.type_label, q.chapter, q.section,
+                        q.order_in_bank, q.stem, q.options_json, q.answer_json, q.explanation, q.user_note,
+                        q.media_json, q.fingerprint, q.created_at, q.updated_at, q.revision, q.deleted_at
+                 FROM qb_questions q
+                 JOIN qb_banks b ON b.id = q.bank_id AND b.owner_space_id = q.owner_space_id
+                 WHERE q.owner_space_id = ?1 AND q.deleted_at IS NULL AND b.deleted_at IS NULL
+                 ORDER BY q.bank_id ASC, q.order_in_bank ASC, q.id ASC",
             )
             .map_err(|e| format!("打包题目失败：{}", e))?;
         let q_rows = q_stmt
@@ -352,9 +355,12 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
 
         let mut ev_stmt = conn
             .prepare(
-                "SELECT event_id, device_id, bank_id, question_id, event_type, target_event_id,
-                        source_mode, rating, result, bool_value, occurred_at
-                 FROM qb_learning_events WHERE owner_space_id = ?1 ORDER BY occurred_at ASC, event_id ASC",
+                "SELECT e.event_id, e.device_id, e.bank_id, e.question_id, e.event_type, e.target_event_id,
+                        e.source_mode, e.rating, e.result, e.bool_value, e.occurred_at
+                 FROM qb_learning_events e
+                 JOIN qb_banks b ON b.id = e.bank_id AND b.owner_space_id = e.owner_space_id
+                 WHERE e.owner_space_id = ?1 AND b.deleted_at IS NULL
+                 ORDER BY e.occurred_at ASC, e.event_id ASC",
             )
             .map_err(|e| format!("打包学习事件失败：{}", e))?;
         let ev_rows = ev_stmt
@@ -380,10 +386,14 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
 
         let mut st_stmt = conn
             .prepare(
-                "SELECT question_id, bank_id, attempts_count, correct_count, wrong_count,
-                        consecutive_correct, is_wrong, is_favorite, last_result, last_answered_at,
-                        srs_stage, srs_ease, srs_interval_minutes, srs_due_at, wrong_reason
-                 FROM qb_question_states WHERE owner_space_id = ?1 ORDER BY question_id ASC",
+                "SELECT s.question_id, s.bank_id, s.attempts_count, s.correct_count, s.wrong_count,
+                        s.consecutive_correct, s.is_wrong, s.is_favorite, s.last_result, s.last_answered_at,
+                        s.srs_stage, s.srs_ease, s.srs_interval_minutes, s.srs_due_at, s.wrong_reason
+                 FROM qb_question_states s
+                 JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = s.owner_space_id
+                 JOIN qb_banks b ON b.id = s.bank_id AND b.owner_space_id = s.owner_space_id
+                 WHERE s.owner_space_id = ?1 AND q.deleted_at IS NULL AND b.deleted_at IS NULL
+                 ORDER BY s.question_id ASC",
             )
             .map_err(|e| e.to_string())?;
         let st_rows = st_stmt
@@ -413,10 +423,13 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
 
         let mut es_stmt = conn
             .prepare(
-                "SELECT id, bank_id, title, duration_minutes, total_score, earned_score,
-                        config_json, status, started_at, submitted_at, elapsed_seconds,
-                        writer_device_id, revision, updated_at, deleted_at
-                 FROM qb_exam_sessions WHERE owner_space_id = ?1 ORDER BY id ASC",
+                "SELECT s.id, s.bank_id, s.title, s.duration_minutes, s.total_score, s.earned_score,
+                        s.config_json, s.status, s.started_at, s.submitted_at, s.elapsed_seconds,
+                        s.writer_device_id, s.revision, s.updated_at, s.deleted_at
+                 FROM qb_exam_sessions s
+                 JOIN qb_banks b ON b.id = s.bank_id AND b.owner_space_id = s.owner_space_id
+                 WHERE s.owner_space_id = ?1 AND s.deleted_at IS NULL AND b.deleted_at IS NULL
+                 ORDER BY s.id ASC",
             )
             .map_err(|e| e.to_string())?;
         let es_rows = es_stmt
@@ -452,7 +465,9 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
                         i.options_json, i.answer_json, i.explanation, i.created_at, i.updated_at, i.type_label
                  FROM qb_exam_items i
                  JOIN qb_exam_sessions s ON s.id = i.exam_id
-                 WHERE s.owner_space_id = ?1 ORDER BY i.exam_id ASC, i.item_order ASC",
+                 JOIN qb_banks b ON b.id = s.bank_id AND b.owner_space_id = s.owner_space_id
+                 WHERE s.owner_space_id = ?1 AND s.deleted_at IS NULL AND b.deleted_at IS NULL
+                 ORDER BY i.exam_id ASC, i.item_order ASC",
             )
             .map_err(|e| e.to_string())?;
         let ei_rows = ei_stmt
@@ -1269,9 +1284,113 @@ pub fn decode_and_verify_backup(
         navigation_mobile_pinned: extract_nav_preview(NAV_MOBILE_PREF_KEY),
         navigation_desktop_pinned: extract_nav_preview(NAV_DESKTOP_PREF_KEY),
         school_matches: &bundle.school_id == current_school,
+        local_state_fingerprint: None,
+        backup_version: None,
+        effective_version: None,
+        appended_progress_event_count: None,
+        includes_latest_progress: None,
     };
 
     Ok((bundle, preview))
+}
+
+pub const PRE_RESTORE_BACKUP_PREFIX: &str = "superwzbc_v3.pre_restore_";
+pub const PRE_RESTORE_BACKUP_SUFFIX: &str = ".db.bak";
+const MAX_PRE_RESTORE_BACKUPS: usize = 2;
+
+fn is_pre_restore_primary_backup(name: &str) -> bool {
+    name.starts_with(PRE_RESTORE_BACKUP_PREFIX) && name.ends_with(PRE_RESTORE_BACKUP_SUFFIX)
+}
+
+fn is_pre_restore_backup_artifact(name: &str) -> bool {
+    name.starts_with(PRE_RESTORE_BACKUP_PREFIX)
+        && (name.ends_with(PRE_RESTORE_BACKUP_SUFFIX)
+            || name.ends_with(".db.bak-wal")
+            || name.ends_with(".db.bak-shm"))
+}
+
+fn remove_pre_restore_artifact_with_sidecars(path: &Path) -> Result<usize, String> {
+    let mut removed = 0usize;
+    if path.exists() {
+        std::fs::remove_file(path)
+            .map_err(|e| format!("删除恢复前安全副本失败（{}）：{}", path.display(), e))?;
+        removed += 1;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = path.with_file_name(format!("{}{}", name, suffix));
+            if sidecar.exists() {
+                std::fs::remove_file(&sidecar).map_err(|e| {
+                    format!("删除恢复前安全副本伴随文件失败（{}）：{}", sidecar.display(), e)
+                })?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// 滚动裁剪超过保留上限的历史恢复前安全副本，按时间戳保留最新 `keep` 份。
+pub fn prune_old_pre_restore_snapshots(data_dir: &Path, keep: usize) -> Result<usize, String> {
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return Ok(0);
+    };
+    let mut backups: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_str()?.to_string();
+            if is_pre_restore_primary_backup(&name) {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    backups.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut removed = 0usize;
+    for (_, path) in backups.into_iter().skip(keep) {
+        removed += remove_pre_restore_artifact_with_sidecars(&path)?;
+    }
+    Ok(removed)
+}
+
+/// 清除数据目录下全部恢复前安全副本（`.db.bak` 及伴随 `-wal`/`-shm`），失败时显式报错。
+pub fn clear_pre_restore_safety_snapshots(data_dir: &Path) -> Result<usize, String> {
+    let entries = match std::fs::read_dir(data_dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(format!("读取数据目录安全副本失败：{}", err)),
+    };
+    let mut removed = 0usize;
+    let mut errors = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_pre_restore_backup_artifact(name) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => errors.push(format!("{} ({})", name, err)),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "未能彻底清除恢复前安全副本：{}",
+            errors.join("；")
+        ));
+    }
+    Ok(removed)
 }
 
 /// 由恢复事务持有写锁时，通过独立读连接复制一致性快照，包含尚未 checkpoint 的 WAL。
@@ -1280,12 +1399,19 @@ pub fn create_pre_restore_safety_snapshot(db_path: Option<&Path>) -> Result<Opti
         return Ok(None);
     };
     let ts = crate::shared::time::now_shanghai_ms();
-    let backup_path = path.with_file_name(format!("superwzbc_v3.pre_restore_{}.db.bak", ts));
+    let backup_path = path.with_file_name(format!(
+        "{}{}{}",
+        PRE_RESTORE_BACKUP_PREFIX, ts, PRE_RESTORE_BACKUP_SUFFIX
+    ));
     let dest = backup_path.to_str().ok_or("备份目录名无法解析")?;
     let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("打开恢复前快照源库失败：{e}"))?;
-    source.execute("VACUUM INTO ?1", [dest])
+    source
+        .execute("VACUUM INTO ?1", [dest])
         .map_err(|e| format!("创建恢复前本机安全副本失败：{e}"))?;
+    if let Some(parent) = path.parent() {
+        let _ = prune_old_pre_restore_snapshots(parent, MAX_PRE_RESTORE_BACKUPS);
+    }
     Ok(Some(dest.to_string()))
 }
 

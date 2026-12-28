@@ -169,6 +169,95 @@ fn has_claimable_guest_data(conn: &Connection) -> Result<bool, String> {
     ).map_err(|e| e.to_string())
 }
 
+fn load_eligible_progress_events_on_conn(
+    conn: &Connection,
+    space: &str,
+    saved_index: Option<&delta::RecordIndex>,
+    limit: usize,
+) -> Result<(Vec<Value>, Vec<String>, usize), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT event_id, device_id, bank_id, question_id, event_type,
+                    target_event_id, source_mode, rating, result, bool_value, occurred_at
+             FROM qb_learning_events
+             WHERE owner_space_id = ?1 AND synced_batch_id IS NULL
+             ORDER BY occurred_at ASC, event_id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut events = Vec::new();
+    let mut event_ids = Vec::new();
+    let mut deferred_count = 0usize;
+    let rows = stmt
+        .query_map([space], |r| {
+            let id = r.get::<_, String>(0)?;
+            let device_id = r.get::<_, String>(1)?;
+            let bank_id = r.get::<_, String>(2)?;
+            let question_id = r.get::<_, String>(3)?;
+            let event_type = r.get::<_, String>(4)?;
+            let target_event_id = r.get::<_, Option<String>>(5)?;
+            let source_mode = r.get::<_, Option<String>>(6)?;
+            let rating = r.get::<_, Option<i64>>(7)?;
+            let result = r.get::<_, Option<String>>(8)?;
+            let bool_value = r.get::<_, Option<i64>>(9)?.map(|v| v != 0);
+            let occurred_at = r.get::<_, String>(10)?;
+            Ok((
+                id,
+                device_id,
+                bank_id,
+                question_id,
+                event_type,
+                target_event_id,
+                source_mode,
+                rating,
+                result,
+                bool_value,
+                occurred_at,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+
+    for row in rows {
+        let (
+            id,
+            device_id,
+            bank_id,
+            question_id,
+            event_type,
+            target_event_id,
+            source_mode,
+            rating,
+            result,
+            bool_value,
+            occurred_at,
+        ) = row.map_err(|e| e.to_string())?;
+
+        if let Some(index) = saved_index {
+            if !delta::event_has_synced_question(index, &bank_id, &question_id, &event_type) {
+                deferred_count += 1;
+                continue;
+            }
+        }
+        event_ids.push(id.clone());
+        events.push(json!({
+            "eventId": id,
+            "deviceId": device_id,
+            "bankId": bank_id,
+            "questionId": question_id,
+            "eventType": event_type,
+            "targetEventId": target_event_id,
+            "sourceMode": source_mode,
+            "rating": rating,
+            "result": result,
+            "boolValue": bool_value,
+            "occurredAt": occurred_at,
+        }));
+        if event_ids.len() >= limit {
+            break;
+        }
+    }
+    Ok((events, event_ids, deferred_count))
+}
+
 fn filter_synced_progress(
     index: &delta::RecordIndex,
     payload_val: &mut Value,
@@ -779,43 +868,12 @@ async fn submit_changes(
                 let saved_index = delta::load(conn, &space)?;
 
                 if lane == "progress_events" {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT event_id, device_id, bank_id, question_id, event_type,
-                                    target_event_id, source_mode, rating, result, bool_value, occurred_at
-                             FROM qb_learning_events
-                             WHERE owner_space_id = ?1 AND synced_batch_id IS NULL
-                             ORDER BY occurred_at ASC, event_id ASC LIMIT 500",
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let mut events = Vec::new();
-                    let mut event_ids = Vec::new();
-                    for r in stmt
-                        .query_map([&space], |r| {
-                            let id = r.get::<_, String>(0)?;
-                            Ok((
-                                id.clone(),
-                                json!({
-                                    "eventId": id,
-                                    "deviceId": r.get::<_, String>(1)?,
-                                    "bankId": r.get::<_, String>(2)?,
-                                    "questionId": r.get::<_, String>(3)?,
-                                    "eventType": r.get::<_, String>(4)?,
-                                    "targetEventId": r.get::<_, Option<String>>(5)?,
-                                    "sourceMode": r.get::<_, Option<String>>(6)?,
-                                    "rating": r.get::<_, Option<i64>>(7)?,
-                                    "result": r.get::<_, Option<String>>(8)?,
-                                    "boolValue": r.get::<_, Option<i64>>(9)?.map(|v| v != 0),
-                                    "occurredAt": r.get::<_, String>(10)?,
-                                }),
-                            ))
-                        })
-                        .map_err(|e| e.to_string())?
-                    {
-                        let (eid, val) = r.map_err(|e| e.to_string())?;
-                        event_ids.push(eid);
-                        events.push(val);
-                    }
+                    let (events, event_ids, deferred_count) = load_eligible_progress_events_on_conn(
+                        conn,
+                        &space,
+                        saved_index.as_ref(),
+                        500,
+                    )?;
                     let payload = json!({
                         "kind": "progress_events",
                         "schemaVersion": 1,
@@ -836,6 +894,7 @@ async fn submit_changes(
                         payload,
                         None,
                         event_ids,
+                        deferred_count,
                         prefs,
                     ))
                 } else {
@@ -854,6 +913,7 @@ async fn submit_changes(
                         payload,
                         mcp_snap,
                         Vec::<String>::new(),
+                        0usize,
                         prefs,
                     ))
                 }
@@ -873,6 +933,7 @@ async fn submit_changes(
         payload_val,
         mcp_snap,
         mut event_ids,
+        mut deferred_progress_count,
         prefs,
     ) = match prep {
         Ok(v) => v,
@@ -903,6 +964,23 @@ async fn submit_changes(
                 ApiResponse::validation_error("请先执行一次普通同步以确认云端题库基线")
             };
         };
+        if event_ids.is_empty() && deferred_progress_count > 0 {
+            return if automatic {
+                skipped_sync(
+                    lane,
+                    local_version,
+                    &format!(
+                        "有 {} 条新增题库/题目的学习记录等待普通同步一并上传",
+                        deferred_progress_count
+                    ),
+                )
+            } else {
+                ApiResponse::validation_error(format!(
+                    "有 {} 条新增题库或题目的学习记录尚未同步到云端，请先执行一次普通同步，再单独同步学习进度",
+                    deferred_progress_count
+                ))
+            };
+        }
         let has_eligible = payload_val["events"].as_array().into_iter().flatten().any(|ev| {
             delta::event_has_synced_question(
                 index,
@@ -1038,48 +1116,62 @@ async fn submit_changes(
         }
     }
 
-    // 补记回执或拉取其他设备的事件后，原队列中可能有部分事件已经得到确认。
+    // 补记回执或拉取其他设备的事件后，用最新索引重新流式筛选可同步的学习事件，避免队列饥饿。
     if lane == "progress_events" && prepared_version < effective_version && remote_head_version == effective_version {
         let current = space.clone();
-        let ids = json!(event_ids).to_string();
-        let still_pending = state.db.read(move |conn| {
-            let mut stmt = conn.prepare("SELECT event_id FROM qb_learning_events
-                WHERE owner_space_id=?1 AND synced_batch_id IS NULL
-                AND event_id IN (SELECT value FROM json_each(?2))").map_err(|e| e.to_string())?;
-            let rows = stmt.query_map(params![current, ids], |r| r.get::<_, String>(0))
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<std::collections::HashSet<_>, _>>().map_err(|e| e.to_string())
-        }).await;
-        let pending = match still_pending {
-            Ok(ids) => ids,
+        let reloaded = state
+            .db
+            .read(move |conn| {
+                let index = delta::load(conn, &current)?;
+                let (events, ids, deferred) =
+                    load_eligible_progress_events_on_conn(conn, &current, index.as_ref(), 500)?;
+                Ok((index, events, ids, deferred))
+            })
+            .await;
+        match reloaded {
+            Ok((index, events, ids, deferred)) => {
+                saved_index = index;
+                event_ids = ids;
+                deferred_progress_count = deferred;
+                payload_val["events"] = Value::Array(events);
+            }
             Err(e) => return ApiResponse::internal_error(e),
-        };
-        event_ids.retain(|id| pending.contains(id));
-        if let Some(events) = payload_val["events"].as_array_mut() {
-            events.retain(|ev| ev["eventId"].as_str().is_some_and(|id| pending.contains(id)));
         }
-        // 进度拉取时数据库内的索引已一起更新，保留所有已确认的远端事件。
-        let current = space.clone();
-        saved_index = match state.db.read(move |conn| delta::load(conn, &current)).await {
-            Ok(index) => index,
-            Err(e) => return ApiResponse::internal_error(e),
-        };
     }
-    if lane == "progress_events" && remote_head_version == effective_version && !event_ids.is_empty() {
-        let Some(index) = &saved_index else {
+    if lane == "progress_events" && remote_head_version == effective_version {
+        if event_ids.is_empty() && deferred_progress_count > 0 {
             return if automatic {
-                skipped_sync(lane, effective_version, "更新后请先手动执行一次普通同步")
+                skipped_sync(
+                    lane,
+                    effective_version,
+                    &format!(
+                        "有 {} 条新增题库/题目的学习记录等待普通同步一并上传",
+                        deferred_progress_count
+                    ),
+                )
             } else {
-                ApiResponse::validation_error("请先执行一次普通同步以确认云端题库基线")
+                ApiResponse::validation_error(format!(
+                    "有 {} 条新增题库或题目的学习记录尚未同步到云端，请先执行一次普通同步，再单独同步学习进度",
+                    deferred_progress_count
+                ))
             };
-        };
-        filter_synced_progress(index, &mut payload_val, &mut event_ids);
-        if event_ids.is_empty() {
-            return if automatic {
-                skipped_sync(lane, effective_version, "新增题库或题目尚未同步，等待普通同步一并上传")
-            } else {
-                ApiResponse::validation_error("新增的题库或题目尚未同步到云端，请先执行一次普通同步，再单独同步学习进度")
+        }
+        if !event_ids.is_empty() {
+            let Some(index) = &saved_index else {
+                return if automatic {
+                    skipped_sync(lane, effective_version, "更新后请先手动执行一次普通同步")
+                } else {
+                    ApiResponse::validation_error("请先执行一次普通同步以确认云端题库基线")
+                };
             };
+            filter_synced_progress(index, &mut payload_val, &mut event_ids);
+            if event_ids.is_empty() {
+                return if automatic {
+                    skipped_sync(lane, effective_version, "新增题库或题目尚未同步，等待普通同步一并上传")
+                } else {
+                    ApiResponse::validation_error("新增的题库或题目尚未同步到云端，请先执行一次普通同步，再单独同步学习进度")
+                };
+            }
         }
     }
     if remote_head_version != effective_version || (lane == "progress_events" && event_ids.is_empty()) {
@@ -1524,20 +1616,28 @@ pub async fn resolve_conflict(
     ) {
         return ApiResponse::validation_error("无效的冲突解决策略");
     }
+    let _op = state.cloud_operation.lock().await;
 
     let conflict_info = match state
         .db
         .read({
             let cid = input.conflict_id.clone();
             move |conn| {
-                conn.query_row(
-                    "SELECT owner_space_id, remote_json FROM sync_conflicts
-                     WHERE conflict_id = ?1 AND owner_space_id = ?2 AND status = 'open'",
-                    params![cid, active_owner_space_id(conn)?],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
-                )
-                .optional()
-                .map_err(|e| e.to_string())
+                let space = active_owner_space_id(conn)?;
+                let remote_json = conn
+                    .query_row(
+                        "SELECT remote_json FROM sync_conflicts
+                         WHERE conflict_id = ?1 AND owner_space_id = ?2 AND status = 'open'",
+                        params![cid, &space],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let Some(remote_json) = remote_json else {
+                    return Ok(None);
+                };
+                let fp = compute_local_space_fingerprint_on_conn(conn, &space)?;
+                Ok(Some((space, remote_json, fp)))
             }
         })
         .await
@@ -1547,7 +1647,7 @@ pub async fn resolve_conflict(
         Err(e) => return ApiResponse::internal_error(e),
     };
 
-    let (space, remote_json_opt) = conflict_info;
+    let (space, remote_json_opt, pre_download_fp) = conflict_info;
     let remote = remote_json_opt.as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null);
     let status = get_status(state, true).await;
@@ -1579,16 +1679,22 @@ pub async fn resolve_conflict(
     };
     let resolution = input.resolution;
     let overwrite = resolution == "keep_remote";
-    let safety = if overwrite {
-        match create_pre_restore_safety_snapshot(state.db.path()) {
-            Ok(value) => value,
-            Err(e) => return ApiResponse::internal_error(e),
-        }
-    } else { None };
+    let db_path = state.db.path().map(std::path::Path::to_path_buf);
     if let Err(e) = state.db.write_tx(move |tx| {
         if active_owner_space_id(tx)? != space {
             return Err("账号已切换，请重新核对冲突".into());
         }
+        if overwrite {
+            let current_fp = compute_local_space_fingerprint_on_conn(tx, &space)?;
+            if current_fp != pre_download_fp {
+                return Err("VERSION_CONFLICT:处理冲突期间本机数据已变化，已取消覆盖，请重新核对后选择".into());
+            }
+        }
+        let safety = if overwrite {
+            create_pre_restore_safety_snapshot(db_path.as_deref())?
+        } else {
+            None
+        };
         if resolution != "keep_local" {
             let mode = if overwrite { "overwrite" } else { "copy" };
             let sync_prefs = load_cloud_preferences_on_conn(tx)?;
@@ -1613,6 +1719,9 @@ pub async fn resolve_conflict(
             &format!("已解决同步冲突（{label}，云端 v{version}）"))?;
         Ok(())
     }).await {
+        if let Some(msg) = e.strip_prefix("VERSION_CONFLICT:") {
+            return ApiResponse::err(ApiCode::VersionConflict, msg.to_string());
+        }
         return ApiResponse::internal_error(e);
     }
 
@@ -1724,13 +1833,119 @@ pub(super) async fn verified_bundle(
     Ok(bundle)
 }
 
+pub(super) fn compute_local_space_fingerprint_on_conn(
+    conn: &Connection,
+    space: &str,
+) -> Result<String, String> {
+    let all_prefs = crate::features::sync_center::models::CloudSyncScopePreferences {
+        cloud_sync_enabled: true,
+        auto_nightly_sync: false,
+        auto_progress_sync: false,
+        question_bank: true,
+        schedule: true,
+        exams: true,
+        tasks: true,
+        electricity_summary: true,
+        library_seat_summary: true,
+        preferences: true,
+    };
+    let bundle = build_full_whitelist_bundle_on_conn(conn, &all_prefs)?;
+    let bundle_val = serde_json::to_value(&bundle).map_err(|e| e.to_string())?;
+    let bundle_fp = delta::fingerprint(&bundle_val);
+    let (practice_count, practice_latest): (i64, Option<String>) = conn
+        .query_row(
+            "SELECT COUNT(*), MAX(updated_at) FROM qb_practice_sessions WHERE owner_space_id = ?1",
+            [space],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(super::packager::hex_sha256(
+        format!(
+            "{}:{}:{}:{}",
+            space,
+            bundle_fp,
+            practice_count,
+            practice_latest.unwrap_or_default()
+        )
+        .as_bytes(),
+    ))
+}
+
 pub async fn preview_restore(state: &AppState, file_id: String) -> ApiResponse<RestorePreview> {
+    let local_fp = match state
+        .db
+        .read(|conn| {
+            let space = active_owner_space_id(conn)?;
+            compute_local_space_fingerprint_on_conn(conn, &space)
+        })
+        .await
+    {
+        Ok(fp) => Some(fp),
+        Err(e) => return ApiResponse::internal_error(e),
+    };
+    let status = get_status(state, true).await;
+    let overview = status.data;
     let (b64, sha) = match download_backup_payload(state, &file_id).await {
         Ok(v) => v,
         Err(err) => return ApiResponse::err(err.code, err.message),
     };
     match decode_and_verify_backup(&file_id, &b64, sha.as_deref()) {
-        Ok((_bundle, preview)) => {
+        Ok((bundle, mut preview)) => {
+            preview.local_state_fingerprint = local_fp;
+            if let Some(ref ov) = overview {
+                if let Some(backup) = ov.backups.iter().find(|b| b.file_id == file_id) {
+                    let is_latest = ov
+                        .backups
+                        .iter()
+                        .max_by_key(|item| item.version)
+                        .is_some_and(|item| item.file_id == file_id);
+                    let effective_version = if is_latest {
+                        ov.remote_cloud_version.unwrap_or(backup.version).max(backup.version)
+                    } else {
+                        backup.version
+                    };
+                    let mut appended = 0usize;
+                    if is_latest && effective_version > backup.version {
+                        if let (Some(secret), Ok(client)) =
+                            (load_session_secret(state), CloudHttpClient::new())
+                        {
+                            if let Ok(batches) = super::progress::fetch_progress(
+                                &client,
+                                &ov.runtime_config,
+                                &secret,
+                                &bundle.school_id,
+                                backup.version,
+                            )
+                            .await
+                            {
+                                let mut ids: std::collections::HashSet<String> = bundle
+                                    .learning_events
+                                    .iter()
+                                    .filter_map(|e| e["eventId"].as_str().map(str::to_owned))
+                                    .collect();
+                                for (_, _, payload) in batches {
+                                    for event in
+                                        payload["events"].as_array().into_iter().flatten()
+                                    {
+                                        if let Some(id) =
+                                            event["eventId"].as_str().filter(|s| !s.is_empty())
+                                        {
+                                            if ids.insert(id.to_owned()) {
+                                                appended += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    preview.backup_version = Some(backup.version);
+                    preview.effective_version = Some(effective_version);
+                    preview.appended_progress_event_count = Some(appended);
+                    preview.includes_latest_progress = Some(is_latest && effective_version > backup.version);
+                    preview.learning_event_count = preview.learning_event_count.saturating_add(appended);
+                }
+            }
             if let (Ok(mut cache), Some(sha)) = (PREVIEW_FILE.lock(), sha) {
                 *cache = Some(PreviewFile { file_id, sha, encoded: b64,
                     expires: Instant::now() + Duration::from_secs(600) });
@@ -1784,10 +1999,42 @@ pub async fn execute_restore(
         return ApiResponse::validation_error("未知的恢复方式");
     };
 
+    let _op = state.cloud_operation.lock().await;
+    let (pre_space, pre_download_fp) = match state
+        .db
+        .read(|conn| {
+            let space = active_owner_space_id(conn)?;
+            let fp = compute_local_space_fingerprint_on_conn(conn, &space)?;
+            Ok((space, fp))
+        })
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return ApiResponse::internal_error(e),
+    };
+    if mode == "overwrite" {
+        if let Some(expected_fp) = input
+            .expected_local_state_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if expected_fp != pre_download_fp {
+                return ApiResponse::err(
+                    ApiCode::VersionConflict,
+                    "预览后本机数据已发生变化，请重新预览确认后再覆盖恢复",
+                );
+            }
+        }
+    }
+
     let status = get_status(state, true).await;
     let Some(overview) = status.data else {
         return ApiResponse::err(status.code, status.message);
     };
+    if overview.active_owner_space_id != pre_space {
+        return ApiResponse::session_expired("恢复期间账号已切换，请重新预览");
+    }
     let Some(backup) = overview.backups.iter().find(|b| b.file_id == input.file_id) else {
         return ApiResponse::backup_invalid("无法核对所选云端备份，请刷新备份列表");
     };
@@ -1802,15 +2049,20 @@ pub async fn execute_restore(
         };
         version
     } else { backup.version };
+    if let Some(expected_ver) = input.expected_effective_version {
+        if expected_ver != version {
+            return ApiResponse::err(
+                ApiCode::VersionConflict,
+                "预览后云端备份或学习进度已更新，请重新预览确认后再恢复",
+            );
+        }
+    }
     let bundle = match verified_bundle(state, &overview, backup, version).await {
         Ok(bundle) => bundle,
         Err(error) => return ApiResponse::err(error.code, error.message),
     };
     let space = overview.active_owner_space_id;
-    let safety_path = match create_pre_restore_safety_snapshot(state.db.path()) {
-        Ok(p) => p,
-        Err(e) => return ApiResponse::internal_error(e),
-    };
+    let db_path = state.db.path().map(std::path::Path::to_path_buf);
 
     let mode_owned = mode.to_string();
     match state
@@ -1821,8 +2073,20 @@ pub async fn execute_restore(
             }
             let was_empty = !has_local_data(tx, &space)?;
             if quick && !was_empty {
-                return Err("下载期间本机新增了数据，请先核对差异".into());
+                return Err("VERSION_CONFLICT:下载期间本机新增了数据，请先核对差异".into());
             }
+            if mode_owned == "overwrite" {
+                let current_fp = compute_local_space_fingerprint_on_conn(tx, &space)?;
+                if current_fp != pre_download_fp {
+                    return Err("VERSION_CONFLICT:下载期间本机数据已发生变化，已取消覆盖恢复，请重新预览确认".into());
+                }
+            }
+            // 在恢复写事务持有写锁且完成本机指纹核对后再建安全快照，确保快照与被覆盖状态严格一致
+            let safety_path = if mode_owned == "overwrite" {
+                create_pre_restore_safety_snapshot(db_path.as_deref())?
+            } else {
+                None
+            };
             let sync_prefs = load_cloud_preferences_on_conn(tx)?;
             let res = apply_restore_bundle_with_options_on_tx(
                 tx,
@@ -1853,7 +2117,13 @@ pub async fn execute_restore(
         .await
     {
         Ok(res) => ApiResponse::ok(res, "云端备份已安全恢复，本机校园登录态未受影响"),
-        Err(e) => ApiResponse::backup_invalid(e),
+        Err(e) => {
+            if let Some(msg) = e.strip_prefix("VERSION_CONFLICT:") {
+                ApiResponse::err(ApiCode::VersionConflict, msg.to_string())
+            } else {
+                ApiResponse::backup_invalid(e)
+            }
+        }
     }
 }
 

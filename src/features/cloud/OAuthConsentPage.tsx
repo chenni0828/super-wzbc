@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Oauth2, type Models } from "appwrite";
 import { ShieldCheck, ShieldOff } from "lucide-react";
 import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
+import { ensureOAuthWebSession } from "../../platform/webBackend";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
 import { createAppwriteClient } from "../../lib/appwrite";
-import { updateMcpGrants } from "./api";
+import { CloudAccountPage } from "./CloudAccountPage";
+import { getMcpGrants, updateMcpGrants } from "./api";
 import "./cloud.css";
 import "../admin/admin.css";
 
@@ -41,44 +43,76 @@ export function OAuthConsentPage() {
   const [grant, setGrant] = useState<Models.Oauth2Grant | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
+  const [authPhase, setAuthPhase] = useState<"checking" | "unauthenticated" | "ready" | "error">(
+    grantId ? "checking" : "ready"
+  );
   const [loading, setLoading] = useState(Boolean(grantId));
   const [notice, setNotice] = useState<{ message: string; tone: FloatingNoticeTone } | null>(
     grantId ? null : { message: "授权请求缺少 grant_id，请从 AI 客户端重新发起授权", tone: "error" }
   );
 
+  const initConsent = useCallback(async () => {
+    if (!grantId) return;
+    setAuthPhase("checking");
+    setLoading(true);
+    setNotice(null);
+    const session = await ensureOAuthWebSession();
+    if (!session.ok) {
+      setLoading(false);
+      if (session.reason === "unauthenticated") {
+        setAuthPhase("unauthenticated");
+        return;
+      }
+      setAuthPhase("error");
+      setNotice({
+        message: session.message || "暂时无法校验云账号登录状态，请稍后重试",
+        tone: "error",
+      });
+      return;
+    }
+    setAuthPhase("ready");
+    try {
+      const oauth2 = new Oauth2(createAppwriteClient());
+      const result = await oauth2.getGrant({ grantId });
+      setGrant(result);
+      const initial: Record<string, boolean> = {};
+      for (const scope of MCP_SCOPES) {
+        initial[scope] = result.scopes.includes(scope);
+      }
+      setSelected(initial);
+    } catch (error) {
+      setNotice({
+        message: `读取授权请求失败：${error instanceof Error ? error.message : String(error)}`,
+        tone: "error",
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, [grantId]);
+
   useEffect(() => {
     if (!grantId) return;
-    let cancelled = false;
-    const oauth2 = new Oauth2(createAppwriteClient());
-    void oauth2
-      .getGrant({ grantId })
-      .then((result) => {
-        if (cancelled) return;
-        setGrant(result);
-        const initial: Record<string, boolean> = {};
-        for (const scope of MCP_SCOPES) {
-          initial[scope] = result.scopes.includes(scope);
-        }
-        setSelected(initial);
-      })
-      .catch((error) => {
-        if (cancelled) return;
-        setNotice({
-          message: `读取授权请求失败：${error instanceof Error ? error.message : String(error)}`,
-          tone: "error",
-        });
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
+    void initConsent();
+    const onWebLogin = () => {
+      void initConsent();
     };
-  }, [grantId]);
+    window.addEventListener("web-login", onWebLogin);
+    return () => {
+      window.removeEventListener("web-login", onWebLogin);
+    };
+  }, [grantId, initConsent]);
 
   const handleApprove = async () => {
     if (!grant) return;
     setBusy(true);
+    let prevGrant: {
+      allowStudy: boolean;
+      allowSchedule: boolean;
+      allowExams: boolean;
+      allowTasks: boolean;
+      allowCountdowns: boolean;
+    } | null = null;
+    let grantUpdated = false;
     try {
       const requestedMcpScopes = grant.scopes.filter((scope) => MCP_SCOPES.includes(scope));
       const identityScopes = grant.scopes.filter((scope) => IDENTITY_SCOPES.has(scope));
@@ -100,6 +134,16 @@ export function OAuthConsentPage() {
         });
         return;
       }
+      const prevRes = await getMcpGrants();
+      if (prevRes.ok && prevRes.data) {
+        prevGrant = {
+          allowStudy: prevRes.data.allowStudy,
+          allowSchedule: prevRes.data.allowSchedule,
+          allowExams: prevRes.data.allowExams,
+          allowTasks: prevRes.data.allowTasks,
+          allowCountdowns: prevRes.data.allowCountdowns,
+        };
+      }
       const res = await updateMcpGrants({
         ...(selected["study:read"] ? { allowStudy: true } : {}),
         ...(selected["schedule:read"] ? { allowSchedule: true } : {}),
@@ -111,6 +155,7 @@ export function OAuthConsentPage() {
         setNotice({ message: res.message, tone: "error" });
         return;
       }
+      grantUpdated = true;
       const approvedScope = [...identityScopes, ...approvedMcpScopes].join(" ");
       const approved = await new Oauth2(createAppwriteClient()).approve({
         grantId: grant.$id,
@@ -118,8 +163,13 @@ export function OAuthConsentPage() {
       });
       window.location.assign(approved.redirectUrl);
     } catch (error) {
+      let rollbackNote = "";
+      if (grantUpdated && prevGrant) {
+        const rb = await updateMcpGrants(prevGrant).catch(() => null);
+        rollbackNote = rb?.ok ? "（已自动回滚 MCP 权限开关）" : "（回滚权限开关失败，请在个人中心核对 MCP 授权）";
+      }
       setNotice({
-        message: `确认授权失败：${error instanceof Error ? error.message : String(error)}`,
+        message: `确认授权失败：${error instanceof Error ? error.message : String(error)}${rollbackNote}`,
         tone: "error",
       });
     } finally {
@@ -169,8 +219,27 @@ export function OAuthConsentPage() {
         />
 
         <section className="cloud-card">
-          {loading ? (
-            <p className="cloud-card__subtitle">正在读取 Appwrite 授权请求…</p>
+          {authPhase === "unauthenticated" ? (
+            <>
+              <p className="cloud-card__subtitle">
+                请先登录您的 {SCHOOL_MANIFEST.appName} 云账号，登录成功后将自动继续本次 AI MCP 授权确认。
+              </p>
+              <CloudAccountPage webEntry />
+            </>
+          ) : authPhase === "error" ? (
+            <div className="cloud-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void initConsent()}
+              >
+                重新验证登录状态
+              </button>
+            </div>
+          ) : loading ? (
+            <p className="cloud-card__subtitle">
+              {authPhase === "checking" ? "正在验证云账号登录状态…" : "正在读取 Appwrite 授权请求…"}
+            </p>
           ) : !grant ? (
             <p className="cloud-card__subtitle">当前授权请求无效或已过期，请返回 AI 客户端重新授权。</p>
           ) : (

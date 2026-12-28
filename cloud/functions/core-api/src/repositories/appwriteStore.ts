@@ -366,6 +366,15 @@ export class AppwriteCloudStore implements CloudStore {
     }
   }
 
+  async listDeletingUserProfiles(limit = 50): Promise<UserProfileRecord[]> {
+    const res = await this.tablesDb.listRows({
+      databaseId: this.dbId,
+      tableId: TABLES.userProfiles,
+      queries: [Query.equal("status", "deleting"), Query.limit(Math.min(limit, 100))],
+    });
+    return res.rows.map((r) => this.mapProfile(r as unknown as Record<string, unknown>));
+  }
+
   private mapProfile(r: Record<string, unknown>): UserProfileRecord {
     return {
       userId: String(r.userId),
@@ -919,6 +928,69 @@ export class AppwriteCloudStore implements CloudStore {
     }
   }
 
+  async deleteSyncHead(userId: string): Promise<void> {
+    try {
+      await this.tablesDb.deleteRow({
+        databaseId: this.dbId,
+        tableId: TABLES.syncHeads,
+        rowId: safeRowId(userId),
+      });
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+    }
+  }
+
+  async deleteUserSyncBatches(userId: string, schoolId: string): Promise<void> {
+    for (;;) {
+      const res = await this.tablesDb.listRows({
+        databaseId: this.dbId,
+        tableId: TABLES.syncBatches,
+        queries: [
+          Query.equal("userId", userId),
+          Query.equal("schoolId", schoolId),
+          Query.limit(100),
+        ],
+      });
+      const deletable = res.rows.filter((row) => String(row.kind) !== "blob_cleanup");
+      if (deletable.length === 0) break;
+      for (const row of deletable) {
+        try {
+          await this.tablesDb.deleteRow({
+            databaseId: this.dbId,
+            tableId: TABLES.syncBatches,
+            rowId: String(row.$id),
+          });
+        } catch (err) {
+          if (!isNotFound(err)) throw err;
+        }
+      }
+      if (res.rows.length < 100) break;
+    }
+  }
+
+  async deleteUserDailyUsage(userId: string): Promise<void> {
+    for (;;) {
+      const res = await this.tablesDb.listRows({
+        databaseId: this.dbId,
+        tableId: TABLES.userDailyUsage,
+        queries: [Query.equal("userId", userId), Query.limit(100)],
+      });
+      if (res.rows.length === 0) break;
+      for (const row of res.rows) {
+        try {
+          await this.tablesDb.deleteRow({
+            databaseId: this.dbId,
+            tableId: TABLES.userDailyUsage,
+            rowId: String(row.$id),
+          });
+        } catch (err) {
+          if (!isNotFound(err)) throw err;
+        }
+      }
+      if (res.rows.length < 100) break;
+    }
+  }
+
   async putPrivateBlob(fileId: string, bytes: Uint8Array, ownerUserId: string): Promise<void> {
     // 只兼容旧文件的截断读取。新文件不可截断，也不能在写入失败时损坏已有恢复点。
     if (safeRowId(fileId) !== fileId) throw new Error("INVALID_BLOB_ID");
@@ -984,6 +1056,26 @@ export class AppwriteCloudStore implements CloudStore {
     return new Uint8Array(await res.arrayBuffer());
   }
 
+  async listPrivateBlobIdsForUser(userId: string): Promise<string[]> {
+    const out: string[] = [];
+    const ownerPerm = Permission.read(Role.user(userId));
+    for (let offset = 0; ; ) {
+      const res = await this.storage.listFiles({
+        bucketId: this.bucketId,
+        queries: [Query.limit(100), Query.offset(offset)],
+      });
+      for (const file of res.files) {
+        const perms = Array.isArray(file.$permissions) ? file.$permissions : [];
+        if (perms.includes(ownerPerm) || perms.some((p) => p.includes(`user:${userId}`))) {
+          out.push(file.$id);
+        }
+      }
+      if (res.files.length < 100) break;
+      offset += res.files.length;
+    }
+    return out;
+  }
+
   async deletePrivateBlob(fileId: string): Promise<void> {
     try {
       await this.storage.deleteFile({ bucketId: this.bucketId, fileId: safeRowId(fileId) });
@@ -1002,7 +1094,61 @@ export class AppwriteCloudStore implements CloudStore {
         Query.limit(50),
       ],
     });
-    return res.rows.map((r) => this.mapSyncBatch(r));
+    return res.rows
+      .map((r) => this.mapSyncBatch(r as unknown as Record<string, unknown>))
+      .filter((b) => b.kind !== "blob_cleanup");
+  }
+
+  async enqueueBlobCleanup(input: {
+    fileId: string;
+    userId: string;
+    schoolId: string;
+    nowIso: string;
+  }): Promise<void> {
+    const digest = sha256Hex(input.fileId);
+    const batchId = `cln_${digest.slice(0, 28)}`;
+    await this.tablesDb.upsertRow({
+      databaseId: this.dbId,
+      tableId: TABLES.syncBatches,
+      rowId: batchRowId(batchId),
+      data: {
+        batchId,
+        userId: input.userId,
+        schoolId: input.schoolId,
+        kind: "blob_cleanup",
+        contentSha256: digest,
+        status: "pending",
+        stagingFileId: input.fileId,
+        receiptJson: null,
+        createdAt: input.nowIso,
+      },
+    });
+  }
+
+  async listPendingBlobCleanups(limit = 50): Promise<SyncBatchRecord[]> {
+    const res = await this.tablesDb.listRows({
+      databaseId: this.dbId,
+      tableId: TABLES.syncBatches,
+      queries: [
+        Query.equal("status", "pending"),
+        Query.equal("kind", "blob_cleanup"),
+        Query.orderAsc("createdAt"),
+        Query.limit(Math.min(limit, 100)),
+      ],
+    });
+    return res.rows.map((r) => this.mapSyncBatch(r as unknown as Record<string, unknown>));
+  }
+
+  async completeBlobCleanup(batchId: string): Promise<void> {
+    try {
+      await this.tablesDb.deleteRow({
+        databaseId: this.dbId,
+        tableId: TABLES.syncBatches,
+        rowId: batchRowId(batchId),
+      });
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+    }
   }
 
   private mapSyncBatch(r: Record<string, unknown>): SyncBatchRecord {
@@ -1051,6 +1197,18 @@ export class AppwriteCloudStore implements CloudStore {
       data: { ...grant },
       permissions: [Permission.read(Role.user(grant.userId))],
     });
+  }
+
+  async deleteMcpGrant(userId: string): Promise<void> {
+    try {
+      await this.tablesDb.deleteRow({
+        databaseId: this.dbId,
+        tableId: TABLES.mcpGrants,
+        rowId: safeRowId(userId),
+      });
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+    }
   }
 
   async listCatalog(

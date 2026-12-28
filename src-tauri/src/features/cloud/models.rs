@@ -292,6 +292,16 @@ pub struct RestorePreview {
     #[serde(default)]
     pub navigation_desktop_pinned: Option<Vec<String>>,
     pub school_matches: bool,
+    #[serde(default)]
+    pub local_state_fingerprint: Option<String>,
+    #[serde(default)]
+    pub backup_version: Option<u64>,
+    #[serde(default)]
+    pub effective_version: Option<u64>,
+    #[serde(default)]
+    pub appended_progress_event_count: Option<usize>,
+    #[serde(default)]
+    pub includes_latest_progress: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -302,6 +312,10 @@ pub struct ExecuteRestoreInput {
     pub mode: String,
     #[serde(default)]
     pub confirmed_overwrite: bool,
+    #[serde(default)]
+    pub expected_local_state_fingerprint: Option<String>,
+    #[serde(default)]
+    pub expected_effective_version: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

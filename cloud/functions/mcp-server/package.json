@@ -5,9 +5,9 @@
   "type": "module",
   "main": "src/main.ts",
   "dependencies": {
-    "hono": "^4.7.4",
-    "jose": "^6.0.10",
-    "node-appwrite": "^33.1.0",
-    "zod": "^3.24.2"
+    "hono": "4.7.4",
+    "jose": "6.0.10",
+    "node-appwrite": "33.1.0",
+    "zod": "3.24.2"
   }
 }

@@ -235,7 +235,12 @@ pub async fn clear_local_data_core(
     }
 
     // 2. 在事务内清空 SQLite 业务表（WAL checkpoint + VACUUM）及可能残留的历史 JSON 文件
-    let cleared_data_files = state.clear_all_local_data(include_question_banks).await?;
+    let mut cleared_data_files = state.clear_all_local_data(include_question_banks).await?;
+
+    // 2.5 清理恢复前整库安全副本（.db.bak 包含全量个人数据，必须受清除本地数据流程管理）
+    let cleared_safety_backups =
+        crate::features::cloud::packager::clear_pre_restore_safety_snapshots(&state.data_dir)?;
+    cleared_data_files = cleared_data_files.saturating_add(cleared_safety_backups);
 
     // 3. 清空全部加密会话 Cookie
     let cleared_vault_files = state.vault.clear_all()?;

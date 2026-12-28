@@ -43,6 +43,7 @@ import type {
   McpGrantRecord,
   QuotaPolicyRecord,
   SyncHeadRecord,
+  UserProfileRecord,
 } from "./repositories/store.ts";
 import {
   InMemoryCloudStore,
@@ -67,6 +68,47 @@ export interface PublicDownloadGuardCache {
   value?: { period: string; expiresAt: number; writePaused: boolean; bandwidthRatio: number };
 }
 
+const DEFAULT_ALLOWED_CORS_ORIGINS = [
+  "https://superwzbc.appwrite.network",
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+  "http://localhost:1420",
+  "http://127.0.0.1:1420",
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+];
+
+function normalizeOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === "tauri://localhost") return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (!["http:", "https:", "tauri:"].includes(parsed.protocol)) return null;
+    return `${parsed.protocol}//${parsed.host}`.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function buildAllowedCorsOriginSet(extra?: string[]): Set<string> {
+  const allowed = new Set<string>();
+  const add = (candidate?: string | null) => {
+    if (!candidate) return;
+    const norm = normalizeOrigin(candidate);
+    if (norm) allowed.add(norm);
+  };
+  for (const origin of DEFAULT_ALLOWED_CORS_ORIGINS) add(origin);
+  if (typeof process !== "undefined" && process.env) {
+    add(process.env.WEB_APP_URL);
+    const rawList = process.env.ALLOWED_CORS_ORIGINS || "";
+    for (const part of rawList.split(",")) add(part);
+  }
+  for (const origin of extra ?? []) add(origin);
+  return allowed;
+}
+
 export interface CoreApiDeps {
   store: CloudStore;
   announcementsRepo?: AnnouncementRepository;
@@ -75,6 +117,7 @@ export interface CoreApiDeps {
   /** 公开下载路径读取全站策略与当月带宽比例的实例内短时缓存毫秒数（默认 0，生产函数传 30000） */
   publicCacheTtlMs?: number;
   publicGuardCache?: PublicDownloadGuardCache;
+  allowedCorsOrigins?: string[];
 }
 
 function jsonStatus(c: { json: (body: unknown, status?: number) => Response }, body: unknown, status = 200) {
@@ -169,23 +212,31 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     return next;
   }
 
-  // 允许单域网页端（/app, /admin, /oauth/consent）与本地开发预览跨域调用 Core API
+  // 仅允许正式 Web 站点、Tauri 容器源与本地开发预览跨域调用 Core API，拒绝任意 Origin 反射
+  const allowedCorsOrigins = buildAllowedCorsOriginSet(deps.allowedCorsOrigins);
   app.use("*", async (c, next) => {
-    const origin = c.req.header("origin") || "*";
-    c.header("Access-Control-Allow-Origin", origin);
+    const rawOrigin = c.req.header("origin");
+    const normalizedOrigin = rawOrigin ? normalizeOrigin(rawOrigin) : null;
+    const originAllowed = Boolean(normalizedOrigin && allowedCorsOrigins.has(normalizedOrigin));
     c.header("Vary", "Origin");
-    c.header("Access-Control-Max-Age", "600");
-    c.header(
-      "Access-Control-Allow-Headers",
-      "Content-Type, Authorization, X-Appwrite-User-JWT, X-Appwrite-Session, If-None-Match"
-    );
-    c.header(
-      "Access-Control-Expose-Headers",
-      "ETag, X-Content-Sha256, Content-Length"
-    );
-    c.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    if (originAllowed && rawOrigin) {
+      c.header("Access-Control-Allow-Origin", rawOrigin);
+      c.header("Access-Control-Max-Age", "600");
+      c.header(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, X-Appwrite-User-JWT, X-Appwrite-Session, If-None-Match"
+      );
+      c.header(
+        "Access-Control-Expose-Headers",
+        "ETag, X-Content-Sha256, Content-Length"
+      );
+      c.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    }
     if (c.req.method === "OPTIONS") {
       c.header("Cache-Control", "no-store");
+      if (rawOrigin && !originAllowed) {
+        return c.body(null, 403);
+      }
       return c.body(null, 204);
     }
     await next();
@@ -942,16 +993,31 @@ export function createCoreApiApp(deps: CoreApiDeps) {
       return jsonStatus(c, apiErr("INTERNAL_ERROR", "同步提交失败并已回滚额度"), 500);
     }
 
-    // 统计或删除旧文件失败不能将已成功提交的批次改回 aborted。
-    const cleanup = [...obsolete.values()].map((old) => deps.store.deletePrivateBlob(old.fileId));
+    // 统计或删除旧文件失败不能将已成功提交的批次改回 aborted，但需持久化记录待清理文件以便维护任务重试。
+    const cleanupFileIds = new Set<string>();
+    for (const old of obsolete.values()) cleanupFileIds.add(old.fileId);
     if (mcpBytes && currentHead?.mcpSnapshotFileId) {
-      cleanup.push(deps.store.deletePrivateBlob(currentHead.mcpSnapshotFileId));
+      cleanupFileIds.add(currentHead.mcpSnapshotFileId);
     }
-    cleanup.push(
-      ...progressCleanup.map(([fileId]) => deps.store.deletePrivateBlob(fileId))
-    );
+    for (const [fileId] of progressCleanup) cleanupFileIds.add(fileId);
+
+    const cleanupNowIso = getNow().toISOString();
+    const cleanupTasks = Array.from(cleanupFileIds).map(async (fileId) => {
+      try {
+        await deps.store.deletePrivateBlob(fileId);
+      } catch {
+        await deps.store
+          .enqueueBlobCleanup({
+            fileId,
+            userId: batch.userId,
+            schoolId: batch.schoolId,
+            nowIso: cleanupNowIso,
+          })
+          .catch(() => undefined);
+      }
+    });
     await Promise.allSettled([
-      ...cleanup,
+      ...cleanupTasks,
       deps.store.incrementGlobalUsageShard(batch.userId, period, {
         dbReads: 4,
         dbWrites: 4 + (deltaBytes ? 6 : 5),
@@ -1081,44 +1147,41 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     );
   });
 
-  // 账号注销（撤销所有会话与 MCP 授权、标记停用、清理云端私有文件）
+  // 账号注销（可恢复状态机：先停用并吊销授权 -> 枚举清理全部私有文件与云端表 -> 删会话与 Auth -> 最后移除 profile）
   app.delete("/account/me", async (c) => {
-    const auth = await requireActiveUser(c.req.raw, undefined, false);
-    if (!auth.ok) return jsonStatus(c, auth.response, auth.status);
-    const nowIso = getNow().toISOString();
-    const head = await deps.store.getSyncHead(auth.profile.userId);
-    const files = new Map<string, string>();
-    const remember = (id?: string | null) => { if (id) files.set(id.slice(0, 36), id); };
-    remember(head?.manifestFileId);
-    remember(head?.mcpSnapshotFileId);
-    for (const ref of head?.backupRefs ?? []) remember(ref.fileId);
-    const batches = await deps.store.listSyncBatchesForUser(auth.profile.userId, auth.profile.schoolId);
-    for (const batch of batches) {
-      remember(batch.stagingFileId);
-      if (batch.kind === "progress_events" && batch.receiptJson) {
-        try {
-          const fileId = JSON.parse(batch.receiptJson).manifestFileId;
-          if (typeof fileId === "string") remember(fileId);
-        } catch {
-          // 早期回执可能无法解析，仍按暂存记录清理。
-        }
-      }
+    let actor;
+    try {
+      actor = await deps.resolveActor(c.req.raw, false);
+    } catch {
+      return jsonStatus(c, apiErr("INTERNAL_ERROR", "暂时无法验证云账号，请稍后重试"), 503);
     }
-    for (const id of files.values()) await deps.store.deletePrivateBlob(id);
-    await deps.store.upsertMcpGrant({
-      userId: auth.profile.userId,
-      schoolId: auth.profile.schoolId,
-      revokedBefore: nowIso,
-      allowStudy: false,
-      allowSchedule: false,
-      allowExams: false,
-      allowTasks: false,
-      allowCountdowns: false,
-      updatedAt: nowIso,
-    });
-    await deps.store.deleteAllUserSessions(auth.profile.userId);
-    await deps.store.deleteAuthUser(auth.profile.userId);
-    await deps.store.deleteUserProfile(auth.profile.userId);
+    if (!actor) {
+      return jsonStatus(c, apiErr("UNAUTHENTICATED", "请先登录云账号"), 401);
+    }
+    const profile = await deps.store.getUserProfile(actor.userId);
+    if (!profile || (profile.status !== "active" && profile.status !== "deleting")) {
+      return jsonStatus(c, apiErr("INVITE_REQUIRED", "当前账号未完成邀请码激活或已停用"), 403);
+    }
+    const authHeader = c.req.header("authorization") ?? "";
+    const userJwt =
+      c.req.header("x-appwrite-user-jwt") ||
+      (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "");
+    const outcome = await finalizeAccountDeletion(
+      deps.store,
+      profile,
+      userJwt || null,
+      getNow().toISOString()
+    );
+    if (!outcome.completed) {
+      return jsonStatus(
+        c,
+        apiErr(
+          "INTERNAL_ERROR",
+          "云账号已停用并停止同步访问，部分云端数据清理遇到临时异常，请稍后重试注销"
+        ),
+        503
+      );
+    }
     return jsonStatus(c, apiOk({ deleted: true }, "已注销云账号并清理全部云端私人数据"));
   });
 
@@ -1662,8 +1725,99 @@ export function createCoreApiApp(deps: CoreApiDeps) {
   return app;
 }
 
-/** 定时维护任务（释放超时暂存批次，并清理过期的幂等、日额度和审计记录）。 */
+async function finalizeAccountDeletion(
+  store: CloudStore,
+  profile: UserProfileRecord,
+  userJwt: string | null,
+  nowIso: string
+): Promise<{ completed: boolean; failedBlobs: number }> {
+  // 1. 立即切为 deleting，阻断一切后续同步、下载与 MCP 读取，但允许幂等重试注销
+  if (profile.status !== "deleting") {
+    await store.updateUserProfile(profile.userId, { status: "deleting" });
+  }
+  await store.upsertMcpGrant({
+    userId: profile.userId,
+    schoolId: profile.schoolId,
+    revokedBefore: nowIso,
+    allowStudy: false,
+    allowSchedule: false,
+    allowExams: false,
+    allowTasks: false,
+    allowCountdowns: false,
+    updatedAt: nowIso,
+  });
+  if (userJwt) {
+    await store.revokeMcpOAuthConsents(userJwt).catch(() => undefined);
+  }
+
+  // 2. 收集并幂等删除全部归属该用户的云端私有文件（含 head、batches 与存储桶归属枚举）
+  const files = new Map<string, string>();
+  const remember = (id?: string | null) => {
+    if (id) files.set(id.slice(0, 36), id);
+  };
+  const head = await store.getSyncHead(profile.userId);
+  remember(head?.manifestFileId);
+  remember(head?.mcpSnapshotFileId);
+  for (const ref of head?.backupRefs ?? []) remember(ref.fileId);
+  const batches = await store.listSyncBatchesForUser(profile.userId, profile.schoolId);
+  for (const batch of batches) {
+    remember(batch.stagingFileId);
+    if (batch.kind === "progress_events" && batch.receiptJson) {
+      try {
+        const fileId = JSON.parse(batch.receiptJson).manifestFileId;
+        if (typeof fileId === "string") remember(fileId);
+      } catch {
+        // 早期回执可能无法解析，仍按暂存记录与存储归属枚举清理
+      }
+    }
+  }
+  const ownedFiles = await store.listPrivateBlobIdsForUser(profile.userId);
+  for (const fileId of ownedFiles) remember(fileId);
+
+  let failedBlobs = 0;
+  for (const fileId of files.values()) {
+    try {
+      await store.deletePrivateBlob(fileId);
+    } catch {
+      failedBlobs += 1;
+      await store
+        .enqueueBlobCleanup({
+          fileId,
+          userId: profile.userId,
+          schoolId: profile.schoolId,
+          nowIso,
+        })
+        .catch(() => undefined);
+    }
+  }
+  if (failedBlobs > 0) {
+    return { completed: false, failedBlobs };
+  }
+
+  // 3. 清理云端业务表行（若此处任一步失败，Auth 仍有效，用户或维护任务均可安全重入）
+  try {
+    await store.deleteSyncHead(profile.userId);
+    await store.deleteUserSyncBatches(profile.userId, profile.schoolId);
+    await store.deleteMcpGrant(profile.userId);
+    await store.deleteUserDailyUsage(profile.userId);
+  } catch {
+    return { completed: false, failedBlobs: 0 };
+  }
+
+  // 4. 所有私有数据清理完毕后，注销会话与 Auth，最后移除处于 deleting 状态的 profile
+  try {
+    await store.deleteAllUserSessions(profile.userId).catch(() => undefined);
+    await store.deleteAuthUser(profile.userId);
+    await store.deleteUserProfile(profile.userId);
+  } catch {
+    return { completed: false, failedBlobs: 0 };
+  }
+  return { completed: true, failedBlobs: 0 };
+}
+
+/** 定时维护任务（释放超时暂存批次、重试失败文件清理、收尾半注销账号，并清理过期的幂等/额度/审计记录）。 */
 export async function runScheduledMaintenance(store: CloudStore, now: Date = new Date()) {
+  const nowIso = now.toISOString();
   const cutoffIso = new Date(now.getTime() - 30 * 60 * 1000).toISOString();
   const orphans = await store.listOrphanPendingBatches(cutoffIso);
   let released = 0;
@@ -1671,14 +1825,56 @@ export async function runScheduledMaintenance(store: CloudStore, now: Date = new
     await store.abortSyncBatchAndReleaseQuota(
       batch.batchId,
       batch.userId,
-      batch.kind,
+      batch.kind as "full_backup" | "record_delta" | "progress_events",
       beijingDateKey(new Date(batch.createdAt))
     );
     const current = await store.getSyncBatch(batch.batchId);
     if (current?.status !== "aborted" || current.createdAt !== batch.createdAt) continue;
-    if (batch.stagingFileId) await store.deletePrivateBlob(batch.stagingFileId);
+    if (batch.stagingFileId) {
+      try {
+        await store.deletePrivateBlob(batch.stagingFileId);
+      } catch {
+        await store
+          .enqueueBlobCleanup({
+            fileId: batch.stagingFileId,
+            userId: batch.userId,
+            schoolId: batch.schoolId,
+            nowIso,
+          })
+          .catch(() => undefined);
+      }
+    }
     released += 1;
   }
+
+  // 重试此前清理失败的孤儿私有文件
+  const pendingCleanups = await store.listPendingBlobCleanups(100);
+  let retriedBlobCleanups = 0;
+  for (const task of pendingCleanups) {
+    if (!task.stagingFileId) {
+      await store.completeBlobCleanup(task.batchId).catch(() => undefined);
+      continue;
+    }
+    try {
+      await store.deletePrivateBlob(task.stagingFileId);
+      await store.completeBlobCleanup(task.batchId);
+      retriedBlobCleanups += 1;
+    } catch {
+      // 保留待清理记录供下一次维护继续重试
+    }
+  }
+
+  // 收尾处于 deleting 状态的半注销账号
+  const deletingProfiles = await store.listDeletingUserProfiles(50);
+  let finalizedDeletions = 0;
+  for (const profile of deletingProfiles) {
+    const res = await finalizeAccountDeletion(store, profile, null, nowIso).catch(() => ({
+      completed: false,
+      failedBlobs: 0,
+    }));
+    if (res.completed) finalizedDeletions += 1;
+  }
+
   const dayMs = 24 * 60 * 60 * 1000;
   const cleaned = await store.cleanupOperationalRecords({
     batchBeforeIso: new Date(now.getTime() - 30 * dayMs).toISOString(),
@@ -1687,9 +1883,11 @@ export async function runScheduledMaintenance(store: CloudStore, now: Date = new
   });
   return {
     releasedOrphans: released,
+    retriedBlobCleanups,
+    finalizedDeletions,
     cleanedBatches: cleaned.batches,
     cleanedUsageRows: cleaned.userDailyUsage,
     cleanedAuditLogs: cleaned.auditLogs,
-    checkedAt: now.toISOString(),
+    checkedAt: nowIso,
   };
 }

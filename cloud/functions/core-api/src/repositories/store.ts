@@ -7,6 +7,7 @@ import {
   billingCycleKey,
   shardIndexForUser,
 } from "../../../../shared/constants.ts";
+import { sha256Hex } from "../../../../shared/crypto.ts";
 import { nextOfficialBankFeed } from "../officialBankFeed.ts";
 
 export interface InviteCodeRecord {
@@ -27,7 +28,7 @@ export interface UserProfileRecord {
   email: string;
   displayName: string;
   schoolId: string;
-  status: "active" | "suspended" | "deleted";
+  status: "active" | "suspended" | "deleting" | "deleted";
   inviteCodeHash: string;
   tier: "pilot" | "custom";
   customFullDaily?: number | null;
@@ -100,7 +101,7 @@ export interface SyncBatchRecord {
   batchId: string;
   userId: string;
   schoolId: string;
-  kind: "full_backup" | "record_delta" | "progress_events";
+  kind: "full_backup" | "record_delta" | "progress_events" | "blob_cleanup";
   contentSha256: string;
   status: "pending" | "committed" | "aborted";
   stagingFileId: string | null;
@@ -273,6 +274,7 @@ export interface CloudStore {
   getUserProfileByEmail(email: string): Promise<UserProfileRecord | null>;
   updateUserProfile(userId: string, patch: Partial<UserProfileRecord>): Promise<void>;
   deleteUserProfile(userId: string): Promise<void>;
+  listDeletingUserProfiles(limit?: number): Promise<UserProfileRecord[]>;
 
   // Quota Policy & Global Usage Shards
   getActivePolicy(): Promise<QuotaPolicyRecord>;
@@ -319,15 +321,28 @@ export interface CloudStore {
 
   // Sync Head & Storage Blobs
   getSyncHead(userId: string): Promise<SyncHeadRecord | null>;
+  deleteSyncHead(userId: string): Promise<void>;
+  deleteUserSyncBatches(userId: string, schoolId: string): Promise<void>;
+  deleteUserDailyUsage(userId: string): Promise<void>;
   putPrivateBlob(fileId: string, bytes: Uint8Array, ownerUserId: string): Promise<void>;
   privateBlobSize(fileId: string): Promise<number>;
   getPrivateBlob(fileId: string): Promise<{ bytes: Uint8Array; ownerUserId: string } | null>;
+  listPrivateBlobIdsForUser(userId: string): Promise<string[]>;
   deletePrivateBlob(fileId: string): Promise<void>;
   listOrphanPendingBatches(olderThanIso: string): Promise<SyncBatchRecord[]>;
+  enqueueBlobCleanup(input: {
+    fileId: string;
+    userId: string;
+    schoolId: string;
+    nowIso: string;
+  }): Promise<void>;
+  listPendingBlobCleanups(limit?: number): Promise<SyncBatchRecord[]>;
+  completeBlobCleanup(batchId: string): Promise<void>;
 
   // MCP Grants (1-read immediate revocation)
   getMcpGrant(userId: string): Promise<McpGrantRecord | null>;
   upsertMcpGrant(grant: McpGrantRecord): Promise<void>;
+  deleteMcpGrant(userId: string): Promise<void>;
   revokeMcpOAuthConsents(userJwt: string): Promise<number>;
 
   // Official Catalog & Audit Logs
@@ -553,6 +568,13 @@ export class InMemoryCloudStore implements CloudStore {
     this.profiles.delete(userId);
   }
 
+  async listDeletingUserProfiles(limit = 50): Promise<UserProfileRecord[]> {
+    return Array.from(this.profiles.values())
+      .filter((p) => p.status === "deleting")
+      .slice(0, limit)
+      .map((p) => ({ ...p }));
+  }
+
   async getActivePolicy(): Promise<QuotaPolicyRecord> {
     return { ...this.policyHistory[this.policyHistory.length - 1] };
   }
@@ -769,6 +791,26 @@ export class InMemoryCloudStore implements CloudStore {
     return h ? { ...h, backupRefs: h.backupRefs.map((b) => ({ ...b })) } : null;
   }
 
+  async deleteSyncHead(userId: string): Promise<void> {
+    this.syncHeads.delete(userId);
+  }
+
+  async deleteUserSyncBatches(userId: string, schoolId: string): Promise<void> {
+    for (const [key, batch] of this.syncBatches) {
+      if (batch.userId === userId && batch.schoolId === schoolId && batch.kind !== "blob_cleanup") {
+        this.syncBatches.delete(key);
+      }
+    }
+  }
+
+  async deleteUserDailyUsage(userId: string): Promise<void> {
+    for (const [key, usage] of this.dailyUsage) {
+      if (usage.userId === userId) {
+        this.dailyUsage.delete(key);
+      }
+    }
+  }
+
   async putPrivateBlob(fileId: string, bytes: Uint8Array, ownerUserId: string): Promise<void> {
     this.blobs.set(fileId, { bytes: new Uint8Array(bytes), ownerUserId });
   }
@@ -782,14 +824,54 @@ export class InMemoryCloudStore implements CloudStore {
     return b ? { bytes: new Uint8Array(b.bytes), ownerUserId: b.ownerUserId } : null;
   }
 
+  async listPrivateBlobIdsForUser(userId: string): Promise<string[]> {
+    const out: string[] = [];
+    for (const [fileId, blob] of this.blobs) {
+      if (blob.ownerUserId === userId) out.push(fileId);
+    }
+    return out;
+  }
+
   async deletePrivateBlob(fileId: string): Promise<void> {
     this.blobs.delete(fileId);
   }
 
   async listOrphanPendingBatches(olderThanIso: string): Promise<SyncBatchRecord[]> {
     return Array.from(this.syncBatches.values()).filter(
-      (b) => b.status === "pending" && b.createdAt < olderThanIso
+      (b) => b.status === "pending" && b.kind !== "blob_cleanup" && b.createdAt < olderThanIso
     );
+  }
+
+  async enqueueBlobCleanup(input: {
+    fileId: string;
+    userId: string;
+    schoolId: string;
+    nowIso: string;
+  }): Promise<void> {
+    const digest = sha256Hex(input.fileId);
+    const batchId = `cln_${digest.slice(0, 28)}`;
+    this.syncBatches.set(batchId, {
+      batchId,
+      userId: input.userId,
+      schoolId: input.schoolId,
+      kind: "blob_cleanup",
+      contentSha256: digest,
+      status: "pending",
+      stagingFileId: input.fileId,
+      receiptJson: null,
+      createdAt: input.nowIso,
+    });
+  }
+
+  async listPendingBlobCleanups(limit = 50): Promise<SyncBatchRecord[]> {
+    return Array.from(this.syncBatches.values())
+      .filter((b) => b.status === "pending" && b.kind === "blob_cleanup")
+      .slice(0, limit)
+      .map((b) => ({ ...b }));
+  }
+
+  async completeBlobCleanup(batchId: string): Promise<void> {
+    this.syncBatches.delete(batchId);
   }
 
   async getMcpGrant(userId: string): Promise<McpGrantRecord | null> {
@@ -799,6 +881,10 @@ export class InMemoryCloudStore implements CloudStore {
 
   async upsertMcpGrant(grant: McpGrantRecord): Promise<void> {
     this.mcpGrants.set(grant.userId, { ...grant });
+  }
+
+  async deleteMcpGrant(userId: string): Promise<void> {
+    this.mcpGrants.delete(userId);
   }
 
   async revokeMcpOAuthConsents(_userJwt: string): Promise<number> {

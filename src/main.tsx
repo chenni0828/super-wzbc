@@ -9,6 +9,7 @@ import { AdminPortalPage } from "./features/admin/AdminPortalPage";
 import { AnnouncementsProvider } from "./features/announcements/AnnouncementsProvider";
 import { OAuthConsentPage } from "./features/cloud/OAuthConsentPage";
 import { installGlobalErrorLogger } from "./shared/clientLogger";
+import { clearMemorySnapshots } from "./shared/snapshotCache";
 
 installGlobalErrorLogger();
 
@@ -25,9 +26,13 @@ function WebEntry() {
     const storage = (event: StorageEvent) => {
       if (!event.key || event.key === "superwzbc_v3_web_meta") reset();
     };
+    const onSpaceChanged = () => {
+      clearMemorySnapshots();
+    };
     window.addEventListener("web-login", login);
     window.addEventListener("web-lock", reset);
     window.addEventListener("storage", storage);
+    window.addEventListener("web-space-changed", onSpaceChanged);
     const check = async () => {
       lastVerified = Date.now();
       try {
@@ -38,7 +43,10 @@ function WebEntry() {
       }
     };
     const resume = () => {
-      if (document.visibilityState === "visible" && Date.now() - lastVerified > 300000) void check();
+      if (document.visibilityState === "visible") {
+        clearMemorySnapshots();
+        if (Date.now() - lastVerified > 300000) void check();
+      }
     };
     void check();
     document.addEventListener("visibilitychange", resume);
@@ -48,6 +56,7 @@ function WebEntry() {
       window.removeEventListener("web-login", login);
       window.removeEventListener("web-lock", reset);
       window.removeEventListener("storage", storage);
+      window.removeEventListener("web-space-changed", onSpaceChanged);
     };
   }, []);
   if (phase === "checking") return <p>正在验证登录状态…</p>;
