@@ -102,7 +102,7 @@ pub fn is_safe_external_bank_url(raw: &str) -> bool {
 
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("SuperWZBC/0.3.8")
+        .user_agent("SuperWZBC/0.3.9")
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
         .build()
