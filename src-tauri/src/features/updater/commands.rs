@@ -40,6 +40,8 @@ struct PendingAndroidUpdate {
 pub struct PendingUpdateState {
     #[cfg(desktop)]
     desktop_update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
+    #[cfg(desktop)]
+    desktop_installing: tokio::sync::Mutex<()>,
     #[cfg(target_os = "android")]
     android_pending: tokio::sync::Mutex<Option<PendingAndroidUpdate>>,
 }
@@ -266,15 +268,48 @@ pub async fn updater_install_or_open(
     #[cfg(desktop)]
     {
         let _ = &state;
-        let update = {
+        let _install_guard = match pending.desktop_installing.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return Ok(ApiResponse::validation_error(
+                    "更新正在下载或安装中，请勿重复点击",
+                ));
+            }
+        };
+
+        let cached_update = {
             let mut guard = pending.desktop_update.lock().await;
             guard.take()
         };
 
-        let Some(update) = update else {
-            return Ok(ApiResponse::validation_error(
-                "当前没有待安装的更新，请先点击「检查更新」",
-            ));
+        // 首次下载失败会消费原 Update 句柄；用户直接点击重试时自动重新检查并获取新句柄
+        let update = match cached_update {
+            Some(u) => u,
+            None => {
+                let updater = match app.updater() {
+                    Ok(u) => u,
+                    Err(err) => {
+                        return Ok(ApiResponse::internal_error(format!(
+                            "初始化更新器失败：{}",
+                            err
+                        )));
+                    }
+                };
+                match updater.check().await {
+                    Ok(Some(fresh)) => fresh,
+                    Ok(None) => {
+                        return Ok(ApiResponse::validation_error(
+                            "当前已是最新版本，没有待安装的更新",
+                        ));
+                    }
+                    Err(err) => {
+                        return Ok(ApiResponse::internal_error(format!(
+                            "重新检查更新失败：{}",
+                            err
+                        )));
+                    }
+                }
+            }
         };
 
         let app_for_chunk = app.clone();

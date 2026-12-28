@@ -292,13 +292,21 @@ export function UpdateModal({
                         ? "授权后继续安装"
                         : installerOpened
                           ? "重新调起安装器"
-                          : "下载并安装 APK"}
+                          : progress?.stage === "error"
+                            ? "重试下载安装"
+                            : "下载并安装 APK"}
                   </span>
                 </>
               ) : (
                 <>
                   <Download size={15} strokeWidth={1.9} aria-hidden="true" />
-                  <span>{isInProgress ? "更新中..." : "立即更新"}</span>
+                  <span>
+                    {isInProgress
+                      ? "更新中..."
+                      : progress?.stage === "error"
+                        ? "重试更新"
+                        : "立即更新"}
+                  </span>
                 </>
               )}
             </button>

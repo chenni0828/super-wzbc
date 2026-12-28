@@ -31,12 +31,13 @@ pub fn is_valid_sha256_hex(raw: &str) -> bool {
 }
 
 /// 校验实际计算出的 SHA-256 摘要是否与更新清单一致（忽略大小写）。
+/// 摘要缺失或非法时一律拒绝放行，严禁在未验签/未核对摘要时宣称校验通过。
 pub fn verify_sha256_matches(expected: Option<&str>, actual_hex: &str) -> Result<(), String> {
     if !is_valid_sha256_hex(actual_hex) {
         return Err("计算得到的本地 APK SHA-256 格式异常".to_string());
     }
     let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
+        return Err("更新清单缺少预期的 SHA-256 摘要，无法验证 APK 完整性，已中止安装".to_string());
     };
     if !is_valid_sha256_hex(exp) {
         return Err("更新清单中的 SHA-256 摘要格式非法".to_string());
@@ -109,19 +110,21 @@ pub fn parse_android_manifest(
     let validated_url = validate_download_url(&manifest.url, allowed_hosts)?;
     manifest.url = validated_url.to_string();
 
-    // 校验可选 SHA-256 摘要格式
+    // 强制校验 SHA-256 摘要存在且合法（64 位十六进制），缺失则禁止进入自动安装流程
     manifest.sha256 = match manifest.sha256.take() {
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                None
+                return Err("Android 更新清单缺少有效的 SHA-256 完整性摘要，已中止更新".to_string());
             } else if is_valid_sha256_hex(trimmed) {
                 Some(trimmed.to_ascii_lowercase())
             } else {
                 return Err("Android 更新清单中的 sha256 格式非法（需为 64 位十六进制）".to_string());
             }
         }
-        None => None,
+        None => {
+            return Err("Android 更新清单缺少有效的 SHA-256 完整性摘要，已中止更新".to_string());
+        }
     };
 
     manifest.notes = manifest
