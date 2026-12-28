@@ -17,7 +17,6 @@ export { CourseFormModal } from "./CourseFormModal";
 export {
   SCHEDULE_OVERVIEW_CACHE_KEY,
   SCHEDULE_SNAPSHOT_CACHE_KEY,
-  useNextTermPreviewCount,
   useScheduleEntryStatus,
   useScheduleHeaderMeta,
   useScheduleSettingsEntryStatus,

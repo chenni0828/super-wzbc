@@ -10,12 +10,12 @@ import {
 } from "react";
 import {
   AlertCircle,
-  CalendarRange,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
   KeyRound,
+  RotateCcw,
   Settings,
 } from "lucide-react";
 import type { ViewportMode } from "../../platform/viewport";
@@ -88,9 +88,6 @@ interface ScheduleBoardProps {
   refreshKey?: number;
   onOpenAccountCenter: () => void;
   onOpenScheduleEditor: () => void;
-  /** 仅当检测到下学期已同步且有课程时，提供直达下学期周视图预览的轻量入口 */
-  onOpenNextTermPreview?: () => void;
-  nextTermPreviewCount?: number;
   /** 可选外部传入课表快照，便于核心冒烟测试稳定校验不同排课形态 */
   snapshotOverride?: ScheduleSnapshot | null;
   /** 可选覆盖初始选中日期与今日基准 */
@@ -125,8 +122,6 @@ export function ScheduleBoard({
   refreshKey = 0,
   onOpenAccountCenter,
   onOpenScheduleEditor,
-  onOpenNextTermPreview,
-  nextTermPreviewCount = 0,
   snapshotOverride,
   initialDateOverride,
   nowMsOverride,
@@ -996,7 +991,10 @@ export function ScheduleBoard({
                 aria-label="回到今天"
                 title="回到今天"
               >
-                今
+                {!showPagerArrows && (
+                  <RotateCcw size={12} strokeWidth={2.1} aria-hidden="true" />
+                )}
+                <span>今天</span>
               </button>
             )}
             {showPagerArrows && (
@@ -1049,24 +1047,6 @@ export function ScheduleBoard({
               aria-label={`当前为${getScheduleViewLabel(viewMode)}，点击切换至${getScheduleViewLabel(nextView)}`}
             >
               <span>{getScheduleViewShortLabel(viewMode)}</span>
-            </button>
-          )}
-
-          {onOpenNextTermPreview && nextTermPreviewCount > 0 && (
-            <button
-              type="button"
-              className={
-                viewport === "desktop"
-                  ? "schedule-board__preview-btn"
-                  : "schedule-board__icon-btn schedule-board__preview-icon-btn"
-              }
-              onClick={onOpenNextTermPreview}
-              aria-label={`预览下学期课表（共 ${nextTermPreviewCount} 门）`}
-              title={`预览下学期课表（共 ${nextTermPreviewCount} 门）`}
-              data-testid="schedule-next-term-preview-btn"
-            >
-              <CalendarRange size={14} strokeWidth={1.9} aria-hidden="true" />
-              {viewport === "desktop" && <span>下学期</span>}
             </button>
           )}
 

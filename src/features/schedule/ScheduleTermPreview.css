@@ -211,13 +211,15 @@
 
 .schedule-preview__detail-head {
   display: flex;
-  align-items: baseline;
+  align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-2);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .schedule-preview__detail-name {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: var(--text-base);
   font-weight: 600;
   color: var(--ink-primary);

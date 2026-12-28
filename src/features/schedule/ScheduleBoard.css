@@ -134,57 +134,28 @@
     color var(--transition-fast);
 }
 
-.schedule-board__preview-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-surface);
-  color: var(--ink-secondary);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  white-space: nowrap;
-  transition:
-    background-color var(--transition-fast),
-    border-color var(--transition-fast),
-    color var(--transition-fast);
-}
-
-.schedule-board__preview-icon-btn {
-  position: relative;
-}
-
-.schedule-board__preview-icon-btn::after {
-  content: "";
-  position: absolute;
-  top: 5px;
-  right: 5px;
-  width: 4px;
-  height: 4px;
-  border-radius: var(--radius-pill);
-  background-color: var(--ink-primary);
-}
-
 .schedule-board__today-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 28px;
+  gap: 4px;
   height: 28px;
-  padding: 0 7px;
-  border-radius: var(--radius-pill);
-  font-size: var(--text-sm);
-  font-weight: 700;
-  color: var(--ink-primary);
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  padding: 0 8px;
+  border-radius: var(--radius-chip);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-secondary);
+  background-color: transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition:
     background-color var(--transition-fast),
-    border-color var(--transition-fast);
+    color var(--transition-fast);
+}
+
+.schedule-board__today-btn:active {
+  background-color: var(--bg-surface-hover);
+  color: var(--ink-primary);
 }
 
 /* 桌面端：日 / 周 / 月 滑动三段式切换框；移动端：单循环切换胶囊按钮 */
@@ -266,17 +237,15 @@
   }
 
   .schedule-board__icon-btn:hover,
-  .schedule-board__settings-btn:hover {
+  .schedule-board__settings-btn:hover,
+  .schedule-board__today-btn:hover {
     background-color: var(--bg-surface);
     color: var(--ink-primary);
   }
 
-  .schedule-board__today-btn:hover,
-  .schedule-board__view-btn:hover,
-  .schedule-board__preview-btn:hover {
+  .schedule-board__view-btn:hover {
     background-color: var(--bg-surface-hover);
     border-color: var(--border-default);
-    color: var(--ink-primary);
   }
 
   .schedule-view-segment__btn:hover:not(.is-active) {
@@ -1999,9 +1968,9 @@
   }
 
   .schedule-board__today-btn {
-    height: 30px;
-    min-width: 30px;
-    padding: 0 7px;
+    height: 32px;
+    padding: 0 8px;
+    font-size: var(--text-sm);
   }
 
   .schedule-board__view-btn {
@@ -2040,9 +2009,10 @@
   }
 
   .schedule-board__today-btn {
-    min-width: 26px;
-    height: 28px;
-    padding: 0 5px;
+    height: 30px;
+    padding: 0 6px;
+    gap: 3px;
+    font-size: var(--text-xs);
   }
 
   .schedule-board__view-btn {

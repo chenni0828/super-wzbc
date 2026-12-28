@@ -99,6 +99,7 @@
   font-size: 13px;
   font-weight: 500;
   color: var(--ink-secondary);
+  white-space: nowrap;
   transition:
     background-color var(--transition-fast),
     color var(--transition-fast);
@@ -715,13 +716,18 @@
 
   .tasks-filter {
     width: 100%;
+    flex-wrap: nowrap;
+    gap: 2px;
     justify-content: space-between;
   }
 
   .tasks-filter__tab {
-    flex: 1 1 auto;
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 4px;
     justify-content: center;
-    padding: 0 8px;
+    padding: 0 6px;
+    font-size: 12.5px;
   }
 
   .tasks-view-switch {
