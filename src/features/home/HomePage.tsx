@@ -31,7 +31,7 @@ import {
   QuestionBankMetricCard,
   type QuestionBankCardStatusReport,
 } from "../question-bank";
-import { ScheduleBoard } from "../schedule";
+import { ScheduleBoard, useNextTermPreviewCount } from "../schedule";
 import { TasksMetricCard, type TasksCardStatusReport } from "../tasks";
 import {
   resolveMetricCardRank,
@@ -149,6 +149,7 @@ export function HomePage({
     urgency: MetricCardUrgency;
   }>({ hasCountdowns: false, urgency: "empty" });
   const [expiredProviders, setExpiredProviders] = useState<string[]>([]);
+  const nextTermPreviewCount = useNextTermPreviewCount(dataRevision);
 
   const handleElectricityStatus = useCallback(
     (next: ElectricityCardStatusReport) => {
@@ -359,8 +360,12 @@ export function HomePage({
           <ScheduleBoard
             viewport={viewport}
             refreshKey={dataRevision}
+            nextTermPreviewCount={nextTermPreviewCount}
             onOpenAccountCenter={onOpenAccountCenter}
             onOpenScheduleEditor={() => onOpenToolboxFeature("schedule-editor")}
+            onOpenNextTermPreview={() =>
+              onOpenToolboxFeature("schedule-preview")
+            }
           />
         </div>
         )}

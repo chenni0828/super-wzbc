@@ -297,28 +297,38 @@ pub async fn start_batch(
                     }
                 }
                 Err(e) => {
+                    let unavailable =
+                        e == crate::features::schedule::parser::JWXT_TERM_UNAVAILABLE_MSG;
                     let y_err = y.clone();
                     let t_err = t.clone();
+                    let attempt_state = if logout {
+                        "expired"
+                    } else if unavailable {
+                        "unavailable"
+                    } else {
+                        "failed"
+                    };
                     let _ = state
                         .db
-                        .write_tx(move |tx| {
-                            repo::attempt(
-                                tx,
-                                &y_err,
-                                &t_err,
-                                if logout { "expired" } else { "failed" },
-                            )
-                        })
+                        .write_tx(move |tx| repo::attempt(tx, &y_err, &t_err, attempt_state))
                         .await;
-                    failed.push(key);
-                    b.failures.push((y.clone(), t.clone(), e.clone()));
-                    if let Some(tx) = reply.take() {
-                        let msg = format!("{} · {e}", format_term_display(&y, &t, None));
-                        let _ = tx.send(if logout {
-                            ApiResponse::session_expired(msg)
-                        } else {
-                            ApiResponse::internal_error(msg)
-                        });
+                    if unavailable {
+                        b.completed.push(key);
+                        if let Some(tx) = reply.take() {
+                            let response = get_snapshot(&state, Some((y.clone(), t.clone()))).await;
+                            let _ = tx.send(response);
+                        }
+                    } else {
+                        failed.push(key);
+                        b.failures.push((y.clone(), t.clone(), e.clone()));
+                        if let Some(tx) = reply.take() {
+                            let msg = format!("{} · {e}", format_term_display(&y, &t, None));
+                            let _ = tx.send(if logout {
+                                ApiResponse::session_expired(msg)
+                            } else {
+                                ApiResponse::internal_error(msg)
+                            });
+                        }
                     }
                 }
             }

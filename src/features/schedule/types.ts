@@ -154,8 +154,20 @@ export interface ScheduleChange {
   after: ScheduleRow[];
 }
 
+export interface ScheduleTermSummary {
+  academicYear: string;
+  termCode: AcademicTermCode;
+  semesterLabel: string;
+  state: string | null;
+  courseCount: number;
+  unscheduledCount: number;
+  lastSyncedAt: string | null;
+}
+
 export interface ScheduleOverview {
+  activeTerm?: [string, AcademicTermCode];
   terms: [string, AcademicTermCode, string | null][];
+  termSummaries?: ScheduleTermSummary[];
   changes: ScheduleChange[];
   progress?: {
     running: boolean;

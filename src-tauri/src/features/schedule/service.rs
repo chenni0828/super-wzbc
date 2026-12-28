@@ -268,6 +268,7 @@ pub async fn get_snapshot(
                 match snap.status.as_deref() {
                     Some("kept") => "本次未查到部分课程，已保留上次记录",
                     Some("expired") => "教务会话已过期，请重新登录",
+                    Some("unavailable") => "教务暂未开放该学期课表查询",
                     Some("failed") => "同步失败",
                     Some("empty") => "暂无排课",
                     _ if has => "已加载课表",

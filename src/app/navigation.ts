@@ -3,6 +3,7 @@ export type NavTabId = "home" | "toolbox" | "account";
 export type ToolboxFeatureId =
   | "courses"
   | "schedule-editor"
+  | "schedule-preview"
   | "exams"
   | "electricity"
   | "library-seat"
@@ -10,7 +11,10 @@ export type ToolboxFeatureId =
   | "question-bank"
   | "countdown";
 
-export type PinnableFeatureId = Exclude<ToolboxFeatureId, "schedule-editor">;
+export type PinnableFeatureId = Exclude<
+  ToolboxFeatureId,
+  "schedule-editor" | "schedule-preview"
+>;
 
 export type ToolboxEntryOrigin = "pinned" | "toolbox" | "home" | "account";
 

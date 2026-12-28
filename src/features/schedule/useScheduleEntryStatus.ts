@@ -4,7 +4,7 @@ import {
   requestSnapshot,
   useSharedSnapshot,
 } from "../../shared/snapshotCache";
-import { getScheduleSnapshot } from "./api";
+import { getScheduleSnapshot, scheduleOverview } from "./api";
 import {
   filterCoursesByWeek,
   formatSectionTimeRange,
@@ -14,9 +14,11 @@ import {
   toIsoDate,
 } from "./dateUtils";
 import { computeScheduleLiveStatus } from "./liveStatusUtils";
-import type { PeriodTimeSlot, ScheduleSnapshot } from "./types";
+import { buildPreviewTermCandidates } from "./termUtils";
+import type { PeriodTimeSlot, ScheduleOverview, ScheduleSnapshot } from "./types";
 
 export const SCHEDULE_SNAPSHOT_CACHE_KEY = "schedule.snapshot";
+export const SCHEDULE_OVERVIEW_CACHE_KEY = "schedule.overview";
 
 function fetchSharedScheduleSnapshot(refreshKey: number) {
   return requestSnapshot<ScheduleSnapshot>(SCHEDULE_SNAPSHOT_CACHE_KEY, refreshKey, () =>
@@ -24,8 +26,33 @@ function fetchSharedScheduleSnapshot(refreshKey: number) {
   );
 }
 
+function fetchSharedScheduleOverview(refreshKey: number) {
+  return requestSnapshot<ScheduleOverview>(SCHEDULE_OVERVIEW_CACHE_KEY, refreshKey, () =>
+    scheduleOverview()
+  );
+}
+
 function useScheduleSnapshotForEntry(refreshKey = 0) {
   return useSharedSnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY, refreshKey, fetchSharedScheduleSnapshot);
+}
+
+/**
+ * 供首页轻量判断下学期是否已同步且存在课程，用于按需呈现条件直达预览入口。
+ */
+export function useNextTermPreviewCount(refreshKey = 0): number {
+  const overview = useSharedSnapshot(
+    SCHEDULE_OVERVIEW_CACHE_KEY,
+    refreshKey,
+    fetchSharedScheduleOverview
+  );
+
+  return useMemo(() => {
+    if (!overview) return 0;
+    const candidates = buildPreviewTermCandidates(overview);
+    const next = candidates.find((item) => item.relation === "next");
+    if (!next) return 0;
+    return next.courseCount + next.unscheduledCount;
+  }, [overview]);
 }
 
 /**

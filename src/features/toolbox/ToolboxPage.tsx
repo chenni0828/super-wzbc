@@ -103,6 +103,25 @@ const TOOLBOX_FEATURE_BINDINGS: Record<ToolboxFeatureId, ToolboxFeatureBinding> 
       />
     ),
   },
+  "schedule-preview": {
+    // 作为首页课表直达「学期预览」周视图页签的深度路由别名，不在功能总览中单独展示
+    renderPage: ({
+      dataRevision,
+      showBackButton,
+      backLabel,
+      onBack,
+      onOpenAccountCenter,
+    }) => (
+      <CourseManagerPage
+        initialTab="preview"
+        refreshKey={dataRevision}
+        showBackButton={showBackButton}
+        backLabel={backLabel}
+        onBack={onBack}
+        onOpenAccountCenter={onOpenAccountCenter}
+      />
+    ),
+  },
   exams: {
     renderPage: ({
       dataRevision,

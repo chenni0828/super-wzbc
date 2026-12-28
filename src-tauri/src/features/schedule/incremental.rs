@@ -356,7 +356,9 @@ pub fn resolve(
 
 pub fn overview(conn: &Connection) -> Result<Value, String> {
     let space = active_owner_space_id(conn)?;
+    let (active_year, active_term) = active_term_on_conn(conn)?;
     let mut terms = Vec::new();
+    let mut term_summaries = Vec::new();
     let mut changes = Vec::new();
     let mut stmt = conn
         .prepare(
@@ -382,6 +384,103 @@ pub fn overview(conn: &Connection) -> Result<Value, String> {
     {
         terms.push(row.map_err(sql)?)
     }
+
+    let mut summary_stmt = conn
+        .prepare(
+            "WITH all_keys AS (
+                 SELECT academic_year, term_code FROM schedule_terms WHERE owner_space_id = ?1
+                 UNION
+                 SELECT academic_year, term_code FROM schedule_attempts WHERE owner_space_id = ?1
+                 UNION
+                 SELECT academic_year, term_code FROM schedule_courses WHERE owner_space_id = ?1 AND deleted_at IS NULL
+                 UNION
+                 SELECT academic_year, term_code FROM schedule_unscheduled_courses WHERE owner_space_id = ?1
+             )
+             SELECT
+                 k.academic_year,
+                 k.term_code,
+                 t.semester_label,
+                 t.last_synced_at,
+                 a.state,
+                 (
+                     SELECT COUNT(DISTINCT c.course_id)
+                     FROM schedule_courses c
+                     WHERE c.owner_space_id = ?1
+                       AND c.academic_year = k.academic_year
+                       AND c.term_code = k.term_code
+                       AND c.deleted_at IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM schedule_hidden_courses h
+                           WHERE h.owner_space_id = c.owner_space_id
+                             AND h.academic_year = c.academic_year
+                             AND h.term_code = c.term_code
+                             AND h.course_id = c.course_id
+                       )
+                 ) AS course_count,
+                 (
+                     SELECT COUNT(*)
+                     FROM schedule_unscheduled_courses u
+                     WHERE u.owner_space_id = ?1
+                       AND u.academic_year = k.academic_year
+                       AND u.term_code = k.term_code
+                       AND NOT EXISTS (
+                           SELECT 1 FROM schedule_hidden_courses h
+                           WHERE h.owner_space_id = u.owner_space_id
+                             AND h.academic_year = u.academic_year
+                             AND h.term_code = u.term_code
+                             AND h.course_id = u.course_id
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM schedule_courses lc
+                           WHERE lc.owner_space_id = u.owner_space_id
+                             AND lc.academic_year = u.academic_year
+                             AND lc.term_code = u.term_code
+                             AND lc.source = 'local'
+                             AND lc.course_id = u.course_id
+                             AND lc.deleted_at IS NULL
+                       )
+                 ) AS unscheduled_count
+             FROM all_keys k
+             LEFT JOIN schedule_terms t
+               ON t.owner_space_id = ?1
+              AND t.academic_year = k.academic_year
+              AND t.term_code = k.term_code
+             LEFT JOIN schedule_attempts a
+               ON a.owner_space_id = ?1
+              AND a.academic_year = k.academic_year
+              AND a.term_code = k.term_code
+             ORDER BY k.academic_year, CAST(k.term_code AS INTEGER)",
+        )
+        .map_err(sql)?;
+    for row in summary_stmt
+        .query_map([&space], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })
+        .map_err(sql)?
+    {
+        let (y, t, raw_label, last_synced_at, state, course_count, unscheduled_count) =
+            row.map_err(sql)?;
+        let semester_label =
+            super::super::service::format_term_display(&y, &t, raw_label.as_deref());
+        term_summaries.push(json!({
+            "academicYear": y,
+            "termCode": t,
+            "semesterLabel": semester_label,
+            "state": state,
+            "courseCount": course_count.max(0),
+            "unscheduledCount": unscheduled_count.max(0),
+            "lastSyncedAt": last_synced_at,
+        }));
+    }
+
     let mut stmt = conn
         .prepare(
             "SELECT id, academic_year, term_code, original, proposed
@@ -403,5 +502,10 @@ pub fn overview(conn: &Connection) -> Result<Value, String> {
             "after": parse(4)?,
         }));
     }
-    Ok(json!({ "terms": terms, "changes": changes }))
+    Ok(json!({
+        "activeTerm": [active_year, active_term],
+        "terms": terms,
+        "termSummaries": term_summaries,
+        "changes": changes,
+    }))
 }

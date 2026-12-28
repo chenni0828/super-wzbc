@@ -92,11 +92,18 @@ import { createDefaultCloudSyncScope } from "../features/sync-center/api";
 import type { CountdownItem, CountdownOverviewSummary, CountdownUpsertInput } from "../features/countdown/types";
 import type { ClearLocalDataResult } from "../features/system/types";
 import type {
+  AcademicTermCode,
   CourseItem,
+  ScheduleOverview,
   ScheduleQuery,
   ScheduleSnapshot,
+  ScheduleTermSummary,
   UnscheduledCourseItem,
 } from "../features/schedule/types";
+import {
+  formatTermDisplayLabel,
+  inferCurrentTermByDate,
+} from "../features/schedule/termUtils";
 import type {
   ExamItem,
   ExamsListResponse,
@@ -835,20 +842,20 @@ function buildWebScheduleSnapshot(
     .filter((item): item is Record<string, unknown> => item !== null);
   const requestedYear = webNullableString(query?.academicYear);
   const requestedTerm = normalizeWebTermCode(query?.termCode);
-  const selected =
-    requestedYear || requestedTerm
-      ? terms.find(
-          (term) =>
-            (!requestedYear || term.academicYear === requestedYear) &&
-            (!requestedTerm || term.termCode === requestedTerm)
-        ) ?? null
-      : terms.find(
-          (term) =>
-            term.academicYear === settings.academicYear &&
-            term.termCode === settings.termCode
-        ) ??
-        terms[terms.length - 1] ??
-        null;
+  const hasExplicitTarget = Boolean(requestedYear || requestedTerm);
+  const selected = hasExplicitTarget
+    ? terms.find(
+        (term) =>
+          (!requestedYear || term.academicYear === requestedYear) &&
+          (!requestedTerm || term.termCode === requestedTerm)
+      ) ?? null
+    : terms.find(
+        (term) =>
+          term.academicYear === settings.academicYear &&
+          term.termCode === settings.termCode
+      ) ??
+      terms[terms.length - 1] ??
+      null;
 
   const academicYear =
     webNullableString(selected?.academicYear) ??
@@ -858,11 +865,15 @@ function buildWebScheduleSnapshot(
     normalizeWebTermCode(selected?.termCode) ??
     requestedTerm ??
     normalizeWebTermCode(settings.termCode);
+  const matchesDefaultSettings =
+    !hasExplicitTarget ||
+    (academicYear === webNullableString(settings.academicYear) &&
+      termCode === normalizeWebTermCode(settings.termCode));
   const totalWeeks = Math.max(
     1,
     Math.floor(
       webNullableNumber(selected?.totalWeeks) ??
-        webNullableNumber(settings.totalWeeks) ??
+        (matchesDefaultSettings ? webNullableNumber(settings.totalWeeks) : null) ??
         18
     )
   );
@@ -871,19 +882,38 @@ function buildWebScheduleSnapshot(
   const eveningSections = Math.floor(webNullableNumber(settings.eveningSections) ?? 4);
   const startDate =
     webNullableString(selected?.semesterStartDate) ??
-    webNullableString(settings.semesterStartDate);
-  const override = webNullableNumber(selected?.currentWeekOverride ?? settings.currentWeekOverride);
+    (matchesDefaultSettings ? webNullableString(settings.semesterStartDate) : null);
+  const override = webNullableNumber(
+    selected?.currentWeekOverride ??
+      (matchesDefaultSettings ? settings.currentWeekOverride : null)
+  );
   const matchesTerm = (item: Record<string, unknown>) =>
     (!academicYear || item.academicYear === academicYear) &&
     (!termCode || item.termCode === termCode);
 
-  const hidden = new Set((Array.isArray(raw.hidden) ? raw.hidden : [])
-    .map(webRecord).filter(item => item && matchesTerm(item)).map(item => item?.courseId));
-  const courses: CourseItem[] = (Array.isArray(raw.courses) ? raw.courses : [])
+  const hidden = new Set(
+    (Array.isArray(raw.hidden) ? raw.hidden : [])
+      .map(webRecord)
+      .filter((item): item is Record<string, unknown> => item !== null && matchesTerm(item))
+      .map((item) => webNullableString(item.courseId))
+      .filter((id): id is string => Boolean(id))
+  );
+  const rawTermCourses = (Array.isArray(raw.courses) ? raw.courses : [])
     .map(webRecord)
-    .filter(
-      (item): item is Record<string, unknown> => item !== null && matchesTerm(item) && !hidden.has(item.courseId)
-    )
+    .filter((item): item is Record<string, unknown> => item !== null && matchesTerm(item));
+  const localOverrideIds = new Set(
+    rawTermCourses
+      .filter((item) => item.source === "local")
+      .map((item) => webNullableString(item.courseId))
+      .filter((id): id is string => Boolean(id))
+  );
+  const courses: CourseItem[] = rawTermCourses
+    .filter((item) => {
+      const id = webNullableString(item.courseId);
+      if (!id) return false;
+      if (item.source === "local") return true;
+      return !hidden.has(id) && !localOverrideIds.has(id);
+    })
     .map((item) => ({
       id: String(item.courseId ?? ""),
       name: String(item.name ?? ""),
@@ -908,9 +938,12 @@ function buildWebScheduleSnapshot(
     Array.isArray(raw.unscheduledCourses) ? raw.unscheduledCourses : []
   )
     .map(webRecord)
-    .filter(
-      (item): item is Record<string, unknown> => item !== null && matchesTerm(item)
-    )
+    .filter((item): item is Record<string, unknown> => {
+      if (!item || !matchesTerm(item)) return false;
+      const id = webNullableString(item.courseId);
+      if (!id) return false;
+      return !hidden.has(id) && !localOverrideIds.has(id);
+    })
     .map((item) => ({
       id: String(item.courseId ?? ""),
       name: String(item.name ?? ""),
@@ -932,13 +965,22 @@ function buildWebScheduleSnapshot(
     }))
     .filter((item) => item.section > 0 && item.startTime && item.endTime);
 
+  const hasTermReplica =
+    selected !== null || courses.length > 0 || unscheduledCourses.length > 0;
+  const fallbackSemesterLabel =
+    academicYear && termCode
+      ? formatTermDisplayLabel(
+          academicYear,
+          termCode,
+          webNullableString(selected?.semesterLabel)
+        )
+      : webNullableString(settings.semesterLabel);
+
   return {
-    status: "cloud_replica",
+    status: hasTermReplica ? "cloud_replica" : null,
     academicYear,
     termCode,
-    semesterLabel:
-      webNullableString(selected?.semesterLabel) ??
-      webNullableString(settings.semesterLabel),
+    semesterLabel: fallbackSemesterLabel,
     semesterStartDate: startDate,
     currentWeek: computeWebCurrentWeek(startDate, override, totalWeeks),
     totalWeeks,
@@ -952,7 +994,122 @@ function buildWebScheduleSnapshot(
     courses,
     unscheduledCourses,
     periodTimes,
-    lastSyncedAt: space.campusReplicas.syncedAt,
+    lastSyncedAt: hasTermReplica ? space.campusReplicas.syncedAt : null,
+  };
+}
+
+function buildWebScheduleOverview(space: WebSpaceStore): ScheduleOverview {
+  const inferred = inferCurrentTermByDate(new Date());
+  const raw = webRecord(space.campusReplicas.schedule);
+  if (!raw) {
+    return {
+      activeTerm: [inferred.academicYear, inferred.termCode],
+      terms: [],
+      termSummaries: [],
+      changes: [],
+    };
+  }
+
+  const settings = webRecord(raw.settings) ?? {};
+  const activeYear = webNullableString(settings.academicYear) ?? inferred.academicYear;
+  const activeTerm = normalizeWebTermCode(settings.termCode) ?? inferred.termCode;
+
+  const termMetaMap = new Map<
+    string,
+    { academicYear: string; termCode: AcademicTermCode; semesterLabel: string | null }
+  >();
+  const registerTerm = (yearRaw: unknown, termRaw: unknown, labelRaw?: unknown) => {
+    const academicYear = webNullableString(yearRaw);
+    const termCode = normalizeWebTermCode(termRaw);
+    if (!academicYear || !termCode) return;
+    const key = `${academicYear}-${termCode}`;
+    const existing = termMetaMap.get(key);
+    const label = webNullableString(labelRaw) ?? existing?.semesterLabel ?? null;
+    termMetaMap.set(key, { academicYear, termCode, semesterLabel: label });
+  };
+
+  for (const rawTerm of Array.isArray(raw.terms) ? raw.terms : []) {
+    const item = webRecord(rawTerm);
+    if (item) registerTerm(item.academicYear, item.termCode, item.semesterLabel);
+  }
+  const rawCourses = (Array.isArray(raw.courses) ? raw.courses : [])
+    .map(webRecord)
+    .filter((item): item is Record<string, unknown> => item !== null);
+  for (const item of rawCourses) {
+    registerTerm(item.academicYear, item.termCode);
+  }
+  const rawUnscheduled = (Array.isArray(raw.unscheduledCourses) ? raw.unscheduledCourses : [])
+    .map(webRecord)
+    .filter((item): item is Record<string, unknown> => item !== null);
+  for (const item of rawUnscheduled) {
+    registerTerm(item.academicYear, item.termCode);
+  }
+  const rawHidden = (Array.isArray(raw.hidden) ? raw.hidden : [])
+    .map(webRecord)
+    .filter((item): item is Record<string, unknown> => item !== null);
+
+  const sortedEntries = Array.from(termMetaMap.values()).sort((a, b) => {
+    const yearDiff = a.academicYear.localeCompare(b.academicYear);
+    if (yearDiff !== 0) return yearDiff;
+    return Number(a.termCode) - Number(b.termCode);
+  });
+
+  const terms: [string, AcademicTermCode, string | null][] = [];
+  const termSummaries: ScheduleTermSummary[] = [];
+
+  for (const entry of sortedEntries) {
+    const matches = (item: Record<string, unknown>) =>
+      item.academicYear === entry.academicYear &&
+      normalizeWebTermCode(item.termCode) === entry.termCode;
+    const hiddenIds = new Set(
+      rawHidden
+        .filter(matches)
+        .map((item) => webNullableString(item.courseId))
+        .filter((id): id is string => Boolean(id))
+    );
+    const localIds = new Set(
+      rawCourses
+        .filter((item) => matches(item) && item.source === "local")
+        .map((item) => webNullableString(item.courseId))
+        .filter((id): id is string => Boolean(id))
+    );
+    const visibleCourseIds = new Set<string>();
+    for (const item of rawCourses) {
+      if (!matches(item)) continue;
+      const id = webNullableString(item.courseId);
+      if (!id) continue;
+      if (item.source === "local" || !hiddenIds.has(id)) {
+        visibleCourseIds.add(id);
+      }
+    }
+    const unscheduledCount = rawUnscheduled.filter((item) => {
+      if (!matches(item)) return false;
+      const id = webNullableString(item.courseId);
+      if (!id) return false;
+      return !hiddenIds.has(id) && !localIds.has(id);
+    }).length;
+
+    terms.push([entry.academicYear, entry.termCode, "cloud_replica"]);
+    termSummaries.push({
+      academicYear: entry.academicYear,
+      termCode: entry.termCode,
+      semesterLabel: formatTermDisplayLabel(
+        entry.academicYear,
+        entry.termCode,
+        entry.semesterLabel
+      ),
+      state: "cloud_replica",
+      courseCount: visibleCourseIds.size,
+      unscheduledCount,
+      lastSyncedAt: space.campusReplicas.syncedAt,
+    });
+  }
+
+  return {
+    activeTerm: [activeYear, activeTerm],
+    terms,
+    termSummaries,
+    changes: [],
   };
 }
 
@@ -3837,6 +3994,10 @@ async function handleWebCommandInner<T>(
       const snapshot = buildWebScheduleSnapshot(space, query);
       if (!snapshot) return null;
       return ok(snapshot as T, "已加载云端课表只读副本");
+    }
+
+    case "schedule_overview": {
+      return ok(buildWebScheduleOverview(space) as T, "课表状态");
     }
 
     case "exams_list": {

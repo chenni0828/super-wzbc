@@ -4,10 +4,17 @@ import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField } from "../../shared/SelectField";
 import { invalidateMemorySnapshot } from "../../shared/snapshotCache";
-import { getScheduleSnapshot, resolveChange, retrySchedule, scheduleOverview } from "./api";
-import { toIsoDate } from "./dateUtils";
-import type { AcademicTermCode, ScheduleChange, ScheduleOverview, ScheduleRow, ScheduleSnapshot } from "./types";
-import { SCHEDULE_SNAPSHOT_CACHE_KEY } from "./useScheduleEntryStatus";
+import { resolveChange, retrySchedule, scheduleOverview } from "./api";
+import {
+  buildPreviewTermCandidates,
+  formatPreviewTermOptionLabel,
+  type AcademicTermKey,
+} from "./termUtils";
+import type { AcademicTermCode, ScheduleChange, ScheduleOverview, ScheduleRow } from "./types";
+import {
+  SCHEDULE_OVERVIEW_CACHE_KEY,
+  SCHEDULE_SNAPSHOT_CACHE_KEY,
+} from "./useScheduleEntryStatus";
 
 function termLabel(year: string, term: AcademicTermCode) {
   return year + "–" + (Number(year) + 1) + " 学年 · 第" + ({ "3": 1, "12": 2, "16": 3 })[term] + "学期";
@@ -55,13 +62,13 @@ function Comparison({ change, busy, submit }: {
   </section>;
 }
 
-export function ScheduleUpdates({ summary, notice }: {
+export function ScheduleUpdates({ summary, notice, onOpenTermPreview }: {
   summary: string;
   notice: (message: string, tone: "info" | "error") => void;
+  onOpenTermPreview?: (term: AcademicTermKey) => void;
 }) {
   const viewport = useViewportMode();
   const [data, setData] = useState<ScheduleOverview>({ terms: [], changes: [] });
-  const [preview, setPreview] = useState<ScheduleSnapshot | null>(null);
   const [review, setReview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
@@ -84,12 +91,14 @@ export function ScheduleUpdates({ summary, notice }: {
     return () => window.removeEventListener("schedule-progress", reload);
   }, []);
   const progress = data.progress;
-  const close = () => { setPreview(null); setReview(false); };
+  const previewCandidates = buildPreviewTermCandidates(data);
+  const close = () => { setReview(false); };
   async function decide(change: ScheduleChange, pair: [number, number] | null) {
     setBusy(true);
     const res = await resolveChange(change, pair);
     setBusy(false);
     notice(res.message, res.ok ? "info" : "error");
+    invalidateMemorySnapshot(SCHEDULE_OVERVIEW_CACHE_KEY);
     if (res.data) invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
     else refresh(n => n + 1);
   }
@@ -98,6 +107,7 @@ export function ScheduleUpdates({ summary, notice }: {
     const res = await retrySchedule();
     setBusy(false);
     notice(res.message, res.ok ? "info" : "error");
+    invalidateMemorySnapshot(SCHEDULE_OVERVIEW_CACHE_KEY);
     invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
   }
   return <section className="schedule-editor__panel schedule-updates">
@@ -114,35 +124,35 @@ export function ScheduleUpdates({ summary, notice }: {
       {!progress.running && (progress.discovery || progress.failures.length > 0 || progress.total > progress.done) &&
         <button disabled={busy} className="schedule-sheet__btn schedule-sheet__btn--cancel" onClick={retry}>重试失败和未完成学期</button>}
     </>}
-    {data.terms.length > 0 && <SelectField ariaLabel="只读预览" value=""
-      options={[{ value: "", label: "预览已缓存学期" }, ...data.terms.map(([y,t], i) => ({ value: String(i), label: termLabel(y,t) }))]}
-      onChange={async value => {
+    {onOpenTermPreview && previewCandidates.length > 0 && <SelectField ariaLabel="快速预览学期周视图" value=""
+      options={[
+        { value: "", label: "选择学期进入周视图预览" },
+        ...previewCandidates.map((item) => ({
+          value: item.key,
+          label: formatPreviewTermOptionLabel(item),
+        })),
+      ]}
+      onChange={value => {
         if (!value) return;
-        const [academicYear,termCode] = data.terms[Number(value)];
-        const res = await getScheduleSnapshot({ academicYear, termCode, view: "week", anchorDate: toIsoDate(new Date()) });
-        if (res.data) setPreview(res.data);
-        else notice(res.message, "error");
+        const picked = previewCandidates.find((item) => item.key === value);
+        if (picked) {
+          onOpenTermPreview({
+            academicYear: picked.academicYear,
+            termCode: picked.termCode,
+          });
+        }
       }} />}
     {!!data.changes.length && <button className="schedule-sheet__btn schedule-sheet__btn--confirm" onClick={() => setReview(true)}>
       查看 {data.changes.length} 组待确认变更
     </button>}
-    <ModalSheet open={review || !!preview} onClose={close} disableDismiss={busy}
-      ariaLabel={review ? "课表变更" : "课表预览"} variant={viewport === "mobile" ? "sheet" : "dialog"}>
+    <ModalSheet open={review} onClose={close} disableDismiss={busy}
+      ariaLabel="课表变更" variant={viewport === "mobile" ? "sheet" : "dialog"}>
       <div className="schedule-review">
-        {preview && <>
-          <strong>{preview.semesterLabel} · 只读预览</strong>
-          {preview.status === "failed" && <p>上次查询失败</p>}
-          {preview.status === "kept" && <p>本次未查到部分课程，已保留上次记录</p>}
-          {!preview.courses.length && !preview.unscheduledCourses.length && <p>暂无排课</p>}
-          {[...preview.courses,...preview.unscheduledCourses].map((row,i) => <p key={i}>{describeRow(row)}</p>)}
-        </>}
-        {review && <>
-          <strong>待确认 {data.changes.length} 组 · 本地编辑和隐藏设置继续生效</strong>
-          {data.changes.map(change => <Comparison key={change.id} change={change} busy={busy}
-            submit={pair => void decide(change,pair)} />)}
-        </>}
+        <strong>待确认 {data.changes.length} 组 · 本地编辑和隐藏设置继续生效</strong>
+        {data.changes.map(change => <Comparison key={change.id} change={change} busy={busy}
+          submit={pair => void decide(change,pair)} />)}
         <button disabled={busy} className="schedule-sheet__btn schedule-sheet__btn--cancel" onClick={close}>
-          {review && data.changes.length ? "稍后处理" : "关闭"}
+          {data.changes.length ? "稍后处理" : "关闭"}
         </button>
       </div>
     </ModalSheet>

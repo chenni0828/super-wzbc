@@ -31,16 +31,24 @@ import {
   ScheduleSettingsPanel,
   useScheduleSettings,
 } from "./ScheduleSettingsPanel";
+import {
+  ScheduleTermPreview,
+  type PreviewToolbarSyncState,
+} from "./ScheduleTermPreview";
+import type { AcademicTermKey } from "./termUtils";
 import type {
   CourseItem,
   ScheduleSettings,
   UnscheduledCourseItem,
 } from "./types";
-import { SCHEDULE_SNAPSHOT_CACHE_KEY } from "./useScheduleEntryStatus";
+import {
+  SCHEDULE_OVERVIEW_CACHE_KEY,
+  SCHEDULE_SNAPSHOT_CACHE_KEY,
+} from "./useScheduleEntryStatus";
 import { ScheduleUpdates } from "./ScheduleUpdates";
 import "./ScheduleEditorPage.css";
 
-export type CourseManagerTab = "courses" | "settings";
+export type CourseManagerTab = "courses" | "preview" | "settings";
 
 const COURSE_MARK_LABELS: Record<string, string> = {
   "★": "讲课",
@@ -121,6 +129,14 @@ export function CourseManagerPage({
   const [deletingCourseId, setDeletingCourseId] = useState<string | null>(null);
   const [confirmDeleteCourse, setConfirmDeleteCourse] =
     useState<CourseItem | null>(null);
+  const [previewTargetTerm, setPreviewTargetTerm] =
+    useState<AcademicTermKey | null>(null);
+  const [previewToolbarSync, setPreviewToolbarSync] =
+    useState<PreviewToolbarSyncState>({
+      syncing: false,
+      canSync: false,
+      triggerSync: async () => {},
+    });
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -208,6 +224,7 @@ export function CourseManagerPage({
     setFormOpen(false);
     setEditingCourse(null);
     invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
+    invalidateMemorySnapshot(SCHEDULE_OVERVIEW_CACHE_KEY);
     showNotice(message, "info");
   };
 
@@ -222,6 +239,7 @@ export function CourseManagerPage({
       showNotice(res.message, res.ok ? "info" : "error");
       if (res.ok) {
         invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
+        invalidateMemorySnapshot(SCHEDULE_OVERVIEW_CACHE_KEY);
       }
     } finally {
       if (mountedRef.current) {
@@ -230,14 +248,21 @@ export function CourseManagerPage({
     }
   };
 
+  const handleOpenTermPreview = useCallback((term: AcademicTermKey) => {
+    setPreviewTargetTerm(term);
+    setActiveTab("preview");
+  }, []);
+
   const subtitleText =
     activeTab === "settings"
       ? "配置学期周次与节次时间"
-      : courses.length > 0
-        ? unscheduledCourses.length > 0
-          ? `共 ${courses.length} 门排课 · ${unscheduledCourses.length} 门实践课`
-          : `共 ${courses.length} 门排课`
-        : "教务同步与本地自建课程";
+      : activeTab === "preview"
+        ? "周视图只读预览，不影响当前学期"
+        : courses.length > 0
+          ? unscheduledCourses.length > 0
+            ? `共 ${courses.length} 门排课 · ${unscheduledCourses.length} 门实践课`
+            : `共 ${courses.length} 门排课`
+          : "教务同步与本地自建课程";
 
   return (
     <div className="schedule-editor" data-testid="course-manager-page">
@@ -272,6 +297,21 @@ export function CourseManagerPage({
               <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
               <span>新增</span>
             </button>
+          ) : activeTab === "preview" ? (
+            previewToolbarSync.canSync ? (
+              <button
+                type="button"
+                className="subpage-topbar__action"
+                onClick={() => void previewToolbarSync.triggerSync()}
+                disabled={previewToolbarSync.syncing}
+                data-testid="schedule-preview-topbar-refresh"
+              >
+                <RefreshCw size={14} strokeWidth={1.9} aria-hidden="true" />
+                <span>{previewToolbarSync.syncing ? "查询中" : "刷新"}</span>
+              </button>
+            ) : (
+              <span className="subpage-topbar__spacer" aria-hidden="true" />
+            )
           ) : (
             <button
               type="button"
@@ -310,6 +350,16 @@ export function CourseManagerPage({
           <button
             type="button"
             role="tab"
+            aria-selected={activeTab === "preview"}
+            className={`course-manager-tabs__btn${activeTab === "preview" ? " is-active" : ""}`}
+            onClick={() => setActiveTab("preview")}
+            data-testid="course-manager-tab-preview"
+          >
+            学期预览
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={activeTab === "settings"}
             className={`course-manager-tabs__btn${activeTab === "settings" ? " is-active" : ""}`}
             onClick={() => setActiveTab("settings")}
@@ -328,7 +378,12 @@ export function CourseManagerPage({
 
       {activeTab === "courses" ? (
         <div key="courses" className="course-manager-pane">
-          <ScheduleUpdates key={version} summary={summary} notice={showNotice} />
+          <ScheduleUpdates
+            key={version}
+            summary={summary}
+            notice={showNotice}
+            onOpenTermPreview={handleOpenTermPreview}
+          />
           {loading && courses.length === 0 ? (
             <EmptyStateCard
               busy
@@ -519,6 +574,18 @@ export function CourseManagerPage({
           </section>
 
           <p className="schedule-footnote">来源：教务系统课表与本地课程</p>
+        </div>
+      ) : activeTab === "preview" ? (
+        <div key="preview" className="course-manager-pane">
+          <ScheduleTermPreview
+            viewport={viewport}
+            refreshKey={refreshKey}
+            requestedTerm={previewTargetTerm}
+            onNotice={showNotice}
+            onOpenAccountCenter={onOpenAccountCenter}
+            onToolbarSyncStateChange={setPreviewToolbarSync}
+          />
+          <p className="schedule-footnote">来源：教务系统多学期课表只读预览</p>
         </div>
       ) : (
         <div key="settings" className="course-manager-pane">

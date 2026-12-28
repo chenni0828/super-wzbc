@@ -10,7 +10,7 @@ import {
 } from "react";
 import {
   AlertCircle,
-  CalendarDays,
+  CalendarRange,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -39,7 +39,6 @@ import { CourseDetailSheet } from "./CourseDetailSheet";
 import {
   addDays,
   addMonths,
-  buildWeekCourseBlocks,
   filterCoursesByWeek,
   findNextCourseDay,
   formatSectionTimeRange,
@@ -69,8 +68,12 @@ import {
   formatLiveDuration,
   type CourseLivePhase,
   type ScheduleLiveState,
-  type WeekCurrentTimePosition,
 } from "./liveStatusUtils";
+import {
+  ScheduleWeekGrid,
+  formatCourseCompactLocation,
+  type WeekGridRowItem,
+} from "./ScheduleWeekGrid";
 import type {
   CourseItem,
   PeriodTimeSlot,
@@ -85,6 +88,9 @@ interface ScheduleBoardProps {
   refreshKey?: number;
   onOpenAccountCenter: () => void;
   onOpenScheduleEditor: () => void;
+  /** 仅当检测到下学期已同步且有课程时，提供直达下学期周视图预览的轻量入口 */
+  onOpenNextTermPreview?: () => void;
+  nextTermPreviewCount?: number;
   /** 可选外部传入课表快照，便于核心冒烟测试稳定校验不同排课形态 */
   snapshotOverride?: ScheduleSnapshot | null;
   /** 可选覆盖初始选中日期与今日基准 */
@@ -98,16 +104,6 @@ const DEFAULT_TOTAL_WEEKS = 20;
 const DESKTOP_MIN_ROW_HEIGHT = 36;
 const DESKTOP_MAX_ROW_HEIGHT = 60;
 const SCHEDULE_VIEWS: readonly ScheduleViewMode[] = ["day", "week", "month"];
-
-function formatCompactLocation(
-  course: CourseItem,
-  omitCampusPrefix: boolean
-): string {
-  if (omitCampusPrefix && course.location) {
-    return course.location;
-  }
-  return [course.campus, course.location].filter(Boolean).join(" ");
-}
 
 function getCompactUpcomingLead(upcoming: UpcomingCourseDay): string {
   switch (upcoming.heading) {
@@ -129,6 +125,8 @@ export function ScheduleBoard({
   refreshKey = 0,
   onOpenAccountCenter,
   onOpenScheduleEditor,
+  onOpenNextTermPreview,
+  nextTermPreviewCount = 0,
   snapshotOverride,
   initialDateOverride,
   nowMsOverride,
@@ -1054,6 +1052,24 @@ export function ScheduleBoard({
             </button>
           )}
 
+          {onOpenNextTermPreview && nextTermPreviewCount > 0 && (
+            <button
+              type="button"
+              className={
+                viewport === "desktop"
+                  ? "schedule-board__preview-btn"
+                  : "schedule-board__icon-btn schedule-board__preview-icon-btn"
+              }
+              onClick={onOpenNextTermPreview}
+              aria-label={`预览下学期课表（共 ${nextTermPreviewCount} 门）`}
+              title={`预览下学期课表（共 ${nextTermPreviewCount} 门）`}
+              data-testid="schedule-next-term-preview-btn"
+            >
+              <CalendarRange size={14} strokeWidth={1.9} aria-hidden="true" />
+              {viewport === "desktop" && <span>下学期</span>}
+            </button>
+          )}
+
           <button
             type="button"
             className="schedule-board__settings-btn"
@@ -1249,7 +1265,7 @@ export function ScheduleBoard({
             onScroll={syncScrollHints}
           >
             {viewMode === "week" && (
-              <WeekGridView
+              <ScheduleWeekGrid
                 weekDays={weekDays}
                 sections={sections}
                 weekRows={weekRowsData.weekRows}
@@ -1360,7 +1376,10 @@ function ScheduleLiveBanner({
   }
 
   if (state.kind === "in_class") {
-    const locationText = formatCompactLocation(state.course, omitCampusPrefix);
+    const locationText = formatCourseCompactLocation(
+      state.course,
+      omitCampusPrefix
+    );
     const colorIndex = resolveCourseColorIndex(
       state.course.name,
       courseColorMap
@@ -1413,7 +1432,7 @@ function ScheduleLiveBanner({
   }
 
   if (state.kind === "between_classes") {
-    const locationText = formatCompactLocation(
+    const locationText = formatCourseCompactLocation(
       state.nextCourse,
       omitCampusPrefix
     );
@@ -1463,378 +1482,6 @@ function ScheduleLiveBanner({
   return null;
 }
 
-type WeekGridRowItem = { kind: "section"; section: number; gridRow: number };
-
-interface WeekGridViewProps {
-  weekDays: ReturnType<typeof getWeekDays>;
-  sections: number[];
-  weekRows: WeekGridRowItem[];
-  sectionRowMap: Map<number, number>;
-  gridTemplateRows: string;
-  periodTimeMap: Map<number, PeriodTimeSlot>;
-  courses: DecoratedCourse[];
-  courseColorMap: ReadonlyMap<string, CourseColorIndex>;
-  emptyHint: string | null;
-  hasAnyCourses: boolean;
-  omitCampusPrefix: boolean;
-  loading: boolean;
-  liveCourseId: string | null;
-  todayWeekday: number;
-  currentTimePosition: WeekCurrentTimePosition | null;
-  desktopRowMetrics: { rowHeight: number } | null;
-  onSelectDay: (date: Date) => void;
-  onOpenDetail: (items: DecoratedCourse[]) => void;
-  onOpenAccountCenter: () => void;
-  onOpenScheduleEditor: () => void;
-}
-
-function formatCourseTooltip(course: CourseItem): string {
-  return [
-    course.name,
-    `第 ${course.startSection}-${course.endSection} 节`,
-    course.weeksText,
-    [course.campus, course.location].filter(Boolean).join(" "),
-    course.teacher,
-  ]
-    .filter(Boolean)
-    .join(" / ");
-}
-
-const WeekGridView = memo(function WeekGridView({
-  weekDays,
-  sections,
-  weekRows,
-  sectionRowMap,
-  gridTemplateRows,
-  periodTimeMap,
-  courses,
-  courseColorMap,
-  emptyHint,
-  hasAnyCourses,
-  omitCampusPrefix,
-  loading,
-  liveCourseId,
-  todayWeekday,
-  currentTimePosition,
-  desktopRowMetrics,
-  onSelectDay,
-  onOpenDetail,
-  onOpenAccountCenter,
-  onOpenScheduleEditor,
-}: WeekGridViewProps) {
-  const todayColIndex = useMemo(() => {
-    const idx = weekDays.findIndex((day) => day.isToday);
-    return idx >= 0 ? idx + 1 : null;
-  }, [weekDays]);
-  const hasTodayInWeek = todayColIndex !== null;
-  const weekdayColumnMap = useMemo(() => {
-    const map = new Map<number, number>();
-    weekDays.forEach((day, idx) => {
-      map.set(day.weekday, idx + 1);
-    });
-    return map;
-  }, [weekDays]);
-
-  const visibleCourses = useMemo(
-    () => courses.filter((entry) => weekdayColumnMap.has(entry.course.weekday)),
-    [courses, weekdayColumnMap]
-  );
-
-  const isEmpty = !loading && visibleCourses.length === 0;
-  const blocks = useMemo(
-    () => buildWeekCourseBlocks(visibleCourses),
-    [visibleCourses]
-  );
-
-  const isCompactRows =
-    desktopRowMetrics !== null && desktopRowMetrics.rowHeight < 46;
-  const weekGridStyle = useMemo(
-    () =>
-      ({
-        "--week-grid-rows": gridTemplateRows,
-        ...(desktopRowMetrics
-          ? {
-              "--section-row-height": `${desktopRowMetrics.rowHeight}px`,
-            }
-          : {}),
-      }) as CSSProperties,
-    [gridTemplateRows, desktopRowMetrics]
-  );
-
-  return (
-    <div
-      className={`week-grid ${weekDays.length <= 5 ? "week-grid--5col" : "week-grid--7col"} ${isCompactRows ? "week-grid--compact-rows" : ""}`}
-      style={weekGridStyle}
-    >
-      <div className="week-grid__header">
-        <div className="week-grid__corner tabular">
-          {weekDays[0] ? `${weekDays[0].month}月` : "节"}
-        </div>
-        {weekDays.map((day) => (
-          <button
-            key={day.iso}
-            type="button"
-            className={`week-grid__day-head ${day.isToday ? "is-today" : ""}`}
-            onClick={() => onSelectDay(day.date)}
-            aria-label={`查看 ${day.month}月${day.day}日 ${day.weekdayFull} 日视图`}
-          >
-            <span className="week-grid__day-name">{day.weekdayShort}</span>
-            <span className="week-grid__day-num tabular">{day.day}</span>
-          </button>
-        ))}
-      </div>
-
-      <div className="week-grid__body">
-        <div className="week-grid__sections">
-          {weekRows.map((row) => {
-            const slot = periodTimeMap.get(row.section);
-            return (
-              <div
-                key={row.section}
-                className="week-grid__section-label tabular"
-                data-section={row.section}
-              >
-                <span className="week-grid__section-num">{row.section}</span>
-                {slot?.startTime && (
-                  <span className="week-grid__section-time">
-                    {slot.startTime}
-                  </span>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        <div className="week-grid__canvas">
-          {/* 轻量化背景层：弱化网格线、突出今日列 */}
-          <div
-            className="week-grid__backdrop"
-            aria-hidden="true"
-            data-testid="week-grid-backdrop"
-          >
-            {todayColIndex !== null && (
-              <div
-                className="week-grid__today-col"
-                data-testid="week-today-column"
-                style={{ gridColumn: todayColIndex, gridRow: "1 / -1" }}
-              />
-            )}
-            {weekRows.map((row) => {
-              const isLastSection =
-                row.section === sections[sections.length - 1];
-              const showRowRule =
-                row.section % 2 === 0 && !isLastSection;
-
-              return weekDays.map((day, colIdx) => (
-                <div
-                  key={`${day.iso}-${row.section}`}
-                  className={`week-grid__cell ${showRowRule ? "is-pair-end" : ""}`}
-                  style={{ gridColumn: colIdx + 1, gridRow: row.gridRow }}
-                />
-              ));
-            })}
-          </div>
-
-          {/* 跨周极淡水平辅助线（置于课程卡片下方，不遮挡非今日课程文字） */}
-          {todayColIndex !== null && currentTimePosition && (
-            <div
-              className="week-grid__now-guide"
-              aria-hidden="true"
-              style={{ top: currentTimePosition.topCss }}
-            />
-          )}
-
-          {/* 独立课程覆盖层：按节次映射到真实网格行，兼容冲突并排 */}
-          <div className="week-grid__courses" data-testid="week-grid-courses">
-            {blocks.map((block) => {
-              const colIndex = weekdayColumnMap.get(block.weekday);
-              if (!colIndex) return null;
-
-              const span = Math.max(
-                1,
-                block.endSection - block.startSection + 1
-              );
-              const rowStart =
-                sectionRowMap.get(block.startSection) ?? block.startSection;
-              const rowEnd =
-                (sectionRowMap.get(block.endSection) ?? block.endSection) + 1;
-              const { course: primary, isCurrentWeek } = block.primary;
-              const extraCount = block.items.length - 1;
-              const locationText = formatCompactLocation(
-                primary,
-                omitCampusPrefix
-              );
-              const tooltip = block.items
-                .map((entry) => formatCourseTooltip(entry.course))
-                .join("\n");
-              const colorIndex = resolveCourseColorIndex(
-                primary.name,
-                courseColorMap
-              );
-              const isSplit = block.laneCount > 1;
-              const isLiveBlock =
-                hasTodayInWeek &&
-                liveCourseId !== null &&
-                block.weekday === todayWeekday &&
-                block.items.some((entry) => entry.course.id === liveCourseId);
-
-              const splitStyle: CSSProperties = isSplit
-                ? {
-                    width: `calc((100% - 6px) / ${block.laneCount})`,
-                    marginLeft:
-                      block.laneIndex === 0
-                        ? "2px"
-                        : `calc(4px + (100% - 6px) * ${block.laneIndex} / ${block.laneCount})`,
-                    marginRight: "0px",
-                  }
-                : {};
-
-              const showBottom =
-                (span >= 2 && Boolean(locationText)) ||
-                extraCount > 0 ||
-                !isCurrentWeek;
-
-              return (
-                <button
-                  key={block.key}
-                  type="button"
-                  className={[
-                    "week-grid__course",
-                    span === 1 ? "is-compact" : "",
-                    isSplit ? "is-split" : "",
-                    !isCurrentWeek ? "is-non-current" : "",
-                    isLiveBlock ? "is-live" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                  title={tooltip}
-                  onClick={() => onOpenDetail(block.clusterCourses)}
-                  data-testid="week-course-card"
-                  data-course-color={colorIndex}
-                  data-live={isLiveBlock ? "true" : undefined}
-                  style={{
-                    gridColumn: `${colIndex} / span 1`,
-                    gridRow: `${rowStart} / ${rowEnd}`,
-                    ...splitStyle,
-                  }}
-                >
-                  <span className="week-grid__course-bar" aria-hidden="true" />
-                  {isLiveBlock && (
-                    <span
-                      className="week-grid__live-dot"
-                      aria-label="正在上课"
-                    />
-                  )}
-                  <div className="week-grid__course-name">{primary.name}</div>
-                  {showBottom && (
-                    <div className="week-grid__course-foot">
-                      {span >= 2 && locationText && (
-                        <div className="week-grid__course-meta">
-                          {locationText}
-                        </div>
-                      )}
-                      {(extraCount > 0 || !isCurrentWeek) && (
-                        <div className="week-grid__course-badges">
-                          {!isCurrentWeek && (
-                            <span className="week-grid__course-tag">非本周</span>
-                          )}
-                          {extraCount > 0 && (
-                            <span className="week-grid__course-stack tabular">
-                              +{extraCount}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* 今日列当前时间指示条（置于今日列课程之上，精确映射当前节次进度） */}
-          {todayColIndex !== null && currentTimePosition && (
-            <div
-              className="week-grid__now-line"
-              aria-hidden="true"
-              data-testid="week-current-time-line"
-              style={{
-                top: currentTimePosition.topCss,
-                left: `calc(${todayColIndex - 1} * 100% / var(--week-columns))`,
-                width: `calc(100% / var(--week-columns))`,
-              }}
-            >
-              <span className="week-grid__now-dot" />
-            </div>
-          )}
-
-        </div>
-
-        {isEmpty && (
-          <div
-            className="schedule-empty-mist"
-            data-testid={
-              hasAnyCourses
-                ? "schedule-empty-week-banner"
-                : "schedule-empty-banner"
-            }
-          >
-            <div className="schedule-empty-mist__content">
-              <span className="schedule-empty-mist__icon" aria-hidden="true">
-                {hasAnyCourses ? (
-                  <CalendarDays size={18} strokeWidth={1.8} />
-                ) : (
-                  <KeyRound size={18} strokeWidth={1.8} />
-                )}
-              </span>
-              <p className="schedule-empty-mist__title">
-                {hasAnyCourses ? "本周暂无排课" : "暂无课表数据"}
-              </p>
-              <p className="schedule-empty-mist__desc">
-                {hasAnyCourses
-                  ? "可切换周次查看，或调整非本周课程显示"
-                  : emptyHint ?? "授权智慧门户自动导入本学期排课"}
-              </p>
-              <div className="schedule-empty-mist__actions">
-                {hasAnyCourses ? (
-                  <button
-                    type="button"
-                    className="empty-state__btn empty-state__btn--primary has-chevron"
-                    onClick={onOpenScheduleEditor}
-                  >
-                    <span>课表设置</span>
-                    <ChevronRight
-                      size={14}
-                      strokeWidth={2}
-                      className="empty-state__btn-chevron"
-                      aria-hidden="true"
-                    />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="empty-state__btn empty-state__btn--primary has-chevron"
-                    onClick={emptyHint ? onOpenScheduleEditor : onOpenAccountCenter}
-                    data-testid="schedule-empty-login-btn"
-                  >
-                    <span>{emptyHint ? "课程管理" : "去授权"}</span>
-                    <ChevronRight
-                      size={14}
-                      strokeWidth={2}
-                      className="empty-state__btn-chevron"
-                      aria-hidden="true"
-                    />
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-});
-
 interface DayListViewProps {
   periodTimeMap: Map<number, PeriodTimeSlot>;
   courses: DecoratedCourse[];
@@ -1873,7 +1520,7 @@ const DayListView = memo(function DayListView({
       `第${firstUpcomingCourse.startSection}节`)
     : null;
   const firstUpcomingLocation = firstUpcomingCourse
-    ? formatCompactLocation(firstUpcomingCourse, omitCampusPrefix)
+    ? formatCourseCompactLocation(firstUpcomingCourse, omitCampusPrefix)
     : "";
 
   return (
@@ -1910,7 +1557,10 @@ const DayListView = memo(function DayListView({
             );
             const timeDisplay =
               timeRange ?? `第 ${course.startSection}-${course.endSection} 节`;
-            const locationText = formatCompactLocation(course, omitCampusPrefix);
+            const locationText = formatCourseCompactLocation(
+              course,
+              omitCampusPrefix
+            );
             const colorIndex = resolveCourseColorIndex(
               course.name,
               courseColorMap

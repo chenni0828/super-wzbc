@@ -104,7 +104,7 @@ export function isToolboxFeatureEnabled(
   capabilities?: Partial<SchoolCapabilities>
 ): boolean {
   if (!featureId) return false;
-  if (featureId === "schedule-editor") {
+  if (featureId === "schedule-editor" || featureId === "schedule-preview") {
     return capabilities
       ? capabilities.schedule === true
       : isCapabilityEnabled("schedule");

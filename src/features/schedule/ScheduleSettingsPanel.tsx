@@ -23,7 +23,10 @@ import {
   type ScheduleSettings,
   type WeekStartDay,
 } from "./types";
-import { SCHEDULE_SNAPSHOT_CACHE_KEY } from "./useScheduleEntryStatus";
+import {
+  SCHEDULE_OVERVIEW_CACHE_KEY,
+  SCHEDULE_SNAPSHOT_CACHE_KEY,
+} from "./useScheduleEntryStatus";
 import { useSnapshotGeneration } from "../../shared/snapshotCache";
 
 type ActiveSettingModal =
@@ -127,6 +130,7 @@ export function useScheduleSettings({
         }
         confirmedSettingsRef.current = res.data;
         invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
+        invalidateMemorySnapshot(SCHEDULE_OVERVIEW_CACHE_KEY);
         onSettingsChangeRef.current?.(res.data);
       }
       if (!mountedRef.current || seq !== settingsSeqRef.current) return;
@@ -153,6 +157,7 @@ export function useScheduleSettings({
       });
       if (!mountedRef.current) return;
       invalidateMemorySnapshot(SCHEDULE_SNAPSHOT_CACHE_KEY);
+      invalidateMemorySnapshot(SCHEDULE_OVERVIEW_CACHE_KEY);
       if (res.ok || res.data) {
         onSyncedRef.current?.();
       }

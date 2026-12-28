@@ -201,6 +201,8 @@ pub fn infer_term_by_date(today: NaiveDate) -> (String, String) {
     }
 }
 
+pub const JWXT_TERM_UNAVAILABLE_MSG: &str = "教务系统提示当前学年学期不可查询课表";
+
 /// 解析正方教务 `POST xskbcx_cxXsgrkb.html` 返回的完整课表 JSON。
 pub fn parse_jwxt_schedule_json(raw: &str) -> Result<ParsedJwxtSchedule, String> {
     let root: Value =
@@ -210,7 +212,7 @@ pub fn parse_jwxt_schedule_json(raw: &str) -> Result<ParsedJwxtSchedule, String>
         return Err("教务返回空值或异常结构，请检查学年学期".into());
     }
     if root.get("xnxqsfkz").and_then(val_to_string).as_deref() == Some("true") {
-        return Err("教务系统提示当前学年学期不可查询课表".to_string());
+        return Err(JWXT_TERM_UNAVAILABLE_MSG.to_string());
     }
 
     let xsxx = root
