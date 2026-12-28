@@ -2111,6 +2111,8 @@
 
 .qb-more-menu-wrap {
   position: relative;
+  display: inline-flex;
+  align-items: center;
 }
 
 .qb-more-menu {
@@ -2122,7 +2124,7 @@
   border-radius: var(--radius-control);
   border: 1px solid var(--border-default);
   background-color: var(--bg-canvas);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-floating-notice);
   z-index: var(--z-popover);
   display: flex;
   flex-direction: column;

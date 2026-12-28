@@ -1193,20 +1193,24 @@ export function PracticeSessionView({
           {slots.length}
         </h1>
 
-        <div className="subpage-topbar__right">
+        <div className="subpage-topbar__right subpage-topbar__right--icons">
           <button
             type="button"
-            className={`qb-light-btn${currentQuestion.state.isFavorite ? " is-active" : ""}`}
+            className={`subpage-topbar__icon-btn${currentQuestion.state.isFavorite ? " is-active" : ""}`}
             onClick={() => void handleToggleFavorite()}
             disabled={submitting}
+            aria-pressed={currentQuestion.state.isFavorite}
             aria-label={
+              currentQuestion.state.isFavorite ? "取消收藏" : "加入收藏"
+            }
+            title={
               currentQuestion.state.isFavorite ? "取消收藏" : "加入收藏"
             }
             data-testid="qb-favorite-toggle-btn"
           >
             <Star
-              size={15}
-              strokeWidth={1.9}
+              size={18}
+              strokeWidth={1.85}
               fill={currentQuestion.state.isFavorite ? "currentColor" : "none"}
               aria-hidden="true"
             />
@@ -1215,7 +1219,7 @@ export function PracticeSessionView({
           <div className="qb-more-menu-wrap" ref={moreMenuRef}>
             <button
               type="button"
-              className="qb-light-btn"
+              className="subpage-topbar__icon-btn"
               disabled={submitting}
               onClick={() => {
                 clearAutoNext();
@@ -1224,9 +1228,10 @@ export function PracticeSessionView({
               aria-haspopup="menu"
               aria-expanded={moreMenuOpen}
               aria-label="更多题目操作"
+              title="更多题目操作"
               data-testid="qb-session-more-btn"
             >
-              <MoreHorizontal size={15} strokeWidth={2} aria-hidden="true" />
+              <MoreHorizontal size={18} strokeWidth={2} aria-hidden="true" />
             </button>
 
             {moreMenuOpen && (

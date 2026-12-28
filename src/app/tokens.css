@@ -519,7 +519,55 @@ p {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
+  gap: var(--space-1);
   position: relative;
+}
+
+.subpage-topbar__right--icons {
+  margin-right: -4px;
+}
+
+.subpage-topbar__icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: var(--radius-control);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast),
+    transform 100ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .subpage-topbar__icon-btn:hover:not(:disabled) {
+    background-color: var(--bg-surface);
+    color: var(--ink-primary);
+  }
+}
+
+.subpage-topbar__icon-btn:active:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  transform: scale(0.94);
+}
+
+.subpage-topbar__icon-btn.is-active,
+.subpage-topbar__icon-btn[aria-expanded="true"] {
+  color: var(--ink-primary);
+}
+
+.subpage-topbar__icon-btn[aria-expanded="true"] {
+  background-color: var(--bg-surface);
+}
+
+.subpage-topbar__icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .subpage-topbar__action {
@@ -597,6 +645,10 @@ p {
     animation-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+
+  .subpage-topbar__icon-btn:active {
+    transform: none;
+  }
 }
 
 /* 移动端圆角降级，桌面端保持 24 / 18 */
@@ -618,5 +670,10 @@ p {
   .subpage-topbar__back,
   .subpage-topbar__action {
     min-height: 36px;
+  }
+
+  .subpage-topbar__icon-btn {
+    width: 36px;
+    height: 36px;
   }
 }
