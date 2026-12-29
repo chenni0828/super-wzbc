@@ -127,12 +127,19 @@ export function DataAndLogsSectionCard({
       });
       if (!mountedRef.current) return;
       if (res.ok) {
-        clearFrontendLocalStorage(true);
+        const frontendClear = clearFrontendLocalStorage(true);
         setLastExportContent(null);
         setConfirmClearOpen(false);
         setIncludeQuestionBanks(false);
         onLocalDataCleared?.();
-        emitNotice(res.message || "已清除全部本地数据", "info");
+        if (!frontendClear.ok) {
+          emitNotice(
+            "后端数据已清除，但部分浏览器缓存清理失败，请手动清除站点数据后重试",
+            "error"
+          );
+        } else {
+          emitNotice(res.message || "已清除全部本地数据", "info");
+        }
       } else {
         setConfirmClearOpen(false);
         emitNotice(res.message || "清除本地数据失败", "error");

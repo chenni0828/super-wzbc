@@ -30,26 +30,36 @@ function shouldPreserveStorageKey(key: string): boolean {
 }
 
 /** 清理前端非主题的 localStorage、内存快照与前端日志缓冲。 */
-export function clearFrontendLocalStorage(includeLogs = true): void {
+export function clearFrontendLocalStorage(
+  includeLogs = true
+): { ok: boolean; failedKeys: string[] } {
   clearMemorySnapshots();
   if (includeLogs) {
     clearClientLogs();
   }
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined") {
+    return { ok: true, failedKeys: [] };
+  }
+  const failedKeys: string[] = [];
+  let keysToRemove: string[] = [];
   try {
-    const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i);
       if (key && !shouldPreserveStorageKey(key)) {
         keysToRemove.push(key);
       }
     }
-    for (const key of keysToRemove) {
-      window.localStorage.removeItem(key);
-    }
   } catch {
-    // 隐私模式或受限环境静默忽略
+    return { ok: false, failedKeys: ["*"] };
   }
+  for (const key of keysToRemove) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      failedKeys.push(key);
+    }
+  }
+  return { ok: failedKeys.length === 0, failedKeys };
 }
 
 export function clearAllLocalData(

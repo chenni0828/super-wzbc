@@ -359,19 +359,18 @@ async function withSpaceLock<T>(spaceId: string, fn: () => Promise<T>): Promise<
 }
 
 function readStorage(key: string): string | null {
-  if (memoryFallback.has(key)) return memoryFallback.get(key) ?? null;
   try {
     if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage.getItem(key);
+      const value = window.localStorage.getItem(key);
+      if (value !== null) return value;
     }
   } catch {
-    return null;
+    return memoryFallback.get(key) ?? null;
   }
-  return null;
+  return memoryFallback.get(key) ?? null;
 }
 
 function writeStorage(key: string, value: string): void {
-  memoryFallback.set(key, value);
   try {
     if (typeof window !== "undefined" && window.localStorage) {
       window.localStorage.setItem(key, value);
@@ -382,6 +381,33 @@ function writeStorage(key: string, value: string): void {
     throw new Error(
       `浏览器本地配置保存失败：${error instanceof Error ? error.message : String(error)}`
     );
+  }
+  memoryFallback.set(key, value);
+}
+
+function removeLocalStorageSpaceIfNotNewer(spaceId: string, maxRevision: number): void {
+  const key = `${SPACE_STORAGE_PREFIX}${spaceId}`;
+  memoryFallback.delete(key);
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const existingRaw = window.localStorage.getItem(key);
+      if (existingRaw !== null && extractSpaceRevision(existingRaw) <= maxRevision) {
+        window.localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // 清理冗余降级副本失败不影响已持久化到 IndexedDB 的最新数据
+  }
+}
+
+function broadcastSpacesCleared(spaceIds: Iterable<string>): void {
+  try {
+    ensureCrossTabSync();
+    for (const spaceId of spaceIds) {
+      spaceSyncChannel?.postMessage({ spaceId, revision: 0, sender: WEB_TAB_ID });
+    }
+  } catch {
+    // BroadcastChannel unavailable or closed
   }
 }
 
@@ -460,8 +486,48 @@ async function idbSetSpace(spaceId: string, value: string, expectedRevision?: nu
   }
 }
 
+/**
+ * 原子回迁降级数据到 IndexedDB：仅当目标键不存在或待回迁版本严格更新时才写入，
+ * 避免多标签页并发读时回迁把其他标签页新写入的高版本数据覆盖回旧版本。
+ */
+async function idbPutIfNewer(
+  spaceId: string,
+  value: string,
+  valueRevision: number
+): Promise<{ applied: boolean; currentRaw: string; currentRev: number }> {
+  const db = await openWebDatabase();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const store = tx.objectStore(IDB_STORE);
+      let applied = false;
+      let currentRaw = value;
+      let currentRev = valueRevision;
+      const readReq = store.get(spaceId);
+      readReq.onsuccess = () => {
+        const existingRaw = typeof readReq.result === "string" ? readReq.result : null;
+        const existingRev = extractSpaceRevision(existingRaw);
+        if (existingRaw !== null && existingRev >= valueRevision) {
+          applied = false;
+          currentRaw = existingRaw;
+          currentRev = existingRev;
+          return;
+        }
+        applied = true;
+        store.put(value, spaceId);
+      };
+      readReq.onerror = () => reject(readReq.error ?? new Error("读取浏览器数据库版本失败"));
+      tx.oncomplete = () => resolve({ applied, currentRaw, currentRev });
+      tx.onerror = () => reject(tx.error ?? new Error("回迁浏览器数据库失败"));
+      tx.onabort = () => reject(tx.error ?? new Error("回迁浏览器数据库事务已中止"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 async function idbDeleteSpaces(spaceIds: string[]): Promise<void> {
-  if (typeof indexedDB === "undefined") return;
+  if (typeof indexedDB === "undefined" || spaceIds.length === 0) return;
   const db = await openWebDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -471,6 +537,22 @@ async function idbDeleteSpaces(spaceIds: string[]): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error("删除浏览器数据库缓存失败"));
       tx.onabort = () => reject(tx.error ?? new Error("删除浏览器数据库缓存事务已中止"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function idbClearAllSpaces(): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
+  const db = await openWebDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("清空浏览器数据库缓存失败"));
+      tx.onabort = () => reject(tx.error ?? new Error("清空浏览器数据库缓存事务已中止"));
     });
   } finally {
     db.close();
@@ -509,23 +591,70 @@ async function idbListSpaces(): Promise<Map<string, string>> {
   }
 }
 
-async function readAuthoritativeSpaceRaw(spaceId: string): Promise<string | null> {
+async function readLatestSpaceEntry(spaceId: string): Promise<{
+  raw: string | null;
+  revision: number;
+  source: "idb" | "localStorage" | "none";
+  idbAvailable: boolean;
+  hasLocalStorageCopy: boolean;
+}> {
   const key = `${SPACE_STORAGE_PREFIX}${spaceId}`;
-  try {
-    const stored = await idbGetSpace(spaceId);
-    if (stored !== null) return stored;
-  } catch {
-    // IndexedDB unavailable or blocked, fall back to localStorage
-  }
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      const raw = window.localStorage.getItem(key);
-      if (raw !== null) return raw;
+  let idbRaw: string | null = null;
+  let idbAvailable = typeof indexedDB !== "undefined";
+  if (idbAvailable) {
+    try {
+      idbRaw = await idbGetSpace(spaceId);
+    } catch {
+      idbAvailable = false;
     }
-  } catch {
-    // ignore storage read restrictions
   }
-  return memoryFallback.get(key) ?? null;
+  const lsRaw = readStorage(key);
+  const idbRev = extractSpaceRevision(idbRaw);
+  const lsRev = extractSpaceRevision(lsRaw);
+
+  if (idbRaw !== null && lsRaw !== null) {
+    if (lsRev > idbRev) {
+      return {
+        raw: lsRaw,
+        revision: lsRev,
+        source: "localStorage",
+        idbAvailable,
+        hasLocalStorageCopy: true,
+      };
+    }
+    return {
+      raw: idbRaw,
+      revision: idbRev,
+      source: "idb",
+      idbAvailable,
+      hasLocalStorageCopy: true,
+    };
+  }
+  if (lsRaw !== null) {
+    return {
+      raw: lsRaw,
+      revision: lsRev,
+      source: "localStorage",
+      idbAvailable,
+      hasLocalStorageCopy: true,
+    };
+  }
+  if (idbRaw !== null) {
+    return {
+      raw: idbRaw,
+      revision: idbRev,
+      source: "idb",
+      idbAvailable,
+      hasLocalStorageCopy: false,
+    };
+  }
+  return {
+    raw: null,
+    revision: 0,
+    source: "none",
+    idbAvailable,
+    hasLocalStorageCopy: false,
+  };
 }
 
 async function ensureSpaceLoaded(spaceId: string, forceReload = false): Promise<void> {
@@ -533,60 +662,63 @@ async function ensureSpaceLoaded(spaceId: string, forceReload = false): Promise<
   const cachedRev = memorySpaceRevisions.get(spaceId) ?? 0;
   const publishedRev = readPublishedSpaceRevision(spaceId);
   if (!forceReload && memorySpaces.has(spaceId) && publishedRev <= cachedRev) return;
-  const key = `${SPACE_STORAGE_PREFIX}${spaceId}`;
-  try {
-    const stored = await idbGetSpace(spaceId);
-    if (stored !== null) {
-      memorySpaces.set(spaceId, stored);
-      memorySpaceRevisions.set(spaceId, extractSpaceRevision(stored));
-      return;
-    }
-    const legacy = readStorage(key);
-    if (legacy !== null) {
-      memorySpaces.set(spaceId, legacy);
-      memorySpaceRevisions.set(spaceId, extractSpaceRevision(legacy));
-      await idbSetSpace(spaceId, legacy);
-      try {
-        window.localStorage.removeItem(key);
-      } catch {
-        // 清理旧键失败不影响 IndexedDB 中的新数据
-      }
-      return;
-    }
+
+  const entry = await readLatestSpaceEntry(spaceId);
+  if (entry.raw === null) {
     if (forceReload) {
       memorySpaces.delete(spaceId);
       memorySpaceRevisions.delete(spaceId);
     }
-  } catch {
-    const legacy = readStorage(key);
-    if (legacy !== null) {
-      memorySpaces.set(spaceId, legacy);
-      memorySpaceRevisions.set(spaceId, extractSpaceRevision(legacy));
-    } else if (forceReload) {
-      memorySpaces.delete(spaceId);
-      memorySpaceRevisions.delete(spaceId);
+    return;
+  }
+
+  memorySpaces.set(spaceId, entry.raw);
+  memorySpaceRevisions.set(spaceId, entry.revision);
+
+  if (entry.source === "localStorage" && entry.idbAvailable) {
+    try {
+      const migrated = await idbPutIfNewer(spaceId, entry.raw, entry.revision);
+      memorySpaces.set(spaceId, migrated.currentRaw);
+      memorySpaceRevisions.set(spaceId, migrated.currentRev);
+      removeLocalStorageSpaceIfNotNewer(spaceId, migrated.currentRev);
+    } catch {
+      // IndexedDB 仍不可写时保留 localStorage 中的最新版本，下次读取继续按 localRevision 优先采用
     }
+  } else if (entry.source === "idb" && entry.hasLocalStorageCopy) {
+    removeLocalStorageSpaceIfNotNewer(spaceId, entry.revision);
   }
 }
 
-function listLocalStorageSpaceIds(): string[] {
-  const out: string[] = [];
-  if (typeof window === "undefined" || !window.localStorage) return out;
-  try {
-    for (let i = 0; i < window.localStorage.length; i += 1) {
-      const key = window.localStorage.key(i);
-      if (key && key.startsWith(SPACE_STORAGE_PREFIX)) {
-        out.push(key.slice(SPACE_STORAGE_PREFIX.length));
-      }
-    }
-  } catch {
-    // ignore
+function listLocalStorageSpaceKeysStrict(): {
+  spaceIds: string[];
+  revSpaceIds: string[];
+} {
+  const spaceIds: string[] = [];
+  const revSpaceIds: string[] = [];
+  if (typeof window === "undefined" || !window.localStorage) {
+    return { spaceIds, revSpaceIds };
   }
-  return out;
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const key = window.localStorage.key(i);
+    if (!key) continue;
+    if (key.startsWith(SPACE_STORAGE_PREFIX)) {
+      spaceIds.push(key.slice(SPACE_STORAGE_PREFIX.length));
+    } else if (key.startsWith(SPACE_REV_STORAGE_PREFIX)) {
+      revSpaceIds.push(key.slice(SPACE_REV_STORAGE_PREFIX.length));
+    }
+  }
+  return { spaceIds, revSpaceIds };
 }
 
 async function flushSpaceWrites(): Promise<void> {
-  await writeChain;
+  const pending = writeChain;
+  try {
+    await pending;
+  } finally {
+    if (writeChain === pending) {
+      writeChain = Promise.resolve();
+    }
+  }
 }
 
 function nowIso(): string {
@@ -1326,11 +1458,14 @@ function buildWebLibrarySeatSnapshot(space: WebSpaceStore): LibrarySeatSnapshot 
 }
 
 function saveSpace(spaceId: string, space: WebSpaceStore, options?: { skipCas?: boolean }): void {
+  const hadPrev = memorySpaces.has(spaceId);
+  const prevRaw = memorySpaces.get(spaceId);
+  const prevRev = memorySpaceRevisions.get(spaceId);
   const baseRevision = Math.max(
     typeof space.localRevision === "number" && Number.isFinite(space.localRevision)
       ? space.localRevision
       : 0,
-    memorySpaceRevisions.get(spaceId) ?? 0
+    prevRev ?? 0
   );
   const nextRevision = baseRevision + 1;
   space.localRevision = nextRevision;
@@ -1338,31 +1473,60 @@ function saveSpace(spaceId: string, space: WebSpaceStore, options?: { skipCas?: 
   memorySpaces.set(spaceId, serialized);
   memorySpaceRevisions.set(spaceId, nextRevision);
   const expectedRevision = options?.skipCas ? undefined : baseRevision;
+
+  const rollbackMemoryIfUnchanged = () => {
+    if (
+      memorySpaces.get(spaceId) === serialized &&
+      memorySpaceRevisions.get(spaceId) === nextRevision
+    ) {
+      if (hadPrev && prevRaw !== undefined) {
+        memorySpaces.set(spaceId, prevRaw);
+        memorySpaceRevisions.set(spaceId, prevRev ?? extractSpaceRevision(prevRaw));
+      } else {
+        memorySpaces.delete(spaceId);
+        memorySpaceRevisions.delete(spaceId);
+      }
+    }
+  };
+
   writeChain = writeChain
     .catch(() => undefined)
     .then(async () => {
+      const key = `${SPACE_STORAGE_PREFIX}${spaceId}`;
+      const checkLocalStorageCas = () => {
+        if (expectedRevision === undefined || typeof window === "undefined" || !window.localStorage) {
+          return;
+        }
+        let existingRaw: string | null = null;
+        try {
+          existingRaw = window.localStorage.getItem(key);
+        } catch {
+          return;
+        }
+        const existingRev = extractSpaceRevision(existingRaw);
+        if (existingRaw !== null && existingRev > expectedRevision) {
+          memorySpaces.set(spaceId, existingRaw);
+          memorySpaceRevisions.set(spaceId, existingRev);
+          throw new Error("SPACE_VERSION_CONFLICT");
+        }
+      };
+
+      checkLocalStorageCas();
+
       try {
         await idbSetSpace(spaceId, serialized, expectedRevision);
+        removeLocalStorageSpaceIfNotNewer(spaceId, nextRevision);
       } catch (error) {
         if (error instanceof Error && error.message === "SPACE_VERSION_CONFLICT") {
           throw error;
         }
-        const key = `${SPACE_STORAGE_PREFIX}${spaceId}`;
         try {
-          if (expectedRevision !== undefined && typeof window !== "undefined" && window.localStorage) {
-            const existingRaw = window.localStorage.getItem(key);
-            const existingRev = extractSpaceRevision(existingRaw);
-            if (existingRev > expectedRevision) {
-              if (existingRaw !== null) {
-                memorySpaces.set(spaceId, existingRaw);
-                memorySpaceRevisions.set(spaceId, existingRev);
-              }
-              throw new Error("SPACE_VERSION_CONFLICT");
-            }
-          }
+          checkLocalStorageCas();
           writeStorage(key, serialized);
-          memoryFallback.delete(key);
         } catch (fallbackError) {
+          if (!(fallbackError instanceof Error && fallbackError.message === "SPACE_VERSION_CONFLICT")) {
+            rollbackMemoryIfUnchanged();
+          }
           throw fallbackError instanceof Error ? fallbackError : error;
         }
       }
@@ -1375,40 +1539,73 @@ async function computeWebSpaceFingerprint(space: WebSpaceStore): Promise<string>
   return sha256Hex(new TextEncoder().encode(JSON.stringify(canonicalState)));
 }
 
+async function deleteSpacesFromAllStoresStrict(
+  spaceIds: Iterable<string>,
+  options?: { clearAllIdb?: boolean; extraRevSpaceIds?: Iterable<string> }
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(spaceIds));
+  const revIds = new Set<string>(uniqueIds);
+  if (options?.extraRevSpaceIds) {
+    for (const id of options.extraRevSpaceIds) revIds.add(id);
+  }
+  const errors: string[] = [];
+
+  try {
+    if (options?.clearAllIdb) {
+      await idbClearAllSpaces();
+    } else if (uniqueIds.length > 0) {
+      await idbDeleteSpaces(uniqueIds);
+    }
+  } catch (error) {
+    errors.push(
+      `清除浏览器数据库失败：${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+
+  for (const id of uniqueIds) {
+    invalidateCachedSpace(id);
+  }
+
+  if (typeof window !== "undefined" && window.localStorage) {
+    const storage = window.localStorage;
+    for (const id of uniqueIds) {
+      const storageKey = `${SPACE_STORAGE_PREFIX}${id}`;
+      try {
+        if (typeof storage.removeItem === "function") {
+          storage.removeItem(storageKey);
+        }
+      } catch (error) {
+        errors.push(
+          `清除浏览器本地存储（${id}）失败：${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+    for (const id of revIds) {
+      const revKey = `${SPACE_REV_STORAGE_PREFIX}${id}`;
+      try {
+        if (typeof storage.removeItem === "function") {
+          storage.removeItem(revKey);
+        }
+      } catch (error) {
+        errors.push(
+          `清除浏览器版本标记（${id}）失败：${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+  }
+
+  broadcastSpacesCleared(revIds);
+
+  if (errors.length > 0) {
+    throw new Error(errors.join("；"));
+  }
+}
+
 async function clearWebAccountSpaceCache(spaceId: string): Promise<void> {
   const keys = [spaceId, `${spaceId}:pre_restore`];
   await flushSpaceWrites();
-  let indexedDbError: unknown = null;
-  try {
-    await idbDeleteSpaces(keys);
-  } catch (error) {
-    indexedDbError = error;
-  }
-  for (const key of keys) {
-    memorySpaces.delete(key);
-    memorySpaceRevisions.delete(key);
-    const storageKey = `${SPACE_STORAGE_PREFIX}${key}`;
-    const revKey = `${SPACE_REV_STORAGE_PREFIX}${key}`;
-    memoryFallback.delete(storageKey);
-    try {
-      if (typeof window !== "undefined" && window.localStorage) {
-        if (typeof window.localStorage.removeItem === "function") {
-          window.localStorage.removeItem(storageKey);
-          window.localStorage.removeItem(revKey);
-        }
-      }
-    } catch (error) {
-      throw new Error(
-        `清除浏览器本地缓存失败：${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-  }
+  await deleteSpacesFromAllStoresStrict(keys);
   await flushSpaceWrites();
-  if (indexedDbError) {
-    throw indexedDbError instanceof Error
-      ? indexedDbError
-      : new Error("清除浏览器数据库缓存失败");
-  }
 }
 
 function appendLog(
@@ -1602,15 +1799,17 @@ function restoreWebBundle(
 
   const bankMap = new Map<string, string>();
   if (bankIncluded) {
+    const existingBankIds = new Set(space.banks.map((bank) => bank.id));
     for (const rawValue of banksRaw) {
       const raw = rawValue as Record<string, unknown>;
       const originalId = String(raw.id ?? "");
       if (!originalId) throw new Error("备份题库缺少编号");
       let targetId = originalId;
-      if (space.banks.some((bank) => bank.id === targetId)) {
+      if (existingBankIds.has(targetId)) {
         if (!overwrite) targetId = randomId("bank");
         else throw new Error(`备份题库 ID 与其他数据空间冲突：${targetId}`);
       }
+      existingBankIds.add(targetId);
       bankMap.set(originalId, targetId);
       const restoredBank: StoredBank = {
         id: targetId,
@@ -1673,16 +1872,18 @@ function restoreWebBundle(
   const questionMap = new Map<string, string>();
   let restoredQuestions = 0;
   if (bankIncluded) {
+    const existingQuestionIds = new Set(space.questions.map((question) => question.id));
     for (const rawValue of questionsRaw) {
       const raw = rawValue as Record<string, unknown>;
       const originalId = String(raw.id ?? "");
       const mappedBankId = bankMap.get(String(raw.bankId ?? ""));
       if (!originalId || !mappedBankId) throw new Error("备份题目缺少编号或对应题库");
       let targetId = originalId;
-      if (space.questions.some((question) => question.id === targetId)) {
+      if (existingQuestionIds.has(targetId)) {
         if (!overwrite) targetId = randomId("q");
         else throw new Error(`备份题目 ID 与其他数据空间冲突：${targetId}`);
       }
+      existingQuestionIds.add(targetId);
       questionMap.set(originalId, targetId);
       space.questions.push(
         normalizeBackupQuestion(raw, stateMap.get(originalId), targetId, mappedBankId)
@@ -1750,16 +1951,18 @@ function restoreWebBundle(
   }
 
   let hasPinnedCountdown = space.countdowns.some((item) => item.isPinned);
+  const existingCountdownIds = new Set(space.countdowns.map((item) => item.id));
   for (const rawValue of countdownsRaw) {
     const raw = rawValue as Record<string, unknown>;
     const originalId = String(raw.id ?? "");
     if (raw.deletedAt) continue;
     if (!originalId) throw new Error("备份倒计时缺少编号");
     let targetId = originalId;
-    if (space.countdowns.some((item) => item.id === targetId)) {
+    if (existingCountdownIds.has(targetId)) {
       if (!overwrite) targetId = randomId("cd");
       else throw new Error(`备份倒计时 ID 与其他数据空间冲突：${targetId}`);
     }
+    existingCountdownIds.add(targetId);
     const shouldPin = Boolean(raw.isPinned) && !hasPinnedCountdown;
     if (shouldPin) hasPinnedCountdown = true;
     space.countdowns.push({
@@ -2991,6 +3194,9 @@ function webAuthorized(meta: WebGlobalMeta) {
     current.session?.lastVerifiedAt === meta.session.lastVerifiedAt;
 }
 
+const WEB_CORE_API_TIMEOUT_MS = 30_000;
+const WEB_PROGRESS_DOWNLOAD_CONCURRENCY = 4;
+
 async function callCoreApiFromWeb<T>(
   cfg: CloudRuntimeConfig,
   method: string,
@@ -3034,11 +3240,21 @@ async function callCoreApiFromWeb<T>(
       };
     }
   }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timedOut = false;
+  const timeoutId =
+    controller !== null
+      ? globalThis.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, WEB_CORE_API_TIMEOUT_MS)
+      : null;
   try {
     const resp = await fetch(`${base}${path}`, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller?.signal,
     });
     const json = (await resp.json().catch(() => null)) as ApiResponse<T> | null;
     if (withAuth && !sameSession()) return err("SESSION_EXPIRED", "云账号已切换");
@@ -3053,13 +3269,25 @@ async function callCoreApiFromWeb<T>(
       message: `云服务返回异常（HTTP ${resp.status}）`,
       data: null,
     };
-  } catch (err) {
+  } catch (error) {
+    if (timedOut || (error instanceof Error && error.name === "AbortError")) {
+      return {
+        ok: false,
+        code: "INTERNAL_ERROR",
+        message: "连接云同步服务超时，请检查网络或云端节点后重试",
+        data: null,
+      };
+    }
     return {
       ok: false,
       code: "INTERNAL_ERROR",
-      message: `连接云同步服务失败：${err instanceof Error ? err.message : String(err)}`,
+      message: `连接云同步服务失败：${error instanceof Error ? error.message : String(error)}`,
       data: null,
     };
+  } finally {
+    if (timeoutId !== null) {
+      globalThis.clearTimeout(timeoutId);
+    }
   }
 }
 
@@ -3116,19 +3344,32 @@ async function readWebEvents(meta: WebGlobalMeta, base: number, expected: number
       listing.data.entries?.length !== expected - base) {
     throw new Error("云端版本已变化或学习进度不完整，请刷新后重试");
   }
-  const incoming: StoredLearningEvent[] = [];
+  const entries = listing.data.entries;
   let version = base;
-  for (const entry of listing.data.entries) {
+  for (const entry of entries) {
     if (!entry.fileId || !entry.contentSha256 || entry.version !== ++version) {
       throw new Error("云端学习进度批次不连续");
     }
-    const { bundle } = await downloadWebFile(meta, entry.fileId, entry.contentSha256);
-    if (bundle.kind !== "progress_events" || !Array.isArray(bundle.events)) throw new Error("学习进度文件无效");
-    for (const ev of bundle.events) {
-      if (!ev?.eventId || !ev.bankId || !ev.questionId || !Number.isFinite(Date.parse(ev.occurredAt))) {
-        throw new Error("学习进度记录无效");
+  }
+  const incoming: StoredLearningEvent[] = [];
+  for (let i = 0; i < entries.length; i += WEB_PROGRESS_DOWNLOAD_CONCURRENCY) {
+    const chunk = entries.slice(i, i + WEB_PROGRESS_DOWNLOAD_CONCURRENCY);
+    const downloaded = await Promise.all(
+      chunk.map(async (entry) => {
+        const { bundle } = await downloadWebFile(meta, entry.fileId, entry.contentSha256);
+        if (bundle.kind !== "progress_events" || !Array.isArray(bundle.events)) {
+          throw new Error("学习进度文件无效");
+        }
+        return { entry, events: bundle.events };
+      })
+    );
+    for (const { entry, events } of downloaded) {
+      for (const ev of events) {
+        if (!ev?.eventId || !ev.bankId || !ev.questionId || !Number.isFinite(Date.parse(ev.occurredAt))) {
+          throw new Error("学习进度记录无效");
+        }
+        incoming.push({ ...ev, syncedBatchId: "remote:" + entry.batchId });
       }
-      incoming.push({ ...ev, syncedBatchId: "remote:" + entry.batchId });
     }
   }
   return incoming;
@@ -5413,6 +5654,344 @@ async function handleWebCommandInner<T>(
       const includeQuestionBanks = input.includeQuestionBanks === true;
       const includeLogs = input.includeLogs !== false;
       const hadSession = Boolean(meta.session);
+
+      await flushSpaceWrites().catch(() => undefined);
+
+      const stored = new Map<string, string>();
+      const idbAvailable = typeof indexedDB !== "undefined";
+      const idbSpaceIds = new Set<string>();
+      if (idbAvailable) {
+        try {
+          for (const [id, raw] of await idbListSpaces()) {
+            idbSpaceIds.add(id);
+            stored.set(id, raw);
+          }
+        } catch (error) {
+          return err(
+            "INTERNAL_ERROR",
+            `读取浏览器数据库失败，无法确认清除本地数据：${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+      }
+
+      let lsKeys: { spaceIds: string[]; revSpaceIds: string[] };
+      try {
+        lsKeys = listLocalStorageSpaceKeysStrict();
+      } catch (error) {
+        return err(
+          "INTERNAL_ERROR",
+          `读取浏览器本地存储失败，无法确认清除本地数据：${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+      for (const id of lsKeys.spaceIds) {
+        let raw: string | null = null;
+        try {
+          raw =
+            typeof window !== "undefined" && window.localStorage
+              ? window.localStorage.getItem(`${SPACE_STORAGE_PREFIX}${id}`)
+              : readStorage(`${SPACE_STORAGE_PREFIX}${id}`);
+        } catch (error) {
+          return err(
+            "INTERNAL_ERROR",
+            `读取浏览器本地存储（${id}）失败，无法确认清除本地数据：${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+        if (raw !== null) {
+          const existing = stored.get(id);
+          if (
+            existing === undefined ||
+            extractSpaceRevision(raw) > extractSpaceRevision(existing)
+          ) {
+            stored.set(id, raw);
+          }
+        }
+      }
+      for (const [id, raw] of memorySpaces) {
+        const existing = stored.get(id);
+        if (
+          existing === undefined ||
+          extractSpaceRevision(raw) > extractSpaceRevision(existing)
+        ) {
+          stored.set(id, raw);
+        }
+      }
+
+      const allDiscoveredIds = new Set<string>([
+        "local",
+        meta.activeOwnerSpaceId,
+        ...(verifiedSpace ? [verifiedSpace] : []),
+        ...stored.keys(),
+        ...idbSpaceIds,
+        ...lsKeys.spaceIds,
+      ]);
+      const preRestoreIds: string[] = [];
+      const dataSpaceIds = new Set<string>();
+      for (const id of allDiscoveredIds) {
+        if (!id) continue;
+        if (id.endsWith(":pre_restore")) {
+          preRestoreIds.push(id);
+        } else {
+          dataSpaceIds.add(id);
+        }
+      }
+      const allRevIds = new Set<string>([
+        ...lsKeys.revSpaceIds,
+        ...preRestoreIds,
+        ...dataSpaceIds,
+      ]);
+
+      if (includeQuestionBanks) {
+        const allToDelete = [...preRestoreIds, ...dataSpaceIds];
+        try {
+          await deleteSpacesFromAllStoresStrict(allToDelete, {
+            clearAllIdb: idbAvailable,
+            extraRevSpaceIds: allRevIds,
+          });
+          for (const key of Array.from(memoryFallback.keys())) {
+            if (
+              key.startsWith(SPACE_STORAGE_PREFIX) ||
+              key.startsWith(SPACE_REV_STORAGE_PREFIX)
+            ) {
+              memoryFallback.delete(key);
+            }
+          }
+        } catch (error) {
+          return err(
+            "INTERNAL_ERROR",
+            `清除浏览器本地数据失败，请检查浏览器存储权限后重试：${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+        memorySpaces.clear();
+        memorySpaceRevisions.clear();
+
+        // 严格读回校验：确保 IndexedDB 与 localStorage 中没有任何残留空间或版本键
+        try {
+          if (idbAvailable) {
+            const remainingIdb = await idbListSpaces();
+            if (remainingIdb.size > 0) {
+              return err(
+                "INTERNAL_ERROR",
+                `清除后校验失败：浏览器数据库中仍残留 ${remainingIdb.size} 条空间记录，请重试`
+              );
+            }
+          }
+          const remainingLs = listLocalStorageSpaceKeysStrict();
+          if (remainingLs.spaceIds.length > 0 || remainingLs.revSpaceIds.length > 0) {
+            return err(
+              "INTERNAL_ERROR",
+              "清除后校验失败：浏览器本地存储中仍有残留数据，请重试"
+            );
+          }
+        } catch (error) {
+          return err(
+            "INTERNAL_ERROR",
+            `清除后校验浏览器存储失败：${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+      } else {
+        // 彻底清理全部恢复前旁路快照（整库快照可能含已要求清除的个人数据）
+        if (preRestoreIds.length > 0) {
+          try {
+            await deleteSpacesFromAllStoresStrict(preRestoreIds);
+          } catch (error) {
+            return err(
+              "INTERNAL_ERROR",
+              `清除恢复前安全快照失败：${error instanceof Error ? error.message : String(error)}`
+            );
+          }
+        }
+
+        const hasPreservedQuestionBankAssets = (spaceObj: WebSpaceStore): boolean =>
+          spaceObj.banks.length > 0 ||
+          spaceObj.questions.length > 0 ||
+          spaceObj.learningEvents.length > 0 ||
+          Object.keys(spaceObj.practiceSessions).length > 0 ||
+          Object.keys(spaceObj.examSessions).length > 0;
+
+        const emptySpaceIds: string[] = [];
+        const preservedEntries: Array<{
+          id: string;
+          serialized: string;
+          revision: number;
+          expectedBanks: number;
+          expectedQuestions: number;
+        }> = [];
+
+        for (const id of dataSpaceIds) {
+          const source = stored.has(id)
+            ? decodeWebSpace(stored.get(id)!)
+            : emptySpace();
+          const preserved = clearWebSpaceData(source, false);
+          if (!hasPreservedQuestionBankAssets(preserved)) {
+            emptySpaceIds.push(id);
+            continue;
+          }
+          const nextRevision =
+            Math.max(
+              typeof source.localRevision === "number" && Number.isFinite(source.localRevision)
+                ? source.localRevision
+                : 0,
+              memorySpaceRevisions.get(id) ?? 0
+            ) + 1;
+          preserved.localRevision = nextRevision;
+          preservedEntries.push({
+            id,
+            serialized: JSON.stringify(preserved),
+            revision: nextRevision,
+            expectedBanks: preserved.banks.length,
+            expectedQuestions: preserved.questions.length,
+          });
+        }
+
+        const preservedIdSet = new Set(preservedEntries.map((item) => item.id));
+        const orphanRevIds = Array.from(allRevIds).filter((id) => !preservedIdSet.has(id));
+        if (emptySpaceIds.length > 0 || orphanRevIds.length > 0) {
+          try {
+            await deleteSpacesFromAllStoresStrict(emptySpaceIds, {
+              extraRevSpaceIds: orphanRevIds,
+            });
+          } catch (error) {
+            return err(
+              "INTERNAL_ERROR",
+              `清除空空间及旧数据失败：${error instanceof Error ? error.message : String(error)}`
+            );
+          }
+        }
+
+        for (const entry of preservedEntries) {
+          const lsKey = `${SPACE_STORAGE_PREFIX}${entry.id}`;
+          try {
+            if (idbAvailable) {
+              // 保留题库模式下严禁静默降级到 localStorage，否则旧个人数据仍会残留在 IndexedDB
+              await idbSetSpace(entry.id, entry.serialized);
+              memoryFallback.delete(lsKey);
+              if (typeof window !== "undefined" && window.localStorage) {
+                window.localStorage.removeItem(lsKey);
+              }
+            } else {
+              writeStorage(lsKey, entry.serialized);
+            }
+            memorySpaces.set(entry.id, entry.serialized);
+            memorySpaceRevisions.set(entry.id, entry.revision);
+            notifySpaceChanged(entry.id, entry.revision);
+          } catch (error) {
+            invalidateCachedSpace(entry.id);
+            return err(
+              "INTERNAL_ERROR",
+              `写入保留题库并清除个人数据失败：${error instanceof Error ? error.message : String(error)}`
+            );
+          }
+        }
+
+        // 读回校验：确认空空间与旁路快照已彻底删除、保留题库已落盘且全部非题库个人字段均已归零
+        try {
+          const isClearedSpaceClean = (decoded: WebSpaceStore): boolean =>
+            decoded.countdowns.length === 0 &&
+            decoded.campusReplicas.schedule === null &&
+            decoded.campusReplicas.exams === null &&
+            decoded.campusReplicas.tasks === null &&
+            decoded.campusReplicas.electricitySummary === null &&
+            decoded.campusReplicas.librarySeatSummary === null &&
+            decoded.campusReplicas.syncedAt === null &&
+            Object.keys(decoded.preferences).length === 0 &&
+            decoded.logs.length === 0 &&
+            decoded.conflicts.length === 0 &&
+            decoded.cloudVersion === 0 &&
+            !decoded.lastPayloadHash &&
+            !decoded.recordIndex &&
+            !decoded.pendingCommit;
+
+          if (idbAvailable) {
+            const afterIdb = await idbListSpaces();
+            for (const remainingId of afterIdb.keys()) {
+              if (!preservedIdSet.has(remainingId)) {
+                return err("INTERNAL_ERROR", "清除后校验失败：浏览器数据库中仍有未删除的旧记录");
+              }
+            }
+            for (const entry of preservedEntries) {
+              const raw = afterIdb.get(entry.id);
+              if (!raw) {
+                return err("INTERNAL_ERROR", "保留题库持久化校验失败，请检查浏览器存储权限后重试");
+              }
+              const decoded = decodeWebSpace(raw);
+              if (
+                decoded.banks.length !== entry.expectedBanks ||
+                decoded.questions.length !== entry.expectedQuestions ||
+                !isClearedSpaceClean(decoded)
+              ) {
+                return err("INTERNAL_ERROR", "保留题库与个人数据清理校验不一致，已中止清理确认");
+              }
+            }
+          }
+
+          const afterLs = listLocalStorageSpaceKeysStrict();
+          for (const removedId of [...preRestoreIds, ...emptySpaceIds]) {
+            if (afterLs.spaceIds.includes(removedId)) {
+              return err("INTERNAL_ERROR", "清除后校验失败：浏览器本地存储中仍有未删除的旧记录");
+            }
+          }
+          for (const orphanRevId of orphanRevIds) {
+            if (afterLs.revSpaceIds.includes(orphanRevId)) {
+              return err("INTERNAL_ERROR", "清除后校验失败：浏览器本地存储中仍有未删除的版本标记");
+            }
+          }
+          for (const entry of preservedEntries) {
+            if (idbAvailable) {
+              if (afterLs.spaceIds.includes(entry.id)) {
+                return err("INTERNAL_ERROR", "清除后校验失败：浏览器本地存储中仍残留旧版空间副本");
+              }
+            } else {
+              const raw = readStorage(`${SPACE_STORAGE_PREFIX}${entry.id}`);
+              if (!raw) {
+                return err("INTERNAL_ERROR", "保留题库持久化校验失败，请检查浏览器存储权限后重试");
+              }
+              const decoded = decodeWebSpace(raw);
+              if (
+                decoded.banks.length !== entry.expectedBanks ||
+                decoded.questions.length !== entry.expectedQuestions ||
+                !isClearedSpaceClean(decoded)
+              ) {
+                return err("INTERNAL_ERROR", "保留题库与个人数据清理校验不一致，已中止清理确认");
+              }
+            }
+          }
+        } catch (error) {
+          return err(
+            "INTERNAL_ERROR",
+            `清除后校验浏览器存储失败：${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+      }
+
+      // 在触发 web-lock（会立即刷新页面）之前同步清理前端非主题 localStorage 键
+      if (typeof window !== "undefined" && window.localStorage) {
+        try {
+          const storage = window.localStorage;
+          const frontendKeysToRemove: string[] = [];
+          for (let i = 0; i < storage.length; i += 1) {
+            const key = storage.key(i);
+            if (
+              key &&
+              key !== "superwzbc.theme" &&
+              key !== META_STORAGE_KEY &&
+              !key.startsWith(SPACE_STORAGE_PREFIX) &&
+              !key.startsWith(SPACE_REV_STORAGE_PREFIX)
+            ) {
+              frontendKeysToRemove.push(key);
+            }
+          }
+          for (const key of frontendKeysToRemove) {
+            storage.removeItem(key);
+          }
+        } catch (error) {
+          return err(
+            "INTERNAL_ERROR",
+            `清除浏览器本地缓存失败：${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+      }
+
+      // 仅在全部本地数据清理并校验通过后，再注销云端会话并触发锁定刷新
       if (meta.session) {
         try {
           const client = createAppwriteClient(
@@ -5421,109 +6000,18 @@ async function handleWebCommandInner<T>(
           );
           await new Account(client).deleteSession({ sessionId: "current" });
         } catch {
-          // 网络异常时仍需完成本地清理。
+          // 网络异常时仍已完成本地清理。
         }
       }
-      meta.session = null;
-      meta.activeOwnerSpaceId = "local";
-      saveMeta(meta);
-
-      await flushSpaceWrites();
-      const stored = new Map<string, string>();
       try {
-        for (const [id, raw] of await idbListSpaces()) {
-          stored.set(id, raw);
-        }
-      } catch {
-        // IndexedDB 不可用时继续通过内存与 localStorage 收集空间
-      }
-      for (const id of listLocalStorageSpaceIds()) {
-        if (!stored.has(id)) {
-          const raw = readStorage(`${SPACE_STORAGE_PREFIX}${id}`);
-          if (raw !== null) stored.set(id, raw);
-        }
-      }
-      for (const [id, raw] of memorySpaces) {
-        if (!stored.has(id)) stored.set(id, raw);
-      }
-
-      const preRestoreIds: string[] = [];
-      const dataSpaceIds = new Set<string>(["local"]);
-      for (const id of stored.keys()) {
-        if (id.endsWith(":pre_restore")) {
-          preRestoreIds.push(id);
-        } else {
-          dataSpaceIds.add(id);
-        }
-      }
-
-      // 彻底清理全部恢复前旁路快照（整库快照可能含已要求清除的个人数据）
-      if (preRestoreIds.length > 0) {
-        try {
-          await idbDeleteSpaces(preRestoreIds);
-        } catch {
-          // 忽略 IDB 不可用，继续清理内存与 localStorage
-        }
-        for (const key of preRestoreIds) {
-          invalidateCachedSpace(key);
-          try {
-            window.localStorage?.removeItem(`${SPACE_STORAGE_PREFIX}${key}`);
-            window.localStorage?.removeItem(`${SPACE_REV_STORAGE_PREFIX}${key}`);
-          } catch {
-            // ignore
-          }
-        }
-      }
-
-      memorySpaces.clear();
-      memorySpaceRevisions.clear();
-
-      if (includeQuestionBanks) {
-        const allToDelete = Array.from(dataSpaceIds);
-        try {
-          await idbDeleteSpaces(allToDelete);
-        } catch {
-          // 降级清理 localStorage
-        }
-        for (const id of allToDelete) {
-          invalidateCachedSpace(id);
-          try {
-            window.localStorage?.removeItem(`${SPACE_STORAGE_PREFIX}${id}`);
-            window.localStorage?.removeItem(`${SPACE_REV_STORAGE_PREFIX}${id}`);
-          } catch {
-            // ignore
-          }
-        }
-      } else {
-        const expectedCounts = new Map<string, { banks: number; questions: number }>();
-        for (const id of dataSpaceIds) {
-          const source = stored.has(id)
-            ? decodeWebSpace(stored.get(id)!)
-            : emptySpace();
-          const preserved = clearWebSpaceData(source, false);
-          preserved.localRevision = source.localRevision ?? 0;
-          expectedCounts.set(id, {
-            banks: preserved.banks.length,
-            questions: preserved.questions.length,
-          });
-          saveSpace(id, preserved, { skipCas: true });
-        }
-        await flushSpaceWrites();
-        // 读回校验已保留题库资产确实落盘（兼容 IndexedDB 与 localStorage 降级路径）
-        for (const [id, expected] of expectedCounts) {
-          if (expected.banks === 0 && expected.questions === 0) continue;
-          const verifiedRaw = await readAuthoritativeSpaceRaw(id);
-          if (!verifiedRaw) {
-            return err("INTERNAL_ERROR", "保留题库持久化校验失败，请检查浏览器存储权限后重试");
-          }
-          const verifiedSpace = decodeWebSpace(verifiedRaw);
-          if (
-            verifiedSpace.banks.length !== expected.banks ||
-            verifiedSpace.questions.length !== expected.questions
-          ) {
-            return err("INTERNAL_ERROR", "保留题库数量校验不一致，已中止清理确认");
-          }
-        }
+        meta.session = null;
+        meta.activeOwnerSpaceId = "local";
+        saveMeta(meta);
+      } catch (error) {
+        return err(
+          "INTERNAL_ERROR",
+          `清理本地登录态失败：${error instanceof Error ? error.message : String(error)}`
+        );
       }
 
       lockWeb();
@@ -6023,7 +6511,7 @@ async function handleWebCommandInner<T>(
       meta.activeOwnerSpaceId = nextSpaceId;
       saveMeta(meta);
       verifiedSpace = nextSpaceId;
-      await ensureSpaceLoaded(nextSpaceId);
+      await ensureSpaceLoaded(nextSpaceId, true);
       loginHead = headRes.data;
       previewFile = null;
       try {
@@ -6132,7 +6620,7 @@ async function handleWebCommandInner<T>(
 
     case "cloud_web_rollback": {
       const key = spaceId + ":pre_restore";
-      await ensureSpaceLoaded(key);
+      await ensureSpaceLoaded(key, true);
       const raw = memorySpaces.get(key);
       if (!raw || !Array.isArray(JSON.parse(raw)?.banks)) {
         return err("BACKUP_INVALID", "当前账号没有可用的本机安全快照");
@@ -6349,8 +6837,12 @@ async function handleWebCommandInner<T>(
           const key = spaceId + ":pre_restore";
           try {
             await flushSpaceWrites();
-            if (typeof indexedDB === "undefined") writeStorage(SPACE_STORAGE_PREFIX + key, before);
-            else await idbSetSpace(key, before);
+            if (typeof indexedDB === "undefined") {
+              writeStorage(SPACE_STORAGE_PREFIX + key, before);
+            } else {
+              await idbSetSpace(key, before);
+              removeLocalStorageSpaceIfNotNewer(key, Number.MAX_SAFE_INTEGER);
+            }
             memorySpaces.set(key, before);
           } catch {
             return err("INTERNAL_ERROR", "无法保存安全快照，已取消覆盖恢复");

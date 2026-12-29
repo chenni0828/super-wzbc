@@ -239,6 +239,33 @@ pub fn replay_states_on_conn(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+async fn download_and_decode_progress_entry(
+    client: &CloudHttpClient,
+    cfg: &CloudRuntimeConfig,
+    secret: &str,
+    school_id: &str,
+    version: u64,
+    batch_id: String,
+    file_id: &str,
+    hash: &str,
+) -> Result<(u64, String, Value), CoreApiError> {
+    let download_path = format!("/sync/download/{}?schoolId={}", file_id, school_id);
+    let downloaded = client
+        .call_core_api(cfg, Method::GET, &download_path, Some(secret), None)
+        .await?;
+    let encoded = downloaded["payloadGzipBase64"]
+        .as_str()
+        .ok_or_else(|| CoreApiError::internal("云端学习事件包为空"))?;
+    let payload = decode_progress_payload(encoded, Some(hash))?;
+    if payload["kind"] != "progress_events"
+        || payload["schoolId"] != school_id
+        || !payload["events"].is_array()
+    {
+        return Err(CoreApiError::internal("学习事件包格式或学校不匹配"));
+    }
+    Ok((version, batch_id, payload))
+}
+
 pub(super) async fn fetch_progress(
     client: &CloudHttpClient,
     cfg: &CloudRuntimeConfig,
@@ -254,13 +281,17 @@ pub(super) async fn fetch_progress(
         .call_core_api(cfg, Method::GET, &list_path, Some(secret), None)
         .await?;
     if listed["fullRestoreRequired"].as_bool() == Some(true) {
-        return Err(CoreApiError { code: crate::shared::ApiCode::VersionConflict,
-            message: "云端备份已更新，请刷新后重试".into(), data: None });
+        return Err(CoreApiError {
+            code: crate::shared::ApiCode::VersionConflict,
+            message: "云端备份已更新，请刷新后重试".into(),
+            data: None,
+        });
     }
-    let entries = listed["entries"].as_array()
+    let entries = listed["entries"]
+        .as_array()
         .ok_or_else(|| CoreApiError::internal("云端学习事件列表无效"))?;
     let mut next_version = base_version;
-    let mut payloads = Vec::new();
+    let mut planned = Vec::with_capacity(entries.len());
     for entry in entries {
         let version = entry["version"].as_u64().unwrap_or(0);
         if version != next_version.saturating_add(1) {
@@ -271,28 +302,61 @@ pub(super) async fn fetch_progress(
             None => return Err(CoreApiError::internal("云端学习事件缺少文件标识")),
         };
         let batch_id = entry["batchId"].as_str().unwrap_or("remote").to_string();
-        let download_path = format!(
-            "/sync/download/{}?schoolId={}",
-            file_id, school_id
-        );
-        let downloaded = client
-            .call_core_api(cfg, Method::GET, &download_path, Some(secret), None)
-            .await?;
-        let encoded = downloaded["payloadGzipBase64"]
+        let hash = entry["contentSha256"]
             .as_str()
-            .ok_or_else(|| CoreApiError::internal("云端学习事件包为空"))?;
-        let hash = entry["contentSha256"].as_str().filter(|v| !v.is_empty())
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| CoreApiError::internal("云端学习事件缺少校验值"))?;
-        let payload = decode_progress_payload(encoded, Some(hash))?;
-        if payload["kind"] != "progress_events" || payload["schoolId"] != school_id
-            || !payload["events"].is_array() {
-            return Err(CoreApiError::internal("学习事件包格式或学校不匹配"));
-        }
-        payloads.push((version, batch_id, payload));
+        planned.push((version, batch_id, file_id, hash));
         next_version = version;
     }
     if listed["headVersion"].as_u64() != Some(next_version) {
         return Err(CoreApiError::internal("云端学习事件列表不完整，已停止合并"));
+    }
+
+    let mut payloads = Vec::with_capacity(planned.len());
+    for chunk in planned.chunks(4) {
+        match chunk {
+            [(v0, b0, f0, h0)] => {
+                payloads.push(
+                    download_and_decode_progress_entry(
+                        client,
+                        cfg,
+                        secret,
+                        school_id,
+                        *v0,
+                        b0.clone(),
+                        f0,
+                        h0,
+                    )
+                    .await?,
+                );
+            }
+            [(v0, b0, f0, h0), (v1, b1, f1, h1)] => {
+                let (r0, r1) = tokio::try_join!(
+                    download_and_decode_progress_entry(client, cfg, secret, school_id, *v0, b0.clone(), f0, h0),
+                    download_and_decode_progress_entry(client, cfg, secret, school_id, *v1, b1.clone(), f1, h1),
+                )?;
+                payloads.extend([r0, r1]);
+            }
+            [(v0, b0, f0, h0), (v1, b1, f1, h1), (v2, b2, f2, h2)] => {
+                let (r0, r1, r2) = tokio::try_join!(
+                    download_and_decode_progress_entry(client, cfg, secret, school_id, *v0, b0.clone(), f0, h0),
+                    download_and_decode_progress_entry(client, cfg, secret, school_id, *v1, b1.clone(), f1, h1),
+                    download_and_decode_progress_entry(client, cfg, secret, school_id, *v2, b2.clone(), f2, h2),
+                )?;
+                payloads.extend([r0, r1, r2]);
+            }
+            [(v0, b0, f0, h0), (v1, b1, f1, h1), (v2, b2, f2, h2), (v3, b3, f3, h3)] => {
+                let (r0, r1, r2, r3) = tokio::try_join!(
+                    download_and_decode_progress_entry(client, cfg, secret, school_id, *v0, b0.clone(), f0, h0),
+                    download_and_decode_progress_entry(client, cfg, secret, school_id, *v1, b1.clone(), f1, h1),
+                    download_and_decode_progress_entry(client, cfg, secret, school_id, *v2, b2.clone(), f2, h2),
+                    download_and_decode_progress_entry(client, cfg, secret, school_id, *v3, b3.clone(), f3, h3),
+                )?;
+                payloads.extend([r0, r1, r2, r3]);
+            }
+            _ => unreachable!("chunk size is bounded to 1..=4"),
+        }
     }
     Ok(payloads)
 }

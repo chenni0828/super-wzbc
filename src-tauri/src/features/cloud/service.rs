@@ -287,8 +287,11 @@ pub async fn get_status(state: &AppState, refresh_remote: bool) -> ApiResponse<C
     read_overview(state, refresh_remote).await
 }
 
-async fn read_overview(state: &AppState, refresh_remote: bool) -> ApiResponse<CloudStatusOverview> {
-    let base = match state
+async fn read_local_overview_base(
+    state: &AppState,
+    include_pending_count: bool,
+) -> Result<CloudStatusOverview, String> {
+    state
         .db
         .read(move |conn| {
             let cfg = load_runtime_config_on_conn(conn);
@@ -305,9 +308,11 @@ async fn read_overview(state: &AppState, refresh_remote: bool) -> ApiResponse<Cl
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let pending_outbox = if session.is_some() {
+            let pending_outbox = if include_pending_count && session.is_some() {
                 super::review::pending_count(conn, &space, &prefs)?
-            } else { 0 };
+            } else {
+                0
+            };
             let open_conflicts: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sync_conflicts WHERE owner_space_id = ?1 AND status = 'open'",
@@ -334,12 +339,13 @@ async fn read_overview(state: &AppState, refresh_remote: bool) -> ApiResponse<Cl
             })
         })
         .await
-    {
+}
+
+async fn read_overview(state: &AppState, refresh_remote: bool) -> ApiResponse<CloudStatusOverview> {
+    let mut overview = match read_local_overview_base(state, true).await {
         Ok(v) => v,
         Err(e) => return ApiResponse::internal_error(e),
     };
-
-    let mut overview = base;
     if refresh_remote && overview.configured {
         if let (Some(session), Some(secret)) = (&overview.session, load_session_secret(state)) {
             let client = match CloudHttpClient::new() {
@@ -352,7 +358,7 @@ async fn read_overview(state: &AppState, refresh_remote: bool) -> ApiResponse<Cl
                 Ok(data) if data["profile"]["userId"].as_str() == Some(&session.user_id)
                     && data["profile"]["schoolId"].as_str() == Some(school_id) =>
                 {
-                    if let Err(e) = apply_verified_head(state, &mut overview, &data).await {
+                    if let Err(e) = apply_verified_head(state, &mut overview, &data, true).await {
                         return ApiResponse::internal_error(e);
                     }
                 }
@@ -363,6 +369,39 @@ async fn read_overview(state: &AppState, refresh_remote: bool) -> ApiResponse<Cl
     }
 
     ApiResponse::ok(overview, "已获取云服务状态")
+}
+
+/// 恢复、预览和冲突解决仅需同步头与恢复点清单，复用同一 HTTP 客户端并走轻量 `view=sync` 路由。
+async fn read_sync_overview_with_client(
+    state: &AppState,
+    client: &CloudHttpClient,
+) -> ApiResponse<CloudStatusOverview> {
+    let mut overview = match read_local_overview_base(state, false).await {
+        Ok(v) => v,
+        Err(e) => return ApiResponse::internal_error(e),
+    };
+    if overview.configured {
+        if let (Some(session), Some(secret)) = (&overview.session, load_session_secret(state)) {
+            let school_id = &active_school_manifest().school_id;
+            let path = format!("/sync/head?view=sync&schoolId={}", school_id);
+            match client
+                .call_core_api(&overview.runtime_config, Method::GET, &path, Some(&secret), None)
+                .await
+            {
+                Ok(data)
+                    if data["profile"]["userId"].as_str() == Some(&session.user_id)
+                        && data["profile"]["schoolId"].as_str() == Some(school_id) =>
+                {
+                    if let Err(e) = apply_verified_head(state, &mut overview, &data, false).await {
+                        return ApiResponse::internal_error(e);
+                    }
+                }
+                Ok(_) => return ApiResponse::session_expired("账号状态已变化，请重新登录"),
+                Err(error) => return ApiResponse::err(error.code, error.message),
+            }
+        }
+    }
+    ApiResponse::ok(overview, "已获取云端恢复点状态")
 }
 
 async fn reconcile_backup(
@@ -390,18 +429,23 @@ async fn reconcile_backup(
 }
 
 async fn apply_verified_head(
-    state: &AppState, overview: &mut CloudStatusOverview, data: &Value,
+    state: &AppState,
+    overview: &mut CloudStatusOverview,
+    data: &Value,
+    recompute_pending: bool,
 ) -> Result<(), String> {
     hydrate_overview_from_head(overview, data);
     let space = &overview.active_owner_space_id;
     let Some(_) = reconcile_backup(state, space, &overview.device_id, overview.local_cloud_version, &data["head"]).await?
     else { return Ok(()); };
     overview.local_cloud_version += 1;
-    let space = space.clone();
-    let prefs = overview.sync_preferences.clone();
-    overview.pending_outbox_count = state.db.read(move |conn| {
-        super::review::pending_count(conn, &space, &prefs)
-    }).await?;
+    if recompute_pending {
+        let space = space.clone();
+        let prefs = overview.sync_preferences.clone();
+        overview.pending_outbox_count = state.db.read(move |conn| {
+            super::review::pending_count(conn, &space, &prefs)
+        }).await?;
+    }
     Ok(())
 }
 
@@ -655,7 +699,7 @@ pub async fn login(state: &AppState, input: CloudLoginInput) -> ApiResponse<Clou
 
     let mut status_resp = get_status(state, false).await;
     if let Some(ref mut overview) = status_resp.data {
-        if let Err(e) = apply_verified_head(state, overview, &head_data).await {
+        if let Err(e) = apply_verified_head(state, overview, &head_data, true).await {
             return ApiResponse::internal_error(e);
         }
     }
@@ -1616,7 +1660,8 @@ pub async fn resolve_conflict(
     ) {
         return ApiResponse::validation_error("无效的冲突解决策略");
     }
-    let _op = state.cloud_operation.lock().await;
+    // 并发互斥由 commands::cloud_resolve_conflict 顶层统一持有 state.cloud_operation，严禁在此重入加锁。
+    let overwrite = input.resolution == "keep_remote";
 
     let conflict_info = match state
         .db
@@ -1636,7 +1681,11 @@ pub async fn resolve_conflict(
                 let Some(remote_json) = remote_json else {
                     return Ok(None);
                 };
-                let fp = compute_local_space_fingerprint_on_conn(conn, &space)?;
+                let fp = if overwrite {
+                    compute_local_space_fingerprint_on_conn(conn, &space)?
+                } else {
+                    String::new()
+                };
                 Ok(Some((space, remote_json, fp)))
             }
         })
@@ -1648,9 +1697,15 @@ pub async fn resolve_conflict(
     };
 
     let (space, remote_json_opt, pre_download_fp) = conflict_info;
-    let remote = remote_json_opt.as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null);
-    let status = get_status(state, true).await;
+    let remote = remote_json_opt
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
+    let client = match CloudHttpClient::new() {
+        Ok(client) => client,
+        Err(error) => return ApiResponse::internal_error(error),
+    };
+    let status = read_sync_overview_with_client(state, &client).await;
     let Some(overview) = status.data else {
         return ApiResponse::err(status.code, status.message);
     };
@@ -1673,12 +1728,11 @@ pub async fn resolve_conflict(
         }
         return ApiResponse::err(ApiCode::VersionConflict, "云端版本已变化，请重新核对后选择");
     }
-    let bundle = match verified_bundle(state, &overview, backup, version).await {
+    let bundle = match verified_bundle_with_client(state, &client, &overview, backup, version).await {
         Ok(value) => value,
         Err(e) => return ApiResponse::err(e.code, e.message),
     };
     let resolution = input.resolution;
-    let overwrite = resolution == "keep_remote";
     let db_path = state.db.path().map(std::path::Path::to_path_buf);
     if let Err(e) = state.db.write_tx(move |tx| {
         if active_owner_space_id(tx)? != space {
@@ -1734,6 +1788,15 @@ pub(super) async fn download_backup_payload(
     state: &AppState,
     file_id: &str,
 ) -> Result<(String, Option<String>), CoreApiError> {
+    let client = CloudHttpClient::new().map_err(CoreApiError::internal)?;
+    download_backup_payload_with_client(state, &client, file_id).await
+}
+
+async fn download_backup_payload_with_client(
+    state: &AppState,
+    client: &CloudHttpClient,
+    file_id: &str,
+) -> Result<(String, Option<String>), CoreApiError> {
     let Some(secret) = load_session_secret(state) else {
         return Err(CoreApiError {
             code: ApiCode::Unauthenticated,
@@ -1746,7 +1809,6 @@ pub(super) async fn download_backup_payload(
         .read(|conn| Ok(load_runtime_config_on_conn(conn)))
         .await
         .map_err(CoreApiError::internal)?;
-    let client = CloudHttpClient::new().map_err(CoreApiError::internal)?;
     let school_id = &active_school_manifest().school_id;
     let path = format!("/sync/download/{}?schoolId={}", file_id, school_id);
     let data = client
@@ -1780,13 +1842,24 @@ pub(super) async fn verified_bundle(
     backup: &BackupPointView,
     version: u64,
 ) -> Result<CloudSyncBundle, CoreApiError> {
+    let client = CloudHttpClient::new().map_err(CoreApiError::internal)?;
+    verified_bundle_with_client(state, &client, overview, backup, version).await
+}
+
+async fn verified_bundle_with_client(
+    state: &AppState,
+    client: &CloudHttpClient,
+    overview: &CloudStatusOverview,
+    backup: &BackupPointView,
+    version: u64,
+) -> Result<CloudSyncBundle, CoreApiError> {
     let cached = PREVIEW_FILE.lock().ok().and_then(|mut cache| cache.take())
         .filter(|f| f.expires > Instant::now() && f.file_id == backup.file_id
             && f.sha == backup.content_sha256);
     let encoded = if let Some(file) = cached {
         file.encoded
     } else {
-        let (data, sha) = download_backup_payload(state, &backup.file_id).await?;
+        let (data, sha) = download_backup_payload_with_client(state, client, &backup.file_id).await?;
         if sha.as_deref() != Some(&backup.content_sha256) {
             return Err(CoreApiError::internal("备份与云端清单校验值不一致"));
         }
@@ -1800,9 +1873,8 @@ pub(super) async fn verified_bundle(
     }
     if version > backup.version {
         let secret = load_session_secret(state).ok_or_else(|| CoreApiError::internal("请重新登录"))?;
-        let client = CloudHttpClient::new().map_err(CoreApiError::internal)?;
         let batches = super::progress::fetch_progress(
-            &client, &overview.runtime_config, &secret, &bundle.school_id, backup.version,
+            client, &overview.runtime_config, &secret, &bundle.school_id, backup.version,
         ).await?;
         if batches.last().map(|row| row.0) != Some(version) {
             return Err(CoreApiError::internal("云端学习进度已变化，请刷新后重试"));
@@ -1883,9 +1955,13 @@ pub async fn preview_restore(state: &AppState, file_id: String) -> ApiResponse<R
         Ok(fp) => Some(fp),
         Err(e) => return ApiResponse::internal_error(e),
     };
-    let status = get_status(state, true).await;
+    let client = match CloudHttpClient::new() {
+        Ok(client) => client,
+        Err(error) => return ApiResponse::internal_error(error),
+    };
+    let status = read_sync_overview_with_client(state, &client).await;
     let overview = status.data;
-    let (b64, sha) = match download_backup_payload(state, &file_id).await {
+    let (b64, sha) = match download_backup_payload_with_client(state, &client, &file_id).await {
         Ok(v) => v,
         Err(err) => return ApiResponse::err(err.code, err.message),
     };
@@ -1906,9 +1982,7 @@ pub async fn preview_restore(state: &AppState, file_id: String) -> ApiResponse<R
                     };
                     let mut appended = 0usize;
                     if is_latest && effective_version > backup.version {
-                        if let (Some(secret), Ok(client)) =
-                            (load_session_secret(state), CloudHttpClient::new())
-                        {
+                        if let Some(secret) = load_session_secret(state) {
                             if let Ok(batches) = super::progress::fetch_progress(
                                 &client,
                                 &ov.runtime_config,
@@ -1999,13 +2073,20 @@ pub async fn execute_restore(
         return ApiResponse::validation_error("未知的恢复方式");
     };
 
-    let _op = state.cloud_operation.lock().await;
+    // 并发互斥由 commands::cloud_execute_restore 顶层统一持有 state.cloud_operation，严禁在此重入加锁。
     let (pre_space, pre_download_fp) = match state
         .db
-        .read(|conn| {
-            let space = active_owner_space_id(conn)?;
-            let fp = compute_local_space_fingerprint_on_conn(conn, &space)?;
-            Ok((space, fp))
+        .read({
+            let need_fp = mode == "overwrite";
+            move |conn| {
+                let space = active_owner_space_id(conn)?;
+                let fp = if need_fp {
+                    compute_local_space_fingerprint_on_conn(conn, &space)?
+                } else {
+                    String::new()
+                };
+                Ok((space, fp))
+            }
         })
         .await
     {
@@ -2028,7 +2109,11 @@ pub async fn execute_restore(
         }
     }
 
-    let status = get_status(state, true).await;
+    let client = match CloudHttpClient::new() {
+        Ok(client) => client,
+        Err(error) => return ApiResponse::internal_error(error),
+    };
+    let status = read_sync_overview_with_client(state, &client).await;
     let Some(overview) = status.data else {
         return ApiResponse::err(status.code, status.message);
     };
@@ -2057,7 +2142,7 @@ pub async fn execute_restore(
             );
         }
     }
-    let bundle = match verified_bundle(state, &overview, backup, version).await {
+    let bundle = match verified_bundle_with_client(state, &client, &overview, backup, version).await {
         Ok(bundle) => bundle,
         Err(error) => return ApiResponse::err(error.code, error.message),
     };
