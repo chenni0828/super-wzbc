@@ -589,7 +589,7 @@ export const BankMemoryChart = memo(function BankMemoryChart({
           </span>
           {pt.accuracyPct != null && (
             <span className="qb-chart__readout-badge">
-              记住率 {pt.accuracyPct}%
+              正确率 {pt.accuracyPct}%
             </span>
           )}
         </>
@@ -610,7 +610,7 @@ export const BankMemoryChart = memo(function BankMemoryChart({
         <span className="qb-chart__readout-muted">
           日均 {trendSummary.avgDaily} · 复习 {trendSummary.reviewCount}
           {trendSummary.accuracyPct != null
-            ? ` · 记住率 ${trendSummary.accuracyPct}%`
+            ? ` · 正确率 ${trendSummary.accuracyPct}%`
             : ""}
         </span>
       </>
@@ -675,11 +675,11 @@ export const BankMemoryChart = memo(function BankMemoryChart({
       {/* 主折线图卡片：三视图可切换（默认艾宾浩斯遗忘曲线） */}
       <section
         className="qb-chart-card"
-        aria-label="艾宾浩斯记忆折线图"
+        aria-label="个性化记忆折线图"
         data-testid="qb-memory-chart-card"
       >
         <div className="qb-chart-card__head">
-          <h2 className="qb-section-title">艾宾浩斯曲线</h2>
+          <h2 className="qb-section-title">个性化记忆曲线</h2>
           <div
             className="qb-chart-tabs"
             role="tablist"
@@ -779,7 +779,7 @@ export const BankMemoryChart = memo(function BankMemoryChart({
 
           {tab === "forgetting" && (
             <span className="qb-chart__sample-pill tabular">
-              历史复习样本 {analytics.totalReviewPairs} 次
+              独立回忆样本 {analytics.totalReviewPairs} 次
             </span>
           )}
         </div>
@@ -1015,7 +1015,7 @@ export const BankMemoryChart = memo(function BankMemoryChart({
                 </span>
                 <span className="qb-chart__legend-item">
                   <span className="qb-chart__swatch qb-chart__swatch--dashed" />
-                  <span>艾宾浩斯参考</span>
+                  <span>艾宾浩斯参考（重学节省率）</span>
                 </span>
                 <span className="qb-chart__legend-item">
                   <span className="qb-chart__swatch qb-chart__swatch--ring" />

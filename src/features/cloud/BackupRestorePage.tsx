@@ -7,6 +7,7 @@ import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
 import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
 import { ModalSheet } from "../../shared/ModalSheet";
+import { formatShanghaiDateTime } from "../../shared/time";
 import { formatNavigationPinnedSummary } from "../navigation";
 import {
   clearCampusCloudCategory,
@@ -121,7 +122,7 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
   const handleOpenPreview = async (bk: BackupPointView) => {
     if (busy || loading) return;
     setBusy(true);
-    setBusyLabel(`正在校验并预览版本 v${bk.version}…`);
+    setBusyLabel("正在校验备份和学习进度…");
     try {
       const res = await previewCloudRestore(bk.fileId);
       if (res.ok && res.data) {
@@ -155,6 +156,7 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
           ...(preview.effectiveVersion != null
             ? { expectedEffectiveVersion: preview.effectiveVersion }
             : {}),
+          expectedLatestBackup: preview.isLatestBackup,
         }
       );
       if (res.ok && res.data) {
@@ -164,7 +166,9 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
         if (!isTauri() && restoreMode === "overwrite") setCanRollback(true);
         onRestored?.();
         setNotice({
-          message: `已安全恢复 ${res.data.restoredBanks} 个题库、${res.data.restoredQuestions} 道题目、${res.data.restoredCourses} 节课程（已通过完整性校验）`,
+          message: restoreMode === "overwrite" && historical
+            ? res.message
+            : `已恢复 ${res.data.restoredBanks} 个题库、${res.data.restoredQuestions} 道题目、${res.data.restoredCourses} 节课程`,
           tone: "info",
         });
         await load();
@@ -197,6 +201,12 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
   };
 
   const backups = status?.backups ?? [];
+  const selected = backups.find((bk) => bk.fileId === preview?.fileId);
+  const historical = preview?.isLatestBackup != null
+    ? !preview.isLatestBackup
+    : selected && selected.fileId !== backups[0]?.fileId;
+  const extraBatches = backups.length ? Math.max(0, (status?.remoteCloudVersion ?? 0) - backups[0].version) : 0;
+  const lastUpdate = formatShanghaiDateTime(status?.remoteUpdatedAt);
   const modalVariant = viewport === "mobile" ? "sheet" : "dialog";
   const hasLocalData = Boolean(status?.hasLocalData);
 
@@ -230,10 +240,15 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
       {busyLabel && <InlineSyncProgress message={busyLabel} />}
 
       <section className="cloud-card">
-        <h2 className="cloud-card__title">历史恢复说明</h2>
+        <h2 className="cloud-card__title">备份与学习进度</h2>
         <p className="cloud-card__subtitle">
-          下载和恢复不消耗每日上传额度，也不影响本机校园登录。若需在新设备首次恢复最新云端数据，可在「云服务」页直接点击「从云端恢复」；此处用于按历史恢复点选择导入独立副本或覆盖当前空间。
+          普通同步后可恢复完整备份。单独同步的学习进度会随最新备份一起恢复。下载和恢复不占上传额度，时间均为北京时间。
         </p>
+        {extraBatches > 0 && (
+          <p className="cloud-card__subtitle tabular">
+            最新备份后还有 {extraBatches} 批学习进度{lastUpdate && `，更新至 ${lastUpdate}`}。
+          </p>
+        )}
         {canRollback && (
           <div className="cloud-actions">
             <button
@@ -269,11 +284,11 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
             <div key={bk.backupId} className="cloud-list-row">
               <div className="cloud-list-row__body">
                 <span className="cloud-list-row__title tabular">
-                  版本 v{bk.version}{idx === 0 ? "（最新）" : ""} · {formatBytes(bk.byteLength)}
+                  {idx === 0 ? "最新备份" : "历史备份"} · {formatBytes(bk.byteLength)}
                 </span>
                 <span className="cloud-list-row__meta tabular">
-                  时间：{bk.createdAt.replace("T", " ").slice(0, 16)} · 设备 {bk.deviceId} ·
-                  校验 {bk.contentSha256.slice(0, 10)}
+                  {formatShanghaiDateTime(bk.createdAt) ?? "时间未知"}
+                  {bk.uploadKind === "record_delta" ? " · 增量同步" : bk.uploadKind === "full_backup" ? " · 首次上传" : ""}
                 </span>
               </div>
               <button
@@ -329,18 +344,13 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
       >
         {preview && (
           <div className="cloud-modal-inner">
-            <h2 className="cloud-modal-title">恢复预览（完整性校验通过）</h2>
+            <h2 className="cloud-modal-title">{historical ? "历史备份" : "最新备份"}已校验</h2>
             <p className="cloud-modal-desc tabular">
-              归属学校：{preview.schoolId}（{preview.schoolMatches ? "匹配" : "不匹配"}） ·
-              导出时间：{preview.exportedAt.replace("T", " ").slice(0, 16)}
+              备份创建于 {formatShanghaiDateTime(selected?.createdAt ?? preview.exportedAt) ?? "未知时间"}
             </p>
             <div className="cloud-code-box tabular">
-              {`题库：${preview.bankCount} 个 · 题目：${preview.questionCount} 道\n学习事件：${preview.learningEventCount} 条${
-                preview.includesLatestProgress && (preview.appendedProgressEventCount ?? 0) > 0
-                  ? `（含 v${preview.backupVersion ?? "?"} 后续补录 ${preview.appendedProgressEventCount} 条，恢复至 v${preview.effectiveVersion ?? "?"}）`
-                  : preview.backupVersion != null
-                    ? `（恢复点 v${preview.backupVersion}）`
-                    : ""
+              {`题库：${preview.bankCount} 个 · 题目：${preview.questionCount} 道\n学习记录：${preview.learningEventCount} 条${
+                preview.includesLatestProgress ? `（含备份后新增的 ${preview.appendedProgressEventCount} 条）` : ""
               } · 模拟考：${preview.examSessionCount} 场\n倒计时：${preview.countdownCount} 项 · 课表课程：${preview.scheduleCourseCount} 节\n考试安排：${preview.campusExamCount} 场 · 待办：${preview.taskCount} 条${
                 preview.navigationMobilePinned != null ||
                 preview.navigationDesktopPinned != null
@@ -353,6 +363,16 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
               }`}
             </div>
 
+            {selected && (
+              <details className="cloud-modal-desc">
+                <summary>备份详情</summary>
+                <div className="cloud-code-box tabular">
+                  {`备份版本 v${selected.version} · 恢复至 v${preview.effectiveVersion ?? selected.version}\n学校 ${preview.schoolId}\n` +
+                    (selected.uploadBytes != null ? `本次上传 ${formatBytes(selected.uploadBytes)} · 完整备份 ${formatBytes(selected.byteLength)}\n` : "") +
+                    `设备 ${selected.deviceId}\n校验值 ${selected.contentSha256}`}
+                </div>
+              </details>
+            )}
             {!preview.schoolMatches ? (
               <div className="cloud-warning-strip">
                 <strong>学校标识不匹配：</strong>
@@ -388,7 +408,8 @@ export function BackupRestorePage({ onBack, onRestored }: BackupRestorePageProps
                     >
                       <span className="cloud-mode-choice__title">覆盖当前空间数据</span>
                       <span className="cloud-mode-choice__desc">
-                        用此恢复点替换本机当前账号的业务数据；覆盖前会自动留存本机安全备份，不影响校园登录。
+                        替换当前账号的本机数据，覆盖前自动备份，不影响校园登录。
+                        {historical && "覆盖后暂停上传，需先回到云服务核对差异。"}
                       </span>
                     </button>
                   </div>

@@ -29,7 +29,7 @@ import {
 } from "../library-seat";
 import {
   QuestionBankMetricCard,
-  type QuestionBankCardStatusReport,
+  useQuestionBankOverview,
 } from "../question-bank";
 import { ScheduleBoard } from "../schedule";
 import { TasksMetricCard, type TasksCardStatusReport } from "../tasks";
@@ -140,10 +140,6 @@ export function HomePage({
   const [examsReport, setExamsReport] = useState<ExamReportState>(
     EMPTY_EXAM_REPORT
   );
-  const [questionBankReport, setQuestionBankReport] = useState<{
-    hasBanks: boolean;
-    urgency: MetricCardUrgency;
-  }>({ hasBanks: false, urgency: "empty" });
   const [countdownReport, setCountdownReport] = useState<{
     hasCountdowns: boolean;
     urgency: MetricCardUrgency;
@@ -195,17 +191,6 @@ export function HomePage({
           }
     );
   }, []);
-
-  const handleQuestionBankStatus = useCallback(
-    (next: QuestionBankCardStatusReport) => {
-      setQuestionBankReport((prev) =>
-        prev.hasBanks === next.hasBanks && prev.urgency === next.urgency
-          ? prev
-          : { hasBanks: next.hasBanks, urgency: next.urgency }
-      );
-    },
-    []
-  );
 
   const handleCountdownStatus = useCallback(
     (next: CountdownCardStatusReport) => {
@@ -312,7 +297,7 @@ export function HomePage({
   const showCountdown = isCapabilityEnabled("countdown");
 
   const hasSeatCard = showLibrarySeat && Boolean(seatReport.hasSeat);
-  const hasQuestionBankCard = showQuestionBank && questionBankReport.hasBanks;
+  const questionBank = useQuestionBankOverview(dataRevision, showQuestionBank);
   const hasCountdownCard = showCountdown && countdownReport.hasCountdowns;
 
   const cardUrgency: Record<HomeMetricCardId, MetricCardUrgency> = {
@@ -320,7 +305,7 @@ export function HomePage({
     tasks: tasksReport.urgency,
     "library-seat": seatReport.urgency,
     exams: examsReport.urgency,
-    "question-bank": questionBankReport.urgency,
+    "question-bank": questionBank?.todayTotalRemaining ? "attention" : "normal",
     countdown: countdownReport.urgency,
   };
 
@@ -329,7 +314,7 @@ export function HomePage({
   if (showTasks) visibleCardIds.push("tasks");
   if (hasSeatCard) visibleCardIds.push("library-seat");
   if (showExams) visibleCardIds.push("exams");
-  if (hasQuestionBankCard) visibleCardIds.push("question-bank");
+  if (questionBank && questionBank.bankCount > 0) visibleCardIds.push("question-bank");
   if (hasCountdownCard) visibleCardIds.push("countdown");
 
   const sortedCardIds = [...visibleCardIds].sort((a, b) => {
@@ -406,16 +391,15 @@ export function HomePage({
                     />
                   );
                 case "question-bank":
-                  return (
+                  return questionBank && (
                     <QuestionBankMetricCard
                       key={cardId}
-                      refreshKey={dataRevision}
+                      data={questionBank}
                       onOpenDetail={(primaryBankId) =>
                         onOpenToolboxFeature("question-bank", {
                           questionBankId: primaryBankId ?? null,
                         })
                       }
-                      onStatusChange={handleQuestionBankStatus}
                     />
                   );
                 case "countdown":

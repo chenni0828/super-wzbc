@@ -42,6 +42,8 @@ pub struct CloudQuotaView {
 #[serde(rename_all = "camelCase")]
 pub struct BackupPointView {
     pub backup_id: String,
+    pub upload_kind: Option<String>,
+    pub upload_bytes: Option<u64>,
     pub version: u64,
     pub file_id: String,
     pub content_sha256: String,
@@ -82,11 +84,25 @@ pub struct CloudStatusOverview {
     pub sync_preferences: crate::features::sync_center::models::CloudSyncScopePreferences,
     pub local_cloud_version: u64,
     pub remote_cloud_version: Option<u64>,
+    pub remote_updated_at: Option<String>,
     pub quota: Option<CloudQuotaView>,
     pub backups: Vec<BackupPointView>,
     pub official_banks: Vec<OfficialBankView>,
     pub pending_outbox_count: usize,
+    pub sync_plan: Option<CloudSyncPlan>,
     pub open_conflict_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSyncPlan {
+    pub banks: usize,
+    pub questions: usize,
+    pub learning_events: usize,
+    pub countdowns: usize,
+    pub other_records: usize,
+    pub eligible_progress: usize,
+    pub progress_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -118,6 +134,9 @@ pub struct LoginReviewItem {
     pub item_id: String,
     pub category: String,
     pub entity_id: String,
+    pub remote_entity_id: Option<String>,
+    #[serde(default)]
+    pub same_official_source: bool,
     pub title: String,
     pub source_space: String,
     pub status: String,
@@ -299,6 +318,8 @@ pub struct RestorePreview {
     #[serde(default)]
     pub effective_version: Option<u64>,
     #[serde(default)]
+    pub is_latest_backup: Option<bool>,
+    #[serde(default)]
     pub appended_progress_event_count: Option<usize>,
     #[serde(default)]
     pub includes_latest_progress: Option<bool>,
@@ -316,6 +337,8 @@ pub struct ExecuteRestoreInput {
     pub expected_local_state_fingerprint: Option<String>,
     #[serde(default)]
     pub expected_effective_version: Option<u64>,
+    #[serde(default)]
+    pub expected_latest_backup: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -3,9 +3,9 @@ export interface PracticePreferences {
   instantJudgeSingle: boolean;
   /** 答对后短暂停留（450ms）自动跳到下一题；答错自动停留展解析 */
   autoNextOnCorrect: boolean;
-  /** 主观题与背题模式下，完成记忆自评后自动跳到下一题 */
+  /** 主观题自评后自动跳到下一题 */
   autoNextOnRate: boolean;
-  /** 今日学习和错题练习中，答错或选「不会」自动插入本轮后续再考一次 */
+  /** 学习、复习和错题练习中，答错或选「不会」自动插入本轮后续再考一次 */
   requeueWrongInSession: boolean;
 }
 

@@ -35,6 +35,22 @@ pub(super) fn save(conn: &Connection, space: &str, index: &RecordIndex) -> Resul
     Ok(())
 }
 
+// 历史快照缺少的新记录不是用户删除。回到未核对状态，连同旧回执一起作废。
+pub(super) fn reset_after_rollback(tx: &rusqlite::Transaction<'_>, space: &str) -> Result<(), String> {
+    let now = now_iso_shanghai();
+    tx.execute("UPDATE sync_state SET cloud_version=0, last_payload_hash=NULL,
+                last_full_sync_at=NULL, last_progress_sync_at=NULL, updated_at=?2 WHERE owner_space_id=?1",
+        params![space, now]).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM app_preferences WHERE owner_space_id=?1 AND pref_key=?2",
+        params![space, INDEX_KEY]).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM sync_outbox WHERE owner_space_id=?1 AND entity_type='snapshot'",
+        [space]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE sync_conflicts SET status='resolved', resolution='historical_restore', resolved_at=?2
+                WHERE owner_space_id=?1 AND entity_type='cloud_snapshot' AND status='open'",
+        params![space, now]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 // 普通同步在请求前只暂存已打包内容的摘要。云端恢复点指向同一批次才补记回执。
 pub(super) fn recover_commit(
     tx: &rusqlite::Transaction<'_>, space: &str, base: u64, batch: &str, committed_at: &str,
@@ -128,6 +144,8 @@ pub(super) fn event_has_synced_question(
         .is_some_and(|rows| rows.contains_key(&json!([question_id]).to_string()))
 }
 
+
+
 // 仅从上次成功快照中推导删除，未启用的分类缺席并不代表用户要求删除云端副本。
 pub(super) fn changes(
     bundle: &Value, mut index: RecordIndex, clear: Option<&str>, include_links: bool,
@@ -135,6 +153,7 @@ pub(super) fn changes(
     let mut put = serde_json::Map::new();
     let mut remove = serde_json::Map::new();
     let mut values = serde_json::Map::new();
+    let mut previous_states = None;
     for (path, keys) in fields() {
         let (root, child) = path.split_once('.').unwrap_or((path.as_str(), ""));
         if let Some(category) = clear {
@@ -229,7 +248,26 @@ pub(super) fn changes(
         if !updates.is_empty() {
             put.insert(path.clone(), Value::Array(updates));
         }
-        *old = next;
+        if path == "questionStates" {
+            previous_states = Some(std::mem::replace(old, next));
+        } else {
+            *old = next;
+        }
+    }
+    if let (Some(previous), Some(deferred)) = (previous_states, index.get("progressStates")) {
+        let only_confirmed_states = remove.is_empty() && values.is_empty() && put.len() == 1
+            && put.get("questionStates").and_then(Value::as_array).is_some_and(|rows| {
+                rows.iter().all(|row| {
+                    let key = json!([row["questionId"]]).to_string();
+                    deferred.get(&key).is_some_and(|hash| index["questionStates"].get(&key) == Some(hash))
+                })
+            });
+        if only_confirmed_states {
+            put.clear();
+            index.insert("questionStates".into(), previous);
+        } else {
+            index.remove("progressStates");
+        }
     }
     let patch = if put.is_empty() && remove.is_empty() && values.is_empty() && clear.is_none() {
         None

@@ -18,10 +18,8 @@ import type { ApiResponse } from "../../platform/contracts";
 import { useViewportMode } from "../../platform/viewport";
 import { registerBackLayer } from "../../shared/backStack";
 import { ModalSheet } from "../../shared/ModalSheet";
-import {
-  getShanghaiDateKey,
-  msUntilNextShanghaiMidnight,
-} from "../../shared/time";
+import { getShanghaiDateKey } from "../../shared/time";
+import { useStudyDay } from "./useStudyDay";
 import {
   markPracticeUnknown,
   rateQuestionMemory,
@@ -73,6 +71,26 @@ const RESULT_LABELS = {
   partial: "已记录自评",
 };
 
+export function practiceReviewHint(
+  state: QuestionStateView,
+  slot: Pick<PracticeSessionSlot, "isRetry" | "result">,
+  now = Date.now()
+): string {
+  if (slot.isRetry) return "本轮复测";
+  const labels: string[] = [];
+  if (state.isWrong) labels.push(slot.result === "correct" ? "仍在错题本" : "已加入错题本");
+  const due = state.srsDueAt ? Date.parse(state.srsDueAt) : NaN;
+  if (Number.isFinite(due)) {
+    const date = getShanghaiDateKey(due);
+    const today = getShanghaiDateKey(now);
+    const day = date < today ? "已到复习时间" : date === today ? "今天复习"
+      : date === getShanghaiDateKey(now + 86_400_000) ? "明天复习"
+      : `${date.slice(0, 4) === today.slice(0, 4) ? date.slice(5) : date} 复习`;
+    labels.push(day);
+  }
+  return labels.join(" · ");
+}
+
 const DISPLAY_LETTERS = ["A", "B", "C", "D", "E", "F", "G", "H"];
 
 function deterministicShuffleOptions(
@@ -108,10 +126,9 @@ function getExpectedBlankCount(q: QuestionItem): number {
   return 1;
 }
 
-const MEMORY_RATINGS = [
-  { rating: 1, label: "忘了" },
-  { rating: 2, label: "模糊" },
-  { rating: 3, label: "记住" },
+const SELF_GRADES = [
+  { rating: 1, label: "答错" },
+  { rating: 3, label: "答对" },
 ] as const;
 
 type PracticeDraft = Partial<Pick<PracticeSessionSlot, "userAnswer" | "revealed">>;
@@ -135,14 +152,11 @@ export function PracticeSessionView({
 }: PracticeSessionViewProps) {
   const viewport = useViewportMode();
 
-  // 记录本轮开局时处于「未学」状态的题号，用于在结算页准确推算剩余未学新题数
-  const initialUnseenIdsRef = useRef<Set<string>>(
-    new Set(
-      session.questions
-        .filter((q) => q.state.attemptsCount === 0)
-        .map((q) => q.id)
-    )
-  );
+  const isStudy = session.mode === "ebbinghaus" && session.filter?.dailyKind === "study";
+  // 仅在学习开局时记录未学题号，结算时扣除本轮已学新题。
+  const [initialUnseenIds] = useState(() => new Set(
+    isStudy ? session.questions.filter((q) => q.state.attemptsCount === 0).map((q) => q.id) : []
+  ));
 
   // 题目内容按题号共享，作答和复测状态按本轮槽位独立保存。
   const [questionMap, setQuestionMap] = useState<Record<string, QuestionItem>>(
@@ -171,12 +185,16 @@ export function PracticeSessionView({
   // 背题模式：遮罩回忆 / 全展开速览
   const isMemorizeMode = session.mode === "memorize";
   const [memorizeMaskEnabled, setMemorizeMaskEnabled] = useState(true);
+  const modeLabel = session.mode === "ebbinghaus"
+    ? isStudy ? session.filter?.extraNewCount ? "顺序加练" : "今日学习" : "今日复习"
+    : PRACTICE_MODE_LABELS[session.mode];
 
   // 本轮完成结算态
   const [summaryOpen, setSummaryOpen] = useState(false);
 
   // 自动下一题状态与计时器
   const [autoNextPending, setAutoNextPending] = useState(false);
+  const [correctedSlots, setCorrectedSlots] = useState<ReadonlySet<string>>(() => new Set());
   const autoNextTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(false);
 
@@ -215,34 +233,13 @@ export function PracticeSessionView({
     };
   }, []);
 
-  // 每日学习计划（ebbinghaus）停在做题页跨天时，明确提示已到期归档并引导返回今日计划。
+  const studyDay = useStudyDay(session.mode === "ebbinghaus");
   useEffect(() => {
-    if (session.mode !== "ebbinghaus") return;
-    let timer: number | null = null;
-    const checkExpired = () => {
-      if (getShanghaiDateKey() !== sessionDayRef.current) {
-        setDailyExpiredOpen(true);
-      }
-    };
-    const scheduleMidnight = () => {
-      if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        checkExpired();
-      }, msUntilNextShanghaiMidnight());
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") checkExpired();
-    };
-    checkExpired();
-    scheduleMidnight();
-    document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("focus", checkExpired);
-    return () => {
-      if (timer !== null) window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("focus", checkExpired);
-    };
-  }, [session.mode]);
+    if (session.mode === "ebbinghaus" && studyDay !== sessionDayRef.current) {
+      setDailyExpiredOpen(true);
+      clearAutoNext();
+    }
+  }, [session.mode, studyDay, clearAutoNext]);
 
   const updatePref = useCallback(
     <K extends keyof PracticePreferences>(
@@ -272,7 +269,7 @@ export function PracticeSessionView({
   const hasResult = currentResult !== null;
   const previousSlot = slots[currentIndex - 1];
   const undoTarget = hasResult ? currentSlot : previousSlot;
-  const canUndo = undoTarget?.reviewLogId != null && !slots.some((slot) =>
+  const canUndo = !isMemorizeMode && undoTarget?.reviewLogId != null && !slots.some((slot) =>
     slot.questionId === undoTarget.questionId && slot.isRetry && slot.result && !undoTarget.isRetry
   );
   const enqueueRetry = prefs.requeueWrongInSession &&
@@ -318,11 +315,18 @@ export function PracticeSessionView({
     let correct = 0;
     let wrong = 0;
     let unknown = 0;
+    let total = 0;
     let retryCount = 0;
+    let retryPassed = 0;
     const wrongQuestionIdSet = new Set<string>();
 
     for (const slot of slots) {
-      if (slot.isRetry) retryCount += 1;
+      if (slot.isRetry) {
+        if (slot.result) retryCount += 1;
+        if (slot.result === "correct") retryPassed += 1;
+        continue;
+      }
+      total += 1;
       if (!slot.result) continue;
       answered += 1;
       if (slot.result === "correct") {
@@ -343,7 +347,9 @@ export function PracticeSessionView({
       wrong,
       unknown,
       graded,
+      total,
       retryCount,
+      retryPassed,
       accuracy,
       wrongQuestionIds: Array.from(wrongQuestionIdSet),
     };
@@ -441,11 +447,12 @@ export function PracticeSessionView({
       replaceSlots(
         slotsRef.current.map((slot) => slot.id === slotId ? { ...slot, ...changes } : slot)
       );
+      if (isMemorizeMode) return;
       const pending = { ...unsavedDrafts.current.get(slotId), ...changes };
       unsavedDrafts.current.set(slotId, pending);
       void queueWrite(() => writeDraft(slotId, pending));
     },
-    [queueWrite, replaceSlots, writeDraft]
+    [queueWrite, replaceSlots, writeDraft, isMemorizeMode]
   );
 
   const flushDrafts = useCallback(async () => {
@@ -458,11 +465,12 @@ export function PracticeSessionView({
 
   const persistCursor = useCallback(
     async (slotId: string, completed = false) => {
+      if (isMemorizeMode) return true;
       const res = await updatePracticeCursor(session.id, slotId, completed);
       if (!res.ok) onNotice(res.message || "保存练习位置失败", "error");
       return res.ok;
     },
-    [session.id, onNotice]
+    [session.id, onNotice, isMemorizeMode]
   );
 
   const handleExit = useCallback(async () => {
@@ -471,7 +479,7 @@ export function PracticeSessionView({
     busyRef.current = true;
     setSubmitting(true);
     try {
-      if (!summaryOpen) {
+      if (!summaryOpen && !isMemorizeMode) {
         const allAnswered =
           slotsRef.current.length > 0 &&
           slotsRef.current.every((slot) => slot.result !== null);
@@ -488,7 +496,7 @@ export function PracticeSessionView({
       setSubmitting(false);
     }
   }, [
-    clearAutoNext, summaryOpen, queueWrite, flushDrafts,
+    clearAutoNext, summaryOpen, queueWrite, flushDrafts, isMemorizeMode,
     currentSlotKey, persistCursor, pauseScratchpads, onExit,
   ]);
 
@@ -543,7 +551,7 @@ export function PracticeSessionView({
       errorMessage: string,
       onSaved?: (data: T) => void
     ) => {
-      if (busyRef.current) return;
+      if (busyRef.current || session.mode === "memorize") return;
       if (session.mode === "ebbinghaus" && getShanghaiDateKey() !== sessionDayRef.current) {
         setDailyExpiredOpen(true);
         return;
@@ -580,7 +588,7 @@ export function PracticeSessionView({
 
   const handleSubmitObjective = useCallback(
     (explicitAnswer?: UserAnswer) => {
-      if (!currentQuestion || !currentSlot || hasResult || busyRef.current) return;
+      if (!currentQuestion || !currentSlot || !isObjective || isMemorizeMode || hasResult || busyRef.current) return;
       const answer = explicitAnswer ?? currentSlot.userAnswer;
       if (!answer) {
         onNotice("请先选择或填写你的答案", "error");
@@ -614,7 +622,7 @@ export function PracticeSessionView({
       );
     },
     [
-      currentQuestion, currentSlot, hasResult, onNotice, commitAnswerChange,
+      currentQuestion, currentSlot, isObjective, isMemorizeMode, hasResult, onNotice, commitAnswerChange,
       session.id, session.mode, enqueueRetry, prefs.autoNextOnCorrect, scheduleAutoNext,
     ]
   );
@@ -657,8 +665,9 @@ export function PracticeSessionView({
   );
 
   const handleRateMemory = useCallback(
-    (rating: 1 | 2 | 3, overrideAsCorrect = false) => {
-      if (!currentQuestion || !currentSlot || currentResult === "unknown") return;
+    (rating: 1 | 3, overrideAsCorrect = false) => {
+      if (!currentQuestion || !currentSlot || isMemorizeMode || !isAnswerRevealed) return;
+      if (overrideAsCorrect ? !currentSlot.canOverrideCorrect : isObjective || hasResult) return;
       return commitAnswerChange(
         currentQuestion.id,
         () => rateQuestionMemory({
@@ -671,31 +680,36 @@ export function PracticeSessionView({
           replaceLogId: currentSlot.reviewLogId ?? undefined,
           enqueueRetry,
         }),
-        "记录记忆反馈失败",
-        () => {
+        "保存判分失败",
+        (data) => {
           if (overrideAsCorrect) {
-            onNotice("已更正答题结果", "info");
-          } else if (!hasResult && (!isObjective || isMemorizeMode) && prefs.autoNextOnRate) {
+            setCorrectedSlots((prev) => new Set(prev).add(currentSlot.id));
+            if (prefs.autoNextOnCorrect) {
+              const hint = practiceReviewHint(data.state, { ...currentSlot, result: "correct" });
+              onNotice(hint ? `已更正为正确，${hint}` : "已更正为正确", "info");
+              scheduleAutoNext(currentSlot.id, 450, true);
+            }
+          } else if (prefs.autoNextOnRate) {
             scheduleAutoNext(currentSlot.id, 220, false);
           }
         }
       );
     },
     [
-      currentQuestion, currentSlot, currentResult, commitAnswerChange, session.id,
+      currentQuestion, currentSlot, isAnswerRevealed, commitAnswerChange, session.id,
       session.mode, enqueueRetry, onNotice, hasResult, isObjective, isMemorizeMode,
-      prefs.autoNextOnRate, scheduleAutoNext,
+      prefs.autoNextOnRate, prefs.autoNextOnCorrect, scheduleAutoNext,
     ]
   );
 
   const handleUnknown = useCallback(() => {
-    if (!currentQuestion || !currentSlot || currentResult === "unknown") return;
+    if (!currentQuestion || !currentSlot || isMemorizeMode || !isObjective || hasResult) return;
     return commitAnswerChange(
       currentQuestion.id,
       () => markPracticeUnknown(session.id, currentSlot.id, enqueueRetry, currentSlot.reviewLogId ?? undefined),
       "标记不会失败"
     );
-  }, [currentQuestion, currentSlot, currentResult, commitAnswerChange, session.id, enqueueRetry]);
+  }, [currentQuestion, currentSlot, isMemorizeMode, isObjective, hasResult, commitAnswerChange, session.id, enqueueRetry]);
 
   const handleUndo = useCallback(() => {
     if (!canUndo || undoTarget?.reviewLogId == null) return;
@@ -704,39 +718,49 @@ export function PracticeSessionView({
       questionId,
       () => undoPracticeAnswer(session.id, id, reviewLogId),
       "撤销作答失败",
-      () => {
-        activeSlotRef.current = id;
-        setActiveSlotId(id);
-        onNotice("已撤销，可以重新作答", "info");
+      (data) => {
+        setCorrectedSlots((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+        const cursor = data.slots.find(s => s.id === id) ??
+          data.slots.find(s => s.questionId === questionId && !s.isRetry);
+        if (cursor) {
+          activeSlotRef.current = cursor.id;
+          setActiveSlotId(cursor.id);
+        }
+        onNotice(cursor?.id === id ? "已撤销，可以重新作答" : "已撤销复测，原题仍为答对", "info");
       }
     );
   }, [canUndo, undoTarget, commitAnswerChange, session.id, onNotice]);
 
   const handleToggleFavorite = useCallback(async () => {
-    if (!currentQuestion || busyRef.current) return;
+    if (!currentQuestion || isMemorizeMode || busyRef.current) return;
     const res = await queueWrite(() => toggleQuestionFavorite(currentQuestion.id));
     if (res.ok && res.data) {
       patchQuestion(currentQuestion.id, (q) => ({
         ...q,
-        state: res.data!,
+        state: { ...q.state, isFavorite: res.data!.isFavorite },
       }));
       onDataMutated();
       onNotice(res.message || "已更新收藏", "info");
     }
-  }, [currentQuestion, queueWrite, patchQuestion, onDataMutated, onNotice]);
+  }, [currentQuestion, isMemorizeMode, queueWrite, patchQuestion, onDataMutated, onNotice]);
 
   const handleRemoveFromWrong = useCallback(async () => {
-    if (!currentQuestion || busyRef.current) return;
+    if (!currentQuestion || isMemorizeMode || busyRef.current) return;
     const res = await queueWrite(() => removeQuestionFromWrong(currentQuestion.id));
     if (res.ok && res.data) {
       patchQuestion(currentQuestion.id, (q) => ({
         ...q,
-        state: res.data!,
+        state: { ...q.state, isWrong: res.data!.isWrong, wrongReason: res.data!.wrongReason },
       }));
       onDataMutated();
       onNotice("已从错题本移出", "info");
     }
-  }, [currentQuestion, queueWrite, patchQuestion, onDataMutated, onNotice]);
+  }, [currentQuestion, isMemorizeMode, queueWrite, patchQuestion, onDataMutated, onNotice]);
 
   const handleSaveNote = async () => {
     if (!currentQuestion || savingNote) return;
@@ -759,7 +783,14 @@ export function PracticeSessionView({
 
   const handleCompleteRound = useCallback(async () => {
     if (busyRef.current || !currentSlotKey) return;
+    if (isMemorizeMode) return handleExit();
     clearAutoNext();
+    const pending = slotsRef.current.findIndex(slot => !slot.result);
+    if (pending >= 0) {
+      handleGoIndex(pending, true);
+      onNotice(slotsRef.current[pending].isRetry ? "请先完成本轮复测" : "请先完成未答题目", "info");
+      return;
+    }
     busyRef.current = true;
     setSubmitting(true);
     try {
@@ -771,11 +802,14 @@ export function PracticeSessionView({
       busyRef.current = false;
       setSubmitting(false);
     }
-  }, [clearAutoNext, currentSlotKey, flushDrafts, queueWrite, persistCursor]);
+  }, [clearAutoNext, currentSlotKey, flushDrafts, queueWrite, persistCursor,
+    isMemorizeMode, handleExit, handleGoIndex, onNotice]);
+
+  const navigationBlocked = dailyExpiredOpen || summaryOpen || sheetOpen || scratchpadOpen || editModalOpen || moreMenuOpen;
 
   // 移动端左右手势滑动切题（末题左滑不直接触发结算，与键盘 → 行为一致防误触）
   const swipeHandlers = useSwipeNavigation({
-    enabled: !submitting && !summaryOpen && !sheetOpen && !scratchpadOpen && !editModalOpen && !moreMenuOpen,
+    enabled: !submitting && !navigationBlocked,
     onPrev: () => {
       if (currentIndex > 0) handleGoIndex(currentIndex - 1);
     },
@@ -783,7 +817,7 @@ export function PracticeSessionView({
       if (currentIndex + 1 < slots.length) {
         handleGoIndex(currentIndex + 1);
       } else {
-        onNotice("已是最后一题，可点击下方「完成结算」", "info");
+        onNotice("已是最后一题", "info");
       }
     },
   });
@@ -792,10 +826,7 @@ export function PracticeSessionView({
   useEffect(() => {
     if (
       viewport !== "desktop" ||
-      sheetOpen ||
-      scratchpadOpen ||
-      editModalOpen ||
-      summaryOpen ||
+      navigationBlocked ||
       !currentQuestion ||
       !currentSlot
     ) {
@@ -820,7 +851,7 @@ export function PracticeSessionView({
         }
         return;
       }
-      if (event.key === "0" && currentResult !== "unknown") {
+      if (event.key === "0" && isObjective && !hasResult && !isMemorizeMode) {
         event.preventDefault();
         void handleUnknown();
         return;
@@ -838,7 +869,7 @@ export function PracticeSessionView({
         }
         return;
       }
-      if (event.key === "f" || event.key === "F") {
+      if (!isMemorizeMode && (event.key === "f" || event.key === "F")) {
         event.preventDefault();
         void handleToggleFavorite();
         return;
@@ -869,10 +900,10 @@ export function PracticeSessionView({
 
       const upper = event.key.toUpperCase();
 
-      // 答案已展开后，按 1-3 直达 3 档记忆自评（忘了 / 模糊 / 记住）
-      if (isAnswerRevealed && currentResult !== "unknown" && ["1", "2", "3"].includes(event.key)) {
+      if (!isMemorizeMode && !isObjective && !hasResult && isAnswerRevealed &&
+          (event.key === "1" || event.key === "2")) {
         event.preventDefault();
-        void handleRateMemory(Number(event.key) as 1 | 2 | 3);
+        void handleRateMemory(event.key === "1" ? 1 : 3);
         return;
       }
 
@@ -909,10 +940,7 @@ export function PracticeSessionView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     viewport,
-    sheetOpen,
-    scratchpadOpen,
-    editModalOpen,
-    summaryOpen,
+    navigationBlocked,
     currentQuestion,
     currentSlot,
     currentIndex,
@@ -939,9 +967,9 @@ export function PracticeSessionView({
   // =========================================================================
   // 本轮完成结算页
   // =========================================================================
-  if (summaryOpen) {
+  if (summaryOpen && !isMemorizeMode) {
     let newlyLearnedThisRound = 0;
-    for (const qid of initialUnseenIdsRef.current) {
+    for (const qid of initialUnseenIds) {
       if ((questionMap[qid]?.state.attemptsCount ?? 0) > 0) {
         newlyLearnedThisRound += 1;
       }
@@ -952,7 +980,7 @@ export function PracticeSessionView({
     );
     const preferredExtra =
       session.extraBatchSize > 0 ? session.extraBatchSize : 20;
-    const nextExtraBatch = Math.min(remainingUnseen, preferredExtra);
+    const nextExtraBatch = dailyExpiredOpen ? 0 : Math.min(remainingUnseen, preferredExtra);
 
     return (
       <div className="qb-page" data-testid="qb-session-summary">
@@ -974,17 +1002,17 @@ export function PracticeSessionView({
             {sessionStats.graded > 0 ? `${sessionStats.accuracy}%` : "已完成"}
           </div>
           <div className="qb-score-hero__sub">
-            {PRACTICE_MODE_LABELS[session.mode]} · 已作答 {sessionStats.answered} 题 · 答对{" "}
+            {modeLabel} · 已作答 {sessionStats.answered} 题 · 答对{" "}
             {sessionStats.correct} 题 · 答错 {sessionStats.wrong} 题 · 不会 {sessionStats.unknown} 题
             {sessionStats.retryCount > 0
-              ? ` · 含 ${sessionStats.retryCount} 题本轮复测`
+              ? ` · 本轮复测 ${sessionStats.retryCount} 题，通过 ${sessionStats.retryPassed} 题`
               : ""}
           </div>
 
           <div className="qb-kpi-strip">
             <div className="qb-kpi-card qb-kpi-card--canvas">
               <span className="qb-kpi-card__label">本轮题量</span>
-              <span className="qb-kpi-card__val">{slots.length}</span>
+              <span className="qb-kpi-card__val">{sessionStats.total}</span>
             </div>
             <div className="qb-kpi-card qb-kpi-card--canvas">
               <span className="qb-kpi-card__label">答对</span>
@@ -999,7 +1027,7 @@ export function PracticeSessionView({
           </div>
 
           <div className="qb-summary-actions">
-            {session.mode === "ebbinghaus" &&
+            {isStudy &&
               nextExtraBatch > 0 &&
               onContinueExtraStudy && (
                 <button
@@ -1016,7 +1044,7 @@ export function PracticeSessionView({
               <button
                 type="button"
                 className={
-                  session.mode === "ebbinghaus" &&
+                  isStudy &&
                   nextExtraBatch > 0 &&
                   onContinueExtraStudy
                     ? "qb-light-btn"
@@ -1082,10 +1110,9 @@ export function PracticeSessionView({
     return null;
   }
 
-  const progressPct =
-    slots.length > 0
-      ? Math.round((sessionStats.answered / slots.length) * 100)
-      : 0;
+  const finished = sessionStats.answered + sessionStats.retryCount;
+  const canFinish = !isMemorizeMode && finished === slots.length;
+  const progressPct = Math.round(((isMemorizeMode ? currentIndex + 1 : finished) / slots.length) * 100);
   const displayKey = (key: string) =>
     displayedOptions.find((option) => option.originalKey.toUpperCase() === key.toUpperCase())?.displayKey ?? key;
   const expected = currentQuestion.answer;
@@ -1149,7 +1176,7 @@ export function PracticeSessionView({
     <div className="qb-sheet-grid tabular">
       {slots.map((slot, idx) => {
         const state = slot.result ?? (hasAnswerDraft(slot.userAnswer) ? "draft" : null);
-        const label = state === "draft" ? "有草稿" : state ? RESULT_LABELS[state] : "待作答";
+        const label = isMemorizeMode ? "预习" : state === "draft" ? "有草稿" : state ? RESULT_LABELS[state] : "待作答";
         const cls = [
           "qb-sheet-cell",
           idx === currentIndex ? "is-current" : "",
@@ -1196,32 +1223,34 @@ export function PracticeSessionView({
         </button>
 
         <h1 className="subpage-topbar__title tabular">
-          {PRACTICE_MODE_LABELS[session.mode]} · {currentIndex + 1}/
+          {modeLabel} · {currentIndex + 1}/
           {slots.length}
         </h1>
 
         <div className="subpage-topbar__right subpage-topbar__right--icons">
-          <button
-            type="button"
-            className={`subpage-topbar__icon-btn${currentQuestion.state.isFavorite ? " is-active" : ""}`}
-            onClick={() => void handleToggleFavorite()}
-            disabled={submitting}
-            aria-pressed={currentQuestion.state.isFavorite}
-            aria-label={
-              currentQuestion.state.isFavorite ? "取消收藏" : "加入收藏"
-            }
-            title={
-              currentQuestion.state.isFavorite ? "取消收藏" : "加入收藏"
-            }
-            data-testid="qb-favorite-toggle-btn"
-          >
-            <Star
-              size={18}
-              strokeWidth={1.85}
-              fill={currentQuestion.state.isFavorite ? "currentColor" : "none"}
-              aria-hidden="true"
-            />
-          </button>
+          {!isMemorizeMode && (
+            <button
+              type="button"
+              className={`subpage-topbar__icon-btn${currentQuestion.state.isFavorite ? " is-active" : ""}`}
+              onClick={() => void handleToggleFavorite()}
+              disabled={submitting}
+              aria-pressed={currentQuestion.state.isFavorite}
+              aria-label={
+                currentQuestion.state.isFavorite ? "取消收藏" : "加入收藏"
+              }
+              title={
+                currentQuestion.state.isFavorite ? "取消收藏" : "加入收藏"
+              }
+              data-testid="qb-favorite-toggle-btn"
+            >
+              <Star
+                size={18}
+                strokeWidth={1.85}
+                fill={currentQuestion.state.isFavorite ? "currentColor" : "none"}
+                aria-hidden="true"
+              />
+            </button>
+          )}
 
           <div className="qb-more-menu-wrap" ref={moreMenuRef}>
             <button
@@ -1264,20 +1293,22 @@ export function PracticeSessionView({
                     </span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="qb-more-menu__item"
-                  onClick={() => {
-                    clearAutoNext();
-                    setMoreMenuOpen(false);
-                    setEditModalOpen(true);
-                  }}
-                  data-testid="qb-edit-question-btn"
-                >
-                  <Pencil size={14} strokeWidth={1.9} aria-hidden="true" />
-                  <span>编辑本题</span>
-                </button>
+                {!isMemorizeMode && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="qb-more-menu__item"
+                    onClick={() => {
+                      clearAutoNext();
+                      setMoreMenuOpen(false);
+                      setEditModalOpen(true);
+                    }}
+                    data-testid="qb-edit-question-btn"
+                  >
+                    <Pencil size={14} strokeWidth={1.9} aria-hidden="true" />
+                    <span>编辑本题</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1308,27 +1339,29 @@ export function PracticeSessionView({
                 {currentSlot.isRetry && (
                   <span className="qb-pill qb-pill--notice">本轮复测</span>
                 )}
-                {currentQuestion.state.isWrong && (
+                {!isMemorizeMode && currentQuestion.state.isWrong && (
                   <span className="qb-pill">
                     {currentQuestion.state.wrongReason === "unknown" ? "不会" : "错题本"}
                   </span>
                 )}
               </div>
-              <div className="qb-question-tools">
-                {undoButton}
-                <Scratchpad
-                  book={scratchpads}
-                  pageId={currentSlotKey}
-                  open={scratchpadOpen}
-                  disabled={submitting}
-                  onOpen={() => {
-                    clearAutoNext();
-                    setMoreMenuOpen(false);
-                    setScratchpadOpen(true);
-                  }}
-                  onClose={() => setScratchpadOpen(false)}
-                />
-              </div>
+              {!isMemorizeMode && (
+                <div className="qb-question-tools">
+                  {undoButton}
+                  <Scratchpad
+                    book={scratchpads}
+                    pageId={currentSlotKey}
+                    open={scratchpadOpen}
+                    disabled={submitting}
+                    onOpen={() => {
+                      clearAutoNext();
+                      setMoreMenuOpen(false);
+                      setScratchpadOpen(true);
+                    }}
+                    onClose={() => setScratchpadOpen(false)}
+                  />
+                </div>
+              )}
             </div>
 
             {(currentQuestion.chapter || currentQuestion.section) && (() => {
@@ -1480,7 +1513,7 @@ export function PracticeSessionView({
               />
             )}
 
-            {!isAnswerRevealed && (
+            {!isMemorizeMode && isObjective && !isAnswerRevealed && (
               <div className="qb-answer-actions">
                 <button
                   type="button"
@@ -1537,10 +1570,11 @@ export function PracticeSessionView({
                     <span
                       className={`qb-answer-box__verdict${currentResult === "wrong" ? " is-wrong" : ""}`}
                     >
-                      {RESULT_LABELS[currentResult]}
+                      {currentResult === "correct" && correctedSlots.has(currentSlot.id)
+                        ? "已更正为正确" : RESULT_LABELS[currentResult]}
                     </span>
                     <span className="qb-answer-box__hint">
-                      {currentSlot.isRetry ? "本轮复测" : currentResult === "unknown" ? "已加入错题本" : "已安排复习"}
+                      {practiceReviewHint(currentQuestion.state, currentSlot)}
                     </span>
                   </div>
                 )}
@@ -1566,145 +1600,138 @@ export function PracticeSessionView({
                   </div>
                 )}
 
-                <div className="qb-inline-actions">
-                  {currentSlot.canOverrideCorrect && (
-                    <button
-                      type="button"
-                      className="qb-light-btn"
-                      disabled={submitting}
-                      onClick={() => void handleRateMemory(3, true)}
-                      data-testid="qb-override-correct-btn"
-                    >
-                      <Check size={14} strokeWidth={2} aria-hidden="true" />
-                      <span>我答对了（纠偏）</span>
-                    </button>
-                  )}
-                  {currentQuestion.state.isWrong && currentResult !== "unknown" && (
-                    <button
-                      type="button"
-                      className="qb-light-btn"
-                      disabled={submitting}
-                      onClick={() => void handleRemoveFromWrong()}
-                    >
-                      <span>移出错题本</span>
-                    </button>
-                  )}
-                </div>
-
-                {currentResult !== "unknown" && (
-                  <div className="qb-answer-box__block">
-                    <span className="qb-answer-box__label">
-                      {!isObjective || isMemorizeMode
-                        ? "记忆自评"
-                        : "调整记忆难度"}
-                    </span>
-                    <div className="qb-srs-bar" role="group" aria-label="记忆自评">
-                      <button type="button" className="qb-srs-btn" disabled={submitting}
-                        onClick={() => void handleUnknown()} data-testid="qb-srs-unknown">
-                        <span className="qb-srs-btn__title">不会</span>
+                {!isMemorizeMode && (currentSlot.canOverrideCorrect || (currentQuestion.state.isWrong && currentResult !== "unknown")) && (
+                  <div className="qb-inline-actions">
+                    {currentSlot.canOverrideCorrect && (
+                      <button
+                        type="button"
+                        className="qb-light-btn"
+                        disabled={submitting}
+                        onClick={() => void handleRateMemory(3, true)}
+                        data-testid="qb-override-correct-btn"
+                      >
+                        <Check size={14} strokeWidth={2} aria-hidden="true" />
+                        <span>我答对了（纠偏）</span>
                       </button>
-                      {MEMORY_RATINGS.map((item) => {
-                        const active = currentSlot.ratedValue === item.rating;
-                        return (
-                          <button
-                            key={item.rating}
-                            type="button"
-                            aria-pressed={active}
-                            disabled={submitting}
-                            className={`qb-srs-btn${active ? " is-active" : ""}`}
-                            onClick={() => void handleRateMemory(item.rating)}
-                            data-testid={`qb-srs-rate-${item.rating}`}
-                          >
-                            <span className="qb-srs-btn__title">
-                              {item.label}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                    )}
+                    {currentQuestion.state.isWrong && currentResult !== "unknown" && (
+                      <button
+                        type="button"
+                        className="qb-light-btn"
+                        disabled={submitting}
+                        onClick={() => void handleRemoveFromWrong()}
+                      >
+                        <span>移出错题本</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {!isMemorizeMode && !isObjective && !hasResult && (
+                  <div className="qb-srs-bar" role="group" aria-label="主观题自评">
+                    {SELF_GRADES.map(({ rating, label }) => (
+                      <button
+                        key={rating}
+                        type="button"
+                        disabled={submitting}
+                        className="qb-srs-btn"
+                        onClick={() => void handleRateMemory(rating)}
+                        data-testid={`qb-srs-rate-${rating}`}
+                      >
+                        <span className="qb-srs-btn__title">{label}</span>
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
             )}
 
             {/* 单题折叠个人笔记 */}
-            <div className="qb-note-panel">
-              <button
-                type="button"
-                className="qb-note-toggle"
-                onClick={() => setNoteOpen((v) => !v)}
-              >
-                <span className="qb-note-toggle__lead">
-                  <NotebookPen
-                    size={14}
-                    strokeWidth={1.9}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    {currentQuestion.userNote
-                      ? "个人笔记（已记录）"
-                      : "添加个人笔记"}
+            {!isMemorizeMode && (
+              <div className="qb-note-panel">
+                <button
+                  type="button"
+                  className="qb-note-toggle"
+                  onClick={() => setNoteOpen((v) => !v)}
+                >
+                  <span className="qb-note-toggle__lead">
+                    <NotebookPen
+                      size={14}
+                      strokeWidth={1.9}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {currentQuestion.userNote
+                        ? "个人笔记（已记录）"
+                        : "添加个人笔记"}
+                    </span>
                   </span>
-                </span>
-                <span>{noteOpen ? "收起" : "展开"}</span>
-              </button>
-              {noteOpen && (
-                <>
-                  <textarea
-                    className="qb-textarea qb-textarea--compact"
-                    placeholder="记录这道题的易错陷阱或记忆口诀（支持全库搜题检索）"
-                    value={noteDraft}
-                    onChange={(e) => setNoteDraft(e.target.value)}
-                  />
-                  <div className="qb-note-actions">
-                    <button
-                      type="button"
-                      className="qb-light-btn"
-                      disabled={savingNote}
-                      onClick={() => void handleSaveNote()}
-                    >
-                      {savingNote ? "保存中..." : "保存笔记"}
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
+                  <span>{noteOpen ? "收起" : "展开"}</span>
+                </button>
+                {noteOpen && (
+                  <>
+                    <textarea
+                      className="qb-textarea qb-textarea--compact"
+                      placeholder="记录这道题的易错陷阱或记忆口诀（支持全库搜题检索）"
+                      value={noteDraft}
+                      onChange={(e) => setNoteDraft(e.target.value)}
+                    />
+                    <div className="qb-note-actions">
+                      <button
+                        type="button"
+                        className="qb-light-btn"
+                        disabled={savingNote}
+                        onClick={() => void handleSaveNote()}
+                      >
+                        {savingNote ? "保存中..." : "保存笔记"}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
           </article>
 
           <p className="qb-kbd-hint">
-            1–4 或 A–D 选择 · 0 不会 · 展开后 1–3 自评 · Ctrl+Z 撤销 · ← → 切题
+            {isMemorizeMode ? "空格展开或遮罩 · ← → 切题" : isObjective
+              ? "1–4 或 A–D 选择 · 0 不会 · Ctrl+Z 撤销 · ← → 切题"
+              : "空格展开 · 1 答错 · 2 答对 · Ctrl+Z 撤销 · ← → 切题"}
           </p>
         </div>
 
         {/* 桌面宽屏右侧常驻答题卡与偏好面板 */}
         <aside
           className="qb-side-panel"
-          aria-label="答题卡与刷题统计"
+          aria-label={isMemorizeMode ? "预习题目导航" : "答题卡与刷题统计"}
           data-testid="qb-desktop-side-panel"
         >
-          <div className="qb-side-stats tabular">
-            <div className="qb-side-stat">
-              <span className="qb-side-stat__val">
-                {sessionStats.answered}/{slots.length}
-              </span>
-              <span className="qb-side-stat__label">已答</span>
+          {!isMemorizeMode && (
+            <div className="qb-side-stats tabular">
+              <div className="qb-side-stat">
+                <span className="qb-side-stat__val">
+                  {sessionStats.answered}/{sessionStats.total}
+                </span>
+                <span className="qb-side-stat__label">已答</span>
+              </div>
+              <div className="qb-side-stat">
+                <span className="qb-side-stat__val">{sessionStats.correct}</span>
+                <span className="qb-side-stat__label">答对</span>
+              </div>
+              <div className="qb-side-stat">
+                <span className="qb-side-stat__val">
+                  {sessionStats.graded > 0 ? `${sessionStats.accuracy}%` : "--"}
+                </span>
+                <span className="qb-side-stat__label">正确率</span>
+              </div>
             </div>
-            <div className="qb-side-stat">
-              <span className="qb-side-stat__val">{sessionStats.correct}</span>
-              <span className="qb-side-stat__label">答对</span>
-            </div>
-            <div className="qb-side-stat">
-              <span className="qb-side-stat__val">
-                {sessionStats.graded > 0 ? `${sessionStats.accuracy}%` : "--"}
-              </span>
-              <span className="qb-side-stat__label">正确率</span>
-            </div>
-          </div>
+          )}
 
           {renderPrefsToggles()}
 
           <div className="qb-side-sheet-wrap">
-            <span className="qb-section-title">答题卡（点题号直达）</span>
+            <span className="qb-section-title">
+              {isMemorizeMode ? "题目导航 · 预习不计入进度" : "答题卡（点题号直达）"}
+            </span>
             {renderSheetCells(false)}
           </div>
         </aside>
@@ -1769,7 +1796,7 @@ export function PracticeSessionView({
               className="qb-dock-btn qb-dock-btn--primary"
               disabled={submitting}
               onClick={() => {
-                if (isLast) {
+                if (isLast || canFinish) {
                   void handleCompleteRound();
                 } else {
                   handleGoIndex(currentIndex + 1);
@@ -1777,8 +1804,11 @@ export function PracticeSessionView({
               }}
               data-testid="qb-next-btn"
             >
-              <span>{isLast ? "完成结算" : "下一题"}</span>
-              {!isLast && (
+              <span>
+                {canFinish ? "完成结算" : !isLast ? "下一题" : isMemorizeMode
+                  ? "结束预习" : "继续作答"}
+              </span>
+              {!isLast && !canFinish && (
                 <ChevronRight size={16} strokeWidth={2} aria-hidden="true" />
               )}
             </button>
@@ -1797,13 +1827,17 @@ export function PracticeSessionView({
         <div className="shared-modal__head">
           <div className="shared-modal__head-text">
             <h2 id="qb-sheet-title" className="shared-modal__title">
-              答题卡与刷题偏好（共 {slots.length} 题）
+              {isMemorizeMode ? "题目导航" : "答题卡与刷题偏好"}（共 {slots.length} 题）
             </h2>
             <p className="shared-modal__subtitle tabular">
-              已答 {sessionStats.answered} 题 · 正确率{" "}
-              {sessionStats.graded > 0 ? `${sessionStats.accuracy}%` : "--"}
-              {sessionStats.unknown > 0 ? ` · 不会 ${sessionStats.unknown} 题` : ""}
-              （支持题面左右滑动切题）
+              {isMemorizeMode ? "背题仅供预习，不计入学习或复习进度" : (
+                <>
+                  已答 {sessionStats.answered}/{sessionStats.total} 题 · 正确率{" "}
+                  {sessionStats.graded > 0 ? `${sessionStats.accuracy}%` : "--"}
+                  {sessionStats.unknown > 0 ? ` · 不会 ${sessionStats.unknown} 题` : ""}
+                  {sessionStats.retryCount > 0 ? ` · 已复测 ${sessionStats.retryCount} 题` : ""}
+                </>
+              )}
             </p>
           </div>
           <button
@@ -1826,7 +1860,7 @@ export function PracticeSessionView({
 
       {/* 单题就地编辑 / 删除弹窗 */}
       <QuestionEditModal
-        open={editModalOpen}
+        open={!isMemorizeMode && editModalOpen}
         question={currentQuestion}
         onClose={() => setEditModalOpen(false)}
         onSaved={(updated) => {

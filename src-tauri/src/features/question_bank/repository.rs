@@ -1,7 +1,7 @@
 use crate::features::exams::{models::ExamReference, repository as exams};
 use crate::features::question_bank::models::{
     resolve_type_label, ActiveSessionBrief, BankDailyStudyPlan, BankDetailResponse, BankExamLink,
-    BankMemoryAnalytics, ChapterStats, DraftQuestion, DuplicateStrategy,
+    BankMemoryAnalytics, ChapterStats, DailyKind, DraftQuestion, DuplicateStrategy,
     ExamConfigInput, ExamItemDetail, ExamSessionDetail, ExamSessionSummary,
     GradeExamSubjectiveInput, ImportCommitResult, LinkedExamCandidate,
     PracticeFilter, PracticeMode, PracticeResult, PracticeSessionDetail,
@@ -15,11 +15,16 @@ use crate::features::question_bank::parser::{
     compute_question_fingerprint, grade_objective_answer,
 };
 use crate::features::question_bank::srs::{
-    days_until_exam_date, review_date, review_day_cutoff,
+    days_until_exam_date, review_date,
 };
-use superwzbc_qb_core::{history::StudyHistory, study::{daily_plan, memory_analytics}};
+use superwzbc_qb_core::{
+    history::StudyHistory,
+    review_plan::{review_plan, ReviewPlan},
+    study::{daily_plan, memory_analytics},
+};
 
 pub(crate) mod study_history;
+pub(super) mod official_update;
 use crate::shared::db::{active_owner_space_id, local_device_id, Database};
 use crate::shared::time::{now_iso_shanghai, now_iso_shanghai_ms, now_shanghai, now_shanghai_ms};
 use chrono::{DateTime, Duration, FixedOffset};
@@ -173,6 +178,17 @@ fn load_banks_on_conn(
     conn: &Connection,
     now: DateTime<FixedOffset>,
 ) -> Result<Vec<QuestionBankSummary>, String> {
+    Ok(load_banks_with_plans(conn, now, None)?
+        .into_iter()
+        .map(|(bank, _)| bank)
+        .collect())
+}
+
+fn load_banks_with_plans(
+    conn: &Connection,
+    now: DateTime<FixedOffset>,
+    bank_id: Option<&str>,
+) -> Result<Vec<(QuestionBankSummary, BankDailyStudyPlan)>, String> {
     let space = active_owner_space_id(conn)?;
     let mut stmt = conn
         .prepare(
@@ -188,7 +204,6 @@ fn load_banks_on_conn(
                 (SELECT COUNT(*) FROM qb_questions q WHERE q.bank_id = b.id AND q.deleted_at IS NULL) AS total_q,
                 (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.attempts_count > 0) AS answered_q,
                 (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.srs_stage >= 2 AND s.is_wrong = 0) AS mastered_q,
-                (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.srs_due_at IS NOT NULL AND julianday(s.srs_due_at) < julianday(?1)) AS due_q,
                 (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.is_wrong = 1) AS wrong_q,
                 (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.is_favorite = 1) AS fav_q,
                 b.daily_new_limit,
@@ -198,23 +213,23 @@ fn load_banks_on_conn(
                 b.official_version,
                 b.official_content_sha256
              FROM qb_banks b
-             WHERE b.owner_space_id = ?2 AND b.deleted_at IS NULL
+             WHERE b.owner_space_id = ?1 AND b.deleted_at IS NULL AND (?2 IS NULL OR b.id = ?2)
              ORDER BY b.updated_at DESC, b.created_at DESC",
         )
         .map_err(|e| format!("查询题库列表失败：{}", e))?;
 
     let rows = stmt
-        .query_map(params![review_day_cutoff(now), &space], |row| {
+        .query_map(params![space, bank_id], |row| {
             let target_exam_date: Option<String> = row.get(3)?;
             let days_until_exam = days_until_exam_date(target_exam_date.as_deref(), now);
-            let mode_raw: String = row.get(15)?;
+            let mode_raw: String = row.get(14)?;
             let daily_plan_mode = if mode_raw == "custom" {
                 "custom".to_string()
             } else {
                 "auto".to_string()
             };
             let official_version = row
-                .get::<_, Option<i64>>(18)?
+                .get::<_, Option<i64>>(17)?
                 .and_then(|v| if v > 0 { Some(v as u32) } else { None });
             Ok(QuestionBankSummary {
                 id: row.get(0)?,
@@ -224,21 +239,21 @@ fn load_banks_on_conn(
                 days_until_exam,
                 shuffle_options_default: row.get::<_, i64>(4)? != 0,
                 wrong_auto_resolve_streak: row.get::<_, i64>(5)?.max(1) as u32,
-                daily_new_limit: row.get::<_, i64>(14)?.clamp(0, 500) as u32,
+                daily_new_limit: row.get::<_, i64>(13)?.clamp(0, 500) as u32,
                 daily_plan_mode,
-                exam_finish_buffer_days: row.get::<_, i64>(16)?.clamp(1, 30) as u32,
+                exam_finish_buffer_days: row.get::<_, i64>(15)?.clamp(1, 30) as u32,
                 created_at: row.get(6)?,
                 updated_at: row.get(7)?,
                 total_questions: row.get::<_, i64>(8)?.max(0) as u32,
                 answered_count: row.get::<_, i64>(9)?.max(0) as u32,
                 mastered_count: row.get::<_, i64>(10)?.max(0) as u32,
-                due_count: row.get::<_, i64>(11)?.max(0) as u32,
+                due_count: 0,
                 today_new_remaining: 0,
-                wrong_count: row.get::<_, i64>(12)?.max(0) as u32,
-                favorite_count: row.get::<_, i64>(13)?.max(0) as u32,
-                official_item_id: row.get(17)?,
+                wrong_count: row.get::<_, i64>(11)?.max(0) as u32,
+                favorite_count: row.get::<_, i64>(12)?.max(0) as u32,
+                official_item_id: row.get(16)?,
                 official_version,
-                official_content_sha256: row.get(19)?,
+                official_content_sha256: row.get(18)?,
             })
         })
         .map_err(|e| format!("遍历题库列表失败：{}", e))?;
@@ -246,9 +261,10 @@ fn load_banks_on_conn(
     let mut out = Vec::new();
     for item in rows {
         let mut bank = item.map_err(|e| format!("读取题库记录失败：{}", e))?;
-        let plan = load_bank_daily_study_plan(conn, &bank.id, bank.days_until_exam, now)?;
+        let (plan, _) = load_bank_daily_study_plan(conn, &bank.id, bank.days_until_exam, now)?;
+        bank.due_count = plan.review_due;
         bank.today_new_remaining = plan.new_remaining;
-        out.push(bank);
+        out.push((bank, plan));
     }
     Ok(out)
 }
@@ -258,8 +274,9 @@ fn load_single_bank_on_conn(
     bank_id: &str,
     now: DateTime<FixedOffset>,
 ) -> Result<Option<QuestionBankSummary>, String> {
-    let all = load_banks_on_conn(conn, now)?;
-    Ok(all.into_iter().find(|b| b.id == bank_id))
+    Ok(load_banks_with_plans(conn, now, Some(bank_id))?
+        .pop()
+        .map(|(bank, _)| bank))
 }
 
 /// 获取单个题库工作台详情（含题型统计、两级章节树、活跃断点、模拟考记录与教务考试候选）。
@@ -272,7 +289,7 @@ pub async fn get_bank_detail(
     let now_iso = now.format("%Y-%m-%dT%H:%M:%S+08:00").to_string();
 
     db.read(move |conn| {
-        let Some(bank) = load_single_bank_on_conn(conn, &bank_id, now)? else {
+        let Some((bank, daily_study_plan)) = load_banks_with_plans(conn, now, Some(&bank_id))?.pop() else {
             return Ok(None);
         };
         let space = active_owner_space_id(conn)?;
@@ -454,14 +471,18 @@ pub async fn get_bank_detail(
             let mut stmt = conn
                 .prepare(
                     "SELECT p.id, p.mode, p.filter_json, p.current_index, p.updated_at,
-                            COUNT(*), COUNT(s.result), SUM(CASE WHEN s.retry_of IS NOT NULL AND s.result IS NULL THEN 1 ELSE 0 END)
+                            COUNT(CASE WHEN s.retry_of IS NULL THEN 1 END),
+                            COUNT(CASE WHEN s.retry_of IS NULL THEN s.result END),
+                            SUM(CASE WHEN s.retry_of IS NOT NULL AND s.result IS NULL THEN 1 ELSE 0 END)
                      FROM qb_practice_sessions p JOIN qb_practice_slots s ON s.session_id = p.id
                      JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = p.owner_space_id
                      WHERE p.bank_id = ?1 AND p.status = 'active' AND p.study_day IS NOT NULL
-                       AND p.owner_space_id = ?3 AND q.deleted_at IS NULL
-                       AND (p.mode != 'ebbinghaus' OR p.study_day = ?2)
-                       AND p.mode NOT IN ('wrong', 'favorite')
-                     GROUP BY p.id ORDER BY p.updated_at DESC, p.rowid DESC",
+                       AND p.owner_space_id = ?3 AND q.deleted_at IS NULL AND s.position >= 0
+                       AND (p.mode != 'ebbinghaus' OR (p.study_day = ?2
+                           AND json_extract(p.filter_json, '$.dailyKind') IN ('study', 'review')))
+                       AND p.mode NOT IN ('wrong', 'favorite', 'memorize')
+                     GROUP BY p.id HAVING COUNT(CASE WHEN s.retry_of IS NULL THEN 1 END) > 0
+                     ORDER BY p.updated_at DESC, p.rowid DESC",
                 )
                 .map_err(|e| format!("查询活跃练习会话失败：{}", e))?;
             let rows = stmt.query_map(params![bank_id, now.date_naive().to_string(), &space], |row| {
@@ -490,7 +511,6 @@ pub async fn get_bank_detail(
 
         let linked_exam_candidates = load_linked_exam_candidates(conn, &space, &now_iso)?;
         let exam_link = load_bank_exam_link(conn, &bank_id, &space)?;
-        let daily_study_plan = load_bank_daily_study_plan(conn, &bank_id, bank.days_until_exam, now)?;
 
         Ok(Some(BankDetailResponse {
             bank,
@@ -558,8 +578,8 @@ fn format_practice_filter_summary(filter_json: Option<&str>) -> Option<String> {
     }
     if filter.extra_new_count.is_some() {
         parts.push("顺序加练".to_string());
-    } else if filter.advance_review_tomorrow.unwrap_or(false) {
-        parts.push("提前复习".to_string());
+    } else if filter.daily_kind == Some(DailyKind::Review) {
+        parts.push("到期复习".to_string());
     }
     if parts.is_empty() {
         None
@@ -664,28 +684,35 @@ fn load_bank_exam_link(
     .map_err(|e| format!("读取题库目标考试失败：{}", e))
 }
 
+pub(crate) fn load_review_plan(
+    conn: &Connection,
+    bank_id: &str,
+    days_until_exam: Option<i64>,
+    now: DateTime<FixedOffset>,
+) -> Result<ReviewPlan, String> {
+    let space = active_owner_space_id(conn)?;
+    let states = study_history::snapshots(conn, &space, Some(bank_id), &now.to_rfc3339())?;
+    let exam = days_until_exam.map(|days| (now.date_naive() + Duration::days(days)).to_string());
+    Ok(review_plan(
+        states.iter().map(|(id, (_, state))| (id.as_str(), state)),
+        exam.as_deref(),
+        now,
+    ))
+}
+
 fn load_bank_daily_study_plan(
     conn: &Connection,
     bank_id: &str,
     days_until_exam: Option<i64>,
     now: DateTime<FixedOffset>,
-) -> Result<BankDailyStudyPlan, String> {
-    let today = format!("{}T00:00:00+08:00", now.date_naive());
-    let cutoff = review_day_cutoff(now);
-    let tomorrow_cutoff = review_day_cutoff(now + Duration::days(1));
-    let (review_due, overdue, unseen, tomorrow_review_due) = conn
-        .query_row(
-            "SELECT COUNT(CASE WHEN julianday(s.srs_due_at) < julianday(?2) THEN 1 END),
-                    COUNT(CASE WHEN julianday(s.srs_due_at) < julianday(?3) THEN 1 END),
-                    COUNT(CASE WHEN COALESCE(s.attempts_count, 0) = 0 THEN 1 END),
-                    COUNT(CASE WHEN julianday(s.srs_due_at) >= julianday(?2) AND julianday(s.srs_due_at) < julianday(?4) THEN 1 END)
-             FROM qb_questions q
-             LEFT JOIN qb_question_states s ON s.question_id = q.id
-             WHERE q.bank_id = ?1 AND q.deleted_at IS NULL",
-            params![bank_id, cutoff, today, tomorrow_cutoff],
-            |row| Ok((row.get::<_, u32>(0)?, row.get(1)?, row.get::<_, u32>(2)?, row.get(3)?)),
-        )
-        .map_err(|e| format!("计算今日学习任务失败：{}", e))?;
+) -> Result<(BankDailyStudyPlan, ReviewPlan), String> {
+    let reviews = load_review_plan(conn, bank_id, days_until_exam, now)?;
+    let unseen = conn.query_row(
+        "SELECT COUNT(*) FROM qb_questions q
+         LEFT JOIN qb_question_states s ON s.question_id = q.id
+         WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND COALESCE(s.attempts_count, 0) = 0",
+        [bank_id], |row| row.get::<_, u32>(0),
+    ).map_err(|e| format!("计算今日新题失败：{e}"))?;
     let (new_completed, _) = study_history::counts(conn, Some(bank_id), now)?;
     let (daily_new_limit, raw_plan_mode, raw_buffer_days): (u32, String, u32) = conn
         .query_row(
@@ -700,10 +727,12 @@ fn load_bank_daily_study_plan(
             },
         )
         .map_err(|e| format!("读取每日新题计划设置失败：{e}"))?;
-    Ok(daily_plan(
-        review_due, overdue, tomorrow_review_due, unseen, new_completed, daily_new_limit,
+    let plan = daily_plan(
+        reviews.due_ids.len() as u32, reviews.overdue, reviews.tomorrow, unseen,
+        new_completed, daily_new_limit,
         &raw_plan_mode, raw_buffer_days, days_until_exam,
-    ))
+    );
+    Ok((plan, reviews))
 }
 
 /// 检查一批指纹在指定目标题库中的重复数量（供导入 Dry-Run 预检使用）。
@@ -760,38 +789,6 @@ pub async fn preview_duplicates(
     .await
 }
 
-/// 为旧版未归一化的官方题库指纹生成等价题型别名候选（例如 `official:single:...` ↔ `official:single_choice:...`），
-/// 确保存量已导入题库在新版规范化更新时不会产生重复题并完整保留刷题进度。
-fn legacy_official_fingerprint_aliases(fp: &str) -> Vec<String> {
-    let Some(rest) = fp.strip_prefix("official:") else {
-        return Vec::new();
-    };
-    let (prefix, body) = if let Some(after_repeat) = rest.strip_prefix("repeat:") {
-        let Some((occ, tail)) = after_repeat.split_once(':') else {
-            return Vec::new();
-        };
-        (format!("official:repeat:{occ}:"), tail)
-    } else {
-        ("official:".to_string(), rest)
-    };
-    let Some((raw_type, suffix)) = body.split_once(':') else {
-        return Vec::new();
-    };
-    let group: &[&str] = match raw_type {
-        "single" | "single_choice" => &["single", "single_choice"],
-        "multi" | "multiple" | "multiple_choice" => &["multi", "multiple", "multiple_choice"],
-        "judge" | "true_false" => &["judge", "true_false"],
-        "blank" | "fill_blank" => &["blank", "fill_blank"],
-        "open" | "open_ended" | "short_answer" => &["open", "open_ended", "short_answer"],
-        _ => return Vec::new(),
-    };
-    group
-        .iter()
-        .filter(|&&alias| alias != raw_type)
-        .map(|alias| format!("{prefix}{alias}:{suffix}"))
-        .collect()
-}
-
 fn check_official_target(
     tx: &Transaction<'_>,
     bank_id: &str,
@@ -811,6 +808,17 @@ fn check_official_target(
     Ok(())
 }
 
+pub struct ImportBatch {
+    pub questions: Vec<DraftQuestion>,
+    pub expected_checkpoint: Option<String>,
+}
+
+impl From<Vec<DraftQuestion>> for ImportBatch {
+    fn from(questions: Vec<DraftQuestion>) -> Self {
+        Self { questions, expected_checkpoint: None }
+    }
+}
+
 /// 单事务批量导入题目（新建题库、增量追加或官方云题库无损更新，支持指纹去重与已下线官方题安全清理）。
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_import_questions(
@@ -826,11 +834,12 @@ pub async fn commit_import_questions(
     target_exam_date: Option<String>,
     linked_exam: Option<ExamReference>,
     exam_account_key: Option<String>,
-    questions: Vec<DraftQuestion>,
+    batch: impl Into<ImportBatch>,
     duplicate_strategy: DuplicateStrategy,
     truncated_tail_ignored: bool,
     warning_count: usize,
 ) -> Result<ImportCommitResult, String> {
+    let ImportBatch { questions, expected_checkpoint } = batch.into();
     let now_iso = now_iso_shanghai();
     db.write_tx(move |tx| {
         let space = active_owner_space_id(tx)?;
@@ -940,6 +949,16 @@ pub async fn commit_import_questions(
             .unwrap_or(0);
 
         let is_official_update = duplicate_strategy == DuplicateStrategy::OfficialUpdate;
+        let official_plan = if is_official_update && is_existing_bank {
+            let plan = official_update::plan_on_conn(tx, &target_bank_id, &questions)?;
+            if expected_checkpoint.as_ref().is_some_and(|checkpoint| checkpoint != &plan.preview.checkpoint) {
+                return Err("预览后本地题库或学习进度已变化，请重新预览".into());
+            }
+            Some(plan)
+        } else { None };
+        let obsolete_ids: HashSet<_> = official_plan.iter()
+            .filter(|_| remove_obsolete_official)
+            .flat_map(|plan| plan.removable_ids.iter().cloned()).collect();
         let incoming_len = questions.len() as i64;
         let mut inserted_count = 0usize;
         let mut updated_count = 0usize;
@@ -947,34 +966,18 @@ pub async fn commit_import_questions(
         let mut removed_count = 0usize;
         let mut seen_official_qids: HashSet<String> = HashSet::new();
 
-        for (idx, q) in questions.into_iter().enumerate() {
-            let mut existing_id: Option<String> = tx
-                .query_row(
+        for (idx, mut q) in questions.into_iter().enumerate() {
+            let existing_id: Option<String> = if let Some(plan) = &official_plan {
+                q.fingerprint.clone_from(&plan.rows[idx].fingerprint);
+                plan.rows[idx].existing_id.clone()
+            } else {
+                tx.query_row(
                     "SELECT id FROM qb_questions
                      WHERE owner_space_id = ?1 AND bank_id = ?2 AND fingerprint = ?3 AND deleted_at IS NULL",
                     params![&space, &target_bank_id, &q.fingerprint],
                     |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| format!("检查重复题失败：{}", e))?;
-
-            if existing_id.is_none() && is_official_update {
-                for alias in legacy_official_fingerprint_aliases(&q.fingerprint) {
-                    if let Some(found) = tx
-                        .query_row(
-                            "SELECT id FROM qb_questions
-                             WHERE owner_space_id = ?1 AND bank_id = ?2 AND fingerprint = ?3 AND deleted_at IS NULL",
-                            params![&space, &target_bank_id, &alias],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(|e| format!("检查兼容指纹失败：{}", e))?
-                    {
-                        existing_id = Some(found);
-                        break;
-                    }
-                }
-            }
+                ).optional().map_err(|e| format!("检查重复题失败：{e}"))?
+            };
 
             let options_json = if q.options.is_empty() {
                 None
@@ -995,6 +998,21 @@ pub async fn commit_import_questions(
                         skipped_count += 1;
                     }
                     DuplicateStrategy::OfficialUpdate => {
+                        let row = &official_plan.as_ref().ok_or("缺少官方题目更新计划")?.rows[idx];
+                        seen_official_qids.insert(qid.clone());
+                        if !row.needs_write {
+                            skipped_count += 1;
+                            continue;
+                        }
+                        if !row.content_changed {
+                            tx.execute(
+                                "UPDATE qb_questions SET order_in_bank=?1, fingerprint=?2,
+                                 updated_at=?3, revision=revision+1 WHERE id=?4 AND owner_space_id=?5 AND bank_id=?6",
+                                params![target_order, q.fingerprint, now_iso, qid, &space, &target_bank_id],
+                            ).map_err(|e| format!("调整官方题目顺序或编号失败：{e}"))?;
+                            skipped_count += 1;
+                            continue;
+                        }
                         tx.execute(
                             "UPDATE qb_questions SET options_json=?1, answer_json=?2, explanation=?3,
                              chapter=?4, section=?5, type_label=?6, order_in_bank=?7, fingerprint=?8,
@@ -1017,7 +1035,6 @@ pub async fn commit_import_questions(
                             ],
                         )
                         .map_err(|e| format!("更新官方题目失败：{e}"))?;
-                        seen_official_qids.insert(qid);
                         updated_count += 1;
                     }
                     DuplicateStrategy::OverwriteMeta => {
@@ -1079,17 +1096,18 @@ pub async fn commit_import_questions(
                 .prepare(
                     "SELECT id FROM qb_questions
                      WHERE owner_space_id = ?1 AND bank_id = ?2
-                       AND deleted_at IS NULL AND (?3 = 0 OR fingerprint NOT LIKE 'official:%')
+                       AND deleted_at IS NULL
                      ORDER BY order_in_bank ASC, created_at ASC, id ASC",
                 )
                 .map_err(|e| format!("查询保留题目顺序失败：{e}"))?;
             let retained = retained_stmt
-                .query_map(params![&space, &target_bank_id, remove_obsolete_official], |row| row.get::<_, String>(0))
+                .query_map(params![&space, &target_bank_id], |row| row.get::<_, String>(0))
                 .map_err(|e| format!("遍历保留题目失败：{e}"))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("读取保留题目失败：{e}"))?;
             drop(retained_stmt);
-            for (offset, qid) in retained.into_iter().filter(|id| !seen_official_qids.contains(id)).enumerate() {
+            for (offset, qid) in retained.into_iter()
+                .filter(|id| !seen_official_qids.contains(id) && !obsolete_ids.contains(id)).enumerate() {
                 let desired_order = incoming_len + (offset as i64) + 1;
                 tx.execute(
                     "UPDATE qb_questions SET order_in_bank = ?1 WHERE id = ?2 AND order_in_bank <> ?1",
@@ -1099,23 +1117,8 @@ pub async fn commit_import_questions(
             }
         }
 
-        // 若启用「移除官方已下线旧题」，仅软删除 official:* 前缀且新版不再包含的旧题，绝不触碰用户自建题与历史学习事件。
-        if is_official_update && is_existing_bank && remove_obsolete_official {
-            let mut obsolete_stmt = tx
-                .prepare(
-                    "SELECT id FROM qb_questions
-                     WHERE owner_space_id = ?1 AND bank_id = ?2
-                       AND deleted_at IS NULL AND fingerprint LIKE 'official:%'",
-                )
-                .map_err(|e| format!("扫描已下线官方题目失败：{}", e))?;
-            let mut obsolete_ids = obsolete_stmt
-                .query_map(params![&space, &target_bank_id], |row| row.get::<_, String>(0))
-                .map_err(|e| format!("读取已下线官方题目失败：{}", e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("读取已下线官方题目失败：{e}"))?;
-            obsolete_ids.retain(|qid| !seen_official_qids.contains(qid));
-            drop(obsolete_stmt);
-
+        // 可移除列表已在本事务内重新计算，排除有笔记、学习记录或练习草稿的题。
+        if !obsolete_ids.is_empty() {
             for obsolete_qid in &obsolete_ids {
                 tx.execute(
                     "UPDATE qb_questions
@@ -1128,21 +1131,19 @@ pub async fn commit_import_questions(
             }
 
             // 清理引用到已软删题目的活跃练习断点，避免恢复断点时因缺题报错。
-            if !obsolete_ids.is_empty() {
-                tx.execute(
-                    "UPDATE qb_practice_sessions
-                     SET status = 'completed', updated_at = ?1
-                     WHERE owner_space_id = ?2 AND bank_id = ?3 AND status = 'active'
-                       AND EXISTS (
-                           SELECT 1 FROM qb_practice_slots s
-                           JOIN qb_questions q ON q.id = s.question_id
-                           WHERE s.session_id = qb_practice_sessions.id
-                             AND q.deleted_at IS NOT NULL
-                       )",
-                    params![&now_iso, &space, &target_bank_id],
-                )
-                .map_err(|e| format!("清理失效练习断点失败：{}", e))?;
-            }
+            tx.execute(
+                "UPDATE qb_practice_sessions
+                 SET status = 'completed', updated_at = ?1
+                 WHERE owner_space_id = ?2 AND bank_id = ?3 AND status = 'active'
+                   AND EXISTS (
+                       SELECT 1 FROM qb_practice_slots s
+                       JOIN qb_questions q ON q.id = s.question_id
+                       WHERE s.session_id = qb_practice_sessions.id
+                         AND q.deleted_at IS NOT NULL
+                   )",
+                params![&now_iso, &space, &target_bank_id],
+            )
+            .map_err(|e| format!("清理失效练习断点失败：{}", e))?;
         }
 
         if is_existing_bank && (clean_official_item.is_some() || clean_official_ver.is_some() || clean_official_sha.is_some()) {
@@ -2083,7 +2084,7 @@ fn load_practice_slots(conn: &Connection, session_id: &str) -> Result<Vec<Practi
         "SELECT {PRACTICE_SLOT_FIELDS} FROM qb_practice_slots s
          JOIN qb_practice_sessions p ON p.id = s.session_id
          JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = p.owner_space_id
-         WHERE s.session_id = ?1 AND p.owner_space_id = ?2 AND q.deleted_at IS NULL
+         WHERE s.session_id = ?1 AND p.owner_space_id = ?2 AND q.deleted_at IS NULL AND s.position >= 0
          ORDER BY s.position, s.slot_id",
     )).map_err(|err| format!("查询练习作答失败：{err}"))?;
     let rows = stmt.query_map(params![session_id, active_owner_space_id(conn)?], map_practice_slot)
@@ -2097,10 +2098,9 @@ fn select_question_ids_for_mode(
     bank_id: &str,
     mode: PracticeMode,
     filter: &PracticeFilter,
-    days_until_exam: Option<i64>,
-    now: DateTime<FixedOffset>,
+    daily: Option<(&BankDailyStudyPlan, &ReviewPlan)>,
 ) -> Result<Vec<String>, String> {
-    if let Some(custom_ids) = filter.custom_question_ids.as_ref() {
+    if let Some(custom_ids) = filter.custom_question_ids.as_ref().filter(|_| mode != PracticeMode::Ebbinghaus) {
         // 全库搜题可以跨题库练习，但所有题目必须属于当前空间。
         let space = active_owner_space_id(conn)?;
         let mut seen = HashSet::new();
@@ -2134,44 +2134,16 @@ fn select_question_ids_for_mode(
 
     let mut ids: Vec<String> = match mode {
         PracticeMode::Ebbinghaus => {
-            if filter.advance_review_tomorrow.unwrap_or(false) {
-                let tomorrow_cutoff = review_day_cutoff(now + Duration::days(1));
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT q.id
-                         FROM qb_questions q
-                         JOIN qb_question_states s ON s.question_id = q.id
-                         WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND s.srs_due_at IS NOT NULL AND julianday(s.srs_due_at) < julianday(?2)
-                         ORDER BY julianday(s.srs_due_at) ASC, q.order_in_bank ASC, q.id ASC",
-                    )
-                    .map_err(|e| format!("查询明日待复习队列失败：{e}"))?;
-                let mut ids = stmt
-                    .query_map(params![bank_id, tomorrow_cutoff], |row| row.get(0))
-                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
-                    .map_err(|e| format!("读取明日待复习队列失败：{e}"))?;
-                if let Some(limit) = filter.limit.filter(|limit| *limit > 0) {
-                    ids.truncate(limit);
-                }
-                return Ok(ids);
+            let (plan, reviews) = daily.ok_or("无法读取今日计划")?;
+            if filter.daily_kind == Some(DailyKind::Review) {
+                return Ok(reviews.due_ids.clone());
             }
-
-            let mut reviews = conn
-                .prepare(
-                    "SELECT q.id
-                     FROM qb_questions q
-                     JOIN qb_question_states s ON s.question_id = q.id
-                     WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND julianday(s.srs_due_at) < julianday(?2)
-                     ORDER BY julianday(s.srs_due_at) ASC, q.order_in_bank ASC, q.id ASC",
-                )
-                .map_err(|e| format!("查询今日待复习队列失败：{e}"))?;
-            let mut ids = reviews
-                .query_map(params![bank_id, review_day_cutoff(now)], |row| row.get(0))
-                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
-                .map_err(|e| format!("读取待复习队列失败：{e}"))?;
-            let new_take = if let Some(extra_count) = filter.extra_new_count.filter(|n| *n > 0) {
-                extra_count as u32
-            } else {
-                load_bank_daily_study_plan(conn, bank_id, days_until_exam, now)?.new_remaining
+            if filter.daily_kind != Some(DailyKind::Study) {
+                return Err("请选择学习或复习".into());
+            }
+            let new_take = match filter.extra_new_count.filter(|n| *n > 0) {
+                Some(n) if plan.new_remaining == 0 => n.min(plan.unseen as usize) as u32,
+                _ => plan.new_remaining,
             };
             let mut new_questions = conn
                 .prepare(
@@ -2187,11 +2159,7 @@ fn select_question_ids_for_mode(
                 .query_map(params![bank_id, new_take], |row| row.get(0))
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
                 .map_err(|e| format!("读取待学新题失败：{e}"))?;
-            ids.extend(new_ids);
-            if let Some(limit) = filter.limit.filter(|limit| *limit > 0) {
-                ids.truncate(limit);
-            }
-            return Ok(ids);
+            return Ok(new_ids);
         }
         PracticeMode::Wrong => {
             let mut stmt = conn
@@ -2391,7 +2359,27 @@ pub async fn get_bank_memory_analytics(
 
         let events = study_history::load_events(conn, &space, None)?;
         let history = StudyHistory::new(&events, now);
-        let states = study_history::snapshots(conn, &space, scoped_bank_id.as_deref(), &now.to_rfc3339())?;
+        let mut states = study_history::snapshots(conn, &space, scoped_bank_id.as_deref(), &now.to_rfc3339())?;
+        let mut exams = conn.prepare("SELECT id, target_exam_date FROM qb_banks
+            WHERE owner_space_id=?1 AND deleted_at IS NULL AND target_exam_date IS NOT NULL
+              AND (?2 IS NULL OR id=?2)").map_err(|e| e.to_string())?;
+        let rows = exams.query_map(params![space, scoped_bank_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }).map_err(|e| e.to_string())?;
+        for row in rows {
+            let (bank, exam) = row.map_err(|e| e.to_string())?;
+            let plan = review_plan(
+                states.iter().filter(|(_, (id, _))| id == &bank)
+                    .map(|(id, (_, state))| (id.as_str(), state)),
+                Some(&exam),
+                now,
+            );
+            for id in plan.adjusted.keys() {
+                if let Some((_, state)) = states.get_mut(id) {
+                    plan.project(id, state, now.date_naive());
+                }
+            }
+        }
         let items = states.iter().map(|(id, (_, state))| (id.as_str(), state));
         Ok(Some(memory_analytics(&history, items, total_questions, scoped_bank_id,
             target_exam_date, days_until_exam, now)))
@@ -2404,18 +2392,25 @@ pub async fn update_session_cursor(
     db: &Database,
     input: UpdateSessionCursorInput,
 ) -> Result<(), String> {
+    if practice_session::archive_if_expired_daily_session(db, &input.session_id).await? {
+        return Err(practice_session::DAILY_SESSION_EXPIRED_MSG.into());
+    }
     let now_iso = now_iso_shanghai();
     db.write_tx(move |tx| {
         let current_index: i64 = tx.query_row(
             "SELECT (SELECT COUNT(*) FROM qb_practice_slots AS earlier
-                     WHERE earlier.session_id = s.session_id AND earlier.position < s.position)
+                     WHERE earlier.session_id = s.session_id AND earlier.position >= 0 AND earlier.position < s.position)
              FROM qb_practice_slots s JOIN qb_practice_sessions p ON p.id = s.session_id
              JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = p.owner_space_id
-             WHERE s.session_id = ?1 AND s.slot_id = ?2 AND p.owner_space_id = ?3 AND q.deleted_at IS NULL",
+             WHERE s.session_id = ?1 AND s.slot_id = ?2 AND p.owner_space_id = ?3 AND q.deleted_at IS NULL
+               AND s.position >= 0 AND p.mode <> 'memorize'",
             params![input.session_id, input.slot_id, active_owner_space_id(tx)?], |row| row.get(0),
         ).optional().map_err(|err| format!("查找练习位置失败：{err}"))?
             .ok_or_else(|| "这道题的练习记录已不存在".to_string())?;
         let mark_completed = input.mark_completed.unwrap_or(false);
+        if mark_completed && load_practice_slots(tx, &input.session_id)?.iter().any(|s| s.result.is_none()) {
+            return Err("还有未完成的题目或复测，请先完成本轮".into());
+        }
         let updated = tx.execute(
             "UPDATE qb_practice_sessions
              SET current_index = ?1, current_slot_id = ?2,

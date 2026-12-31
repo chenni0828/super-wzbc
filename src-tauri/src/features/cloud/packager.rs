@@ -384,42 +384,7 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
             learning_events.push(r.map_err(|e| e.to_string())?);
         }
 
-        let mut st_stmt = conn
-            .prepare(
-                "SELECT s.question_id, s.bank_id, s.attempts_count, s.correct_count, s.wrong_count,
-                        s.consecutive_correct, s.is_wrong, s.is_favorite, s.last_result, s.last_answered_at,
-                        s.srs_stage, s.srs_ease, s.srs_interval_minutes, s.srs_due_at, s.wrong_reason
-                 FROM qb_question_states s
-                 JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = s.owner_space_id
-                 JOIN qb_banks b ON b.id = s.bank_id AND b.owner_space_id = s.owner_space_id
-                 WHERE s.owner_space_id = ?1 AND q.deleted_at IS NULL AND b.deleted_at IS NULL
-                 ORDER BY s.question_id ASC",
-            )
-            .map_err(|e| e.to_string())?;
-        let st_rows = st_stmt
-            .query_map([&space], |r| {
-                Ok(json!({
-                    "questionId": r.get::<_, String>(0)?,
-                    "bankId": r.get::<_, String>(1)?,
-                    "attemptsCount": r.get::<_, i64>(2)?,
-                    "correctCount": r.get::<_, i64>(3)?,
-                    "wrongCount": r.get::<_, i64>(4)?,
-                    "consecutiveCorrect": r.get::<_, i64>(5)?,
-                    "isWrong": r.get::<_, i64>(6)? != 0,
-                    "isFavorite": r.get::<_, i64>(7)? != 0,
-                    "lastResult": r.get::<_, Option<String>>(8)?,
-                    "lastAnsweredAt": r.get::<_, Option<String>>(9)?,
-                    "srsStage": r.get::<_, i64>(10)?,
-                    "srsEase": r.get::<_, f64>(11)?,
-                    "srsIntervalMinutes": r.get::<_, i64>(12)?,
-                    "srsDueAt": r.get::<_, Option<String>>(13)?,
-                    "wrongReason": r.get::<_, Option<String>>(14)?,
-                }))
-            })
-            .map_err(|e| e.to_string())?;
-        for r in st_rows {
-            question_states.push(r.map_err(|e| e.to_string())?);
-        }
+        question_states = export_question_states(conn, space, None)?;
 
         let mut es_stmt = conn
             .prepare(
@@ -596,6 +561,95 @@ pub fn build_full_whitelist_bundle_for_space_on_conn(
         library_seat_summary,
         preferences,
     })
+}
+
+pub(super) fn upload_summary(bundle: &Value) -> super::models::CloudSyncPlan {
+    let count = |key: &str| bundle[key].as_array().map_or(0, Vec::len);
+    let other_records = [
+        ("schedule", "courses"), ("schedule", "unscheduledCourses"), ("schedule", "hidden"),
+        ("exams", "items"), ("tasks", "items"), ("tasks", "ignoredTasks"), ("tasks", "ignoredCourses"),
+    ].iter().map(|&(key, field)| bundle[key][field].as_array().map_or(0, Vec::len)).sum::<usize>()
+        + bundle["preferences"].as_object().map_or(0, |v| v.len())
+        + usize::from(!bundle["electricitySummary"].is_null())
+        + usize::from(!bundle["librarySeatSummary"].is_null())
+        + count("examSessions");
+    super::models::CloudSyncPlan {
+        banks: count("banks"), questions: count("questions"), learning_events: count("learningEvents"),
+        countdowns: count("countdowns"), other_records, ..Default::default()
+    }
+}
+
+pub(super) fn has_upload_content(bundle: &Value) -> bool {
+    let data = upload_summary(bundle);
+    data.banks + data.questions + data.learning_events + data.countdowns + data.other_records > 0
+}
+
+// 进度通道只传事件。仅暂记这些已确认事件对应的状态，下一次普通同步仍携带完整状态。
+pub(super) fn remember_progress_states(
+    conn: &Connection, space: &str, index: &mut super::delta::RecordIndex, ids: &[String],
+) -> Result<(), String> {
+    if ids.is_empty() { return Ok(()); }
+    let states = export_question_states(conn, space, Some(ids))?;
+    for state in states {
+        let key = json!([state["questionId"]]).to_string();
+        if index.get("questions").is_some_and(|rows| rows.contains_key(&key)) {
+            index.entry("progressStates".into()).or_default().insert(key, super::delta::digest(&state));
+        }
+    }
+    Ok(())
+}
+
+fn export_question_states(
+    conn: &Connection, space: &str, confirmed: Option<&[String]>,
+) -> Result<Vec<Value>, String> {
+    let mut question_states = Vec::new();
+    let mut st_stmt = conn
+        .prepare(
+            "SELECT s.question_id, s.bank_id, s.attempts_count, s.correct_count, s.wrong_count,
+                    s.consecutive_correct, s.is_wrong, s.is_favorite, s.last_result, s.last_answered_at,
+                    s.srs_stage, s.srs_ease, s.srs_interval_minutes, s.srs_due_at, s.wrong_reason
+             FROM qb_question_states s
+             JOIN qb_questions q ON q.id = s.question_id AND q.owner_space_id = s.owner_space_id
+             JOIN qb_banks b ON b.id = s.bank_id AND b.owner_space_id = s.owner_space_id
+             WHERE s.owner_space_id = ?1 AND q.deleted_at IS NULL AND b.deleted_at IS NULL
+               AND (?2 IS NULL OR (
+                 (s.question_id IN (SELECT question_id FROM qb_learning_events WHERE owner_space_id=?1
+                    AND event_id IN (SELECT value FROM json_each(?2)))
+                  OR s.bank_id IN (SELECT bank_id FROM qb_learning_events WHERE owner_space_id=?1
+                    AND event_type='bank_progress_reset' AND event_id IN (SELECT value FROM json_each(?2))))
+                 AND s.question_id NOT IN (SELECT question_id FROM qb_learning_events
+                    WHERE owner_space_id=?1 AND synced_batch_id IS NULL)
+                 AND s.bank_id NOT IN (SELECT bank_id FROM qb_learning_events
+                    WHERE owner_space_id=?1 AND synced_batch_id IS NULL AND event_type='bank_progress_reset')
+               ))
+             ORDER BY s.question_id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let st_rows = st_stmt
+        .query_map(rusqlite::params![space, confirmed.map(|ids| json!(ids).to_string())], |r| {
+            Ok(json!({
+                "questionId": r.get::<_, String>(0)?,
+                "bankId": r.get::<_, String>(1)?,
+                "attemptsCount": r.get::<_, i64>(2)?,
+                "correctCount": r.get::<_, i64>(3)?,
+                "wrongCount": r.get::<_, i64>(4)?,
+                "consecutiveCorrect": r.get::<_, i64>(5)?,
+                "isWrong": r.get::<_, i64>(6)? != 0,
+                "isFavorite": r.get::<_, i64>(7)? != 0,
+                "lastResult": r.get::<_, Option<String>>(8)?,
+                "lastAnsweredAt": r.get::<_, Option<String>>(9)?,
+                "srsStage": r.get::<_, i64>(10)?,
+                "srsEase": r.get::<_, f64>(11)?,
+                "srsIntervalMinutes": r.get::<_, i64>(12)?,
+                "srsDueAt": r.get::<_, Option<String>>(13)?,
+                "wrongReason": r.get::<_, Option<String>>(14)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?;
+    for r in st_rows {
+        question_states.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(question_states)
 }
 
 fn export_schedule_section(conn: &Connection, space: &str) -> Result<Value, String> {
@@ -944,26 +998,30 @@ pub fn build_mcp_snapshot_on_conn(
             .prepare(
                 "SELECT b.id, b.name, b.target_exam_date,
                         (SELECT COUNT(*) FROM qb_questions q WHERE q.bank_id = b.id AND q.deleted_at IS NULL),
-                        (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.srs_due_at IS NOT NULL AND s.srs_due_at <= ?2),
                         (SELECT COUNT(*) FROM qb_question_states s JOIN qb_questions q ON q.id = s.question_id AND q.deleted_at IS NULL WHERE s.bank_id = b.id AND s.is_wrong = 1)
                  FROM qb_banks b WHERE b.owner_space_id = ?1 AND b.deleted_at IS NULL
                  ORDER BY b.updated_at DESC",
             )
             .map_err(|e| e.to_string())?;
+        let now = superwzbc_qb_core::history::timestamp(&now_iso).ok_or("同步时间无效")?;
         for r in stmt
-            .query_map(params![&space, &now_iso], |r| {
+            .query_map(params![&space], |r| {
                 Ok(json!({
                     "bankId": r.get::<_, String>(0)?,
                     "bankName": r.get::<_, String>(1)?,
                     "targetExamDate": r.get::<_, Option<String>>(2)?,
                     "totalQuestions": r.get::<_, i64>(3)?,
-                    "dueCount": r.get::<_, i64>(4)?,
-                    "wrongCount": r.get::<_, i64>(5)?,
+                    "wrongCount": r.get::<_, i64>(4)?,
                 }))
             })
             .map_err(|e| e.to_string())?
         {
-            review_plan.push(r.map_err(|e| e.to_string())?);
+            let mut row = r.map_err(|e| e.to_string())?;
+            let days = superwzbc_qb_core::srs::days_until_exam_date(row["targetExamDate"].as_str(), now);
+            let id = row["bankId"].as_str().ok_or("题库编号无效")?;
+            let plan = crate::features::question_bank::repository::load_review_plan(conn, id, days, now)?;
+            row["dueCount"] = json!(plan.due_ids.len());
+            review_plan.push(row);
         }
 
         let mut wt_stmt = conn
@@ -1287,6 +1345,7 @@ pub fn decode_and_verify_backup(
         local_state_fingerprint: None,
         backup_version: None,
         effective_version: None,
+        is_latest_backup: None,
         appended_progress_event_count: None,
         includes_latest_progress: None,
     };

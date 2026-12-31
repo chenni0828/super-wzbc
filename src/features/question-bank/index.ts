@@ -1,14 +1,12 @@
 export { QuestionBankPage } from "./QuestionBankPage";
-export {
-  QuestionBankMetricCard,
-  type QuestionBankCardStatusReport,
-} from "./QuestionBankMetricCard";
+export { QuestionBankMetricCard } from "./QuestionBankMetricCard";
 export {
   QB_BANKS_CACHE_KEY,
   QB_OVERVIEW_CACHE_KEY,
   fetchSharedQuestionBankOverview,
   invalidateQuestionBankSnapshots,
   useQuestionBankEntryStatus,
+  useQuestionBankOverview,
 } from "./useQuestionBankEntryStatus";
 export {
   formatQuestionAnswerText,

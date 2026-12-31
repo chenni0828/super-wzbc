@@ -130,5 +130,21 @@ export async function diffRecords(
     }
     index[path] = next;
   }
+  // 进度已由事件确认，状态快照留待下次有实际改动的普通同步，单独变化的旧快照仍照常上传。
+  if (previous.progressStates && !clear.length && bundle.questionBankIncluded !== false &&
+      Array.isArray(bundle.questionStates) && !skip.has("questionStates")) {
+    const states = changes.upsert.questionStates;
+    if (states && Object.keys(changes.upsert).length === 1 &&
+        !Object.keys(changes.remove).length && !Object.keys(changes.values).length &&
+        states.every((row) => {
+          const key = recordKey("questionStates", row);
+          return previous.progressStates[key] === index.questionStates[key];
+        })) {
+      delete changes.upsert.questionStates;
+      index.questionStates = previous.questionStates ?? {};
+    } else {
+      delete index.progressStates;
+    }
+  }
   return { index, changes };
 }

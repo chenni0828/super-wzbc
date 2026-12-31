@@ -12,6 +12,7 @@ import type { BankDetailResponse, BankMemoryAnalytics, QuestionBankSummary } fro
 
 interface Props {
   bankId: string;
+  studyDay: string;
   banks: QuestionBankSummary[];
   detail: BankDetailResponse | null;
   loadError: string | null;
@@ -23,6 +24,7 @@ interface Props {
 
 export function BankLearningAnalysisView({
   bankId,
+  studyDay,
   banks,
   detail,
   loadError,
@@ -43,7 +45,7 @@ export function BankLearningAnalysisView({
 
   useEffect(() => {
     if (bankId) onLoad(bankId);
-  }, [bankId, request, onLoad]);
+  }, [bankId, studyDay, request, onLoad]);
 
   const scopeOptions = useMemo<SelectFieldOption[]>(
     () => [
@@ -125,7 +127,7 @@ export function BankLearningAnalysisView({
             key={bankId || "__all__"}
             bankId={bankId}
             isGlobal={isGlobal}
-            request={request}
+            request={`${studyDay}-${request}`}
             reload={reload}
           />
           {current && (
@@ -148,7 +150,7 @@ export function BankLearningAnalysisView({
       ) : (
         <EmptyStateCard
           title="暂无学习记录"
-          description="导入题库并开始刷题后，可在这里查看基于全库真实作答校准的个性化艾宾浩斯遗忘曲线。"
+          description="导入题库并开始刷题后，可在这里查看基于全库真实作答校准的个性化遗忘曲线。"
         />
       )}
     </div>
@@ -163,7 +165,7 @@ function LearningChart({
 }: {
   bankId: string;
   isGlobal: boolean;
-  request: number;
+  request: string;
   reload: () => void;
 }) {
   const [analytics, setAnalytics] = useState<BankMemoryAnalytics | null>(null);
@@ -203,7 +205,7 @@ function LearningChart({
             >
               {calibration.active
                 ? pctDelta === 0
-                  ? "与标准曲线贴合"
+                  ? "采用基准间隔"
                   : `个人间隔${scale > 1 ? "+" : "-"}${pctDelta}%`
                 : `采集中 ${calibration.sampleCount}/5`}
             </span>
@@ -215,7 +217,7 @@ function LearningChart({
                     ? ` · 加权回忆率 ${calibration.observedRecallPct}%`
                     : ""
                 }）校准个人间隔。每道题仍根据作答表现和考试日期安排复习。`
-              : `采集全部题库任意正式模式的延迟回忆记录（≥12 小时）满 5 次后，将自动拟合你的个人遗忘速率并应用到全部题库。`}
+              : `近 90 天内，跨天且间隔至少 12 小时的正式回忆满 5 次后，开始校准个人复习间隔。`}
           </p>
         </section>
       )}
@@ -236,13 +238,13 @@ function LearningChart({
           </summary>
           <div className="qb-more-options__body qb-daily__hint tabular">
             <p>
-              首次独立答对通常隔 2 天再复习。答错、不会、忘了或模糊的题次日优先巩固。持续记住时，基础间隔逐步延长到 4、7、15、30 天。本轮复测不重复计入进度。
+              首次答对通常隔 2 天再复习。答错或选择「不会」，按北京时间在次日复习。本轮复测不重复计分，复测答对也保留次日复习。
             </p>
             <p>
-              系统跨全部题库与所有正式学习模式（含今日学习、专项、错题、背题与模拟考）采集近 90 天间隔 ≥12 小时的真实回忆结果，并按 45 天半衰期赋予近期数据更高权重。
+              系统根据近 90 天跨天且间隔至少 12 小时的正式回忆校准个人间隔，近期记录权重更高。背题预习和本轮复测不参与校准。
             </p>
             <p>
-              根据同一道题隔一段时间后的回忆表现，估算个人间隔倍率（70% 至 135%）。系统会结合单题难度调整排期，考前 30 天还会压缩过长的间隔。
+              每题的复习日期取决于实际间隔、答题历史和个人回忆能力。考前优先巩固容易遗忘的题，调整考期不会改变已测得的记忆强度。
             </p>
           </div>
         </details>

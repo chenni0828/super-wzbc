@@ -1,9 +1,9 @@
-use super::{active_owner_space_id, load_question_state_on_conn, now_iso_shanghai, now_shanghai};
+use super::active_owner_space_id;
 use crate::features::question_bank::models::{LearningEvent, LearningEventType, PracticeResult};
 use rusqlite::{params, Connection};
-use superwzbc_qb_core::history::{reschedule_first, today_counts, StudyHistory, Time};
+use superwzbc_qb_core::history::{today_counts, Time};
 
-/// 同步事件是可跨设备还原的历史。旧版没有事件编号的正式日志只作为兼容补充。
+/// 三端只使用可按事件编号去重和撤销的同步历史。
 pub(crate) fn load_events(
     conn: &Connection,
     space: &str,
@@ -19,20 +19,7 @@ pub(crate) fn load_events(
                  JOIN qb_banks b ON b.id=e.bank_id AND b.owner_space_id=e.owner_space_id
                  LEFT JOIN qb_questions q ON q.id=e.question_id AND q.bank_id=b.id AND q.owner_space_id=e.owner_space_id
                  WHERE e.owner_space_id=?1 AND (?2 IS NULL OR e.bank_id=?2) AND b.deleted_at IS NULL
-                   AND (e.event_type IN ('bank_progress_reset','revoke') OR (q.id IS NOT NULL AND q.deleted_at IS NULL))
-                 UNION ALL
-                 SELECT 'legacy-log:' || l.id, l.bank_id, l.question_id, 'answer', NULL, l.source_mode,
-                        l.rating, COALESCE(l.result, CASE WHEN l.is_correct=1 THEN 'correct' ELSE 'wrong' END),
-                        NULL, 'local', l.answered_at
-                 FROM qb_review_logs l
-                 JOIN qb_questions q ON q.id=l.question_id AND q.owner_space_id=l.owner_space_id
-                 JOIN qb_banks b ON b.id=q.bank_id AND b.owner_space_id=q.owner_space_id
-                 WHERE l.owner_space_id=?1 AND (?2 IS NULL OR l.bank_id=?2)
-                   AND q.deleted_at IS NULL AND b.deleted_at IS NULL AND l.is_in_session_retry=0
-                   AND l.learning_event_id IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM qb_learning_events e WHERE e.owner_space_id=l.owner_space_id
-                       AND e.bank_id=l.bank_id AND e.question_id=l.question_id
-                       AND e.event_type='answer' AND julianday(e.occurred_at)=julianday(l.answered_at))",
+                   AND (e.event_type IN ('bank_progress_reset','revoke') OR (q.id IS NOT NULL AND q.deleted_at IS NULL))",
             )
             .map_err(|err| err.to_string())?;
         let rows = stmt
@@ -98,7 +85,7 @@ pub(crate) fn load_events(
     Ok(events)
 }
 
-/// 批量读取已有状态。恢复旧备份时，缺失的正式事件不能清掉已保存的历史。
+/// 批量读取已有状态。缺失的正式事件不能清掉已保存的历史。
 pub(crate) fn snapshots(
     conn: &Connection,
     space: &str,
@@ -177,108 +164,20 @@ pub(super) fn apply_recorded_answers(
         return Ok(());
     }
     let space = active_owner_space_id(tx)?;
-    let (exam, threshold): (Option<String>, u32) = tx
+    let threshold = tx
         .query_row(
-            "SELECT target_exam_date, wrong_auto_resolve_streak FROM qb_banks
+            "SELECT wrong_auto_resolve_streak FROM qb_banks
          WHERE id=?1 AND owner_space_id=?2 AND deleted_at IS NULL",
             params![bank_id, space],
-            |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.max(1) as u32)),
+            |r| Ok(r.get::<_, i64>(0)?.max(1) as u32),
         )
         .map_err(|e| format!("读取题库设置失败：{e}"))?;
     let events = load_events(tx, &space, None)?;
     let states = superwzbc_qb_core::history::apply_recorded_answers(
-        &events,
-        now,
-        bank_id,
-        exam.as_deref(),
-        threshold,
-        pending,
+        &events, now, bank_id, threshold, pending,
     )?;
     for (id, state) in states {
         super::practice_answer::write_question_review(tx, &id, &state)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn migrate_first_reviews(conn: &Connection, space: &str) -> Result<(), String> {
-    let mut stmt = conn.prepare(
-        "SELECT s.question_id, b.target_exam_date FROM qb_question_states s
-         JOIN qb_banks b ON b.id=s.bank_id AND b.owner_space_id=s.owner_space_id
-         JOIN qb_questions q ON q.id=s.question_id AND q.owner_space_id=s.owner_space_id
-         WHERE s.owner_space_id=?1 AND s.attempts_count=1 AND b.deleted_at IS NULL AND q.deleted_at IS NULL"
-    ).map_err(|e| e.to_string())?;
-    let ids = stmt
-        .query_map([space], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })
-        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
-        .map_err(|e| e.to_string())?;
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let events = load_events(conn, space, None)?;
-    let history = StudyHistory::new(&events, now_shanghai());
-    let first = history.first_reviews();
-    let now = now_iso_shanghai();
-    for (id, exam) in ids {
-        let mut state = load_question_state_on_conn(conn, &id, &now)?;
-        if !reschedule_first(&mut state, first.get(id.as_str()).copied(), exam.as_deref()) {
-            continue;
-        }
-        conn.execute(
-            "UPDATE qb_question_states SET srs_stage=?1, srs_interval_minutes=?2, srs_due_at=?3
-             WHERE owner_space_id=?4 AND question_id=?5 AND attempts_count=1",
-            params![
-                state.srs_stage,
-                state.srs_interval_minutes,
-                state.srs_due_at,
-                space,
-                id
-            ],
-        )
-        .map_err(|e| format!("迁移首轮题目复习日期失败：{e}"))?;
-        // 已答槽位用快照判断能否纠偏和撤销，跟随排期更新，保留原作答内容。
-        conn.execute(
-            "UPDATE qb_practice_slots SET applied_state_json=json_set(applied_state_json,
-             '$.srsStage',?1,'$.srsIntervalMinutes',?2,'$.srsDueAt',?3)
-             WHERE question_id=?4 AND json_valid(applied_state_json)
-               AND json_extract(applied_state_json,'$.lastAnsweredAt')=?5
-               AND json_extract(applied_state_json,'$.attemptsCount')=1",
-            params![
-                state.srs_stage,
-                state.srs_interval_minutes,
-                state.srs_due_at,
-                id,
-                state.last_answered_at
-            ],
-        )
-        .map_err(|e| format!("迁移练习断点失败：{e}"))?;
-    }
-    Ok(())
-}
-
-/// 一次性数据迁移，按空间隔离。标记保存在不进入备份的本机内部偏好中。
-pub(crate) fn migrate_local_spaces(conn: &Connection) -> Result<(), String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT DISTINCT s.owner_space_id FROM qb_question_states s
-         WHERE s.attempts_count=1 AND NOT EXISTS (
-             SELECT 1 FROM app_preferences p WHERE p.owner_space_id=s.owner_space_id
-               AND p.pref_key='cloud.local.qb_first_review_v2')",
-        )
-        .map_err(|e| e.to_string())?;
-    let spaces = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
-        .map_err(|e| e.to_string())?;
-    for space in spaces {
-        migrate_first_reviews(conn, &space)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO app_preferences(owner_space_id,pref_key,value_json,updated_at)
-            VALUES (?1,'cloud.local.qb_first_review_v2','true',?2)",
-            params![space, now_iso_shanghai()],
-        )
-        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

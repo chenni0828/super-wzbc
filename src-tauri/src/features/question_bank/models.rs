@@ -231,6 +231,7 @@ pub struct ImportSampleItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreviewResult {
+    pub official_update: Option<superwzbc_qb_core::official_update::UpdatePreview>,
     pub detected_format: ImportFormat,
     pub suggested_bank_name: Option<String>,
     pub total_parsed: usize,
@@ -255,6 +256,7 @@ pub struct ImportCommitInput {
     pub official_version: Option<u32>,
     pub official_content_sha256: Option<String>,
     pub remove_obsolete_official: Option<bool>,
+    pub expected_official_checkpoint: Option<String>,
     pub expected_question_count: Option<usize>,
     pub new_bank_name: Option<String>,
     pub description: Option<String>,
@@ -338,6 +340,22 @@ pub struct SearchQuestionsResult {
     pub used_fts: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DailyKind {
+    Study,
+    Review,
+}
+
+impl DailyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Study => "study",
+            Self::Review => "review",
+        }
+    }
+}
+
 /// 专项刷题与练习过滤条件。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -359,7 +377,7 @@ pub struct PracticeFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_new_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub advance_review_tomorrow: Option<bool>,
+    pub daily_kind: Option<DailyKind>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -382,6 +400,7 @@ pub struct PracticeSessionDetail {
     pub bank_name: String,
     pub target_exam_date: Option<String>,
     pub mode: PracticeMode,
+    pub filter: PracticeFilter,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub study_day: Option<String>,
     pub shuffle_options: bool,
@@ -476,7 +495,7 @@ pub struct SubmitAnswerResult {
     pub slots: Vec<PracticeSessionSlot>,
 }
 
-/// 记忆曲线反馈（主观题自评 / 客观题微调 / 填空题手动纠偏「我答对了」）。
+/// 主观题自评正误或填空题手动纠偏「我答对了」。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateMemoryInput {
@@ -485,11 +504,11 @@ pub struct RateMemoryInput {
     pub enqueue_retry: Option<bool>,
     pub question_id: String,
     pub source_mode: PracticeMode,
-    /// 1 = 忘了/答错，2 = 模糊，3 = 记住/已掌握
+    /// 主观题自判 1 答错、3 答对。客观题仅允许填空题纠偏为答对。
     pub rating: u8,
     /// 为 true 时表示对刚判错的填空题执行「我答对了」纠偏，修正正误计数。
     pub override_as_correct: Option<bool>,
-    /// 同一槽位微调或改选档位时需就地覆写的 `qb_review_logs.id`，避免日志重复写入。
+    /// 纠偏时核对原作答日志编号，避免覆盖其他作答。
     #[serde(default)]
     pub replace_log_id: Option<i64>,
 }

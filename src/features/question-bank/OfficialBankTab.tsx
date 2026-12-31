@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   AlertCircle,
   ChevronRight,
@@ -7,11 +8,12 @@ import {
 } from "lucide-react";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
+import { SelectField } from "../../shared/SelectField";
 import {
   formatOfficialBytes,
   formatOfficialDate,
   formatOfficialDateTime,
-  matchLocalOfficialBank,
+  matchLocalOfficialBanks,
   resolveOfficialBankInstallState,
 } from "./officialBankFlow";
 import type {
@@ -58,6 +60,7 @@ export function OfficialBankTab({
   const items = catalog?.items ?? [];
   const checkedTime = formatOfficialDateTime(catalog?.fetchedAt);
   const anyBusy = busyItemId !== null;
+  const [selectedCopies, setSelectedCopies] = useState<Record<string, string>>({});
 
   return (
     <div key="cloud" className="qb-pane" data-testid="qb-official-pane">
@@ -141,11 +144,14 @@ export function OfficialBankTab({
       ) : (
         <div className="qb-list-surface" data-testid="qb-official-list">
           {items.map((item) => {
-            const localBank = matchLocalOfficialBank(
+            const copies = matchLocalOfficialBanks(
               item,
               banks,
               legacyPrefixes[item.itemId]
             );
+            const localBank = copies.length === 1 ? copies[0]
+              : copies.find(bank => bank.id === selectedCopies[item.itemId]) ?? null;
+            const needsChoice = copies.length > 1 && !localBank;
             const state = resolveOfficialBankInstallState(item, localBank);
             const sizeLabel = formatOfficialBytes(item.byteLength);
             const dateLabel = formatOfficialDate(item.updatedAt);
@@ -171,7 +177,21 @@ export function OfficialBankTab({
                       <span className="qb-pill">已导入</span>
                     ) : null}
                   </div>
-                  {item.summary && (
+                  {copies.length > 1 ? (
+                    <SelectField
+                      size="sm"
+                      value={localBank?.id ?? ""}
+                      ariaLabel={`选择「${item.title}」的本机副本`}
+                      placeholder={`选择要打开或更新的副本（${copies.length} 份）`}
+                      testId={`qb-official-copies-${item.itemId}`}
+                      options={copies.map((bank, index) => ({
+                        value: bank.id,
+                        label: `${index + 1}. ${bank.name} · 已答 ${bank.answeredCount}/${bank.totalQuestions}${bank.officialVersion ? ` · v${bank.officialVersion}` : ""}`,
+                      }))}
+                      disabled={anyBusy || checkingBanks}
+                      onChange={id => setSelectedCopies(prev => ({ ...prev, [item.itemId]: id }))}
+                    />
+                  ) : item.summary && (
                     <p className="qb-official-summary">{item.summary}</p>
                   )}
                   <div className="qb-bank-row__meta tabular">
@@ -185,7 +205,7 @@ export function OfficialBankTab({
                 </div>
 
                 <div className="qb-bank-row__right">
-                  {state.kind === "not_installed" ? (
+                  {needsChoice ? null : state.kind === "not_installed" ? (
                     <button
                       type="button"
                       className="qb-light-btn"
@@ -248,7 +268,7 @@ export function OfficialBankTab({
       )}
 
       <p className="qb-official-footnote">
-        本校公开官方题库，无需登录云账号即可下载导入；更新时保留个人笔记与刷题进度。
+        官方题库可免登录下载。更新前可预览变化，个人笔记和刷题进度会保留。
       </p>
     </div>
   );

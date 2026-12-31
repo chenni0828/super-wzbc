@@ -4,9 +4,12 @@ import { getShanghaiParts } from "../../shared/time";
 import {
   commitBankImport,
   downloadOfficialBankPublic,
+  previewBankImport,
   updateQuestionBank,
 } from "./api";
 import type {
+  ImportCommitInput,
+  OfficialUpdatePreview,
   PublicOfficialBankItem,
   QuestionBankSummary,
 } from "./types";
@@ -62,18 +65,13 @@ function writeLegacyStoredSha(bankId: string, sha256: string): void {
   }
 }
 
-export function matchLocalOfficialBank(
+export function matchLocalOfficialBanks(
   item: PublicOfficialBankItem,
   banks: readonly QuestionBankSummary[],
   legacyPrefix?: string
-): QuestionBankSummary | null {
-  const exact = banks.find((b) => b.officialItemId === item.itemId);
-  if (exact) return exact;
-  if (legacyPrefix) {
-    const legacy = banks.find((b) => !b.officialItemId && b.id.startsWith(legacyPrefix));
-    if (legacy) return legacy;
-  }
-  return null;
+): QuestionBankSummary[] {
+  return banks.filter(b => b.officialItemId === item.itemId ||
+    (!b.officialItemId && legacyPrefix && b.id.startsWith(legacyPrefix)));
 }
 
 export function resolveOfficialBankInstallState(
@@ -154,13 +152,16 @@ export async function syncOfficialBankMetadataOnly(
   };
 }
 
-/** 执行官方云题库匿名下载、强校验（SHA-256 + JSON/JSONL 规范化）与本地事务导入/更新。 */
-export async function downloadAndApplyOfficialBank(params: {
-  item: PublicOfficialBankItem;
-  localBank: QuestionBankSummary | null;
-  removeObsoleteOfficial: boolean;
-}): Promise<OfficialBankApplyResult> {
-  const { item, localBank, removeObsoleteOfficial } = params;
+export interface PreparedOfficialBank {
+  input: ImportCommitInput;
+  preview?: OfficialUpdatePreview;
+}
+
+/** 仅下载一次。更新已有题库时先做本地比对，确认前不写入。 */
+export async function prepareOfficialBank(
+  item: PublicOfficialBankItem,
+  localBank: QuestionBankSummary | null,
+): Promise<{ ok: true; prepared: PreparedOfficialBank } | { ok: false; message: string }> {
   if (!item.fileId || !item.contentSha256) {
     return { ok: false, message: "该官方题库尚未绑定有效文件，请联系管理员检查" };
   }
@@ -206,26 +207,46 @@ export async function downloadAndApplyOfficialBank(params: {
     officialBankId = `${prefix}${suffix}`;
   }
 
-  const imported = await commitBankImport({
+  const input: ImportCommitInput = {
     bankId: localBank?.id,
     officialBankId,
     officialItemId: item.itemId,
     officialVersion: item.version,
     officialContentSha256: item.contentSha256,
-    removeObsoleteOfficial: Boolean(localBank && removeObsoleteOfficial),
+    removeObsoleteOfficial: false,
     expectedQuestionCount: checked.count,
     newBankName: item.title,
     description: item.summary.trim(),
     rawText: importText,
     formatHint: "json",
     duplicateStrategy: "official_update",
+  };
+  if (!localBank) return { ok: true, prepared: { input } };
+  const res = await previewBankImport({ rawText: importText, formatHint: "json", targetBankId: localBank.id });
+  if (!res.ok || !res.data) return { ok: false, message: res.message || "读取本地题库失败" };
+  const preview = res.data.officialUpdate;
+  if (!preview?.checkpoint || res.data.validCount !== checked.count || res.data.truncatedTailIgnored ||
+      res.data.duplicateInPayload || res.data.warnings.length) {
+    return { ok: false, message: "无法完整核对新版题目，已保留本地题库" };
+  }
+  input.expectedOfficialCheckpoint = preview.checkpoint;
+  return { ok: true, prepared: { input, preview } };
+}
+
+export async function applyOfficialBank(
+  prepared: PreparedOfficialBank, removeObsoleteOfficial = false,
+): Promise<OfficialBankApplyResult> {
+  const { input, preview } = prepared;
+  const imported = await commitBankImport({
+    ...input,
+    removeObsoleteOfficial: Boolean(removeObsoleteOfficial && preview && preview.obsolete > preview.protected),
   });
 
   if (!imported.ok || !imported.data) {
     return { ok: false, message: imported.message || "写入本地题库失败，请重试" };
   }
 
-  writeLegacyStoredSha(imported.data.bankId, item.contentSha256);
+  if (input.officialContentSha256) writeLegacyStoredSha(imported.data.bankId, input.officialContentSha256);
 
   const summaryParts: string[] = [];
   if (imported.data.insertedCount > 0) {
@@ -238,9 +259,9 @@ export async function downloadAndApplyOfficialBank(params: {
     summaryParts.push(`移除 ${imported.data.removedCount} 道已下线旧题`);
   }
   const detail = summaryParts.length > 0 ? summaryParts.join("，") : "题目内容与本地一致";
-  const message = localBank
-    ? `已更新至 v${item.version}：${detail}`
-    : `已导入「${item.title}」：${detail}`;
+  const message = input.bankId
+    ? `已更新至 v${input.officialVersion}，${detail}`
+    : `已导入「${input.newBankName}」，${detail}`;
 
   return {
     ok: true,

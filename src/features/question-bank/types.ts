@@ -267,7 +267,7 @@ export type PracticeMode =
   | "ebbinghaus";
 
 export const PRACTICE_MODE_LABELS: Record<PracticeMode, string> = {
-  ebbinghaus: "今日学习",
+  ebbinghaus: "每日练习",
   sequential: "顺序刷题",
   random: "随机刷题",
   topic: "专项刷题",
@@ -357,7 +357,20 @@ export interface ImportSampleItem {
   hasExplanation: boolean;
 }
 
+export interface OfficialUpdatePreview {
+  added: number;
+  modified: number;
+  moved: number;
+  unchanged: number;
+  obsolete: number;
+  protected: number;
+  missingSourceIds: number;
+  adoptedSourceIds: number;
+  checkpoint: string;
+}
+
 export interface ImportPreviewResult {
+  officialUpdate?: OfficialUpdatePreview | null;
   detectedFormat: ImportFormat;
   suggestedBankName: string | null;
   totalParsed: number;
@@ -380,6 +393,7 @@ export interface ImportCommitInput {
   officialVersion?: number;
   officialContentSha256?: string;
   removeObsoleteOfficial?: boolean;
+  expectedOfficialCheckpoint?: string;
   expectedQuestionCount?: number;
   newBankName?: string;
   description?: string;
@@ -445,7 +459,7 @@ export interface PracticeFilter {
   limit?: number;
   customQuestionIds?: string[];
   extraNewCount?: number;
-  advanceReviewTomorrow?: boolean;
+  dailyKind?: "study" | "review";
 }
 
 export interface StartPracticeInput {
@@ -476,6 +490,8 @@ export interface PracticeSessionSlot {
 
 export interface PracticeSessionDetail {
   studyDay?: string;
+  /** 本轮暂时移出队列的草稿，恢复题位时原样取回。仅网页端本机保存。 */
+  suspendedSlots?: PracticeSessionSlot[];
   filter?: PracticeFilter;
   id: string;
   bankId: string;
@@ -522,7 +538,7 @@ export interface RateMemoryInput {
   enqueueRetry?: boolean;
   questionId: string;
   sourceMode: PracticeMode;
-  rating: 1 | 2 | 3;
+  rating: 1 | 3;
   overrideAsCorrect?: boolean;
   replaceLogId?: number | null;
 }

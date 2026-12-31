@@ -1,10 +1,9 @@
 use super::{
     active_owner_space_id, days_until_exam_date, generate_id, load_bank_daily_study_plan,
-    load_practice_slots, load_questions_by_ids_ordered, now_shanghai, review_day_cutoff,
-    select_question_ids_for_mode, Database, PracticeFilter, PracticeMode, PracticeResult,
-    PracticeSessionDetail, StartPracticeInput,
+    load_practice_slots, load_questions_by_ids_ordered, now_shanghai, select_question_ids_for_mode,
+    DailyKind, Database, PracticeMode, PracticeResult, PracticeSessionDetail, PracticeSessionSlot,
+    StartPracticeInput,
 };
-use chrono::{DateTime, FixedOffset};
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::HashSet;
 
@@ -159,32 +158,66 @@ pub async fn start_or_resume_practice_session(
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|e| format!("读取题库失败：{e}"))?;
-        let filter = input.filter.unwrap_or_default();
-        let filter_json = serde_json::to_string(&filter).map_err(|e| e.to_string())?;
         let daily = mode == PracticeMode::Ebbinghaus;
         let dynamic = matches!(mode, PracticeMode::Wrong | PracticeMode::Favorite);
+        let mut filter = input.filter.unwrap_or_default();
+        if daily {
+            match filter.daily_kind {
+                None => return Err("请选择学习或复习".into()),
+                Some(DailyKind::Review) => filter.extra_new_count = None,
+                Some(DailyKind::Study) => filter.extra_new_count = filter.extra_new_count.filter(|n| *n > 0),
+            }
+        }
+        let days_left = days_until_exam_date(target_exam_date.as_deref(), now);
+        if mode == PracticeMode::Memorize {
+            let ids = select_question_ids_for_mode(tx, &bank_id, mode, &filter, None)?;
+            if ids.is_empty() {
+                return Err("当前范围没有可预习的题目".into());
+            }
+            let questions = load_questions_by_ids_ordered(tx, &ids, &timestamp)?;
+            let slots = ids.into_iter().map(|qid| PracticeSessionSlot {
+                id: qid.clone(), question_id: qid, is_retry: false, user_answer: None,
+                result: None, rated_value: None, can_override_correct: false, revealed: false,
+                review_log_id: None,
+            }).collect();
+            return Ok(PracticeSessionDetail {
+                id: generate_id("preview"), bank_id, bank_name, target_exam_date, mode,
+                shuffle_options: filter.shuffle_options.unwrap_or(default_shuffle),
+                filter, study_day: None, current_index: 0, current_slot_id: None, answered_count: 0,
+                correct_count: 0, unknown_count: 0, status: "preview".into(), resumed: false,
+                bank_unseen_count: 0, extra_batch_size: 0, questions, slots,
+            });
+        }
+        let kind = filter.daily_kind.map(DailyKind::as_str);
+        let filter_json = serde_json::to_string(&filter).map_err(|e| e.to_string())?;
         let requested = input.resume_session_id.as_deref();
         let saved: Option<(String, bool, Option<String>, Option<String>)> =
-            if input.force_new.unwrap_or(false) || (dynamic && requested.is_none()) {
+            if (!daily && input.force_new.unwrap_or(false)) || (dynamic && requested.is_none()) {
                 None
             } else {
                 tx.query_row(
                     "SELECT id, effective_shuffle_options, current_slot_id, filter_json
                      FROM qb_practice_sessions p
                      WHERE bank_id = ?1 AND mode = ?2 AND status = 'active' AND study_day IS NOT NULL
-                       AND (NOT ?3 OR study_day = ?4)
+                       AND (NOT ?3 OR (study_day = ?4 AND json_extract(filter_json, '$.dailyKind') = ?8))
                        AND CASE
                              WHEN ?5 IS NOT NULL THEN id = ?5
                              WHEN ?3 THEN 1
                              ELSE filter_json = ?6
                            END
                        AND p.owner_space_id = ?7
+                       AND (NOT ?9 OR json_extract(filter_json, '$.extraNewCount') > 0 OR EXISTS (
+                           SELECT 1 FROM qb_practice_slots t WHERE t.session_id = p.id AND t.retry_of IS NOT NULL
+                             AND t.position >= 0 AND t.result IS NULL
+                       ))
                        AND EXISTS (
                            SELECT 1 FROM qb_practice_slots s JOIN qb_questions q ON q.id = s.question_id
                            WHERE s.session_id = p.id AND q.owner_space_id = p.owner_space_id AND q.deleted_at IS NULL
+                             AND (NOT ?3 OR (s.result IS NULL AND s.position >= 0))
                        )
                      ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                    params![bank_id, mode.as_db_str(), daily, day, requested, filter_json, &space],
+                    params![bank_id, mode.as_db_str(), daily, day, requested, filter_json, &space, kind,
+                        daily && filter.extra_new_count.is_some_and(|n| n > 0)],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()
@@ -202,11 +235,15 @@ pub async fn start_or_resume_practice_session(
                 None,
             )
         });
-        let days_left = days_until_exam_date(target_exam_date.as_deref(), now);
+        let (plan, reviews) = load_bank_daily_study_plan(tx, &bank_id, days_left, now)?;
+        let plans = Some((&plan, &reviews));
 
         if !resumed {
+            if daily && plan.new_remaining > 0 && filter.extra_new_count.is_some() {
+                return Err("请先完成今日新题计划".into());
+            }
             let ids =
-                select_question_ids_for_mode(tx, &bank_id, mode, &filter, days_left, now)?;
+                select_question_ids_for_mode(tx, &bank_id, mode, &filter, plans)?;
             if ids.is_empty() {
                 return Err(match mode {
                     PracticeMode::Wrong => "暂无错题",
@@ -214,8 +251,8 @@ pub async fn start_or_resume_practice_session(
                     PracticeMode::Ebbinghaus if filter.extra_new_count.is_some() => {
                         "当前题库已没有更多未学新题"
                     }
-                    PracticeMode::Ebbinghaus if filter.advance_review_tomorrow.unwrap_or(false) => {
-                        "明日暂无待复习题目"
+                    PracticeMode::Ebbinghaus if filter.daily_kind == Some(DailyKind::Review) => {
+                        "今天没有到期的复习题"
                     }
                     PracticeMode::Ebbinghaus => "今天的学习任务已完成",
                     _ => "当前范围没有可练习的题目，请调整筛选条件",
@@ -225,8 +262,9 @@ pub async fn start_or_resume_practice_session(
             tx.execute(
                 "UPDATE qb_practice_sessions SET status = 'completed'
                  WHERE bank_id = ?1 AND mode = ?2 AND status = 'active'
-                   AND (?3 OR filter_json = ?4) AND owner_space_id = ?5",
-                params![bank_id, mode.as_db_str(), daily || dynamic, filter_json, &space],
+                   AND (CASE WHEN ?6 THEN json_extract(filter_json, '$.dailyKind') = ?7
+                        ELSE ?3 OR filter_json = ?4 END) AND owner_space_id = ?5",
+                params![bank_id, mode.as_db_str(), dynamic, filter_json, &space, daily, kind],
             )
             .map_err(|e| format!("归档上轮练习失败：{e}"))?;
             tx.execute(
@@ -248,61 +286,66 @@ pub async fn start_or_resume_practice_session(
             )
             .map_err(|e| format!("创建练习失败：{e}"))?;
             sync_queue(tx, &id, &ids)?;
-        } else if daily {
-            let mut saved_filter: PracticeFilter = saved_filter_raw
-                .as_deref()
+        } else {
+            filter = saved_filter_raw.as_deref()
                 .and_then(|raw| serde_json::from_str(raw).ok())
                 .unwrap_or_default();
-            let append_extra = filter.extra_new_count.filter(|n| *n > 0);
-            if saved_filter.extra_new_count.is_some() || append_extra.is_some() {
-                sync_extra_queue(tx, &id, &bank_id, now, append_extra)?;
-                if append_extra.is_some() && saved_filter.extra_new_count.is_none() {
-                    saved_filter.extra_new_count = append_extra;
-                    let merged_json =
-                        serde_json::to_string(&saved_filter).map_err(|e| e.to_string())?;
+            if daily {
+                // 加练期间调高目标，保留本轮作答和复测，只补齐新的计划差额。
+                if plan.new_remaining > 0 && filter.extra_new_count.take().is_some() {
                     tx.execute(
                         "UPDATE qb_practice_sessions SET filter_json = ?1 WHERE id = ?2",
-                        params![merged_json, id],
-                    )
-                    .map_err(|e| format!("更新加练会话标记失败：{e}"))?;
+                        params![serde_json::to_string(&filter).map_err(|e| e.to_string())?, id],
+                    ).map_err(|e| format!("更新学习目标失败：{e}"))?;
                 }
-            } else {
-                let ids = select_question_ids_for_mode(
-                    tx,
-                    &bank_id,
-                    mode,
-                    &saved_filter,
-                    days_left,
-                    now,
-                )?;
+                let mut remaining = filter.clone();
+                if let Some(batch) = filter.extra_new_count {
+                    let done = load_practice_slots(tx, &id)?.iter()
+                        .filter(|s| !s.is_retry && s.result.is_some()).count();
+                    remaining.extra_new_count = Some(batch.saturating_sub(done));
+                }
+                let ids = if remaining.extra_new_count == Some(0) {
+                    Vec::new()
+                } else {
+                    select_question_ids_for_mode(tx, &bank_id, mode, &remaining, plans)?
+                };
                 sync_queue(tx, &id, &ids)?;
             }
         }
 
         let slots = load_practice_slots(tx, &id)?;
         if slots.is_empty() || (daily && slots.iter().all(|s| s.result.is_some())) {
-            return Err("今天的学习任务已完成".into());
+            return Err(if filter.daily_kind == Some(DailyKind::Review) {
+                "今天没有到期的复习题"
+            } else {
+                "今天的学习任务已完成"
+            }.into());
         }
         let ids: Vec<_> = slots
             .iter()
             .filter(|s| !s.is_retry)
             .map(|s| s.question_id.clone())
             .collect();
-        let questions = load_questions_by_ids_ordered(tx, &ids, &timestamp)?;
+        let mut questions = load_questions_by_ids_ordered(tx, &ids, &timestamp)?;
+        if !reviews.adjusted.is_empty() {
+            for question in &mut questions {
+                reviews.project(&question.id, &mut question.state, now.date_naive());
+            }
+        }
         let current_index = slots
             .iter()
             .position(|s| Some(&s.id) == cursor.as_ref() && (!daily || s.result.is_none()))
             .or_else(|| slots.iter().position(|s| s.result.is_none()))
             .unwrap_or(0);
         let current_slot_id = Some(slots[current_index].id.clone());
-        let answered_count = slots.iter().filter(|s| s.result.is_some()).count();
+        let answered_count = slots.iter().filter(|s| !s.is_retry && s.result.is_some()).count();
         let correct_count = slots
             .iter()
-            .filter(|s| s.result == Some(PracticeResult::Correct))
+            .filter(|s| !s.is_retry && s.result == Some(PracticeResult::Correct))
             .count();
         let unknown_count = slots
             .iter()
-            .filter(|s| s.result == Some(PracticeResult::Unknown))
+            .filter(|s| !s.is_retry && s.result == Some(PracticeResult::Unknown))
             .count();
         tx.execute(
             "UPDATE qb_practice_sessions SET current_index = ?1, current_slot_id = ?2,
@@ -318,13 +361,13 @@ pub async fn start_or_resume_practice_session(
             ],
         )
         .map_err(|e| format!("保存继续练习位置失败：{e}"))?;
-        let plan = load_bank_daily_study_plan(tx, &bank_id, days_left, now)?;
         Ok(PracticeSessionDetail {
             id,
             bank_id,
             bank_name,
             target_exam_date,
             mode,
+            filter,
             study_day: Some(day),
             shuffle_options,
             current_index,
@@ -350,13 +393,10 @@ fn sync_queue(tx: &Transaction<'_>, session: &str, planned: &[String]) -> Result
     let mut retained = HashSet::new();
     let mut position = 0;
     for slot in slots.iter().filter(|s| !s.is_retry) {
-        if slot.result.is_none()
-            && slot.user_answer.is_none()
-            && !slot.revealed
-            && !wanted.contains(&slot.question_id)
-        {
+        if slot.result.is_none() && !wanted.contains(&slot.question_id) {
+            // 暂停已不在当前计划内的题位，日内重新入选时恢复草稿。
             tx.execute(
-                "DELETE FROM qb_practice_slots WHERE session_id = ?1 AND slot_id = ?2",
+                "UPDATE qb_practice_slots SET position = -1 WHERE session_id = ?1 AND slot_id = ?2",
                 params![session, slot.id],
             )
             .map_err(|e| format!("调整今日计划失败：{e}"))?;
@@ -368,7 +408,8 @@ fn sync_queue(tx: &Transaction<'_>, session: &str, planned: &[String]) -> Result
     let mut insert = tx
         .prepare(
             "INSERT INTO qb_practice_slots (session_id, slot_id, question_id, position)
-         VALUES (?1, ?2, ?2, ?3)",
+         VALUES (?1, ?2, ?2, ?3)
+         ON CONFLICT(session_id, slot_id) DO UPDATE SET position = excluded.position",
         )
         .map_err(|e| format!("准备保存练习题目失败：{e}"))?;
     let mut order = slots
@@ -395,121 +436,6 @@ fn sync_queue(tx: &Transaction<'_>, session: &str, planned: &[String]) -> Result
                 .execute(params![index as i64, session, slot])
                 .map_err(|e| e.to_string())?;
         }
-    }
-    Ok(())
-}
-
-/// 恢复顺序加练会话时保留尚未作答的本批未学题，仅剔除已在其他模式刷完且未到期的题目，并按需追加新一批。
-fn sync_extra_queue(
-    tx: &Transaction<'_>,
-    session: &str,
-    bank_id: &str,
-    now: DateTime<FixedOffset>,
-    append_extra_count: Option<usize>,
-) -> Result<(), String> {
-    let slots = load_practice_slots(tx, session)?;
-    let cutoff = review_day_cutoff(now);
-    let due_ids: Vec<String> = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT q.id
-                 FROM qb_questions q
-                 JOIN qb_question_states s ON s.question_id = q.id
-                 WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND s.srs_due_at IS NOT NULL AND julianday(s.srs_due_at) < julianday(?2)
-                 ORDER BY julianday(s.srs_due_at) ASC, q.order_in_bank ASC, q.id ASC",
-            )
-            .map_err(|e| format!("查询待复习题目失败：{e}"))?;
-        let collected = stmt
-            .query_map(params![bank_id, cutoff], |row| row.get(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
-            .map_err(|e| format!("读取待复习题目失败：{e}"))?;
-        collected
-    };
-    let unseen_ids: Vec<String> = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT q.id
-                 FROM qb_questions q
-                 LEFT JOIN qb_question_states s ON s.question_id = q.id
-                 WHERE q.bank_id = ?1 AND q.deleted_at IS NULL AND COALESCE(s.attempts_count, 0) = 0
-                 ORDER BY q.order_in_bank ASC, q.id ASC",
-            )
-            .map_err(|e| format!("查询未学新题失败：{e}"))?;
-        let collected = stmt
-            .query_map([bank_id], |row| row.get(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
-            .map_err(|e| format!("读取未学新题失败：{e}"))?;
-        collected
-    };
-    let due_set: HashSet<&String> = due_ids.iter().collect();
-    let unseen_set: HashSet<&String> = unseen_ids.iter().collect();
-
-    let mut retained: HashSet<String> = HashSet::new();
-    let mut order: Vec<String> = Vec::new();
-    for slot in slots.iter().filter(|s| !s.is_retry) {
-        let untouched = slot.result.is_none() && slot.user_answer.is_none() && !slot.revealed;
-        if untouched
-            && !due_set.contains(&slot.question_id)
-            && !unseen_set.contains(&slot.question_id)
-        {
-            tx.execute(
-                "DELETE FROM qb_practice_slots WHERE session_id = ?1 AND slot_id = ?2",
-                params![session, slot.id],
-            )
-            .map_err(|e| format!("同步加练题单失败：{e}"))?;
-        } else {
-            retained.insert(slot.question_id.clone());
-            order.push(slot.id.clone());
-        }
-    }
-
-    let mut to_append: Vec<String> = Vec::new();
-    for due in &due_ids {
-        if !retained.contains(due) {
-            retained.insert(due.clone());
-            to_append.push(due.clone());
-        }
-    }
-    if let Some(extra_count) = append_extra_count {
-        let mut added = 0usize;
-        for qid in &unseen_ids {
-            if added >= extra_count {
-                break;
-            }
-            if retained.insert(qid.clone()) {
-                to_append.push(qid.clone());
-                added += 1;
-            }
-        }
-    }
-
-    if !to_append.is_empty() {
-        let mut insert = tx
-            .prepare(
-                "INSERT INTO qb_practice_slots (session_id, slot_id, question_id, position)
-                 VALUES (?1, ?2, ?2, ?3)",
-            )
-            .map_err(|e| format!("准备追加加练题目失败：{e}"))?;
-        let mut pos = order.len() as i64;
-        for qid in &to_append {
-            insert
-                .execute(params![session, qid, pos])
-                .map_err(|e| format!("追加加练题目失败：{e}"))?;
-            order.push(qid.clone());
-            pos += 1;
-        }
-    }
-
-    order.extend(slots.iter().filter(|s| s.is_retry).map(|s| s.id.clone()));
-    let mut reorder = tx
-        .prepare(
-            "UPDATE qb_practice_slots SET position = ?1 WHERE session_id = ?2 AND slot_id = ?3 AND position != ?1",
-        )
-        .map_err(|e| e.to_string())?;
-    for (index, slot_id) in order.iter().enumerate() {
-        reorder
-            .execute(params![index as i64, session, slot_id])
-            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

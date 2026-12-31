@@ -46,6 +46,12 @@ fn normalize_question(q: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn normalize_event_type(event: &mut Value) {
+    if matches!(event["eventType"].as_str(), Some("memory_rate" | "attempt")) {
+        event["eventType"] = json!("answer");
+    }
+}
+
 /// 旧 Web v1 用嵌套的答案、学习状态和模拟考；统一成原生 v1 的扁平记录。
 pub(super) fn normalize_backup(bundle: &mut CloudSyncBundle) -> Result<(), String> {
     let inline_states = bundle.question_states.is_empty();
@@ -59,9 +65,7 @@ pub(super) fn normalize_backup(bundle: &mut CloudSyncBundle) -> Result<(), Strin
         }
     }
     for event in &mut bundle.learning_events {
-        if event["eventType"] == "memory_rate" {
-            event["eventType"] = json!("answer");
-        }
+        normalize_event_type(event);
     }
     for exam in &mut bundle.exam_sessions {
         if !exam["summary"].is_object() {
@@ -616,10 +620,6 @@ pub fn apply_restore_bundle_with_options_on_tx(
             ],
         )
         .map_err(|e| format!("恢复题目记忆状态失败：{}", e))?;
-    }
-
-    if !bundle.question_states.is_empty() {
-        crate::features::question_bank::repository::study_history::migrate_first_reviews(tx, &space)?;
     }
 
     // 4. 恢复课表副本（标记 origin = 'cloud_replica'，新设备无需教务登录立即可看）

@@ -399,7 +399,7 @@ export function SyncSettingsPage({
                 {toggle("cloudSyncEnabled", "开启云端同步", "只对当前账号和设备生效。关闭后保留已有备份。")}
                 {toggle("autoNightlySync", "夜间自动同步改动",
                   snapshot.autoSyncWindowLabel + "，有改动时每天最多自动上传一次。")}
-                {toggle("autoProgressSync", "自动同步学习进度", prefs.questionBank
+                {toggle("autoProgressSync", "自动上传学习进度", prefs.questionBank
                   ? "有新答题记录时，至少间隔 10 分钟上传，使用独立额度。" : "请先开启题库与学习进度同步。")}
               </section>
               <section className="sync-card">
@@ -409,7 +409,7 @@ export function SyncSettingsPage({
                     <p className="sync-card__desc">开启云端同步后，倒计时随普通改动一起上传。</p>
                   </div>
                 </div>
-                {toggle("questionBank", "题库与学习进度", "包括收藏、笔记、错题、复习计划和模拟考试。")}
+                {toggle("questionBank", "题库与学习进度", "同步收藏、笔记、错题和模拟考试。登录或回到前台时接收已同步题库的学习进度。")}
                 {toggle("preferences", "个性化设置", "同步导航栏的功能入口与顺序。主题仅保存在本机。")}
               </section>
               {!isWeb && (caps.schedule || caps.exams || caps.tasks || caps.electricity || caps.librarySeat) && (

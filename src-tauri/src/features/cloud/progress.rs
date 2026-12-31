@@ -82,26 +82,6 @@ fn insert_remote_events(
             .as_str()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| "学习事件缺少 eventId".to_string())?;
-        let bank_id = event["bankId"]
-            .as_str()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| "学习事件缺少 bankId".to_string())?;
-        let question_id = event["questionId"]
-            .as_str()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| "学习事件缺少 questionId".to_string())?;
-        let event_type = match event["eventType"].as_str() {
-            Some("answer" | "attempt") => "answer",
-            Some("revoke") => "revoke",
-            Some("favorite_set") => "favorite_set",
-            Some("wrong_dismiss") => "wrong_dismiss",
-            Some("bank_progress_reset") => "bank_progress_reset",
-            _ => return Err("学习事件类型不受支持".to_string()),
-        };
-        let occurred_at = event["occurredAt"]
-            .as_str()
-            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
-            .ok_or_else(|| "学习事件时间格式无效".to_string())?;
         conn.execute(
             "INSERT INTO qb_learning_events (
                  event_id, owner_space_id, device_id, bank_id, question_id,
@@ -113,15 +93,15 @@ fn insert_remote_events(
                 event_id,
                 &space,
                 event["deviceId"].as_str().unwrap_or("cloud"),
-                bank_id,
-                question_id,
-                event_type,
+                event["bankId"].as_str(),
+                event["questionId"].as_str(),
+                event["eventType"].as_str(),
                 event["targetEventId"].as_str(),
                 event["sourceMode"].as_str(),
                 event["rating"].as_i64(),
                 event["result"].as_str(),
                 event["boolValue"].as_bool().map(|value| if value { 1i64 } else { 0i64 }),
-                occurred_at,
+                event["occurredAt"].as_str(),
                 &remote_batch,
             ],
         )
@@ -256,12 +236,26 @@ async fn download_and_decode_progress_entry(
     let encoded = downloaded["payloadGzipBase64"]
         .as_str()
         .ok_or_else(|| CoreApiError::internal("云端学习事件包为空"))?;
-    let payload = decode_progress_payload(encoded, Some(hash))?;
+    let mut payload = decode_progress_payload(encoded, Some(hash))?;
     if payload["kind"] != "progress_events"
         || payload["schoolId"] != school_id
-        || !payload["events"].is_array()
+        || payload.get("schemaVersion").is_some_and(|v| v != 1)
     {
-        return Err(CoreApiError::internal("学习事件包格式或学校不匹配"));
+        return Err(CoreApiError::internal("学习事件包格式、版本或学校不匹配"));
+    }
+    // 预览、恢复与直接接收进度共用校验，避免预览通过后才发现无法写入。
+    let events = payload["events"].as_array_mut()
+        .ok_or_else(|| CoreApiError::internal("云端学习进度列表无效"))?;
+    for event in events {
+        super::restore::normalize_event_type(event);
+        if !["eventId", "bankId", "questionId"].iter()
+            .all(|key| event[*key].as_str().is_some_and(|s| !s.trim().is_empty()))
+            || !matches!(event["eventType"].as_str(),
+                Some("answer" | "revoke" | "favorite_set" | "wrong_dismiss" | "bank_progress_reset"))
+            || !event["occurredAt"].as_str().is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        {
+            return Err(CoreApiError::internal("云端学习进度记录无效"));
+        }
     }
     Ok((version, batch_id, payload))
 }
@@ -370,8 +364,12 @@ pub async fn pull_remote_progress(
     school_id: &str,
     owner_space_id: &str,
     base_version: u64,
+    expected_version: u64,
 ) -> Result<u64, CoreApiError> {
     let payloads = fetch_progress(client, cfg, secret, school_id, base_version).await?;
+    if payloads.last().map_or(base_version, |p| p.0) != expected_version {
+        return Err(CoreApiError::internal("云端学习进度已变化，请刷新后重试"));
+    }
     let Some(next_version) = payloads.last().map(|p| p.0) else {
         return Ok(base_version);
     };
@@ -382,6 +380,13 @@ pub async fn pull_remote_progress(
         .write_tx(move |tx| {
             if active_owner_space_id(tx)? != space {
                 return Err("同步期间账号已切换".to_string());
+            }
+            let version: i64 = tx.query_row(
+                "SELECT cloud_version FROM sync_state WHERE owner_space_id=?1",
+                [&space], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if version.max(0) as u64 != base_version {
+                return Err("下载期间本机同步版本已变化，请重试".into());
             }
             let mut index = super::delta::load(tx, &space)?;
             let mut applied = HashSet::new();
@@ -395,7 +400,9 @@ pub async fn pull_remote_progress(
             if !applied.is_empty() {
                 replay_states_on_conn(tx)?;
             }
-            if let Some(index) = &index {
+            if let Some(index) = &mut index {
+                let confirmed: Vec<_> = applied.into_iter().collect();
+                super::packager::remember_progress_states(tx, &space, index, &confirmed)?;
                 super::delta::save(tx, &space, index)?;
             }
             super::delta::clear_confirmed_progress(tx, &space)?;

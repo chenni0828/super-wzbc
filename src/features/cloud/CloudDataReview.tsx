@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronUp, CloudDownload, X } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import { formatShanghaiDateTime } from "../../shared/time";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { SelectField } from "../../shared/SelectField";
 import type {
@@ -51,7 +52,10 @@ const FIELD_LABELS: Record<string, string> = {
   name: "名称",
   description: "简介",
   questionCount: "题目数量",
-  questionsHash: "题目内容摘要",
+  officialVersion: "题库版本",
+  answeredCount: "已答题数",
+  favoriteCount: "收藏题数",
+  noteCount: "有笔记的题数",
   learningEventCount: "学习记录数",
   examCount: "模拟考场数",
   title: "标题",
@@ -116,7 +120,20 @@ const ACCOUNT_DIFFERENT_SINGLE_CHOICE_OPTIONS = [
   { value: "use_remote", label: "采用云端" },
 ];
 
+function isReviewConflict(item: LoginReviewItem) {
+  return item.status === "different" || Boolean(item.sameOfficialSource);
+}
+
 export function guestDecisionOptions(item: LoginReviewItem, hasRemote = false) {
+  if (item.remoteEntityId && hasRemote && item.remoteHash) {
+    return UNIFIED_GUEST_CONFLICT_OPTIONS.filter((option) => option.value !== "keep_local");
+  }
+  if (item.sameOfficialSource && item.status === "local_only") {
+    return [
+      { value: "skip", label: "暂不认领" },
+      { value: "keep_local", label: "迁入为独立副本" },
+    ];
+  }
   if (hasRemote && item.status === "different" && item.remoteHash) {
     return item.category === "navigation_layout"
       ? UNIFIED_GUEST_SINGLE_CONFLICT_OPTIONS
@@ -129,6 +146,13 @@ export function guestDecisionOptions(item: LoginReviewItem, hasRemote = false) {
 }
 
 function accountDecisionOptions(item: LoginReviewItem) {
+  if (item.remoteEntityId) {
+    return [
+      { value: "skip", label: "暂不处理" },
+      { value: "use_remote", label: "用云端替换本机" },
+      { value: "keep_both", label: "保留双份" },
+    ];
+  }
   if (item.status === "local_only") return ACCOUNT_LOCAL_ONLY_OPTIONS;
   if (item.status === "remote_only") return ACCOUNT_REMOTE_ONLY_OPTIONS;
   if (item.category === "navigation_layout") {
@@ -150,8 +174,7 @@ function pretty(value: unknown): string {
 }
 
 function formatTime(value: string | null): string {
-  if (!value) return "时间未知";
-  return value.replace("T", " ").slice(0, 19);
+  return formatShanghaiDateTime(value) ?? "时间未知";
 }
 
 function hasSummaryData(summary: CloudSpaceDataSummary | null | undefined): boolean {
@@ -197,7 +220,9 @@ function computePresetChoices(
 ): Record<string, string> {
   const next: Record<string, string> = {};
   for (const item of items) {
-    if (preset === "migrate_all") {
+    if (item.sameOfficialSource && preset !== "use_remote_all") {
+      next[item.itemId] = "skip";
+    } else if (preset === "migrate_all") {
       if (item.sourceSpace === "local") {
         next[item.itemId] =
           item.status === "different" && item.category !== "navigation_layout"
@@ -217,7 +242,7 @@ function computePresetChoices(
     } else if (preset === "keep_local_all") {
       if (item.status === "remote_only") {
         next[item.itemId] = "skip";
-      } else if (item.sourceSpace === "local" && item.status === "different" && !hasRemote) {
+      } else if (item.sourceSpace === "local" && item.status === "different" && (!hasRemote || !item.remoteHash)) {
         next[item.itemId] = item.category === "navigation_layout" ? "keep_local" : "keep_both";
       } else {
         next[item.itemId] = "keep_local";
@@ -233,6 +258,7 @@ function resolveBatchValueForItem(
   hasRemote: boolean
 ): string {
   const allowed = new Set(optionsForItem(item, hasRemote).map((opt) => opt.value));
+  if (item.sameOfficialSource && action === "keep_local") return "skip";
   if (allowed.has(action)) return action;
   if (action === "keep_both") {
     if (allowed.has("keep_local")) return "keep_local";
@@ -271,6 +297,7 @@ export function LoginReviewDialog({
   const [choices, setChoices] = useState<Record<string, string>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [clearGuestAfterApply, setClearGuestAfterApply] = useState(false);
+  const [replaceConfirmed, setReplaceConfirmed] = useState(false);
 
   const groupedItems = useMemo(() => {
     if (!preview) return [];
@@ -286,17 +313,17 @@ export function LoginReviewDialog({
       const items = preview.items
         .filter((item) => def.categories.includes(item.category))
         .sort((a, b) => {
-          const rank = (s: string) => (s === "different" ? 0 : s === "local_only" ? 1 : 2);
-          return rank(a.status) - rank(b.status);
+          const rank = (item: LoginReviewItem) => isReviewConflict(item) ? 0 : item.status === "local_only" ? 1 : 2;
+          return rank(a) - rank(b);
         });
       if (!items.length) continue;
       groups.push({
         id: def.id,
         label: def.label,
         items,
-        conflictCount: items.filter((item) => item.status === "different").length,
-        localOnlyCount: items.filter((item) => item.status === "local_only").length,
-        remoteOnlyCount: items.filter((item) => item.status === "remote_only").length,
+        conflictCount: items.filter(isReviewConflict).length,
+        localOnlyCount: items.filter((item) => !isReviewConflict(item) && item.status === "local_only").length,
+        remoteOnlyCount: items.filter((item) => !isReviewConflict(item) && item.status === "remote_only").length,
       });
     }
     return groups;
@@ -308,10 +335,11 @@ export function LoginReviewDialog({
     setPreset(initialPreset);
     setChoices(computePresetChoices(preview.items, initialPreset, hasRemote));
     setClearGuestAfterApply(false);
+    setReplaceConfirmed(false);
     const expanded: Record<string, boolean> = {};
     for (const def of MODULE_GROUPS) {
       const hasConflict = preview.items.some(
-        (item) => def.categories.includes(item.category) && item.status === "different"
+        (item) => def.categories.includes(item.category) && isReviewConflict(item)
       );
       if (hasConflict) expanded[def.id] = true;
     }
@@ -320,13 +348,26 @@ export function LoginReviewDialog({
 
   if (!preview) return null;
 
-  const conflictItems = preview.items.filter((item) => item.status === "different");
+  const conflictItems = preview.items.filter(isReviewConflict);
+  const hasSeparateBanks = conflictItems.some((item) => item.sameOfficialSource);
+  const replacingBanks = conflictItems.filter((item) =>
+    item.sourceSpace === "account" && item.remoteEntityId && choices[item.itemId] === "use_remote"
+  );
   const unresolvedConflictCount = conflictItems.filter(
     (item) => (choices[item.itemId] ?? "skip") === "skip"
   ).length;
   const activeDecisionCount = preview.items.filter(
     (item) => (choices[item.itemId] ?? "skip") !== "skip"
   ).length;
+  const canClearGuest = hasRemote && hasGuest && preset === "use_remote_all" && activeDecisionCount > 0 &&
+    preview.items.every((item) => choices[item.itemId] === (item.remoteHash ? "use_remote" : "skip"));
+  const clearGuest = canClearGuest && clearGuestAfterApply;
+
+  const enterCustom = () => {
+    setPreset("custom");
+    setClearGuestAfterApply(false);
+    setReplaceConfirmed(false);
+  };
 
   const buildConflictExpandedMap = () => {
     const expanded: Record<string, boolean> = {};
@@ -338,6 +379,7 @@ export function LoginReviewDialog({
 
   const selectPreset = (nextPreset: MacroPresetId) => {
     setPreset(nextPreset);
+    setReplaceConfirmed(false);
     if (nextPreset !== "use_remote_all") {
       setClearGuestAfterApply(false);
     }
@@ -355,11 +397,11 @@ export function LoginReviewDialog({
       return;
     }
     setChoices(computePresetChoices(preview.items, nextPreset, hasRemote));
-    setExpandedGroups(nextPreset === "smart_merge" ? buildConflictExpandedMap() : {});
+    setExpandedGroups(nextPreset === "smart_merge" || hasSeparateBanks ? buildConflictExpandedMap() : {});
   };
 
   const applyConflictBatch = (resolution: "keep_local" | "use_remote" | "keep_both") => {
-    setPreset("custom");
+    enterCustom();
     setChoices((prev) => {
       const next = { ...prev };
       for (const item of conflictItems) {
@@ -373,7 +415,7 @@ export function LoginReviewDialog({
     groupItems: readonly LoginReviewItem[],
     action: "keep_local" | "use_remote" | "keep_both" | "skip"
   ) => {
-    setPreset("custom");
+    enterCustom();
     setChoices((prev) => {
       const next = { ...prev };
       for (const item of groupItems) {
@@ -407,12 +449,12 @@ export function LoginReviewDialog({
     ? "正在应用…"
     : !preview.items.length
       ? "确认版本"
-      : preset === "migrate_all" && !hasRemote
-        ? `迁入全部数据（${activeDecisionCount} 项）`
+      : activeDecisionCount === 0
+        ? "暂不处理并关闭"
         : preset === "use_remote_all" && hasRemote
           ? "以云端为准并应用"
-          : activeDecisionCount === 0 && !clearGuestAfterApply
-            ? "暂不迁移并关闭"
+          : preset === "migrate_all" && !hasRemote && !hasSeparateBanks
+            ? `迁入全部数据（${activeDecisionCount} 项）`
             : `应用当前方案（${activeDecisionCount} 项）`;
 
   return (
@@ -458,7 +500,7 @@ export function LoginReviewDialog({
           {hasRemote && preview.remoteSummary && (
             <div className="cloud-review-summary-box">
               <span className="cloud-review-summary-box__label tabular">
-                云端账号备份 · v{preview.remoteHeadVersion}
+                云端账号备份
               </span>
               <span className="cloud-review-summary-box__text tabular">
                 {summaryText(preview.remoteSummary)}
@@ -489,9 +531,11 @@ export function LoginReviewDialog({
                   data-testid="review-preset-migrate-all"
                   onClick={() => selectPreset("migrate_all")}
                 >
-                  <span className="cloud-mode-choice__title">全部迁入当前账号（推荐）</span>
+                  <span className="cloud-mode-choice__title">
+                    {hasSeparateBanks ? "迁入其他数据" : "全部迁入当前账号（推荐）"}
+                  </span>
                   <span className="cloud-mode-choice__desc">
-                    一键将游客空间的题库进度、课表、待办、倒计时与偏好带入当前账号，无需逐条勾选。
+                    {hasSeparateBanks ? "同源题库暂不迁入，请单独选择。" : "将游客空间的题库进度、课表、待办、倒计时与偏好带入当前账号。"}
                   </span>
                 </button>
                 <button
@@ -552,11 +596,11 @@ export function LoginReviewDialog({
                   onClick={() => selectPreset("keep_local_all")}
                 >
                   <span className="cloud-mode-choice__title">
-                    {hasGuest ? "全部以本机游客数据为准" : "保留当前本机数据"}
+                    {hasGuest ? "优先保留本机数据" : "保留当前本机数据"}
                   </span>
                   <span className="cloud-mode-choice__desc">
                     {hasGuest
-                      ? "迁入全部游客数据到当前账号，暂不拉取云端独有数据。"
+                      ? "迁入游客数据，同源题库先跳过，暂不下载云端独有数据。"
                       : "保留本机已有内容，暂不覆盖或下载云端独有数据。"}
                   </span>
                 </button>
@@ -565,8 +609,20 @@ export function LoginReviewDialog({
           </div>
         )}
 
+        {hasSeparateBanks && (
+          <p className="shared-modal__subtitle">
+            同一官方题库的不同副本各有独立的学习进度。默认跳过这些副本，选择保留双份可分别继续学习。
+          </p>
+        )}
+        {replacingBanks.length > 0 && (
+          <label className="cloud-confirm-check">
+            <input type="checkbox" checked={replaceConfirmed} disabled={busy}
+              onChange={(event) => setReplaceConfirmed(event.target.checked)} />
+            <span>确认用云端替换本机的 {replacingBanks.length} 份题库，本机副本独有的学习进度将丢失</span>
+          </label>
+        )}
         {/* 选择「全部以云端为准」时提供默认不勾选的清空游客空间选项 */}
-        {hasRemote && hasGuest && preset === "use_remote_all" && (
+        {canClearGuest && (
           <label className="cloud-confirm-check" data-testid="review-clear-guest-option">
             <input
               type="checkbox"
@@ -704,6 +760,7 @@ export function LoginReviewDialog({
                     <div className="cloud-review-group__body">
                       {group.items.map((item) => {
                         const isGuestItem = item.sourceSpace === "local";
+                        const comparingCloud = hasRemote && Boolean(item.remoteHash);
                         return (
                           <div key={item.itemId} className="cloud-review-item">
                             <div className="cloud-review-item__head">
@@ -713,13 +770,13 @@ export function LoginReviewDialog({
                                 </span>
                                 <span className="cloud-review-item__sub tabular">
                                   {CATEGORY_LABELS[item.category] ?? item.category} ·{" "}
-                                  {isGuestItem && item.status === "local_only"
+                                  {item.sameOfficialSource ? "同一官方题库的不同副本" : isGuestItem && item.status === "local_only"
                                     ? "本机游客独有"
                                     : STATUS_LABELS[item.status] ?? item.status}
                                   {item.localUpdatedAt &&
                                     ` · ${isGuestItem ? "游客" : "本机"} ${formatTime(item.localUpdatedAt)}`}
                                   {item.remoteUpdatedAt &&
-                                    ` · ${hasRemote ? "云端" : "账号"} ${formatTime(item.remoteUpdatedAt)}`}
+                                    ` · ${comparingCloud ? "云端" : "账号"} ${formatTime(item.remoteUpdatedAt)}`}
                                 </span>
                               </div>
                               <div className="cloud-review-item__select">
@@ -728,7 +785,7 @@ export function LoginReviewDialog({
                                   value={choices[item.itemId] ?? "skip"}
                                   options={optionsForItem(item, hasRemote)}
                                   onChange={(nextValue) => {
-                                    setPreset("custom");
+                                    enterCustom();
                                     setChoices((current) => ({
                                       ...current,
                                       [item.itemId]: nextValue,
@@ -756,7 +813,7 @@ export function LoginReviewDialog({
                                 </div>
                                 <div className="cloud-compare-box">
                                   <span className="cloud-compare-box__label">
-                                    {hasRemote ? "云端备份内容" : "当前账号内容"}
+                                    {comparingCloud ? "云端备份内容" : "当前账号内容"}
                                   </span>
                                   <pre className="cloud-compare-box__content">
                                     {item.fields
@@ -788,14 +845,10 @@ export function LoginReviewDialog({
         <button
           type="button"
           className="btn-primary"
-          disabled={busy}
+          disabled={busy || (replacingBanks.length > 0 && !replaceConfirmed)}
           data-testid="cloud-review-apply-btn"
           onClick={() => {
-            if (
-              preview.items.length > 0 &&
-              activeDecisionCount === 0 &&
-              !clearGuestAfterApply
-            ) {
+            if (preview.items.length > 0 && activeDecisionCount === 0) {
               onClose();
               return;
             }
@@ -804,7 +857,7 @@ export function LoginReviewDialog({
                 itemId: item.itemId,
                 resolution: choices[item.itemId] ?? "skip",
               })),
-              { clearGuestAfterApply }
+              { clearGuestAfterApply: clearGuest }
             );
           }}
         >
@@ -839,8 +892,7 @@ export function CloudRestorePromptDialog({
       <div className="cloud-modal-inner" data-testid="cloud-restore-prompt-dialog">
         <h2 className="cloud-modal-title">发现云端已有备份</h2>
         <p className="cloud-modal-desc tabular">
-          检测到当前云账号已有最新恢复点（v{backup.version} · 更新于{" "}
-          {formatTime(backup.createdAt)}）。当前设备尚无数据，是否立即下载恢复到本机？恢复过程不占上传额度。
+          云端备份创建于 {formatTime(backup.createdAt)}。本机暂无数据，是否一并恢复备份和后续学习进度？恢复不占上传额度。
         </p>
         <div className="cloud-actions cloud-actions--end" style={{ marginTop: 14 }}>
           <button type="button" className="btn-secondary" disabled={busy} onClick={onClose}>

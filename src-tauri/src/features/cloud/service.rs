@@ -308,10 +308,11 @@ async fn read_local_overview_base(
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let pending_outbox = if include_pending_count && session.is_some() {
-                super::review::pending_count(conn, &space, &prefs)?
+            let (pending_outbox, sync_plan) = if include_pending_count && session.is_some() {
+                let (count, plan) = super::review::sync_plan(conn, &space, &prefs)?;
+                (count, Some(plan))
             } else {
-                0
+                (0, None)
             };
             let open_conflicts: i64 = conn
                 .query_row(
@@ -331,10 +332,12 @@ async fn read_local_overview_base(
                 sync_preferences: prefs,
                 local_cloud_version: local_version.max(0) as u64,
                 remote_cloud_version: None,
+                remote_updated_at: None,
                 quota: None,
                 backups: Vec::new(),
                 official_banks: Vec::new(),
                 pending_outbox_count: pending_outbox,
+                sync_plan,
                 open_conflict_count: open_conflicts.max(0) as usize,
             })
         })
@@ -442,9 +445,11 @@ async fn apply_verified_head(
     if recompute_pending {
         let space = space.clone();
         let prefs = overview.sync_preferences.clone();
-        overview.pending_outbox_count = state.db.read(move |conn| {
-            super::review::pending_count(conn, &space, &prefs)
+        let (count, plan) = state.db.read(move |conn| {
+            super::review::sync_plan(conn, &space, &prefs)
         }).await?;
+        overview.pending_outbox_count = count;
+        overview.sync_plan = Some(plan);
     }
     Ok(())
 }
@@ -452,12 +457,15 @@ async fn apply_verified_head(
 fn hydrate_overview_from_head(overview: &mut CloudStatusOverview, data: &Value) {
     if let Some(head) = data.get("head").filter(|v| v.is_object()) {
         overview.remote_cloud_version = head["headVersion"].as_u64();
+        overview.remote_updated_at = head["updatedAt"].as_str().map(str::to_owned);
         if let Some(arr) = head["backupRefs"].as_array() {
             overview.backups = arr
                 .iter()
                 .filter_map(|b| {
                     Some(BackupPointView {
                         backup_id: b["backupId"].as_str()?.to_string(),
+                        upload_kind: b["uploadKind"].as_str().map(str::to_owned),
+                        upload_bytes: b["uploadBytes"].as_u64(),
                         version: b["version"].as_u64().unwrap_or(0),
                         file_id: b["fileId"].as_str()?.to_string(),
                         content_sha256: b["contentSha256"].as_str().unwrap_or("").to_string(),
@@ -698,12 +706,25 @@ pub async fn login(state: &AppState, input: CloudLoginInput) -> ApiResponse<Clou
     drop(versions);
 
     let mut status_resp = get_status(state, false).await;
+    status_resp.message = "云账号登录成功".to_string();
     if let Some(ref mut overview) = status_resp.data {
         if let Err(e) = apply_verified_head(state, overview, &head_data, true).await {
             return ApiResponse::internal_error(e);
         }
+        if can_receive_progress(overview) && progress_ahead(overview) {
+            match receive_progress(state, &client, overview).await {
+                Ok(version) => {
+                    overview.local_cloud_version = version;
+                    if let Ok(fresh) = read_local_overview_base(state, true).await {
+                        overview.pending_outbox_count = fresh.pending_outbox_count;
+                        overview.sync_plan = fresh.sync_plan;
+                    }
+                    status_resp.message = "登录成功，已接收其他设备的学习进度".into();
+                }
+                Err(_) => status_resp.message = "登录成功，学习进度暂未接收，可在云服务重试".into(),
+            }
+        }
     }
-    status_resp.message = "云账号登录成功".to_string();
     status_resp
 }
 
@@ -866,10 +887,69 @@ fn skipped_sync(lane: &str, version: u64, message: &str) -> ApiResponse<CloudSyn
     }, message)
 }
 
+fn can_receive_progress(overview: &CloudStatusOverview) -> bool {
+    overview.configured && overview.session.is_some() && overview.local_cloud_version > 0
+        && overview.sync_preferences.cloud_sync_enabled && overview.sync_preferences.question_bank
+        && overview.open_conflict_count == 0
+}
+
+fn progress_ahead(overview: &CloudStatusOverview) -> bool {
+    overview.remote_cloud_version.is_some_and(|v| v > overview.local_cloud_version)
+        && overview.backups.iter().map(|b| b.version).max()
+            .is_some_and(|v| v > 0 && v <= overview.local_cloud_version)
+}
+
+async fn receive_progress(
+    state: &AppState, client: &CloudHttpClient, overview: &CloudStatusOverview,
+) -> Result<u64, CoreApiError> {
+    let secret = load_session_secret(state).ok_or_else(|| CoreApiError::internal("请重新登录"))?;
+    pull_remote_progress(
+        state, client, &overview.runtime_config, &secret, &active_school_manifest().school_id,
+        &overview.active_owner_space_id, overview.local_cloud_version,
+        overview.remote_cloud_version.ok_or_else(|| CoreApiError::internal("无法确认云端版本"))?,
+    ).await
+}
+
+// 启动和回到前台只合并连续的进度批次，绝不发起上传或替换题库。
+async fn pull_progress_only(state: &AppState) -> ApiResponse<CloudSyncResult> {
+    let local = match read_local_overview_base(state, false).await {
+        Ok(value) => value,
+        Err(e) => return ApiResponse::internal_error(e),
+    };
+    if !can_receive_progress(&local) {
+        return skipped_sync("pull_progress", local.local_cloud_version, "未开启进度同步或需先核对差异");
+    }
+    let client = match CloudHttpClient::new() {
+        Ok(client) => client,
+        Err(error) => return ApiResponse::internal_error(error),
+    };
+    let status = read_sync_overview_with_client(state, &client).await;
+    let Some(overview) = status.data else {
+        return ApiResponse::err(status.code, status.message);
+    };
+    if !progress_ahead(&overview) {
+        if overview.remote_cloud_version.is_some_and(|v| v != overview.local_cloud_version) {
+            return ApiResponse::err(ApiCode::VersionConflict, "云端备份已变化，请先核对差异");
+        }
+        return skipped_sync("pull_progress", overview.local_cloud_version, "学习进度已是最新");
+    }
+    match receive_progress(state, &client, &overview).await {
+        Ok(version) => ApiResponse::ok(CloudSyncResult {
+            lane: "pull_progress".into(), skipped: false, head_version: version,
+            content_sha256: String::new(), byte_length: 0, sensitive_warnings: Vec::new(),
+            synced_at: now_iso_shanghai(),
+        }, "已接收其他设备的学习进度，未消耗上传额度"),
+        Err(error) => ApiResponse::err(error.code, error.message),
+    }
+}
+
 pub async fn sync_now(
     state: &AppState,
     input: CloudSyncNowInput,
 ) -> ApiResponse<CloudSyncResult> {
+    if input.lane == "pull_progress" {
+        return pull_progress_only(state).await;
+    }
     submit_changes(state, input, false, None).await
 }
 
@@ -1101,6 +1181,9 @@ async fn submit_changes(
     if initial && (automatic || clear.is_some() || lane == "progress_events") {
         return ApiResponse::validation_error("请先手动完成首次全量上传");
     }
+    if initial && !super::packager::has_upload_content(&payload_val) {
+        return ApiResponse::validation_error("当前同步范围内没有可上传的数据，请先迁入游客数据或添加内容");
+    }
     if initial && remote_head_version > 0 && !prefs.question_bank {
         return ApiResponse::validation_error("云端有早期学习进度，请开启题库同步后再合并");
     }
@@ -1134,6 +1217,7 @@ async fn submit_changes(
             &session.school_id,
             &space,
             effective_version,
+            remote_head_version,
         )
         .await
         {
@@ -1482,9 +1566,6 @@ async fn submit_changes(
                         return Err("账号已经切换，未应用旧回执".to_string());
                     }
                     ensure_sync_state_row(tx, &space_store)?;
-                    if let Some(index) = &next_index {
-                        delta::save(tx, &space_store, index)?;
-                    }
                     let now = now_iso_shanghai();
                     if lane_store == "full_backup" {
                         tx.execute(
@@ -1509,6 +1590,12 @@ async fn submit_changes(
                            AND event_id IN (SELECT value FROM json_each(?3))",
                         params![&batch_store, &space_store, json!(event_ids_store).to_string()],
                     ).map_err(|e| e.to_string())?;
+                    if let Some(index) = &mut next_index {
+                        if lane_store == "progress_events" {
+                            super::packager::remember_progress_states(tx, &space_store, index, &event_ids_store)?;
+                        }
+                        delta::save(tx, &space_store, index)?;
+                    }
                     delta::clear_confirmed_progress(tx, &space_store)?;
                     tx.execute("DELETE FROM sync_outbox WHERE owner_space_id = ?1 AND lane = ?2
                                 AND entity_type='snapshot' AND (batch_id = ?3 OR (?5 AND status IN ('pending','failed','sending') AND base_revision <= ?4))",
@@ -1826,11 +1913,15 @@ async fn download_backup_payload_with_client(
     Ok((b64, sha))
 }
 
-// 预览只缓存一个已经校验的压缩包，执行时仍以当前账号的最新清单为准。
+// 只缓存一次预览。执行前重新确认账号、恢复点与进度版本，避免重复下载已校验的批次。
 struct PreviewFile {
+    space: String,
     file_id: String,
     sha: String,
+    backup_version: u64,
+    effective_version: u64,
     encoded: String,
+    appended: Vec<Value>,
     expires: Instant,
 }
 
@@ -1853,25 +1944,45 @@ async fn verified_bundle_with_client(
     backup: &BackupPointView,
     version: u64,
 ) -> Result<CloudSyncBundle, CoreApiError> {
+    read_verified_backup(state, client, overview, backup, version, false)
+        .await
+        .map(|(bundle, _)| bundle)
+}
+
+async fn read_verified_backup(
+    state: &AppState,
+    client: &CloudHttpClient,
+    overview: &CloudStatusOverview,
+    backup: &BackupPointView,
+    version: u64,
+    cache_preview: bool,
+) -> Result<(CloudSyncBundle, RestorePreview), CoreApiError> {
+    if backup.version == 0 || backup.content_sha256.is_empty() || version < backup.version {
+        return Err(CoreApiError::internal("云端恢复点信息不完整"));
+    }
     let cached = PREVIEW_FILE.lock().ok().and_then(|mut cache| cache.take())
-        .filter(|f| f.expires > Instant::now() && f.file_id == backup.file_id
-            && f.sha == backup.content_sha256);
-    let encoded = if let Some(file) = cached {
-        file.encoded
+        .filter(|f| f.expires > Instant::now() && f.space == overview.active_owner_space_id
+            && f.file_id == backup.file_id && f.sha == backup.content_sha256
+            && f.backup_version == backup.version && f.effective_version == version);
+    let (encoded, cached_events) = if let Some(file) = cached {
+        (file.encoded, Some(file.appended))
     } else {
         let (data, sha) = download_backup_payload_with_client(state, client, &backup.file_id).await?;
         if sha.as_deref() != Some(&backup.content_sha256) {
             return Err(CoreApiError::internal("备份与云端清单校验值不一致"));
         }
-        data
+        (data, None)
     };
-    let (mut bundle, preview) = decode_and_verify_backup(
+    let (mut bundle, mut preview) = decode_and_verify_backup(
         &backup.file_id, &encoded, Some(&backup.content_sha256)
     ).map_err(|message| CoreApiError { code: ApiCode::BackupInvalid, message, data: None })?;
-    if !preview.school_matches || version < backup.version {
+    if !preview.school_matches {
         return Err(CoreApiError::internal("备份学校或版本不匹配，已取消恢复"));
     }
-    if version > backup.version {
+    let base_count = bundle.learning_events.len();
+    if let Some(events) = cached_events {
+        bundle.learning_events.extend(events);
+    } else if version > backup.version {
         let secret = load_session_secret(state).ok_or_else(|| CoreApiError::internal("请重新登录"))?;
         let batches = super::progress::fetch_progress(
             client, &overview.runtime_config, &secret, &bundle.school_id, backup.version,
@@ -1902,7 +2013,26 @@ async fn verified_bundle_with_client(
             data: None,
         });
     }
-    Ok(bundle)
+    preview.backup_version = Some(backup.version);
+    preview.effective_version = Some(version);
+    preview.appended_progress_event_count = Some(bundle.learning_events.len() - base_count);
+    preview.includes_latest_progress = Some(version > backup.version);
+    preview.learning_event_count = bundle.learning_events.len();
+    if cache_preview {
+        if let Ok(mut cache) = PREVIEW_FILE.lock() {
+            *cache = Some(PreviewFile {
+                space: overview.active_owner_space_id.clone(),
+                file_id: backup.file_id.clone(),
+                sha: backup.content_sha256.clone(),
+                backup_version: backup.version,
+                effective_version: version,
+                encoded,
+                appended: bundle.learning_events[base_count..].to_vec(),
+                expires: Instant::now() + Duration::from_secs(600),
+            });
+        }
+    }
+    Ok((bundle, preview))
 }
 
 pub(super) fn compute_local_space_fingerprint_on_conn(
@@ -1960,73 +2090,25 @@ pub async fn preview_restore(state: &AppState, file_id: String) -> ApiResponse<R
         Err(error) => return ApiResponse::internal_error(error),
     };
     let status = read_sync_overview_with_client(state, &client).await;
-    let overview = status.data;
-    let (b64, sha) = match download_backup_payload_with_client(state, &client, &file_id).await {
-        Ok(v) => v,
-        Err(err) => return ApiResponse::err(err.code, err.message),
+    let Some(overview) = status.data else {
+        return ApiResponse::err(status.code, status.message);
     };
-    match decode_and_verify_backup(&file_id, &b64, sha.as_deref()) {
-        Ok((bundle, mut preview)) => {
+    let Some(backup) = overview.backups.iter().find(|b| b.file_id == file_id) else {
+        return ApiResponse::backup_invalid("恢复点已失效，请刷新备份列表");
+    };
+    let Some(head) = overview.remote_cloud_version.filter(|v| *v >= backup.version) else {
+        return ApiResponse::backup_invalid("无法确认云端版本");
+    };
+    let latest = overview.backups.iter().max_by_key(|b| b.version);
+    let is_latest = latest.is_some_and(|b| b.file_id == file_id);
+    let version = if is_latest { head } else { backup.version };
+    match read_verified_backup(state, &client, &overview, backup, version, true).await {
+        Ok((_, mut preview)) => {
             preview.local_state_fingerprint = local_fp;
-            if let Some(ref ov) = overview {
-                if let Some(backup) = ov.backups.iter().find(|b| b.file_id == file_id) {
-                    let is_latest = ov
-                        .backups
-                        .iter()
-                        .max_by_key(|item| item.version)
-                        .is_some_and(|item| item.file_id == file_id);
-                    let effective_version = if is_latest {
-                        ov.remote_cloud_version.unwrap_or(backup.version).max(backup.version)
-                    } else {
-                        backup.version
-                    };
-                    let mut appended = 0usize;
-                    if is_latest && effective_version > backup.version {
-                        if let Some(secret) = load_session_secret(state) {
-                            if let Ok(batches) = super::progress::fetch_progress(
-                                &client,
-                                &ov.runtime_config,
-                                &secret,
-                                &bundle.school_id,
-                                backup.version,
-                            )
-                            .await
-                            {
-                                let mut ids: std::collections::HashSet<String> = bundle
-                                    .learning_events
-                                    .iter()
-                                    .filter_map(|e| e["eventId"].as_str().map(str::to_owned))
-                                    .collect();
-                                for (_, _, payload) in batches {
-                                    for event in
-                                        payload["events"].as_array().into_iter().flatten()
-                                    {
-                                        if let Some(id) =
-                                            event["eventId"].as_str().filter(|s| !s.is_empty())
-                                        {
-                                            if ids.insert(id.to_owned()) {
-                                                appended += 1;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    preview.backup_version = Some(backup.version);
-                    preview.effective_version = Some(effective_version);
-                    preview.appended_progress_event_count = Some(appended);
-                    preview.includes_latest_progress = Some(is_latest && effective_version > backup.version);
-                    preview.learning_event_count = preview.learning_event_count.saturating_add(appended);
-                }
-            }
-            if let (Ok(mut cache), Some(sha)) = (PREVIEW_FILE.lock(), sha) {
-                *cache = Some(PreviewFile { file_id, sha, encoded: b64,
-                    expires: Instant::now() + Duration::from_secs(600) });
-            }
-            ApiResponse::ok(preview, "备份完整性校验通过，请确认恢复方式")
+            preview.is_latest_backup = Some(is_latest);
+            ApiResponse::ok(preview, "备份和学习进度已校验，请确认恢复方式")
         }
-        Err(e) => ApiResponse::backup_invalid(e),
+        Err(error) => ApiResponse::err(error.code, error.message),
     }
 }
 
@@ -2134,13 +2216,13 @@ pub async fn execute_restore(
         };
         version
     } else { backup.version };
-    if let Some(expected_ver) = input.expected_effective_version {
-        if expected_ver != version {
-            return ApiResponse::err(
-                ApiCode::VersionConflict,
-                "预览后云端备份或学习进度已更新，请重新预览确认后再恢复",
-            );
-        }
+    if input.expected_effective_version.is_some_and(|v| v != version)
+        || input.expected_latest_backup.is_some_and(|was_latest| was_latest != latest)
+    {
+        return ApiResponse::err(
+            ApiCode::VersionConflict,
+            "预览后云端备份或学习进度已更新，请重新预览确认后再恢复",
+        );
     }
     let bundle = match verified_bundle_with_client(state, &client, &overview, backup, version).await {
         Ok(bundle) => bundle,
@@ -2186,6 +2268,8 @@ pub async fn execute_restore(
             // 导入本机副本不代表所有本机数据已同步。旧恢复点也不能冒充当前版本。
             if latest && (was_empty || mode_owned == "overwrite") {
                 super::review::confirm_version(tx, &space, &bundle, version, &mode_owned, true, &[])?;
+            } else if !latest && mode_owned == "overwrite" {
+                delta::reset_after_rollback(tx, &space)?;
             }
             append_sync_log_on_tx(
                 tx,
@@ -2201,6 +2285,8 @@ pub async fn execute_restore(
         })
         .await
     {
+        Ok(res) if !latest && mode == "overwrite" =>
+            ApiResponse::ok(res, "已恢复历史备份。上传已暂停，请先在云服务核对差异"),
         Ok(res) => ApiResponse::ok(res, "云端备份已安全恢复，本机校园登录态未受影响"),
         Err(e) => {
             if let Some(msg) = e.strip_prefix("VERSION_CONFLICT:") {
@@ -2323,7 +2409,7 @@ pub async fn run_due_cloud_syncs(state: &AppState) -> ApiResponse<AutoCloudSyncR
             let saved_index = delta::load(conn, &space)?;
             let mut stmt = conn.prepare(
                 "SELECT bank_id, question_id, event_type FROM qb_learning_events
-                 WHERE owner_space_id=?1 AND synced_batch_id IS NULL LIMIT 500"
+                 WHERE owner_space_id=?1 AND synced_batch_id IS NULL"
             ).map_err(|e| e.to_string())?;
             let mut eligible = false;
             for row in stmt.query_map([&space], |r| Ok((

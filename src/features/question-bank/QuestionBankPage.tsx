@@ -23,10 +23,8 @@ import {
   readMemorySnapshot,
   writeMemorySnapshot,
 } from "../../shared/snapshotCache";
-import {
-  getShanghaiDateKey,
-  msUntilNextShanghaiMidnight,
-} from "../../shared/time";
+import { getShanghaiDateKey } from "../../shared/time";
+import { useStudyDay } from "./useStudyDay";
 import {
   abandonMockExam,
   abandonPracticeSession,
@@ -47,9 +45,11 @@ import { ImportBankModal, type ImportModalTab } from "./ImportBankModal";
 import { OfficialBankTab } from "./OfficialBankTab";
 import {
   computeLegacyOfficialBankPrefix,
-  downloadAndApplyOfficialBank,
+  applyOfficialBank,
+  prepareOfficialBank,
+  type PreparedOfficialBank,
   formatOfficialBytes,
-  matchLocalOfficialBank,
+  matchLocalOfficialBanks,
   QB_OFFICIAL_CATALOG_CACHE_KEY,
   resolveOfficialBankInstallState,
   syncOfficialBankMetadataOnly,
@@ -76,6 +76,7 @@ import {
 } from "./types";
 import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import {
+  formatDailyTaskCounts,
   invalidateQuestionBankSnapshots,
   QB_BANKS_CACHE_KEY,
 } from "./useQuestionBankEntryStatus";
@@ -96,6 +97,7 @@ interface PendingOfficialUpdate {
   item: PublicOfficialBankItem;
   localBank: QuestionBankSummary;
   mode: "content" | "meta";
+  prepared?: PreparedOfficialBank;
 }
 
 type ActiveScreen =
@@ -156,7 +158,8 @@ export function QuestionBankPage({
   >({});
   const [pendingOfficialUpdate, setPendingOfficialUpdate] =
     useState<PendingOfficialUpdate | null>(null);
-  const [removeObsoleteOfficial, setRemoveObsoleteOfficial] = useState(true);
+  const [removeObsoleteOfficial, setRemoveObsoleteOfficial] = useState(false);
+  const officialPreview = pendingOfficialUpdate?.prepared?.preview;
   const officialCatalogSeqRef = useRef(0);
 
   // 工作台详情
@@ -199,13 +202,11 @@ export function QuestionBankPage({
   const mountedRef = useRef(true);
   const startingPracticeRef = useRef(false);
   const searchSeqRef = useRef(0);
+  const banksSeqRef = useRef(0);
   const workspaceSeqRef = useRef(0);
   const consumedInitialBankRef = useRef<string | null>(null);
   const loadedDayRef = useRef<string>(getShanghaiDateKey());
-  const screenRef = useRef<ActiveScreen>(screen);
-  screenRef.current = screen;
-  const workspaceDetailRef = useRef<BankDetailResponse | null>(workspaceDetail);
-  workspaceDetailRef.current = workspaceDetail;
+  const studyDay = useStudyDay(screen.kind !== "practice" && screen.kind !== "exam");
 
   useEffect(() => {
     mountedRef.current = true;
@@ -225,33 +226,36 @@ export function QuestionBankPage({
   }, [onSubViewActiveChange]);
 
   const loadBanks = useCallback(async () => {
+    const seq = ++banksSeqRef.current;
+    const requestedDay = getShanghaiDateKey();
     setLoadingBanks(true);
     setBanksError(null);
     const res = await listQuestionBanks();
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || seq !== banksSeqRef.current) return;
     setLoadingBanks(false);
+    if (requestedDay !== getShanghaiDateKey()) return;
     if (!res.ok) {
       setBanksError(res.message || "读取题库列表失败");
       return;
     }
     const list = res.data ?? [];
-    loadedDayRef.current = getShanghaiDateKey();
     setBanks(list);
     writeMemorySnapshot(QB_BANKS_CACHE_KEY, list, refreshKey);
   }, [refreshKey]);
 
   const loadWorkspace = useCallback(async (bankId: string) => {
     const seq = ++workspaceSeqRef.current;
+    const requestedDay = getShanghaiDateKey();
     setLoadingWorkspace(true);
     setWorkspaceError(null);
     const res = await getQuestionBankDetail(bankId);
     if (!mountedRef.current || seq !== workspaceSeqRef.current) return;
     setLoadingWorkspace(false);
+    if (requestedDay !== getShanghaiDateKey()) return;
     if (!res.ok || !res.data) {
       setWorkspaceError(res.message || "读取题库详情失败");
       return;
     }
-    loadedDayRef.current = getShanghaiDateKey();
     setWorkspaceDetail(res.data);
   }, []);
 
@@ -259,62 +263,21 @@ export function QuestionBankPage({
     void loadBanks();
   }, [loadBanks]);
 
-  // 题库概览/工作台/分析页跨天自动归档刷新（支持切后台回前台与桌面端常亮跨零点）
+  // 练习页自行处理过期提醒，返回后再刷新工作台。
   useEffect(() => {
-    let midnightTimer: number | null = null;
-
-    const checkDayRollover = () => {
-      const today = getShanghaiDateKey();
-      if (today === loadedDayRef.current) return;
-      const currentScreen = screenRef.current;
-      // 正在刷题或模拟考试中不打断（每日模式做题页由 PracticeSessionView 独立提示归档）
-      if (currentScreen.kind === "practice" || currentScreen.kind === "exam") {
-        return;
+    if (studyDay === loadedDayRef.current || screen.kind === "practice" || screen.kind === "exam") return;
+    if (studyDay !== getShanghaiDateKey()) return;
+    loadedDayRef.current = studyDay;
+    invalidateQuestionBankSnapshots();
+    void loadBanks();
+    if (screen.kind === "workspace") {
+      void loadWorkspace(screen.bankId);
+      if (workspaceDetail?.activeSessions.some(s => s.mode === "ebbinghaus" &&
+        (s.answeredCount < s.totalCount || (s.pendingRetryCount ?? 0) > 0))) {
+        showNotice("昨日练习已自动归档，已切换到今日计划", "info");
       }
-      const hadUnfinishedDaily =
-        currentScreen.kind === "workspace" &&
-        Boolean(
-          workspaceDetailRef.current?.activeSessions.some(
-            (s) => s.mode === "ebbinghaus"
-          )
-        );
-      loadedDayRef.current = today;
-      invalidateQuestionBankSnapshots();
-      void loadBanks();
-      if (currentScreen.kind === "workspace") {
-        void loadWorkspace(currentScreen.bankId);
-        if (hadUnfinishedDaily) {
-          showNotice("昨日学习时间已到，已自动归档并切换为今日计划", "info");
-        }
-      }
-    };
-
-    const scheduleMidnightCheck = () => {
-      if (midnightTimer !== null) window.clearTimeout(midnightTimer);
-      midnightTimer = window.setTimeout(() => {
-        checkDayRollover();
-        scheduleMidnightCheck();
-      }, msUntilNextShanghaiMidnight());
-    };
-
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        checkDayRollover();
-      }
-    };
-    const handleFocus = () => {
-      checkDayRollover();
-    };
-
-    scheduleMidnightCheck();
-    document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("focus", handleFocus);
-    return () => {
-      if (midnightTimer !== null) window.clearTimeout(midnightTimer);
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("focus", handleFocus);
-    };
-  }, [loadBanks, loadWorkspace, showNotice]);
+    }
+  }, [studyDay, screen, workspaceDetail, loadBanks, loadWorkspace, showNotice]);
 
   const loadOfficialCatalog = useCallback(
     async (forceRefresh = false) => {
@@ -372,19 +335,12 @@ export function QuestionBankPage({
     const map = new Map<string, PendingOfficialUpdate>();
     const items = officialCatalog?.items ?? [];
     for (const item of items) {
-      const localBank = matchLocalOfficialBank(
-        item,
-        banks,
-        legacyOfficialPrefixes[item.itemId]
-      );
-      if (!localBank) continue;
-      const state = resolveOfficialBankInstallState(item, localBank);
-      if (state.kind === "content_update" || state.kind === "meta_update") {
-        map.set(localBank.id, {
-          item,
-          localBank,
-          mode: state.kind === "meta_update" ? "meta" : "content",
-        });
+      const matches = matchLocalOfficialBanks(item, banks, legacyOfficialPrefixes[item.itemId]);
+      for (const localBank of matches) {
+        const state = resolveOfficialBankInstallState(item, localBank);
+        if (state.kind === "content_update" || state.kind === "meta_update") {
+          map.set(localBank.id, { item, localBank, mode: state.kind === "meta_update" ? "meta" : "content" });
+        }
       }
     }
     return map;
@@ -396,11 +352,8 @@ export function QuestionBankPage({
       setOfficialBusyItemId(item.itemId);
       setOfficialBusyLabel(`正在下载并导入「${item.title}」…`);
       try {
-        const result = await downloadAndApplyOfficialBank({
-          item,
-          localBank: null,
-          removeObsoleteOfficial: false,
-        });
+        const download = await prepareOfficialBank(item, null);
+        const result = download.ok ? await applyOfficialBank(download.prepared) : download;
         if (!mountedRef.current) return;
         if (result.ok) {
           invalidateQuestionBankSnapshots();
@@ -426,7 +379,7 @@ export function QuestionBankPage({
       mode: "content" | "meta"
     ) => {
       if (officialBusyItemId) return;
-      setRemoveObsoleteOfficial(true);
+      setRemoveObsoleteOfficial(false);
       setPendingOfficialUpdate({ item, localBank, mode });
     },
     [officialBusyItemId]
@@ -434,22 +387,28 @@ export function QuestionBankPage({
 
   const handleConfirmOfficialUpdate = useCallback(async () => {
     if (!pendingOfficialUpdate || officialBusyItemId) return;
-    const { item, localBank, mode } = pendingOfficialUpdate;
+    const { item, localBank, mode, prepared } = pendingOfficialUpdate;
     setOfficialBusyItemId(item.itemId);
     setOfficialBusyLabel(
       mode === "meta"
         ? `正在同步「${localBank.name}」元信息…`
-        : `正在下载并更新「${localBank.name}」…`
+        : prepared ? `正在更新「${localBank.name}」…` : `正在下载并核对「${localBank.name}」…`
     );
     try {
-      const result =
-        mode === "meta"
-          ? await syncOfficialBankMetadataOnly(item, localBank)
-          : await downloadAndApplyOfficialBank({
-              item,
-              localBank,
-              removeObsoleteOfficial,
-            });
+      if (mode === "content" && !prepared) {
+        const download = await prepareOfficialBank(item, localBank);
+        if (!mountedRef.current) return;
+        if (download.ok) {
+          setPendingOfficialUpdate({ item, localBank, mode, prepared: download.prepared });
+        } else {
+          setPendingOfficialUpdate(null);
+          showNotice(download.message, "error");
+        }
+        return;
+      }
+      const result = prepared
+        ? await applyOfficialBank(prepared, removeObsoleteOfficial)
+        : await syncOfficialBankMetadataOnly(item, localBank);
       if (!mountedRef.current) return;
       setPendingOfficialUpdate(null);
       if (result.ok) {
@@ -614,7 +573,7 @@ export function QuestionBankPage({
       returnTo: "workspace" | "overview" = "workspace"
     ) => {
       if (startingPracticeRef.current) return;
-      // 点击前跨天守卫：防止停留在昨日工作台手快点击「继续加练 / 顺序加练 +N / 提前复习」误建或报错
+      // 跨日时先刷新两个入口，避免按昨天的题量续做或加练。
       const today = getShanghaiDateKey();
       if (mode === "ebbinghaus" && today !== loadedDayRef.current) {
         loadedDayRef.current = today;
@@ -737,7 +696,7 @@ export function QuestionBankPage({
     (sum, b) => sum + (b.todayNewRemaining ?? 0),
     0
   );
-  const totalTodayRemaining = totalDue + totalTodayNew;
+  const todayTasks = formatDailyTaskCounts(totalTodayNew, totalDue);
 
   return (
     <BankNoticeContext.Provider value={showNotice}>
@@ -754,6 +713,7 @@ export function QuestionBankPage({
           session={screen.session}
           onExit={() => {
             const bid = screen.bankId;
+            loadedDayRef.current = getShanghaiDateKey();
             if (screen.returnTo === "overview") {
               setScreen({ kind: "overview" });
               void loadBanks();
@@ -779,7 +739,7 @@ export function QuestionBankPage({
             void handleStartPractice(
               screen.bankId,
               "ebbinghaus",
-              { extraNewCount: extraCount },
+              { dailyKind: "study", extraNewCount: extraCount },
               true,
               undefined,
               screen.returnTo
@@ -789,6 +749,7 @@ export function QuestionBankPage({
       ) : screen.kind === "analysis" ? (
         <BankLearningAnalysisView
           bankId={screen.bankId}
+          studyDay={studyDay}
           banks={banks}
           detail={workspaceDetail}
           loadError={workspaceError}
@@ -930,11 +891,7 @@ export function QuestionBankPage({
               {banks.length === 0
                 ? "本地离线刷题 · 每日学习计划"
                 : `${banks.length} 个题库 · 共 ${totalQuestions} 题${
-                    totalTodayRemaining > 0
-                      ? totalTodayNew > 0
-                        ? ` · 今日待学 ${totalTodayRemaining}`
-                        : ` · 待复习 ${totalDue}`
-                      : ""
+                    todayTasks ? ` · ${todayTasks}` : ""
                   }`}
             </p>
             <div className="qb-overview-tools">
@@ -1083,9 +1040,7 @@ export function QuestionBankPage({
                       <div className="qb-bank-row__right">
                         {bank.dueCount + (bank.todayNewRemaining ?? 0) > 0 && (
                           <span className="qb-pill qb-pill--notice tabular">
-                            {(bank.todayNewRemaining ?? 0) > 0
-                              ? `今日待学 ${bank.dueCount + (bank.todayNewRemaining ?? 0)}`
-                              : `待复习 ${bank.dueCount}`}
+                            {formatDailyTaskCounts(bank.todayNewRemaining, bank.dueCount)}
                           </span>
                         )}
                         <ChevronRight
@@ -1514,7 +1469,7 @@ export function QuestionBankPage({
             <div className="shared-modal__head">
               <div className="shared-modal__head-text">
                 <h2 id="qb-official-update-title" className="shared-modal__title">
-                  更新官方题库？
+                  {officialPreview ? "确认题库变化" : "更新官方题库？"}
                 </h2>
                 <p className="shared-modal__subtitle tabular">
                   本地题库「{pendingOfficialUpdate.localBank.name}」
@@ -1545,27 +1500,40 @@ export function QuestionBankPage({
               <div className="qb-update-modal-body">
                 {pendingOfficialUpdate.mode === "meta" ? (
                   <p className="qb-update-modal-note">
-                    新版仅调整了题库信息，题目正文未变化；确认后将直接同步版本号与简介，不消耗下载流量。
+                    题目内容未变，确认后仅同步版本号与简介，无需下载题库文件。
+                  </p>
+                ) : !officialPreview ? (
+                  <p className="qb-update-modal-note">
+                    先下载新版并与这份本机题库比对。确认变化后才会写入，取消不会修改学习记录。
                   </p>
                 ) : (
                   <>
-                    <ul className="qb-update-modal-list">
-                      <li>同步更新官方题目的题干、选项、答案、题型标签、解析、章节与顺序。</li>
-                      <li>匹配到的原题会保留学习进度、收藏和笔记。自建题目和备考计划不受影响。</li>
+                    <ul className="qb-update-modal-list tabular" data-testid="qb-official-change-preview">
+                      <li>新增 {officialPreview.added} 题，修改 {officialPreview.modified} 题，仅调序 {officialPreview.moved} 题，内容与顺序未变 {officialPreview.unchanged} 题。</li>
+                      {officialPreview.adoptedSourceIds > 0 && <li>{officialPreview.adoptedSourceIds} 道旧题已匹配新版编号，将沿用原进度。</li>}
+                      {officialPreview.obsolete > 0 && (
+                        <li>有 {officialPreview.obsolete} 道旧题未匹配，默认保留。其中 {officialPreview.protected} 道有个人记录或关联练习，无法批量移除。</li>
+                      )}
+                      {officialPreview.missingSourceIds > 0 && officialPreview.obsolete > 0 && (
+                        <li>部分题目缺少固定编号，题干改写后可能被识别为新题。建议保留旧题。</li>
+                      )}
+                      <li>保留学习进度、收藏、笔记和自建题，备考计划不变。</li>
                     </ul>
-                    <label className="qb-update-checkbox">
-                      <input
-                        type="checkbox"
-                        checked={removeObsoleteOfficial}
-                        disabled={Boolean(officialBusyItemId)}
-                        onChange={(e) => setRemoveObsoleteOfficial(e.target.checked)}
-                        data-testid="qb-official-remove-obsolete-checkbox"
-                      />
-                      <span className="qb-update-checkbox__text">
-                        <strong>同步移除官方已下线的旧题</strong>
-                        <span>未匹配的旧题及其笔记将不再显示，涉及这些题的练习断点会结束。取消勾选可保留旧题。</span>
-                      </span>
-                    </label>
+                    {officialPreview.obsolete > officialPreview.protected && (
+                      <label className="qb-update-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={removeObsoleteOfficial}
+                          disabled={Boolean(officialBusyItemId)}
+                          onChange={(e) => setRemoveObsoleteOfficial(e.target.checked)}
+                          data-testid="qb-official-remove-obsolete-checkbox"
+                        />
+                        <span className="qb-update-checkbox__text">
+                          <strong>移除 {officialPreview.obsolete - officialPreview.protected} 道无个人记录的旧题</strong>
+                          <span>仅移除未匹配的官方题。含这些题且尚无进度的练习会结束。</span>
+                        </span>
+                      </label>
+                    )}
                   </>
                 )}
               </div>
@@ -1588,7 +1556,9 @@ export function QuestionBankPage({
                 onClick={() => void handleConfirmOfficialUpdate()}
                 data-testid="qb-official-update-confirm-btn"
               >
-                {officialBusyItemId ? "正在更新…" : "确认更新"}
+                {pendingOfficialUpdate.mode === "content" && !officialPreview
+                  ? officialBusyItemId ? "正在核对…" : "下载并预览"
+                  : officialBusyItemId ? "正在更新…" : "确认更新"}
               </button>
             </div>
           </>

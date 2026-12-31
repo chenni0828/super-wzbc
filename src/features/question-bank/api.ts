@@ -201,7 +201,7 @@ export function getBankMemoryAnalytics(
   return invokeBackend<BankMemoryAnalytics>(
     "qb_get_bank_memory_analytics",
     { input: { bankId: normalized } },
-    () => previewUnavailable("读取艾宾浩斯记忆曲线")
+    () => previewUnavailable("读取个性化记忆曲线")
   );
 }
 
@@ -358,7 +358,7 @@ export function rateQuestionMemory(
   return invokeBackend<RateMemoryResult>(
     "qb_rate_memory",
     { input },
-    () => previewUnavailable("记录记忆反馈")
+    () => previewUnavailable("保存判分")
   );
 }
 

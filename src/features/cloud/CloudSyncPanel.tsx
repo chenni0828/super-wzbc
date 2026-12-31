@@ -1,6 +1,8 @@
 import { CloudDownload, RefreshCw, Upload } from "lucide-react";
 import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
-import type { CloudStatusOverview } from "./api";
+import { formatShanghaiDateTime } from "../../shared/time";
+import { chooseSyncLane, describeUpload, hasUploadContent } from "./syncPlan";
+import type { CloudStatusOverview, CloudSyncNowInput } from "./api";
 
 interface Props {
   status: CloudStatusOverview;
@@ -8,7 +10,7 @@ interface Props {
   busy: boolean;
   error: boolean;
   onRefresh: () => void;
-  onSync: (lane: "full_backup" | "progress_events") => void;
+  onSync: (lane: CloudSyncNowInput["lane"]) => void;
   onRestore: () => void;
   onReview: () => void;
   onSettings: () => void;
@@ -26,9 +28,9 @@ export function CloudSyncPanel({
   const restore = !checking && !unknown && !!backups.length && !localCloudVersion;
   const newer = !checking && !unknown && (backups[0]?.version ?? 0) > localCloudVersion;
   const conflict = status.openConflictCount > 0;
-  const blocked = quota?.writePaused || quota?.globalLevel === "block";
-  const fullLimit = !first && quota?.fullLimit != null && quota.fullUsed >= quota.fullLimit;
-  const progressLimit = quota?.progressLimit != null && quota.progressUsed >= quota.progressLimit;
+  const { lane, blocked, partial, progressLimited } = chooseSyncLane(status);
+  const plan = status.syncPlan;
+  const remoteTime = formatShanghaiDateTime(status.remoteUpdatedAt ?? backups[0]?.createdAt);
   const scope = [
     "倒计时", prefs.questionBank && "题库与学习进度", prefs.schedule && "课表", prefs.exams && "考试",
     prefs.tasks && "学习通待办", prefs.electricitySummary && "电费摘要",
@@ -62,23 +64,38 @@ export function CloudSyncPanel({
     };
     if (!prefs.cloudSyncEnabled) return { title: "云端同步已关闭", label: "设置同步范围", run: onSettings,
       note: first ? "开启后可手动完成首次全量上传，不占今日额度。" : "本机改动暂时只保存在此设备。" };
-    const limit = blocked || quota?.globalLevel === "throttle" || fullLimit;
+    if (remoteCloudVersion != null && remoteCloudVersion < localCloudVersion) return {
+      title: "云端版本早于本机记录", label: "重新检查", run: onRefresh, note: "已暂停上传，请重新核对云端状态。",
+    };
+    if (first && plan && !hasUploadContent(plan)) return {
+      title: "当前范围内暂无可上传数据", label: "设置同步范围", run: onSettings,
+      note: status.hasUnclaimedLocalData ? "请先迁入上方的游客数据，再上传到云端。" : "添加题库、倒计时或调整范围后再上传。",
+    };
+    const noChanges = !first && !status.pendingOutboxCount;
+    const canPull = (remoteCloudVersion ?? 0) > localCloudVersion && prefs.questionBank;
+    if (noChanges && canPull) return {
+      title: "其他设备有新学习进度", label: "接收进度", run: () => onSync("pull_progress"),
+      note: "只接收已同步题库的学习记录，不占上传额度。", download: true,
+    };
+    const useProgress = lane === "progress_events";
     return {
-      title: first ? "首次全量上传 · 不占今日额度" : status.pendingOutboxCount
+      title: first ? "首次全量上传 · 不占今日额度" : plan?.progressOnly
+        ? `有 ${plan.eligibleProgress} 条学习记录待同步` : status.pendingOutboxCount
         ? `有 ${status.pendingOutboxCount} 项改动待同步` : "本机暂无待传改动",
-      label: first ? "首次全量上传" : "同步改动",
-      run: () => onSync("full_backup"),
+      label: first ? "首次全量上传" : partial ? "先同步进度" : "同步改动",
+      run: () => onSync(lane),
       upload: true,
-      disabled: limit && (first || status.pendingOutboxCount > 0),
-      note: blocked || quota?.globalLevel === "throttle" ? "云端暂时限制上传，本机改动会保留。"
-        : fullLimit ? "今天的普通同步额度已用完，本机改动会保留。"
-        : first ? "本次上传所选范围内的全部内容，之后只上传新增、修改和删除的记录。"
-        : "只上传有变化的记录。没有改动时可检查其他设备的更新，不扣额度。",
+      disabled: blocked && !noChanges,
+      note: noChanges ? "可检查其他设备的更新，没有改动不扣额度。"
+        : blocked ? "当前没有可用的上传额度，本机改动会保留。"
+        : first ? (status.hasUnclaimedLocalData ? "未迁入的游客数据不包含在内。" : "之后只上传发生变化的记录。")
+        : partial ? `本次先上传 ${Math.min(500, plan?.eligibleProgress ?? 0)} 条学习记录，其余改动留在本机待同步。`
+        : useProgress ? "本次只用学习进度额度，不占普通同步额度。"
+        : plan?.progressOnly && progressLimited ? "进度额度已用完，本次将使用 1 次普通同步额度。"
+        : "本次使用普通同步，包含所选范围内的全部改动。",
     };
   };
   const primary = action();
-  const progress = !checking && !unknown && !first && !restore && !newer && !conflict &&
-    prefs.cloudSyncEnabled && prefs.questionBank;
   const displayName = session.displayName?.trim();
   return (
     <section className="cloud-card cloud-summary" aria-label="当前云账号与同步状态">
@@ -90,14 +107,12 @@ export function CloudSyncPanel({
           </div>
           {!!displayName && displayName !== session.email && <p className="cloud-card__subtitle">{session.email}</p>}
           <p className="cloud-card__subtitle tabular">
-            {localCloudVersion ? `本机 v${localCloudVersion}` : "本机尚未同步"}
-            {" · "}
             {checking
               ? "云端状态核对中…"
               : unknown
                 ? "云端状态待确认"
                 : remoteCloudVersion
-                  ? `云端 v${remoteCloudVersion}`
+                  ? remoteTime ? `云端更新于 ${remoteTime}` : "云端已有数据"
                   : "云端暂无备份"}
           </p>
         </div>
@@ -116,7 +131,9 @@ export function CloudSyncPanel({
       <div className="cloud-summary__action">
         <h3>{primary.title}</h3>
         <p className="cloud-card__subtitle">{primary.note}</p>
-        {first && primary.upload && <p className="cloud-card__subtitle">本次包含{scope}</p>}
+        {first && primary.upload && (
+          <p className="cloud-card__subtitle tabular">本次包含{plan ? describeUpload(plan) : scope}</p>
+        )}
         {busy ? <InlineSyncProgress message="正在处理云端数据…" /> : (
           <div className="cloud-actions">
             <button type="button" className="btn-primary" disabled={refreshing || primary.disabled} onClick={primary.run}>
@@ -124,10 +141,6 @@ export function CloudSyncPanel({
               {primary.upload && <Upload size={16} aria-hidden="true" />}
               {primary.label}
             </button>
-            {progress && (
-              <button type="button" className="btn-secondary" disabled={refreshing || blocked || progressLimit}
-                onClick={() => onSync("progress_events")}>仅同步学习进度</button>
-            )}
           </div>
         )}
       </div>

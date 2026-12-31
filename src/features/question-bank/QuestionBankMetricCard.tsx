@@ -1,83 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { ChevronRight } from "lucide-react";
-import { readMemorySnapshot } from "../../shared/snapshotCache";
 import { useMetricValueMotion } from "../../shared/useMetricValueMotion";
-import type { MetricCardUrgency } from "../../shared/metricCardPriority";
 import type { QuestionBankOverviewSummary } from "./types";
-import {
-  fetchSharedQuestionBankOverview,
-  QB_OVERVIEW_CACHE_KEY,
-} from "./useQuestionBankEntryStatus";
+import { formatDailyTaskCounts } from "./useQuestionBankEntryStatus";
 import "../../shared/metricCard.css";
 
-export interface QuestionBankCardStatusReport {
-  hasBanks: boolean;
-  urgency: MetricCardUrgency;
-}
-
 interface QuestionBankMetricCardProps {
-  refreshKey?: number;
+  data: QuestionBankOverviewSummary;
   onOpenDetail: (primaryBankId?: string | null) => void;
-  onStatusChange?: (report: QuestionBankCardStatusReport) => void;
-  dataOverride?: QuestionBankOverviewSummary | null;
 }
 
-/**
- * 首页「题库复习」指标卡（复用 .metric-card 视觉体系）：
- * - 仅当本地存在题库时渲染，零题库用户首页保持安静零打扰；
- * - 优先展示今日艾宾浩斯待复习题数，无待复习时展示错题或题库总量。
- */
-export function QuestionBankMetricCard({
-  refreshKey = 0,
-  onOpenDetail,
-  onStatusChange,
-  dataOverride,
-}: QuestionBankMetricCardProps) {
-  const [fetched, setFetched] = useState<QuestionBankOverviewSummary | null>(
-    () =>
-      dataOverride !== undefined
-        ? null
-        : readMemorySnapshot<QuestionBankOverviewSummary>(
-            QB_OVERVIEW_CACHE_KEY,
-            refreshKey
-          )
-  );
-
-  useEffect(() => {
-    if (dataOverride !== undefined) return;
-    const cached = readMemorySnapshot<QuestionBankOverviewSummary>(
-      QB_OVERVIEW_CACHE_KEY,
-      refreshKey
-    );
-    if (cached) {
-      setFetched(cached);
-      return;
-    }
-    let active = true;
-    void fetchSharedQuestionBankOverview(refreshKey).then((res) => {
-      if (!active || !res) return;
-      setFetched(res);
-    });
-    return () => {
-      active = false;
-    };
-  }, [refreshKey, dataOverride]);
-
-  const data = dataOverride !== undefined ? dataOverride : fetched;
-  const hasBanks = Boolean(data && data.bankCount > 0);
-  const todayTotal = data
-    ? (data.todayTotalRemaining ?? data.dueCount + (data.todayNewRemaining ?? 0))
-    : 0;
-  const urgency: MetricCardUrgency = hasBanks
-    ? todayTotal > 0
-      ? "attention"
-      : "normal"
-    : "empty";
-
-  useEffect(() => {
-    onStatusChange?.({ hasBanks, urgency });
-  }, [hasBanks, urgency, onStatusChange]);
-
+export function QuestionBankMetricCard({ data, onOpenDetail }: QuestionBankMetricCardProps) {
   const view = useMemo(() => {
     if (!data || data.bankCount === 0) {
       return null;
@@ -85,21 +18,16 @@ export function QuestionBankMetricCard({
     const todayNew = data.todayNewRemaining ?? 0;
     const todayTotal = data.todayTotalRemaining ?? data.dueCount + todayNew;
     if (todayTotal > 0) {
-      const parts = [
-        data.dueCount > 0 ? `复习 ${data.dueCount}` : null,
-        todayNew > 0 ? `新学 ${todayNew}` : null,
-      ].filter(Boolean);
-      const footer = data.primaryBankName
-        ? data.primaryBankName
-        : parts.join(" · ") || `今日已刷 ${data.answeredToday} 题`;
+      const mixed = todayNew > 0 && data.dueCount > 0;
+      const counts = formatDailyTaskCounts(todayNew, data.dueCount);
       return {
-        label: todayNew > 0 ? "今日待学" : "待复习",
+        label: mixed ? "今日任务" : todayNew > 0 ? "待学新题" : "待复习",
         valueText: String(todayTotal),
         unitText: "题",
         isNotice: true,
-        footerText: footer,
-        ellipsisFooter: Boolean(data.primaryBankName),
-        accessibleSummary: `题库复习，今日待学 ${todayTotal} 题（${parts.join("，")}），${footer}`,
+        footerText: mixed || !data.primaryBankName ? counts : data.primaryBankName,
+        ellipsisFooter: !mixed && Boolean(data.primaryBankName),
+        accessibleSummary: `题库今日任务，${counts}${data.primaryBankName ? `，进入${data.primaryBankName}` : ""}`,
       };
     }
     if (data.wrongCount > 0) {

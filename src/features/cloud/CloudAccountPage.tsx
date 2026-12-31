@@ -21,6 +21,7 @@ import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNo
 import { ModalSheet } from "../../shared/ModalSheet";
 import { AnnouncementBellButton } from "../announcements/AnnouncementBellButton";
 import { CloudSyncPanel } from "./CloudSyncPanel";
+import { chooseSyncLane } from "./syncPlan";
 import {
   applyLoginReview,
   deleteCloudAccount,
@@ -232,6 +233,7 @@ export function CloudAccountPage({
             backups: current.backups,
             officialBanks: current.officialBanks,
             remoteCloudVersion: current.remoteCloudVersion,
+            remoteUpdatedAt: current.remoteUpdatedAt,
           }
         : next;
     writeCloudStatusSnapshot(merged, "remote");
@@ -301,6 +303,7 @@ export function CloudAccountPage({
           const cleared: CloudStatusOverview = {
             ...local.data,
             remoteCloudVersion: null,
+            remoteUpdatedAt: null,
             quota: null,
             backups: [],
             officialBanks: [],
@@ -590,7 +593,8 @@ export function CloudAccountPage({
   const syncThenLogout = async () => {
     setLogoutSyncing(true);
     try {
-      const syncRes = await syncCloudNow({ lane: "full_backup" });
+      const choice = status && chooseSyncLane(status);
+      const syncRes = await syncCloudNow({ lane: choice?.lane ?? "full_backup" });
       if (!syncRes.ok) {
         setNotice({ message: syncRes.message, tone: "error" });
         return;
@@ -602,7 +606,7 @@ export function CloudAccountPage({
   };
 
   const handleSync = async (
-    lane: "full_backup" | "progress_events",
+    lane: "full_backup" | "progress_events" | "pull_progress",
     ignoreSensitiveWarnings = false
   ) => {
     cancelPendingStatusRefresh();
@@ -660,7 +664,8 @@ export function CloudAccountPage({
   const revealClass = startedWarmRef.current ? "" : " cloud-soft-reveal";
   const canSyncBeforeLogout = status?.session && status.syncPreferences.cloudSyncEnabled &&
     status.localCloudVersion > 0 && status.localCloudVersion === status.remoteCloudVersion &&
-    status.openConflictCount === 0 && !remoteStatusError;
+    status.openConflictCount === 0 && !remoteStatusError &&
+    !chooseSyncLane(status).blocked && !chooseSyncLane(status).partial;
 
   return (
     <div className={webEntry ? "cloud-page web-auth" : "cloud-page"}>
@@ -961,9 +966,6 @@ export function CloudAccountPage({
               <CloudLink title="同步冲突" detail={`${status.openConflictCount} 项`}
                 disabled={working}
                 onClick={() => onOpenSubPage?.("sync-conflicts")} />}
-            {status.hasUnclaimedLocalData &&
-              <CloudLink title="处理本机游客数据" detail="待合并" disabled={working || refreshing}
-                onClick={() => void openLoginReview("unified")} />}
             {SCHOOL_MANIFEST.capabilities.mcp && <CloudLink title="AI MCP 授权" detail="暂未开放" />}
           </section>
 

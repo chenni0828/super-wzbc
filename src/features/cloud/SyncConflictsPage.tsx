@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ChevronLeft, GitMerge, RefreshCw } from "lucide-react";
 import { useViewportMode } from "../../platform/viewport";
+import { formatShanghaiDateTime } from "../../shared/time";
 import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { FloatingNotice, type FloatingNoticeTone } from "../../shared/FloatingNotice";
 import { InlineSyncProgress } from "../../shared/InlineSyncProgress";
@@ -202,7 +203,7 @@ export function SyncConflictsPage({
                   {info.isSnapshot ? "云端备份已被其他设备更新" : "本机与云端内容不一致"}
                 </h2>
                 <p className="cloud-card__subtitle tabular">
-                  {info.laneLabel} · 发现于 {item.createdAt.replace("T", " ").slice(0, 16)}
+                  {info.laneLabel} · 发现于 {formatShanghaiDateTime(item.createdAt) ?? "未知时间"}
                 </p>
               </div>
 

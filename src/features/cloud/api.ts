@@ -40,6 +40,8 @@ export interface CloudQuotaView {
 
 export interface BackupPointView {
   backupId: string;
+  uploadKind?: "full_backup" | "record_delta" | null;
+  uploadBytes?: number | null;
   batchId?: string;
   version: number;
   fileId: string;
@@ -64,6 +66,16 @@ export interface OfficialBankDownload {
   content: string;
 }
 
+export interface CloudSyncPlan {
+  banks: number;
+  questions: number;
+  learningEvents: number;
+  countdowns: number;
+  otherRecords: number;
+  eligibleProgress: number;
+  progressOnly: boolean;
+}
+
 export interface CloudStatusOverview {
   configured: boolean;
   runtimeConfig: CloudRuntimeConfig;
@@ -75,10 +87,12 @@ export interface CloudStatusOverview {
   syncPreferences: CloudSyncScopePreferences;
   localCloudVersion: number;
   remoteCloudVersion: number | null;
+  remoteUpdatedAt?: string | null;
   quota: CloudQuotaView | null;
   backups: BackupPointView[];
   officialBanks: OfficialBankView[];
   pendingOutboxCount: number;
+  syncPlan?: CloudSyncPlan | null;
   openConflictCount: number;
 }
 
@@ -102,6 +116,8 @@ export interface LoginReviewField {
 }
 
 export interface LoginReviewItem {
+  remoteEntityId?: string | null;
+  sameOfficialSource?: boolean;
   itemId: string;
   category: string;
   entityId: string;
@@ -185,7 +201,7 @@ export interface SensitiveScanFinding {
 }
 
 export interface CloudSyncNowInput {
-  lane: "full_backup" | "progress_events";
+  lane: "full_backup" | "progress_events" | "pull_progress";
   ignoreSensitiveWarnings?: boolean;
 }
 
@@ -241,6 +257,7 @@ export interface RestorePreview {
   localStateFingerprint?: string;
   backupVersion?: number;
   effectiveVersion?: number;
+  isLatestBackup?: boolean;
   appendedProgressEventCount?: number;
   includesLatestProgress?: boolean;
 }
@@ -313,6 +330,7 @@ function mergeLocalIntoSnapshot(
     return {
       ...next,
       remoteCloudVersion: prev.remoteCloudVersion,
+      remoteUpdatedAt: prev.remoteUpdatedAt,
       quota: prev.quota,
       backups: prev.backups,
       officialBanks: prev.officialBanks,
@@ -359,6 +377,7 @@ export function clearCloudRemoteSnapshot(markLocalDirty = false): void {
   writeMemorySnapshot(CLOUD_STATUS_SNAPSHOT_KEY, {
     ...prev,
     remoteCloudVersion: null,
+    remoteUpdatedAt: null,
     quota: null,
     backups: [],
     officialBanks: [],
@@ -597,6 +616,7 @@ export async function executeCloudRestore(
   options?: {
     expectedLocalStateFingerprint?: string;
     expectedEffectiveVersion?: number;
+    expectedLatestBackup?: boolean;
   }
 ): Promise<ApiResponse<ExecuteRestoreResult>> {
   const res = await invokeBackend<ExecuteRestoreResult>(
@@ -611,6 +631,9 @@ export async function executeCloudRestore(
           : {}),
         ...(options?.expectedEffectiveVersion != null
           ? { expectedEffectiveVersion: options.expectedEffectiveVersion }
+          : {}),
+        ...(options?.expectedLatestBackup != null
+          ? { expectedLatestBackup: options.expectedLatestBackup }
           : {}),
       },
     },

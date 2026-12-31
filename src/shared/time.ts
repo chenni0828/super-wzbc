@@ -133,6 +133,16 @@ export function formatShanghaiMonthDayTime(iso: string | null): string | null {
   return `${month}-${day} ${hours}:${minutes}`;
 }
 
+/** 云端可能返回 UTC，旧的本机时间则已带 +08:00。无时区的旧值按北京时间处理。 */
+export function formatShanghaiDateTime(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const value = iso.trim().replace(" ", "T");
+  const timestamp = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?$/.test(value)
+    ? value + "+08:00" : value;
+  const time = formatShanghaiMonthDayTime(timestamp);
+  return time ? `${getShanghaiParts(Date.parse(timestamp)).year}-${time}` : null;
+}
+
 /**
  * 按东八区格式化起止 ISO 时间串为 `YYYY-MM-DD  HH:mm-HH:mm`。
  */

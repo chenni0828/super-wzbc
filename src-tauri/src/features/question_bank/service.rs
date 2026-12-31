@@ -83,7 +83,7 @@ pub async fn get_bank_memory_analytics(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     match repository::get_bank_memory_analytics(&state.db, normalized).await {
-        Ok(Some(analytics)) => ApiResponse::ok(analytics, "已加载艾宾浩斯记忆曲线分析"),
+        Ok(Some(analytics)) => ApiResponse::ok(analytics, "已加载个性化记忆曲线分析"),
         Ok(None) => ApiResponse::validation_error("未找到该题库，可能已被删除"),
         Err(err) => ApiResponse::internal_error(err),
     }
@@ -165,21 +165,36 @@ pub async fn preview_import(
     let hint = input.format_hint.unwrap_or(ImportFormat::Auto);
     let mut parsed = parse_import_payload(&input.raw_text, hint);
 
+    let mut official_update = None;
     let duplicate_in_target_bank = if let Some(bid) = input
         .target_bank_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match repository::preview_duplicates(&state.db, bid.to_string(), parsed.questions.clone())
-            .await
-        {
-            Ok((count, mut conflicts)) => {
-                conflicts.append(&mut parsed.warnings);
-                parsed.warnings = conflicts;
-                count
+        if !parsed.questions.is_empty() && parsed.questions.iter().all(|q| q.fingerprint.starts_with("official:")) {
+            let target = bid.to_string();
+            let questions = parsed.questions.clone();
+            let plan = match state.db.read(move |conn| {
+                repository::official_update::plan_on_conn(conn, &target, &questions)
+            }).await {
+                Ok(plan) => plan,
+                Err(err) => return ApiResponse::validation_error(err),
+            };
+            let count = parsed.questions.len() - plan.preview.added;
+            official_update = Some(plan.preview);
+            count
+        } else {
+            match repository::preview_duplicates(&state.db, bid.to_string(), parsed.questions.clone())
+                .await
+            {
+                Ok((count, mut conflicts)) => {
+                    conflicts.append(&mut parsed.warnings);
+                    parsed.warnings = conflicts;
+                    count
+                }
+                Err(err) => return ApiResponse::internal_error(err),
             }
-            Err(err) => return ApiResponse::internal_error(err),
         }
     } else {
         0
@@ -220,6 +235,7 @@ pub async fn preview_import(
 
     let valid_count = parsed.questions.len();
     let result = ImportPreviewResult {
+        official_update,
         detected_format: parsed.detected_format,
         suggested_bank_name: parsed.suggested_bank_name,
         total_parsed: parsed.total_parsed,
@@ -305,7 +321,10 @@ pub async fn commit_import(
         input.target_exam_date,
         input.linked_exam,
         input.exam_account_key,
-        parsed.questions,
+        repository::ImportBatch {
+            questions: parsed.questions,
+            expected_checkpoint: input.expected_official_checkpoint,
+        },
         strategy,
         parsed.truncated_tail_ignored,
         warning_count,
@@ -536,11 +555,7 @@ pub async fn submit_answer(
     }
     match repository::submit_answer(&state.db, input).await {
         Ok(res) => {
-            let msg = if res.is_correct {
-                "回答正确".to_string()
-            } else {
-                "回答有误，已自动加入错题本".to_string()
-            };
+            let msg = if res.is_correct { "回答正确" } else { "回答有误" };
             ApiResponse::ok(res, msg)
         }
         Err(err) => ApiResponse::validation_error(err),
@@ -554,11 +569,11 @@ pub async fn rate_memory(
     if input.question_id.trim().is_empty() {
         return ApiResponse::validation_error("题目标识不能为空");
     }
-    if !(1..=3).contains(&input.rating) {
-        return ApiResponse::validation_error("记忆评分必须在 1 到 3 之间");
+    if !matches!(input.rating, 1 | 3) {
+        return ApiResponse::validation_error("请选择答对或答错");
     }
     match repository::rate_memory(&state.db, input).await {
-        Ok(res) => ApiResponse::ok(res, "已记录记忆反馈"),
+        Ok(res) => ApiResponse::ok(res, "已记录判分"),
         Err(err) => ApiResponse::validation_error(err),
     }
 }
@@ -585,7 +600,7 @@ pub async fn save_practice_slot(state: &AppState, input: SavePracticeSlotInput) 
 
 pub async fn mark_practice_unknown(state: &AppState, input: MarkPracticeUnknownInput) -> ApiResponse<PracticeMutationResult> {
     match repository::mark_practice_unknown(&state.db, input).await {
-        Ok(result) => ApiResponse::ok(result, "已标记为不会并加入复习"),
+        Ok(result) => ApiResponse::ok(result, "已标记为不会"),
         Err(err) => ApiResponse::validation_error(err),
     }
 }

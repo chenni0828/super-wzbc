@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { isTauriRuntime } from "../../platform/tauriBridge";
-import { runDueCloudSyncs } from "../cloud/api";
+import { runDueCloudSyncs, syncCloudNow } from "../cloud/api";
 import { runDueLocalFetches } from "./api";
 
 const SCHEDULER_INTERVAL_MS = 60_000;
@@ -9,6 +9,7 @@ export function useAutoSyncScheduler(onChange: () => void) {
   const changed = useRef(onChange);
   changed.current = onChange;
   const nextCloudCheck = useRef(0);
+  const nextProgressCheck = useRef(0);
   const runningRef = useRef(false);
 
   useEffect(() => {
@@ -16,6 +17,13 @@ export function useAutoSyncScheduler(onChange: () => void) {
       if (runningRef.current) return;
       runningRef.current = true;
       try {
+        // 前台接收与定时上传分开限频。focus 和 visibilitychange 通常会连续触发。
+        if (trigger === "app_open" && document.visibilityState !== "hidden" &&
+            Date.now() >= nextProgressCheck.current) {
+          nextProgressCheck.current = Date.now() + SCHEDULER_INTERVAL_MS;
+          const received = await syncCloudNow({ lane: "pull_progress" }).catch(() => null);
+          if (received?.ok && received.data && !received.data.skipped) changed.current();
+        }
         if (isTauriRuntime()) {
           const local = await runDueLocalFetches(trigger);
           if (local.data?.executedModules.length || local.data?.failedModules.length) changed.current();

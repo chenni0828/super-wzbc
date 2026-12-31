@@ -154,7 +154,11 @@ fn array(value: &Value, key: &str) -> Vec<Value> {
 }
 
 fn max_timestamp(values: impl IntoIterator<Item = Option<String>>) -> Option<String> {
-    values.into_iter().flatten().filter(|v| !v.is_empty()).max()
+    values.into_iter().flatten().filter(|v| !v.is_empty()).max_by_key(|value| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .or_else(|_| chrono::DateTime::parse_from_rfc3339(&format!("{value}+08:00")))
+            .ok().map(|time| time.timestamp_millis())
+    })
 }
 
 fn string_field(row: &Value, key: &str) -> String {
@@ -179,23 +183,26 @@ fn collect_entities(bundle: &super::models::CloudSyncBundle) -> Vec<EntitySnapsh
             .cloned()
             .collect();
         questions.sort_by_key(|q| string_field(q, "id"));
-        let questions_hash = hash_value(&json!(questions));
         let related = |rows: &[Value]| rows.iter().filter(|r| r["bankId"] == id)
             .cloned().collect::<Vec<_>>();
+        let events = related(&bundle.learning_events);
+        let states = related(&bundle.question_states);
         let sessions = related(&bundle.exam_sessions);
         let exam_ids: HashSet<_> = sessions.iter().filter_map(|r| r["id"].as_str()).collect();
         let items: Vec<_> = bundle.exam_items.iter().filter(|r| r["examId"].as_str()
             .is_some_and(|key| exam_ids.contains(key))).collect();
         let raw = json!({
-            "bank": bank, "questions": questions, "learningEvents": related(&bundle.learning_events),
-            "questionStates": related(&bundle.question_states), "examSessions": sessions,
+            "bank": bank, "questions": questions, "learningEvents": events,
+            "questionStates": states, "examSessions": sessions,
             "examItems": items, "bankExamLinks": related(&bundle.bank_exam_links),
         });
         let updated_at = max_timestamp(
             std::iter::once(bank.get("updatedAt").and_then(Value::as_str).map(str::to_string))
                 .chain(questions.iter().map(|q| {
                     q.get("updatedAt").and_then(Value::as_str).map(str::to_string)
-                })),
+                }))
+                .chain(events.iter().map(|e| e["occurredAt"].as_str().map(str::to_string)))
+                .chain(states.iter().map(|s| s["lastAnsweredAt"].as_str().map(str::to_string))),
         );
         out.push(EntitySnapshot {
             category: "bank",
@@ -207,7 +214,10 @@ fn collect_entities(bundle: &super::models::CloudSyncBundle) -> Vec<EntitySnapsh
                 "name": bank.get("name").cloned().unwrap_or(Value::Null),
                 "description": bank.get("description").cloned().unwrap_or(Value::Null),
                 "questionCount": raw["questions"].as_array().map(Vec::len).unwrap_or(0),
-                "questionsHash": questions_hash,
+                "officialVersion": bank["officialVersion"],
+                "answeredCount": states.iter().filter(|s| s["attemptsCount"].as_u64().unwrap_or(0) > 0).count(),
+                "favoriteCount": states.iter().filter(|s| s["isFavorite"] == true).count(),
+                "noteCount": questions.iter().filter(|q| q["userNote"].as_str().is_some_and(|v| !v.is_empty())).count(),
                 "learningEventCount": raw["learningEvents"].as_array().map(Vec::len),
                 "examCount": raw["examSessions"].as_array().map(Vec::len),
             }),
@@ -418,6 +428,27 @@ fn diff_fields(local: &Value, remote: &Value) -> Vec<LoginReviewField> {
     fields
 }
 
+// 重装或不同设备下载会产生不同的本机 ID。旧版只把来源摘要保存在题库 ID 前缀里。
+fn official_origin(entity: &EntitySnapshot) -> Option<String> {
+    if entity.category != "bank" { return None; }
+    if let Some(item) = entity.raw["bank"]["officialItemId"].as_str().filter(|s| !s.is_empty()) {
+        let origin = format!("{}/{item}", active_school_manifest().school_id);
+        return Some(hex_sha256(origin.as_bytes())[..24].to_owned());
+    }
+    let (legacy, _) = entity.entity_id.strip_prefix("official_")?.split_once('_')?;
+    (legacy.len() == 24 && legacy.bytes().all(|b| b.is_ascii_hexdigit())).then(|| legacy.to_owned())
+}
+
+fn official_groups(entities: &[EntitySnapshot]) -> HashMap<String, Vec<&EntitySnapshot>> {
+    let mut groups = HashMap::new();
+    for entity in entities {
+        if let Some(origin) = official_origin(entity) {
+            groups.entry(origin).or_insert_with(Vec::new).push(entity);
+        }
+    }
+    groups
+}
+
 fn compare_entities(
     local: &[EntitySnapshot],
     remote: &[EntitySnapshot],
@@ -436,6 +467,9 @@ fn compare_entities(
         .collect();
     let mut items = Vec::new();
     let mut identical = Vec::new();
+    let local_groups = official_groups(local);
+    let remote_groups = official_groups(remote);
+    let mut paired = HashSet::new();
     let local_only_rec = default_local_only_recommendation.unwrap_or(if source_space == "local" {
         "skip"
     } else {
@@ -449,6 +483,10 @@ fn compare_entities(
             item_id: format!("{}:{}:{}", source_space, entity.category, entity.entity_id),
             category: entity.category.to_string(),
             entity_id: entity.entity_id.clone(),
+            remote_entity_id: remote_entity.filter(|other| other.entity_id != entity.entity_id)
+                .map(|other| other.entity_id.clone()),
+            same_official_source: remote_entity.is_none_or(|other| other.entity_id != entity.entity_id)
+                && official_origin(entity).is_some_and(|key| remote_groups.contains_key(&key)),
             title: entity.title.clone(),
             source_space: source_space.to_string(),
             status: status.to_string(),
@@ -465,7 +503,19 @@ fn compare_entities(
 
     for entity in local {
         match remote_map.get(&(entity.category, entity.entity_id.as_str())) {
-            None => push(entity, "local_only", None, local_only_rec),
+            None => {
+                let counterpart = official_origin(entity).and_then(|key| {
+                    let [other] = remote_groups.get(&key)?.as_slice() else { return None; };
+                    (local_groups.get(&key)?.len() == 1
+                        && !local_keys.contains(&("bank", other.entity_id.as_str()))).then_some(*other)
+                });
+                if let Some(other) = counterpart {
+                    paired.insert(other.entity_id.as_str());
+                    push(entity, "different", Some(other), "skip");
+                } else {
+                    push(entity, "local_only", None, local_only_rec);
+                }
+            }
             Some(remote_entity) if remote_entity.hash == entity.hash => {
                 identical.push((entity.category.to_string(), entity.entity_id.clone()));
             }
@@ -476,13 +526,16 @@ fn compare_entities(
     if include_remote_only {
         let remote_space = remote_only_source_space.unwrap_or(source_space);
         for entity in remote {
-            if local_keys.contains(&(entity.category, entity.entity_id.as_str())) {
+            if local_keys.contains(&(entity.category, entity.entity_id.as_str()))
+                || (entity.category == "bank" && paired.contains(entity.entity_id.as_str())) {
                 continue;
             }
             items.push(LoginReviewItem {
                 item_id: format!("{}:{}:{}", remote_space, entity.category, entity.entity_id),
                 category: entity.category.to_string(),
                 entity_id: entity.entity_id.clone(),
+                remote_entity_id: None,
+                same_official_source: official_origin(entity).is_some_and(|key| local_groups.contains_key(&key)),
                 title: entity.title.clone(),
                 source_space: remote_space.to_string(),
                 status: "remote_only".to_string(),
@@ -841,15 +894,36 @@ fn clear_owner_space_on_tx(
 pub(crate) fn pending_count(
     conn: &Connection, space: &str, prefs: &CloudSyncScopePreferences,
 ) -> Result<usize, String> {
+    sync_plan(conn, space, prefs).map(|(count, _)| count)
+}
+
+pub(super) fn sync_plan(
+    conn: &Connection, space: &str, prefs: &CloudSyncScopePreferences,
+) -> Result<(usize, super::models::CloudSyncPlan), String> {
     let outstanding: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sync_outbox WHERE owner_space_id=?1
          AND status IN ('pending','failed','sending')", [space], |row| row.get(0)
     ).map_err(|e| e.to_string())?;
     let bundle = build_full_whitelist_bundle_for_space_on_conn(conn, space, prefs)?;
     let index = delta::load(conn, space)?.unwrap_or_default();
-    let (_, patch) = delta::changes(&json!(bundle), index, None, prefs.exams)?;
+    let payload = json!(bundle);
+    let mut plan = super::packager::upload_summary(&payload);
+    if prefs.question_bank && !index.is_empty() {
+        plan.eligible_progress = bundle.learning_events.iter().filter(|event| {
+            !index.get("learningEvents").is_some_and(|rows| rows.contains_key(&json!([event["eventId"]]).to_string()))
+                && delta::event_has_synced_question(&index, event["bankId"].as_str().unwrap_or(""),
+                    event["questionId"].as_str().unwrap_or(""), event["eventType"].as_str().unwrap_or(""))
+        }).count();
+    }
+    let (_, patch) = delta::changes(&payload, index, None, prefs.exams)?;
     let mut pending = 0;
     if let Some(patch) = patch {
+        plan.progress_only = plan.eligible_progress > 0
+            && patch["upsert"]["learningEvents"].as_array().map_or(0, Vec::len) == plan.eligible_progress
+            && patch["upsert"].as_object().is_some_and(|m| m.keys().all(|k|
+                matches!(k.as_str(), "learningEvents" | "questionStates")))
+            && patch["remove"].as_object().is_some_and(|m| m.is_empty())
+            && patch["values"].as_object().is_some_and(|m| m.is_empty());
         for kind in ["upsert", "remove"] {
             for entries in patch[kind].as_object().into_iter().flat_map(|o| o.values()) {
                 pending += entries.as_array().map_or(0, Vec::len);
@@ -865,7 +939,7 @@ pub(crate) fn pending_count(
             }
         }
     }
-    Ok(pending.max(outstanding.max(0) as usize))
+    Ok((pending.max(outstanding.max(0) as usize), plan))
 }
 
 const GUEST_CLEARABLE_TABLES: &[&str] = &[
@@ -1070,7 +1144,7 @@ pub fn prepare_login_review_mode_on_conn(
                     Some("keep_local"),
                 );
                 if !guest_entities.is_empty() {
-                    let (guest_items, _) = compare_entities(
+                    let (mut guest_items, _) = compare_entities(
                         &guest_entities,
                         &local_entities,
                         "local",
@@ -1078,6 +1152,16 @@ pub fn prepare_login_review_mode_on_conn(
                         None,
                         Some("keep_local"),
                     );
+                    // 这些游客项的对照方是本机账号，并不代表云端也有同一条记录。
+                    let remote_origins = official_groups(&remote_entities);
+                    for item in &mut guest_items {
+                        item.remote_hash = None;
+                        if item.category == "bank" && item.status == "local_only" {
+                            item.same_official_source |= guest_entities.iter()
+                                .find(|e| e.category == "bank" && e.entity_id == item.entity_id)
+                                .and_then(official_origin).is_some_and(|key| remote_origins.contains_key(&key));
+                        }
+                    }
                     account_items.extend(guest_items);
                 }
                 account_items
@@ -1363,6 +1447,18 @@ pub fn apply_login_review_decisions_with_options_on_tx(
         return Err("账号或本机数据已发生变化，请重新核对".into());
     }
     let current_school = &active_school_manifest().school_id;
+    if clear_guest_after_apply
+        && (prepared.mode != ReviewMode::Unified
+            || prepared.remote_bundle.is_none()
+            || !prepared.items.iter().any(|item| item.remote_hash.is_some())
+            || decisions.len() != prepared.items.len()
+            || !prepared.items.iter().all(|item| {
+                let expected = if item.remote_hash.is_some() { "use_remote" } else { "skip" };
+                decisions.iter().any(|d| d.item_id == item.item_id && d.resolution == expected)
+            }))
+    {
+        return Err("只有明确选择全部采用云端时才能清除游客数据，请重新核对".into());
+    }
     let mut seen = HashSet::new();
     let mut replay = false;
     let mut restored_entities = Vec::new();
@@ -1420,13 +1516,21 @@ pub fn apply_login_review_decisions_with_options_on_tx(
             return Err("请勿重复提交核对项".into());
         }
         let resolution = decision.resolution.as_str();
+        let remote_id = item.remote_entity_id.as_deref().unwrap_or(&item.entity_id);
+        let separate_bank = item.category == "bank" && item.remote_entity_id.is_some();
+        if resolution == "use_remote" && item.remote_hash.is_none() {
+            return Err("该项没有对应的云端记录，请重新核对".into());
+        }
+        if separate_bank && resolution == "keep_local" {
+            return Err("同源题库的学习记录相互独立，请选择保留双份或暂不处理".into());
+        }
         if item.source_space == "account" {
             match resolution {
                 "use_remote" | "keep_both" => {
                     let Some(remote) = &prepared.remote_bundle else {
                         return Err("当前没有可用的云端数据".to_string());
                     };
-                    let clone_keys = resolution == "keep_both";
+                    let clone_keys = resolution == "keep_both" && !separate_bank;
                     if item.category == "navigation_layout" {
                         if resolution == "keep_both" {
                             return Err(
@@ -1454,7 +1558,7 @@ pub fn apply_login_review_decisions_with_options_on_tx(
                     let mini = mini_bundle_for_entity(
                         remote,
                         &item.category,
-                        &item.entity_id,
+                        remote_id,
                         clone_keys,
                     )?;
                     if resolution == "use_remote" {
@@ -1464,7 +1568,9 @@ pub fn apply_login_review_decisions_with_options_on_tx(
                             &item.category,
                             &item.entity_id,
                         )?;
-                        restored_entities.push((item.category.clone(), item.entity_id.clone()));
+                    }
+                    if !clone_keys {
+                        restored_entities.push((item.category.clone(), remote_id.to_owned()));
                     }
                     replay |= !mini.learning_events.is_empty();
                     apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
@@ -1475,7 +1581,7 @@ pub fn apply_login_review_decisions_with_options_on_tx(
         } else if item.source_space == "local" {
             match resolution {
                 "use_remote" => {
-                    // 统一比对中，游客与云端存在同 ID 差异且用户选择采用云端。
+                    // 采用云端版本时仍保留游客原件，除非用户另行勾选清除。
                     let Some(remote) = &prepared.remote_bundle else {
                         return Err("当前没有可用的云端数据".to_string());
                     };
@@ -1498,11 +1604,11 @@ pub fn apply_login_review_decisions_with_options_on_tx(
                         restored_entities.push((item.category.clone(), item.entity_id.clone()));
                         continue;
                     }
-                    let mini = mini_bundle_for_entity(remote, &item.category, &item.entity_id, false)?;
-                    delete_entity_on_tx(tx, space, &item.category, &item.entity_id)?;
+                    let mini = mini_bundle_for_entity(remote, &item.category, remote_id, false)?;
+                    delete_entity_on_tx(tx, space, &item.category, remote_id)?;
                     replay |= !mini.learning_events.is_empty();
                     apply_restore_bundle_on_tx(tx, &mini, "copy", None)?;
-                    restored_entities.push((item.category.clone(), item.entity_id.clone()));
+                    restored_entities.push((item.category.clone(), remote_id.to_owned()));
                 }
                 "keep_local" | "keep_both" => {
                     let conflict_with_account = account_keys.contains(&(
@@ -1512,7 +1618,7 @@ pub fn apply_login_review_decisions_with_options_on_tx(
                     let conflict_with_remote = !conflict_with_account
                         && resolution == "keep_both"
                         && item.remote_hash.is_some()
-                        && remote_keys.contains(&(item.category.clone(), item.entity_id.clone()));
+                        && remote_keys.contains(&(item.category.clone(), remote_id.to_owned()));
 
                     // 若账号空间为空但与云端同 ID 冲突且用户选「保留双份」，先落盘云端原版再以副本迁入游客版。
                     if conflict_with_remote {
@@ -1520,12 +1626,12 @@ pub fn apply_login_review_decisions_with_options_on_tx(
                             let remote_mini = mini_bundle_for_entity(
                                 remote,
                                 &item.category,
-                                &item.entity_id,
+                                remote_id,
                                 false,
                             )?;
                             replay |= !remote_mini.learning_events.is_empty();
                             apply_restore_bundle_on_tx(tx, &remote_mini, "copy", None)?;
-                            restored_entities.push((item.category.clone(), item.entity_id.clone()));
+                            restored_entities.push((item.category.clone(), remote_id.to_owned()));
                         }
                     }
 
@@ -1536,8 +1642,8 @@ pub fn apply_login_review_decisions_with_options_on_tx(
                         migrate_guest_task_aux_on_tx(tx, space, &item.entity_id)?;
                     }
 
-                    let conflict = conflict_with_account || conflict_with_remote;
-                    if item.category == "bank" && !conflict && resolution != "keep_both" {
+                    let conflict = conflict_with_account || (conflict_with_remote && !separate_bank);
+                    if item.category == "bank" && !conflict {
                         // 访客题库与已登录用户共享全局主键，直接调整归属可保留练习位置和复习历史。
                         for table in ["qb_questions", "qb_learning_events", "qb_question_states", "qb_exam_sessions",
                             "qb_practice_sessions", "qb_review_logs", "qb_bank_exam_links", "qb_banks"] {

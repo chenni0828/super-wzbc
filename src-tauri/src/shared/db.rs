@@ -549,7 +549,6 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), String> {
         ));
     }
     seed_default_runtime_and_policies(&tx)?;
-    crate::features::question_bank::repository::study_history::migrate_local_spaces(&tx)?;
     tx.execute_batch(
         "DELETE FROM task_items WHERE sync_scope <> 'full';
          DELETE FROM task_local_actions WHERE sync_scope <> 'full';

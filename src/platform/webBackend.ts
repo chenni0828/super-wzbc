@@ -57,9 +57,9 @@ import type {
   UpsertQuestionInput,
   UserAnswer,
 } from "../features/question-bank/types";
-import { QUESTION_TYPE_LABELS } from "../features/question-bank/types";
+import { getQuestionTypeDisplayLabel, QUESTION_TYPE_LABELS } from "../features/question-bank/types";
 import {
-  changeWebPractice, ensureWebStudy, migrateWebStudy, recordWebExam, replayWebStudy, studyDay,
+  changeWebPractice, ensureWebStudy, gradeWebAnswer, planOfficialUpdate, recordWebExam, replayWebStudy, studyDay,
   webAnalytics, webPlans, type StoredLearningEvent, type WebBankPlan,
 } from "../features/question-bank/webStudy";
 import type {
@@ -73,6 +73,7 @@ import type {
   CloudSpaceDataSummary,
   CloudStatusOverview,
   CloudSyncNowInput,
+  CloudSyncPlan,
   CloudSyncResult,
   ExecuteRestoreResult,
   LoginReviewItem,
@@ -83,6 +84,7 @@ import type {
   SyncConflictView,
   UpdateMcpGrantInput,
 } from "../features/cloud/api";
+import { hasUploadContent } from "../features/cloud/syncPlan";
 import type {
   CloudSyncScopePreferences,
   SyncCenterSnapshot,
@@ -176,7 +178,6 @@ interface WebCampusReplicas {
 
 interface WebSpaceStore {
   localRevision?: number;
-  studyScheduleVersion?: number;
   banks: StoredBank[];
   questions: StoredQuestion[];
   learningEvents: StoredLearningEvent[];
@@ -1755,6 +1756,19 @@ function normalizeBackupQuestion(
   };
 }
 
+function webBundleIncludesStudy(bundle: Record<string, unknown>): boolean {
+  const hasStudy = ["banks", "questions", "questionStates", "learningEvents", "examSessions", "examItems", "bankExamLinks"]
+    .some(key => Array.isArray(bundle[key]) && bundle[key].length > 0);
+  if (bundle.questionBankIncluded === false && hasStudy) {
+    throw new Error("备份的题库范围和实际内容不一致");
+  }
+  return hasStudy || bundle.questionBankIncluded === true;
+}
+
+function normalizedEventType(value: string): string {
+  return value === "attempt" || value === "memory_rate" ? "answer" : value;
+}
+
 function restoreWebBundle(
   space: WebSpaceStore,
   bundle: Record<string, unknown>,
@@ -1766,24 +1780,8 @@ function restoreWebBundle(
   const questionsRaw = Array.isArray(bundle.questions) ? bundle.questions : [];
   const statesRaw = Array.isArray(bundle.questionStates) ? bundle.questionStates : [];
   const eventsRaw = Array.isArray(bundle.learningEvents) ? bundle.learningEvents : [];
-  const examSessionsRaw = Array.isArray(bundle.examSessions) ? bundle.examSessions : [];
-  const examItemsRaw = Array.isArray(bundle.examItems) ? bundle.examItems : [];
-  const bankExamLinksRaw = Array.isArray(bundle.bankExamLinks) ? bundle.bankExamLinks : [];
   const countdownsRaw = Array.isArray(bundle.countdowns) ? bundle.countdowns : [];
-  const hasStudy =
-    banksRaw.length > 0 ||
-    questionsRaw.length > 0 ||
-    statesRaw.length > 0 ||
-    eventsRaw.length > 0 ||
-    examSessionsRaw.length > 0 ||
-    examItemsRaw.length > 0 ||
-    bankExamLinksRaw.length > 0;
-  if (bundle.questionBankIncluded === false && hasStudy) {
-    throw new Error("备份的题库范围和实际内容不一致");
-  }
-  const bankIncluded =
-    bundle.questionBankIncluded !== false &&
-    (hasStudy || bundle.questionBankIncluded === true);
+  const bankIncluded = webBundleIncludesStudy(bundle);
 
   if (overwrite) {
     space.countdowns = [];
@@ -1937,7 +1935,7 @@ function restoreWebBundle(
         deviceId: String(raw.deviceId ?? "cloud"),
         bankId: bankMap.get(originalBankId) ?? originalBankId,
         questionId: questionMap.get(originalQuestionId) ?? originalQuestionId,
-        eventType: raw.eventType === "memory_rate" ? "answer" : String(raw.eventType ?? "answer"),
+        eventType: normalizedEventType(String(raw.eventType ?? "answer")),
         targetEventId: rawTargetId ? (eventIdMap.get(rawTargetId) ?? rawTargetId) : null,
         sourceMode: typeof raw.sourceMode === "string" ? raw.sourceMode : null,
         rating: typeof raw.rating === "number" ? raw.rating : null,
@@ -2118,7 +2116,6 @@ function restoreWebBundle(
   };
   const schedule = bundle.schedule as Record<string, unknown> | null | undefined;
   const courses = schedule && Array.isArray(schedule.courses) ? schedule.courses.length : 0;
-  if (bankIncluded && statesRaw.length) migrateWebStudy(space, true);
   return {
     banks: bankIncluded ? banksRaw.length : 0,
     questions: restoredQuestions,
@@ -2186,39 +2183,31 @@ function computeBankSummary(bank: StoredBank, allQuestions: StoredQuestion[], st
   };
 }
 
-function legacyOfficialFingerprintAliases(fp: string): string[] {
-  if (!fp.startsWith("official:")) return [];
-  const rest = fp.slice("official:".length);
-  let prefix = "official:";
-  let body = rest;
-  if (rest.startsWith("repeat:")) {
-    const afterRepeat = rest.slice("repeat:".length);
-    const sep = afterRepeat.indexOf(":");
-    if (sep <= 0) return [];
-    prefix = `official:repeat:${afterRepeat.slice(0, sep)}:`;
-    body = afterRepeat.slice(sep + 1);
+function webOfficialPlan(space: WebSpaceStore, bankId: string, incoming: ParsedImportQuestion[]) {
+  const linked = new Set(space.learningEvents.filter(e => e.bankId === bankId).map(e => e.questionId));
+  for (const session of Object.values(space.practiceSessions)) {
+    if (session.bankId !== bankId) continue;
+    const inProgress = session.status === "active" && (session.answeredCount > 0 ||
+      session.currentIndex > 0 || session.slots.some(slot => slot.result || slot.userAnswer));
+    for (const slot of session.slots) {
+      if (inProgress || slot.result || slot.userAnswer) linked.add(slot.questionId);
+    }
   }
-  const typeSep = body.indexOf(":");
-  if (typeSep <= 0) return [];
-  const rawType = body.slice(0, typeSep);
-  const suffix = body.slice(typeSep + 1);
-  const groups: Record<string, readonly string[]> = {
-    single: ["single", "single_choice"],
-    single_choice: ["single", "single_choice"],
-    multi: ["multi", "multiple", "multiple_choice"],
-    multiple: ["multi", "multiple", "multiple_choice"],
-    multiple_choice: ["multi", "multiple", "multiple_choice"],
-    judge: ["judge", "true_false"],
-    true_false: ["judge", "true_false"],
-    blank: ["blank", "fill_blank"],
-    fill_blank: ["blank", "fill_blank"],
-    open: ["open", "open_ended", "short_answer"],
-    open_ended: ["open", "open_ended", "short_answer"],
-    short_answer: ["open", "open_ended", "short_answer"],
-  };
-  const group = groups[rawType];
-  if (!group) return [];
-  return group.filter((alias) => alias !== rawType).map((alias) => `${prefix}${alias}:${suffix}`);
+  for (const exam of Object.values(space.examSessions)) {
+    if (exam.summary.bankId === bankId) for (const item of exam.items) linked.add(item.question.id);
+  }
+  const installed = space.questions.filter(q => q.bankId === bankId && !q.deletedAt &&
+    q.fingerprint.startsWith("official:")).map(q => {
+    const { id, orderInBank, state, questionType, typeLabel, chapter, section, stem,
+      options, answer, explanation, fingerprint } = q;
+    return {
+      id, orderInBank,
+      protected: Boolean(q.userNote || state.attemptsCount || state.isWrong || state.isFavorite ||
+        state.srsDueAt || state.lastAnsweredAt || linked.has(id)),
+      question: { questionType, typeLabel, chapter, section, stem, options, answer, explanation, fingerprint },
+    };
+  });
+  return planOfficialUpdate(bankId, installed, incoming);
 }
 
 function normalizeFingerprint(stem: string, questionType: QuestionType): string {
@@ -2648,30 +2637,6 @@ function parseRawImportText(rawText: string): {
     truncatedTailIgnored,
   };
 }
-
-function gradeUserAnswer(expected: QuestionAnswer, actual: UserAnswer): boolean {
-  if (expected.kind === "single" && actual.kind === "single") {
-    return expected.choice.trim().toUpperCase() === actual.choice.trim().toUpperCase();
-  }
-  if (expected.kind === "multiple" && actual.kind === "multiple") {
-    const a = Array.from(new Set(expected.choices.map((s) => s.trim().toUpperCase()))).sort();
-    const b = Array.from(new Set(actual.choices.map((s) => s.trim().toUpperCase()))).sort();
-    return a.length === b.length && a.every((v, i) => v === b[i]);
-  }
-  if (expected.kind === "true_false" && actual.kind === "true_false") {
-    return expected.value === actual.value;
-  }
-  if (expected.kind === "fill_blank" && actual.kind === "fill_blank") {
-    if (expected.blanks.length !== actual.values.length) return false;
-    return expected.blanks.every((synonyms, i) => {
-      const val = (actual.values[i] ?? "").trim().toLowerCase();
-      return synonyms.some((syn) => syn.trim().toLowerCase() === val);
-    });
-  }
-  return false;
-}
-
-
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
   if (typeof crypto !== "undefined" && crypto.subtle) {
@@ -3109,7 +3074,7 @@ async function downloadPublicOfficialBankFromWeb(
 
 interface WebHead {
   profile?: { userId: string; schoolId: string; email: string; isAdmin?: boolean; displayName?: string };
-  head?: { headVersion: number; backupRefs: CloudStatusOverview["backups"] } | null;
+  head?: { headVersion: number; backupRefs: CloudStatusOverview["backups"]; updatedAt?: string } | null;
   recordDeltaVersion?: number;
   preferencesMergeVersion?: number;
   quota?: CloudStatusOverview["quota"];
@@ -3117,7 +3082,10 @@ interface WebHead {
 }
 
 let loginHead: WebHead | null = null;
-let previewFile: { space: string; fileId: string; sha: string; bundle: Bundle; expires: number } | null = null;
+let previewFile: {
+  space: string; fileId: string; sha: string; backupVersion: number; version: number;
+  bundle: Bundle; appended: number; expires: number;
+} | null = null;
 let temporaryJwt: { key: string; expires: number; request: Promise<{ jwt: string }> } | null = null;
 
 async function fetchPublicAnnouncementsFromWeb(
@@ -3365,27 +3333,38 @@ async function readWebEvents(meta: WebGlobalMeta, base: number, expected: number
     );
     for (const { entry, events } of downloaded) {
       for (const ev of events) {
-        if (!ev?.eventId || !ev.bankId || !ev.questionId || !Number.isFinite(Date.parse(ev.occurredAt))) {
+        const eventType = normalizedEventType(ev?.eventType);
+        if (![ev?.eventId, ev?.bankId, ev?.questionId].every(id => typeof id === "string" && id.trim()) ||
+            !["answer", "revoke", "favorite_set", "wrong_dismiss", "bank_progress_reset"].includes(eventType) ||
+            !Number.isFinite(Date.parse(ev.occurredAt))) {
           throw new Error("学习进度记录无效");
         }
-        incoming.push({ ...ev, syncedBatchId: "remote:" + entry.batchId });
+        incoming.push({ ...ev, eventType, syncedBatchId: "remote:" + entry.batchId });
       }
     }
   }
   return incoming;
 }
 
-
-
 async function readWebBackup(meta: WebGlobalMeta, ref: CloudStatusOverview["backups"][number], version: number) {
+  return (await verifiedWebBackup(meta, ref, version)).bundle;
+}
+
+async function verifiedWebBackup(
+  meta: WebGlobalMeta, ref: CloudStatusOverview["backups"][number], version: number, previewing = false
+): Promise<{ bundle: Bundle; appended: number }> {
   if (!ref.fileId || !ref.version || !ref.contentSha256 || ref.version > version) {
     throw new Error("云端恢复点信息不完整");
   }
   const cached = previewFile;
   previewFile = null;
-  const source = cached && cached.space === meta.activeOwnerSpaceId && cached.fileId === ref.fileId &&
-    cached.sha === ref.contentSha256 && cached.expires > Date.now()
-    ? cached.bundle : (await downloadWebFile(meta, ref.fileId, ref.contentSha256)).bundle;
+  if (cached && cached.space === meta.activeOwnerSpaceId && cached.fileId === ref.fileId &&
+      cached.sha === ref.contentSha256 && cached.expires > Date.now() &&
+      cached.backupVersion === ref.version && cached.version === version) {
+    if (previewing) previewFile = cached;
+    return { bundle: cached.bundle, appended: cached.appended };
+  }
+  const { bundle: source } = await downloadWebFile(meta, ref.fileId, ref.contentSha256);
   if (!Array.isArray(source.questions) || !Array.isArray(source.banks) || !Array.isArray(source.countdowns)) {
     throw new Error("恢复点结构无效");
   }
@@ -3394,8 +3373,20 @@ async function readWebBackup(meta: WebGlobalMeta, ref: CloudStatusOverview["back
     if (!ev?.eventId) throw new Error("备份中存在无效的学习记录");
     events.set(ev.eventId, ev);
   }
-  for (const ev of await readWebEvents(meta, ref.version, version)) events.set(ev.eventId, ev);
-  return { ...source, learningEvents: Array.from(events.values()) };
+  const baseCount = events.size;
+  for (const ev of await readWebEvents(meta, ref.version, version)) {
+    if (!events.has(ev.eventId)) events.set(ev.eventId, ev);
+  }
+  const bundle = { ...source, learningEvents: Array.from(events.values()) };
+  const appended = events.size - baseCount;
+  webBundleIncludesStudy(bundle);
+  if (previewing) {
+    previewFile = {
+      fileId: ref.fileId, sha: ref.contentSha256, backupVersion: ref.version, version, bundle, appended,
+      space: meta.activeOwnerSpaceId, expires: Date.now() + 600_000,
+    };
+  }
+  return { bundle, appended };
 }
 
 let verifiedSpace = "";
@@ -3557,12 +3548,35 @@ const webSkip = new Set(Object.keys(keys).filter(path =>
 
 function eventRecord(event: StoredLearningEvent) {
   const { syncedBatchId: _local, ...record } = event;
-  return { ...record, eventType: ["memory_rate", "attempt"].includes(record.eventType) ? "answer" : record.eventType };
+  return { ...record, eventType: normalizedEventType(record.eventType) };
 }
 
 function questionRecord(question: StoredQuestion | QuestionItem) {
   const { state: _state, answer, options, ...row } = question;
   return { ...row, answerJson: JSON.stringify(answer), optionsJson: JSON.stringify(options) };
+}
+
+function webStateRecord({ id, bankId, state }: StoredQuestion) {
+  const { isDue: _derived, ...stored } = state;
+  return { ...stored, questionId: id, bankId };
+}
+
+async function rememberWebProgressStates(space: WebSpaceStore, index: RecordIndex, events: StoredLearningEvent[]) {
+  const affected = new Set(events.map(e => e.questionId));
+  const resets = new Set(events.filter(e => e.eventType === "bank_progress_reset").map(e => e.bankId));
+  const pending = new Set<string>();
+  const pendingResets = new Set<string>();
+  for (const e of space.learningEvents) {
+    if (index.learningEvents?.[JSON.stringify([e.eventId])]) continue;
+    if (e.eventType === "bank_progress_reset") pendingResets.add(e.bankId);
+    else pending.add(e.questionId);
+  }
+  for (const q of space.questions) {
+    if (q.deletedAt || (!affected.has(q.id) && !resets.has(q.bankId)) ||
+        pending.has(q.id) || pendingResets.has(q.bankId)) continue;
+    const key = JSON.stringify([q.id]);
+    if (index.questions?.[key]) (index.progressStates ??= {})[key] = await webHash(webStateRecord(q));
+  }
 }
 
 function webFullBackupPayload(meta: WebGlobalMeta, space: WebSpaceStore): Bundle {
@@ -3587,10 +3601,7 @@ function webFullBackupPayload(meta: WebGlobalMeta, space: WebSpaceStore): Bundle
     learningEvents: prefs.questionBank
       ? space.learningEvents.filter((ev) => activeBankIds.has(ev.bankId)).map(eventRecord)
       : [],
-    questionStates: questions.map(({ id, bankId, state }) => {
-      const { isDue: _derived, ...stored } = state;
-      return { ...stored, questionId: id, bankId };
-    }),
+    questionStates: questions.map(webStateRecord),
     examSessions: exams.map(({ summary, configJson }) => ({ ...summary, configJson: configJson ?? "{}" })),
     examItems: exams.flatMap(({ items, summary }) => items.map(({ question, userAnswer, ...item }) => ({
       ...questionRecord(question), ...item, examId: summary.id, questionId: question.id,
@@ -3657,7 +3668,29 @@ function webHasAnyData(space: WebSpaceStore): boolean {
   );
 }
 
+function webUploadSummary(payload: Bundle): CloudSyncPlan {
+  const count = (items: unknown) => Array.isArray(items) ? items.length : 0;
+  const sectionCount = (key: string, field: string) => {
+    const section = payload[key];
+    return isPlainObject(section) ? count(section[field]) : 0;
+  };
+  return {
+    banks: count(payload.banks), questions: count(payload.questions), countdowns: count(payload.countdowns),
+    learningEvents: count(payload.learningEvents), eligibleProgress: 0, progressOnly: false,
+    otherRecords: count(payload.examSessions) + sectionCount("schedule", "courses") +
+      sectionCount("schedule", "unscheduledCourses") + sectionCount("schedule", "hidden") +
+      sectionCount("exams", "items") + sectionCount("tasks", "items") +
+      sectionCount("tasks", "ignoredTasks") + sectionCount("tasks", "ignoredCourses") +
+      Number(payload.electricitySummary != null) + Number(payload.librarySeatSummary != null) +
+      (isPlainObject(payload.preferences) ? Object.keys(payload.preferences).length : 0),
+  };
+}
+
 async function webUnsyncedCount(meta: WebGlobalMeta, space: WebSpaceStore, all = true): Promise<number> {
+  return (await webSyncPlan(meta, space, all)).pendingOutboxCount;
+}
+
+async function webSyncPlan(meta: WebGlobalMeta, space: WebSpaceStore, all = false) {
   const scope = all
     ? {
         ...space,
@@ -3668,7 +3701,14 @@ async function webUnsyncedCount(meta: WebGlobalMeta, space: WebSpaceStore, all =
         },
       }
     : space;
-  const { changes } = await diffRecords(webFullBackupPayload(meta, scope), space.recordIndex ?? {}, webHash, [], webSkip);
+  const payload = webFullBackupPayload(meta, scope);
+  const { changes } = await diffRecords(payload, space.recordIndex ?? {}, webHash, [], webSkip);
+  const syncPlan = webUploadSummary(payload);
+  const events = changes.upsert.learningEvents ?? [];
+  syncPlan.eligibleProgress = events.filter(event => webEventHasSyncedQuestion(space.recordIndex, event)).length;
+  syncPlan.progressOnly = syncPlan.eligibleProgress > 0 && events.length === syncPlan.eligibleProgress &&
+    Object.keys(changes.upsert).every(k => k === "learningEvents" || k === "questionStates") &&
+    !Object.keys(changes.values).length && !Object.keys(changes.remove).length;
   let valueCount = 0;
   for (const [key, val] of Object.entries(changes.values)) {
     if (key === "preferences" && isPlainObject(val)) {
@@ -3677,8 +3717,9 @@ async function webUnsyncedCount(meta: WebGlobalMeta, space: WebSpaceStore, all =
       valueCount += 1;
     }
   }
-  return [...Object.values(changes.upsert), ...Object.values(changes.remove)]
+  const pendingOutboxCount = [...Object.values(changes.upsert), ...Object.values(changes.remove)]
     .reduce((count, rows) => count + rows.length, 0) + valueCount;
+  return { pendingOutboxCount, syncPlan };
 }
 
 async function webHash(value: unknown): Promise<string> {
@@ -3722,10 +3763,50 @@ function recoverWebCommit(meta: WebGlobalMeta, space: WebSpaceStore, head: WebHe
   return true;
 }
 
-function webEventHasSyncedQuestion(index: RecordIndex | undefined, ev: StoredLearningEvent): boolean {
+function webEventHasSyncedQuestion(index: RecordIndex | undefined, ev: StoredLearningEvent | Bundle): boolean {
+  if (typeof ev.bankId !== "string" || typeof ev.questionId !== "string") return false;
   if (!index?.banks?.[JSON.stringify([ev.bankId])]) return false;
   if (ev.eventType === "bank_progress_reset" && ev.questionId === "*") return true;
   return Boolean(index.questions?.[JSON.stringify([ev.questionId])]);
+}
+
+async function mergeWebProgress(meta: WebGlobalMeta, space: WebSpaceStore, version: number) {
+  const events = await readWebEvents(meta, space.cloudVersion, version);
+  const known = new Map(space.learningEvents.map(e => [e.eventId, e]));
+  for (const event of events) {
+    const previous = known.get(event.eventId);
+    if (previous) previous.syncedBatchId = event.syncedBatchId;
+    else {
+      space.learningEvents.push(event);
+      known.set(event.eventId, event);
+    }
+    if (space.recordIndex) {
+      const ids = (space.recordIndex.learningEvents ??= {});
+      ids[JSON.stringify([event.eventId])] = await webHash(event.eventId);
+    }
+  }
+  replayWebStudy(space);
+  if (space.recordIndex) await rememberWebProgressStates(space, space.recordIndex, events);
+  space.cloudVersion = version;
+}
+
+function canReceiveWebProgress(space: WebSpaceStore): boolean {
+  return space.cloudVersion > 0 && space.cloudPreferences.cloudSyncEnabled && space.cloudPreferences.questionBank &&
+    !space.conflicts.some(c => c.status === "open");
+}
+
+async function receiveWebProgress(meta: WebGlobalMeta, space: WebSpaceStore, head: WebHead["head"]) {
+  if (!canReceiveWebProgress(space) || !head || head.headVersion <= space.cloudVersion) return false;
+  const latest = head.backupRefs?.[0];
+  if (!latest?.version || latest.version > space.cloudVersion) return false;
+  const before = JSON.stringify(space);
+  await ensureWebStudy();
+  await mergeWebProgress(meta, space, head.headVersion);
+  if (!webAuthorized(meta) || JSON.stringify(loadSpace(meta.activeOwnerSpaceId)) !== before) {
+    throw new Error("同步期间本机内容已变化，请重试");
+  }
+  saveSpace(meta.activeOwnerSpaceId, space);
+  return true;
 }
 
 let uploadingSpace: string | null = null;
@@ -3735,6 +3816,22 @@ async function syncWeb(
   if (uploadingSpace) return err("SYNC_BATCH_PENDING", "当前同步尚未完成，请稍后再试");
   uploadingSpace = meta.activeOwnerSpaceId;
   try {
+    if (input.lane === "pull_progress") {
+      const result = (skipped: boolean, message: string) => ok<CloudSyncResult>({
+        lane: input.lane, skipped, headVersion: space.cloudVersion, contentSha256: "",
+        byteLength: 0, sensitiveWarnings: [], syncedAt: nowIso(),
+      }, message);
+      if (!canReceiveWebProgress(space)) return result(true, "未开启进度同步或需先核对差异");
+      const check = await readWebHead(meta);
+      if (!check.ok || !check.data) return err(check.code, check.message);
+      if (await receiveWebProgress(meta, space, check.data.head)) {
+        return result(false, "已接收其他设备的学习进度，未消耗上传额度");
+      }
+      if (check.data.head?.headVersion !== space.cloudVersion) {
+        return err("VERSION_CONFLICT", "云端备份已变化，请先核对差异");
+      }
+      return result(true, "学习进度已是最新");
+    }
     return await submitWebChanges(meta, space, input, automatic, clear);
   } finally {
     uploadingSpace = null;
@@ -3791,6 +3888,9 @@ async function submitWebChanges(
   const initial = !latest;
   if (recordDeltaVersion !== 1) return err("VALIDATION_ERROR", "云服务尚未支持增量同步，已保留本机改动");
   if (initial && (automatic || progress || clear)) return err("VALIDATION_ERROR", "请先手动完成首次全量上传");
+  if (initial && !hasUploadContent(webUploadSummary(webFullBackupPayload(meta, space)))) {
+    return err("VALIDATION_ERROR", "当前同步范围内没有可上传的数据，请先迁入游客数据或添加内容");
+  }
   if (initial && version > 0 && !prefs.questionBank) {
     return err("VALIDATION_ERROR", "云端有早期学习进度，请开启题库同步后再合并");
   }
@@ -3806,23 +3906,8 @@ async function submitWebChanges(
       saveSpace(spaceId, space);
       return err("VERSION_CONFLICT", "云端有新版本，请先核对差异");
     }
-    const events = await readWebEvents(meta, space.cloudVersion, version);
-    const known = new Map(space.learningEvents.map(e => [e.eventId, e]));
-    for (const event of events) {
-      const previous = known.get(event.eventId);
-      if (previous) previous.syncedBatchId = event.syncedBatchId;
-      else {
-        space.learningEvents.push(event);
-        known.set(event.eventId, event);
-      }
-      if (space.recordIndex) {
-        const ids = (space.recordIndex.learningEvents ??= {});
-        ids[JSON.stringify([event.eventId])] = await webHash(event.eventId);
-      }
-    }
-    replayWebStudy(space);
+    await mergeWebProgress(meta, space, version);
     if (!unchanged()) return err("VERSION_CONFLICT", "同步期间本机内容已变化，请重试");
-    space.cloudVersion = version;
     saveSpace(spaceId, space);
     before = JSON.stringify(space);
   }
@@ -3850,6 +3935,7 @@ async function submitWebChanges(
     payload = { ...common, kind, events: packaged.map(eventRecord) };
     const ids = (index.learningEvents ??= {});
     for (const event of packaged) ids[JSON.stringify([event.eventId])] = await webHash(event.eventId);
+    await rememberWebProgressStates(space, index, packaged);
   } else {
     if (latest && !index) {
       const remote = emptySpace();
@@ -3971,6 +4057,37 @@ function bankRecords(space: WebSpaceStore, bank: StoredBank) {
   };
 }
 
+function webBankReview(records: ReturnType<typeof bankRecords>) {
+  const bank = records.banks[0];
+  const questions = records.questions.filter(q => !q.deletedAt);
+  let updatedAt = bank.updatedAt;
+  let latest = Date.parse(updatedAt) || 0;
+  const consider = (value?: string | null) => {
+    if (!value) return;
+    const time = Date.parse(value);
+    if (time > latest) {
+      updatedAt = value;
+      latest = time;
+    }
+  };
+  for (const q of questions) {
+    consider(q.updatedAt);
+    consider(q.state?.lastAnsweredAt);
+  }
+  for (const event of records.learningEvents) consider(event.occurredAt);
+  return {
+    updatedAt,
+    fields: {
+      name: bank.name, description: bank.description, officialVersion: bank.officialVersion,
+      questionCount: questions.length, learningEventCount: records.learningEvents.length,
+      answeredCount: questions.filter(q => q.state?.attemptsCount > 0).length,
+      favoriteCount: questions.filter(q => q.state?.isFavorite).length,
+      noteCount: questions.filter(q => q.userNote).length,
+      examCount: records.examSessions.length,
+    },
+  };
+}
+
 function removeWebBank(space: WebSpaceStore, id: string) {
   space.banks = space.banks.filter(b => b.id !== id);
   space.questions = space.questions.filter(q => q.bankId !== id);
@@ -3983,6 +4100,23 @@ function removeWebBank(space: WebSpaceStore, id: string) {
   }
 }
 
+async function webOfficialOrigin(bank: StoredBank): Promise<string | null> {
+  if (bank.officialItemId) {
+    const origin = SCHOOL_MANIFEST.schoolId + "/" + bank.officialItemId;
+    return (await sha256Hex(new TextEncoder().encode(origin))).slice(0, 24);
+  }
+  return /^official_([a-f0-9]{24})_/.exec(bank.id)?.[1] ?? null;
+}
+
+async function webOfficialGroups(space: WebSpaceStore) {
+  const groups = new Map<string, StoredBank[]>();
+  await Promise.all(space.banks.filter(b => !b.deletedAt).map(async bank => {
+    const key = await webOfficialOrigin(bank);
+    if (key) groups.set(key, [...groups.get(key) ?? [], bank]);
+  }));
+  return groups;
+}
+
 async function buildWebReviewItems(
   guest: WebSpaceStore,
   account: WebSpaceStore,
@@ -3992,42 +4126,36 @@ async function buildWebReviewItems(
   const accountBanks = new Map(
     account.banks.filter((bank) => !bank.deletedAt).map((bank) => [bank.id, bank])
   );
+  const [localGroups, otherGroups] = await Promise.all([webOfficialGroups(guest), webOfficialGroups(account)]);
+  const localIds = new Set(guest.banks.filter(b => !b.deletedAt).map(b => b.id));
   for (const bank of guest.banks.filter((item) => !item.deletedAt)) {
-    const questions = guest.questions.filter((question) => question.bankId === bank.id);
-    const remoteBank = accountBanks.get(bank.id);
-    const remoteQuestions = remoteBank
-      ? account.questions.filter((question) => question.bankId === remoteBank.id)
-      : [];
-    const localHash = await webHash(bankRecords(guest, bank));
-    const remoteHash = remoteBank
-      ? await webHash(bankRecords(account, remoteBank))
-      : null;
+    const origin = await webOfficialOrigin(bank);
+    const candidates = origin ? otherGroups.get(origin) : undefined;
+    const sameOfficialSource = !accountBanks.has(bank.id) && Boolean(candidates?.length);
+    const counterpart = origin && localGroups.get(origin)?.length === 1 && candidates?.length === 1 &&
+      !localIds.has(candidates[0].id) ? candidates[0] : undefined;
+    const remoteBank = accountBanks.get(bank.id) ?? counterpart;
+    const localRecords = bankRecords(guest, bank);
+    const remoteRecords = remoteBank ? bankRecords(account, remoteBank) : null;
+    const localHash = await webHash(localRecords);
+    const remoteHash = remoteRecords ? await webHash(remoteRecords) : null;
     if (remoteHash === localHash) continue;
+    const localReview = webBankReview(localRecords);
+    const remoteReview = remoteRecords ? webBankReview(remoteRecords) : null;
     items.push({
       itemId: `local:bank:${bank.id}`,
       category: "bank",
       entityId: bank.id,
+      sameOfficialSource,
+      remoteEntityId: sameOfficialSource ? remoteBank?.id : undefined,
       title: bank.name,
       sourceSpace: "local",
       status: remoteBank ? "different" : "local_only",
-      localUpdatedAt: bank.updatedAt,
-      remoteUpdatedAt: remoteBank?.updatedAt ?? null,
+      localUpdatedAt: localReview.updatedAt,
+      remoteUpdatedAt: remoteReview?.updatedAt ?? null,
       localHash,
       remoteHash,
-      fields: remoteBank
-        ? webDiffFields(
-            {
-              name: bank.name,
-              description: bank.description,
-              questionCount: questions.length,
-            },
-            {
-              name: remoteBank.name,
-              description: remoteBank.description,
-              questionCount: remoteQuestions.length,
-            }
-          )
-        : [],
+      fields: webDiffFields(localReview.fields, remoteReview?.fields ?? null),
       recommended: "skip",
     });
   }
@@ -4184,16 +4312,11 @@ export async function handleWebCommand<T>(
     try {
       if (authorized() && (command.startsWith("qb_") || [
         "cloud_prepare_login_review", "cloud_apply_login_review", "cloud_sync_now",
-        "cloud_web_rollback", "cloud_execute_restore", "cloud_resolve_conflict",
+        "cloud_web_rollback",
         "cloud_run_due_syncs", "cloud_clear_campus_category",
       ].includes(command))) {
         await ensureWebStudy();
         if (!authorized()) return err("SESSION_EXPIRED", "请重新登录");
-        const current = loadSpace(meta.activeOwnerSpaceId);
-        if ((current.studyScheduleVersion ?? 0) < 2) {
-          migrateWebStudy(current);
-          saveSpace(meta.activeOwnerSpaceId, current);
-        }
       }
       if (!publicCommand && !authorized()) return err("SESSION_EXPIRED", "请重新登录");
       const res = await handleWebCommandInner<T>(command, args);
@@ -4362,7 +4485,7 @@ async function handleWebCommandInner<T>(
     }
 
     // =========================================================================
-    // 1. 网页端题库与刷题引擎（完整五类题型 + 艾宾浩斯记忆 + 模拟考）
+    // 1. 网页端题库与刷题引擎（完整五类题型 + 个性化记忆 + 模拟考）
     // =========================================================================
     case "qb_get_overview_summary": {
       const activeBanks = space.banks.filter((b) => !b.deletedAt);
@@ -4409,32 +4532,40 @@ async function handleWebCommandInner<T>(
       const bank = space.banks.find((b) => b.id === bankId && !b.deletedAt);
       if (!bank) return err("VALIDATION_ERROR", "题库不存在");
       const qs = space.questions.filter((q) => q.bankId === bankId && !q.deletedAt);
-      const study = webPlans(space, nowIso())[bank.id];
+      const study = webPlans(space, nowIso(), bank.id)[bank.id];
       const summary = computeBankSummary(bank, space.questions, study);
 
-      const typeMap = new Map<QuestionType, number>();
+      const typeCounts: TypeCountItem[] = [];
       const chapterMap = new Map<string, ChapterStats>();
+      const countType = (list: TypeCountItem[], q: StoredQuestion) => {
+        const label = getQuestionTypeDisplayLabel(q);
+        const item = list.find(t => t.questionType === q.questionType && t.label === label);
+        if (item) item.count++;
+        else list.push({ questionType: q.questionType, label, count: 1 });
+      };
       for (const q of qs) {
-        typeMap.set(q.questionType, (typeMap.get(q.questionType) ?? 0) + 1);
-        const chap = q.chapter || "未分章";
-        const prev = chapterMap.get(chap) ?? {
-          chapter: chap,
-          totalCount: 0,
-          answeredCount: 0,
-          wrongCount: 0,
-          sections: [],
-        };
-        prev.totalCount += 1;
-        if (q.state.attemptsCount > 0) prev.answeredCount += 1;
-        if (q.state.isWrong) prev.wrongCount += 1;
-        chapterMap.set(chap, prev);
+        countType(typeCounts, q);
+        const chapter = q.chapter.trim() || "未分章";
+        let group = chapterMap.get(chapter);
+        if (!group) {
+          group = { chapter, totalCount: 0, answeredCount: 0, wrongCount: 0, sections: [], typeCounts: [] };
+          chapterMap.set(chapter, group);
+        }
+        group.totalCount++;
+        if (q.state.attemptsCount > 0) group.answeredCount++;
+        if (q.state.isWrong) group.wrongCount++;
+        countType(group.typeCounts!, q);
+        if (q.section.trim()) {
+          let section = group.sections.find(s => s.section === q.section);
+          if (!section) {
+            section = { section: q.section, totalCount: 0, answeredCount: 0, wrongCount: 0 };
+            group.sections.push(section);
+          }
+          section.totalCount++;
+          if (q.state.attemptsCount > 0) section.answeredCount++;
+          if (q.state.isWrong) section.wrongCount++;
+        }
       }
-
-      const typeCounts: TypeCountItem[] = Array.from(typeMap.entries()).map(([qt, count]) => ({
-        questionType: qt,
-        label: QUESTION_TYPE_LABELS[qt],
-        count,
-      }));
       const dailyStudyPlan = study.plan;
       const todayKey = studyDay(nowIso());
       let archivedExpiredDaily = false;
@@ -4454,13 +4585,14 @@ async function handleWebCommandInner<T>(
       }
       const activeSessions = Object.values(space.practiceSessions)
         .filter((s) => s.bankId === bankId && s.status === "active" &&
-          (s.mode !== "ebbinghaus" || s.studyDay === todayKey))
+          s.mode !== "memorize" && s.mode !== "wrong" && s.mode !== "favorite" &&
+          (s.mode !== "ebbinghaus" || (s.studyDay === todayKey && s.filter?.dailyKind)))
         .map((s) => ({
           id: s.id,
           mode: s.mode,
           currentIndex: s.currentIndex,
-          totalCount: s.slots.length,
-          answeredCount: s.answeredCount,
+          totalCount: s.slots.filter(slot => !slot.isRetry).length,
+          answeredCount: s.slots.filter(slot => !slot.isRetry && slot.result).length,
           pendingRetryCount: s.slots.filter(slot => slot.isRetry && !slot.result).length,
           filter: s.filter,
           updatedAt: nowIso(),
@@ -4505,6 +4637,9 @@ async function handleWebCommandInner<T>(
         if (item.chapter) chapters.add(item.chapter);
       }
       const preview: ImportPreviewResult = {
+        officialUpdate: req.targetBankId && parsed.items.length &&
+          parsed.items.every((q) => q.fingerprint.startsWith("official:"))
+          ? webOfficialPlan(space, req.targetBankId, parsed.items).preview : null,
         detectedFormat: parsed.detectedFormat,
         suggestedBankName: parsed.suggestedBankName,
         totalParsed: parsed.items.length,
@@ -4600,23 +4735,34 @@ async function handleWebCommandInner<T>(
       let skippedCount = 0;
       let removedCount = 0;
       const seenOfficialIds = new Set<string>();
+      const plan = isOfficialUpdate && isExistingBank ? webOfficialPlan(space, bank.id, parsed.items) : null;
+      if (req.expectedOfficialCheckpoint && req.expectedOfficialCheckpoint !== plan?.preview.checkpoint) {
+        return err("VERSION_CONFLICT", "预览后本地题库或学习进度已变化，请重新预览");
+      }
+      const existingById = new Map([...existingByFp.values()].map(q => [q.id, q]));
+      const removableIds = new Set(req.removeObsoleteOfficial ? plan?.removableIds : []);
 
       for (const [idx, item] of parsed.items.entries()) {
-        let dup = existingByFp.get(item.fingerprint);
-        if (!dup && isOfficialUpdate) {
-          for (const alias of legacyOfficialFingerprintAliases(item.fingerprint)) {
-            const candidate = existingByFp.get(alias);
-            if (candidate) {
-              dup = candidate;
-              existingByFp.delete(alias);
-              existingByFp.set(item.fingerprint, candidate);
-              break;
-            }
-          }
-        }
+        const planned = plan?.rows[idx];
+        const dup = planned
+          ? (planned.existingId ? existingById.get(planned.existingId) : undefined)
+          : existingByFp.get(item.fingerprint);
+        if (planned) item.fingerprint = planned.fingerprint;
         const targetOrder = idx + 1;
         if (dup) {
           if (isOfficialUpdate) {
+            seenOfficialIds.add(dup.id);
+            if (planned && !planned.needsWrite) {
+              skippedCount++;
+              continue;
+            }
+            if (planned && !planned.contentChanged) {
+              dup.orderInBank = targetOrder;
+              dup.fingerprint = planned.fingerprint;
+              dup.updatedAt = now;
+              skippedCount++;
+              continue;
+            }
             const gradingChanged =
               dup.questionType !== item.questionType ||
               dup.stem !== item.stem ||
@@ -4635,7 +4781,6 @@ async function handleWebCommandInner<T>(
               updatedAt: now,
               ...(gradingChanged ? { gradingRevision: (dup.gradingRevision ?? 1) + 1 } : {}),
             });
-            seenOfficialIds.add(dup.id);
             updatedCount++;
           } else if (req.duplicateStrategy === "overwrite_meta") {
             dup.chapter = item.chapter || dup.chapter;
@@ -4678,7 +4823,7 @@ async function handleWebCommandInner<T>(
         // 保留的旧题和自建题接在新版题目后面，避免它们占用同一题号。
         const retained = space.questions
           .filter(q => q.bankId === bank!.id && !q.deletedAt && !seenOfficialIds.has(q.id) &&
-            (!req.removeObsoleteOfficial || !q.fingerprint.startsWith("official:")))
+            !removableIds.has(q.id))
           .sort((a, b) => a.orderInBank - b.orderInBank || a.createdAt.localeCompare(b.createdAt) ||
             a.id.localeCompare(b.id));
         for (const [offset, question] of retained.entries()) {
@@ -4691,8 +4836,7 @@ async function handleWebCommandInner<T>(
             if (
               q.bankId === bank.id &&
               !q.deletedAt &&
-              q.fingerprint.startsWith("official:") &&
-              !seenOfficialIds.has(q.id)
+              removableIds.has(q.id)
             ) {
               q.deletedAt = now;
               q.updatedAt = now;
@@ -4767,7 +4911,7 @@ async function handleWebCommandInner<T>(
       if (req.officialVersion != null) bank.officialVersion = req.officialVersion;
       if (req.officialContentSha256?.trim()) bank.officialContentSha256 = req.officialContentSha256.trim();
       bank.updatedAt = nowIso();
-      const summary = computeBankSummary(bank, space.questions, webPlans(space, nowIso())[bank.id]);
+      const summary = computeBankSummary(bank, space.questions, webPlans(space, nowIso(), bank.id)[bank.id]);
       saveSpace(spaceId, space);
       return ok(summary as T, "已保存题库设置");
     }
@@ -4967,6 +5111,9 @@ async function handleWebCommandInner<T>(
       const now = nowIso();
       const today = studyDay(now);
       const daily = req.mode === "ebbinghaus";
+      const preview = req.mode === "memorize";
+      const kind = req.filter?.dailyKind;
+      if (daily && kind !== "study" && kind !== "review") return err("VALIDATION_ERROR", "请选择学习或复习");
       if (daily) {
         let archivedAny = false;
         for (const s of Object.values(space.practiceSessions)) {
@@ -4977,9 +5124,12 @@ async function handleWebCommandInner<T>(
         }
         if (archivedAny) saveSpace(spaceId, space);
       }
-      const previous = req.forceNew ? undefined : Object.values(space.practiceSessions).find(s =>
+      const previous = preview || (!daily && req.forceNew) ? undefined : Object.values(space.practiceSessions).find(s =>
         s.status === "active" && s.bankId === bank.id && s.mode === req.mode &&
-        (!daily || s.studyDay === today) && (req.resumeSessionId ? req.resumeSessionId === s.id : daily));
+        (!daily || (s.studyDay === today && s.filter?.dailyKind === kind && s.slots.some(slot => !slot.result) &&
+          (kind !== "study" || !req.filter?.extraNewCount || s.filter?.extraNewCount ||
+            s.slots.some(slot => slot.isRetry && !slot.result)))) &&
+        (req.resumeSessionId ? req.resumeSessionId === s.id : daily));
       if (!req.forceNew && req.resumeSessionId && !previous) {
         const expiredDaily = space.practiceSessions[req.resumeSessionId];
         if (expiredDaily && expiredDaily.mode === "ebbinghaus" && expiredDaily.studyDay !== today) {
@@ -4992,48 +5142,75 @@ async function handleWebCommandInner<T>(
         return err("VALIDATION_ERROR", "该练习已结束，请重新开始");
       }
       if (previous && !daily) return ok({ ...previous, resumed: true } as T, "已恢复练习");
-      const filter = req.filter ?? previous?.filter;
-      const all = space.questions.filter(q => q.bankId === bank.id && !q.deletedAt);
-      const plan = webPlans(space, now)[bank.id].plan;
-      let pool = all;
-      if (req.mode === "wrong") pool = pool.filter(q => q.state.isWrong);
-      else if (req.mode === "favorite") pool = pool.filter(q => q.state.isFavorite);
-      else if (daily) {
-        const until = filter?.advanceReviewTomorrow ? studyDay(now, 1) : today;
-        const due = all.filter(q => {
-          const date = q.state.srsDueAt && studyDay(q.state.srsDueAt);
-          return date && date <= until;
-        }).sort((a, b) => Date.parse(a.state.srsDueAt!) - Date.parse(b.state.srsDueAt!) ||
-          a.orderInBank - b.orderInBank || a.id.localeCompare(b.id));
-        const count = filter?.advanceReviewTomorrow ? 0 : filter?.extraNewCount ?? plan.newRemaining;
-        const retainedExtra = previous?.filter?.extraNewCount
-          ? new Set(previous.slots.map(s => s.questionId)) : null;
-        const unseen = all.filter(q => !q.state.attemptsCount && !retainedExtra?.has(q.id))
-          .sort((a, b) => a.orderInBank - b.orderInBank || a.id.localeCompare(b.id))
-          .slice(0, retainedExtra ? req.filter?.extraNewCount ?? 0 : count);
-        pool = [...due, ...unseen];
-      }
-      if (filter?.chapters?.length) pool = pool.filter(q => filter.chapters!.includes(q.chapter));
-      if (filter?.questionTypes?.length) pool = pool.filter(q => filter.questionTypes!.includes(q.questionType));
-      if (req.mode === "random" || filter?.shuffleQuestions) pool = [...pool].sort(() => Math.random() - 0.5);
-      if (filter?.limit) pool = pool.slice(0, filter.limit);
-
-      // 调整目标只裁剪未动过的新题。保留已答、草稿、显式加练、复测及仍存在的当前题。
+      let filter: StartPracticeInput["filter"] = daily && kind === "review"
+        ? { dailyKind: kind } : previous?.filter ?? req.filter;
+      const custom = !daily && filter?.customQuestionIds;
+      const banks = new Map(space.banks.filter(b => !b.deletedAt).map(b => [b.id, b.name]));
+      const all = space.questions.filter(q => !q.deletedAt && (custom ? banks.has(q.bankId) : q.bankId === bank.id));
       const byId = new Map(all.map(q => [q.id, q]));
+      const plans = preview ? {} : webPlans(space, now, custom ? undefined : bank.id);
+      const study = plans[bank.id];
+      const plan = study?.plan;
+      const ordered = (a: StoredQuestion, b: StoredQuestion) =>
+        a.orderInBank - b.orderInBank || (a.id < b.id ? -1 : a.id === b.id ? 0 : 1);
+      let pool: StoredQuestion[];
+      if (daily && kind === "review") {
+        pool = study.dueIds.flatMap(id => byId.get(id) ?? []);
+      } else if (daily) {
+        if (previous && plan.newRemaining && filter?.extraNewCount) {
+          filter = { ...filter, extraNewCount: undefined };
+        }
+        const batch = filter?.extraNewCount;
+        if (!previous && batch && plan.newRemaining) return err("VALIDATION_ERROR", "请先完成今日新题计划");
+        const done = previous?.slots.filter(s => !s.isRetry && s.result).length ?? 0;
+        const count = batch && !plan.newRemaining ? Math.max(0, batch - done) : plan.newRemaining;
+        pool = all.filter(q => !q.state.attemptsCount).sort(ordered).slice(0, count);
+      } else {
+        if (custom) {
+          pool = Array.from(new Set(custom.map(id => id.trim()))).flatMap(id => byId.get(id) ?? []);
+        } else if (req.mode === "wrong") {
+          pool = all.filter(q => q.state.isWrong).sort((a, b) => b.state.wrongCount - a.state.wrongCount ||
+            (a.state.lastAnsweredAt ?? "").localeCompare(b.state.lastAnsweredAt ?? "") || ordered(a, b));
+        } else if (req.mode === "favorite") {
+          pool = all.filter(q => q.state.isFavorite).sort(ordered);
+        } else {
+          pool = all.filter(q =>
+            (!filter?.chapters?.length || filter.chapters.includes(q.chapter.trim() || "未分章")) &&
+            (!filter?.sections?.length || filter.sections.includes(q.section)) &&
+            (!filter?.typeLabels?.length || filter.typeLabels.includes(getQuestionTypeDisplayLabel(q))) &&
+            (!filter?.questionTypes?.length || filter.questionTypes.includes(q.questionType)) &&
+            (!filter?.onlyUnanswered || !q.state.attemptsCount) &&
+            (!filter?.onlyWrong || q.state.isWrong)
+          ).sort(ordered);
+        }
+        if (req.mode === "random" || filter?.shuffleQuestions) {
+          for (let i = pool.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [pool[i], pool[j]] = [pool[j], pool[i]];
+          }
+        }
+        if (filter?.limit && filter.limit > 0) pool = pool.slice(0, filter.limit);
+      }
+
       const wanted = new Set(pool.map(q => q.id));
-      const slots = (previous?.slots ?? []).filter(s => byId.has(s.questionId) && !s.isRetry &&
-        (s.result || s.userAnswer || s.revealed || wanted.has(s.questionId) || previous?.filter?.extraNewCount));
+      const prior = [...(previous?.slots ?? []), ...(previous?.suspendedSlots ?? [])];
+      const suspendedSlots = prior.filter(s => !s.result && (s.userAnswer || s.revealed) &&
+        (s.isRetry ? previous?.suspendedSlots?.includes(s) : !wanted.has(s.questionId)));
+      const slots = prior.filter(s => byId.has(s.questionId) && !s.isRetry &&
+        (s.result || wanted.has(s.questionId)));
       const existing = new Set(slots.map(s => s.questionId));
       for (const q of pool) {
         if (existing.has(q.id)) continue;
         slots.push({
           id: randomId("slot"), questionId: q.id, isRetry: false, userAnswer: null,
           result: null, ratedValue: null, canOverrideCorrect: false, reviewLogId: null,
-          revealed: req.mode === "memorize",
+          revealed: false,
         });
       }
       slots.push(...(previous?.slots ?? []).filter(s => s.isRetry && byId.has(s.questionId)));
-      if (!slots.some(s => !s.result)) return err("EMPTY", daily ? "今天的学习任务已完成" : "当前条件下没有可练习题目");
+      if (!slots.some(s => !s.result)) return err("EMPTY", daily
+        ? kind === "review" ? "今天没有到期的复习题" : "今天的学习任务已完成"
+        : "当前条件下没有可练习题目");
       const previousIndex = slots.findIndex(s => s.id === previous?.currentSlotId && !s.result);
       const currentIndex = previousIndex >= 0 ? previousIndex : slots.findIndex(s => !s.result);
       const session: PracticeSessionDetail = {
@@ -5041,17 +5218,25 @@ async function handleWebCommandInner<T>(
         targetExamDate: bank.targetExamDate, mode: req.mode, studyDay: today, filter,
         shuffleOptions: previous?.shuffleOptions ?? Boolean(filter?.shuffleOptions ?? bank.shuffleOptionsDefault),
         currentIndex, currentSlotId: slots[currentIndex].id,
-        answeredCount: slots.filter(s => s.result).length,
-        correctCount: slots.filter(s => s.result === "correct").length,
-        unknownCount: slots.filter(s => s.result === "unknown").length,
-        status: "active", resumed: !!previous,
-        bankUnseenCount: plan.unseen, extraBatchSize: plan.extraBatchSize,
-        questions: slots.filter(s => !s.isRetry).map(s => toQuestionItem(byId.get(s.questionId)!, bank.name)),
-        slots,
+        answeredCount: slots.filter(s => !s.isRetry && s.result).length,
+        correctCount: slots.filter(s => !s.isRetry && s.result === "correct").length,
+        unknownCount: slots.filter(s => !s.isRetry && s.result === "unknown").length,
+        status: preview ? "preview" : "active", resumed: !!previous,
+        bankUnseenCount: plan?.unseen ?? 0, extraBatchSize: plan?.extraBatchSize ?? 0,
+        questions: slots.filter(s => !s.isRetry).map(s => {
+          const q = byId.get(s.questionId)!;
+          const item = toQuestionItem(q, banks.get(q.bankId) ?? bank.name);
+          const adjusted = plans[q.bankId]?.adjusted[q.id];
+          if (adjusted) item.state = refreshQuestionDue({ ...q.state, srsDueAt: adjusted });
+          return item;
+        }),
+        slots, suspendedSlots,
       };
-      if (daily) {
+      if (preview) return ok(session as T, "已打开背题预习");
+      if (daily || req.mode === "wrong" || req.mode === "favorite") {
         for (const old of Object.values(space.practiceSessions)) {
-          if (old.mode === req.mode && old.bankId === bank.id && old.status === "active") old.status = "completed";
+          if (old.mode === req.mode && old.bankId === bank.id && old.status === "active" &&
+              (!daily || old.filter?.dailyKind === kind)) old.status = "completed";
         }
       }
       space.practiceSessions[session.id] = session;
@@ -5070,10 +5255,8 @@ async function handleWebCommandInner<T>(
           (input.sourceMode && input.sourceMode !== session.mode)) {
         return err("VALIDATION_ERROR", "练习会话或题目不存在");
       }
-      const isReplacingExistingRating =
-        command === "qb_rate_memory" && input.replaceLogId != null;
+      if (session.mode === "memorize") return err("VALIDATION_ERROR", "背题仅供预习");
       if (
-        !isReplacingExistingRating &&
         session.mode === "ebbinghaus" &&
         session.studyDay !== studyDay(nowIso())
       ) {
@@ -5083,31 +5266,35 @@ async function handleWebCommandInner<T>(
         }
         return err("VALIDATION_ERROR", "昨日学习时间已到，本轮练习已自动归档，请查看今日学习计划");
       }
-      const common = { retry: !!input.enqueueRetry, canOverride: false };
+      const common = { retry: input.enqueueRetry !== false, canOverride: false };
       let issue: string | null;
       if (command === "qb_submit_answer") {
         const req = input as unknown as SubmitAnswerInput;
         if (slot.result) return err("VALIDATION_ERROR", "这道题已经作答，请先撤销");
-        const correct = gradeUserAnswer(q.answer, req.userAnswer);
+        const correct = gradeWebAnswer(q, req.userAnswer);
+        if (correct === null) return err("VALIDATION_ERROR", "作答与题型不匹配");
         issue = changeWebPractice(space, session, slot, q, meta.deviceId, randomId, {
           ...common, result: correct ? "correct" : "wrong", rating: correct ? 3 : 1,
           answer: req.userAnswer, expectedLog: null, canOverride: !correct && q.questionType === "fill_blank",
         });
       } else if (command === "qb_rate_memory") {
         const req = input as unknown as RateMemoryInput;
-        const subjective = q.questionType === "open_ended" || session.mode === "memorize";
-        if (!subjective && !slot.result) return err("VALIDATION_ERROR", "请先提交这道题的答案");
-        if (slot.result === "unknown") return err("VALIDATION_ERROR", "请先撤销「不会」再调整作答");
-        if (req.overrideAsCorrect && !slot.canOverrideCorrect) return err("VALIDATION_ERROR", "当前无法进行判分纠偏");
-        if (![1, 2, 3].includes(req.rating)) return err("VALIDATION_ERROR", "记忆评分无效");
-        const result = req.overrideAsCorrect ? "correct" : subjective
-          ? req.rating === 1 ? "wrong" : req.rating === 2 ? "partial" : "correct"
-          : slot.result!;
+        if (![1, 3].includes(req.rating)) return err("VALIDATION_ERROR", "请选择答对或答错");
+        if (req.overrideAsCorrect) {
+          if (q.questionType !== "fill_blank" || req.rating !== 3 || slot.result !== "wrong" || !slot.canOverrideCorrect) {
+            return err("VALIDATION_ERROR", "当前无法进行判分纠偏");
+          }
+        } else if (q.questionType !== "open_ended" || slot.result || !slot.revealed) {
+          return err("VALIDATION_ERROR", "仅未判分的主观题可在查看答案后自评");
+        }
+        const result = req.rating === 3 ? "correct" : "wrong";
         issue = changeWebPractice(space, session, slot, q, meta.deviceId, randomId, {
           ...common, result, rating: req.rating, answer: slot.userAnswer, expectedLog: req.replaceLogId ?? null,
-          canOverride: slot.canOverrideCorrect && !req.overrideAsCorrect,
         });
       } else if (command === "qb_mark_practice_unknown") {
+        if (slot.result || q.questionType === "open_ended") {
+          return err("VALIDATION_ERROR", "只有未作答的客观题可以标记为不会");
+        }
         issue = changeWebPractice(space, session, slot, q, meta.deviceId, randomId, {
           ...common, result: "unknown", rating: 1, answer: null,
           expectedLog: typeof input.replaceLogId === "number" ? input.replaceLogId : null,
@@ -5116,20 +5303,23 @@ async function handleWebCommandInner<T>(
         issue = changeWebPractice(space, session, slot, q, meta.deviceId, randomId, Number(input.expectedReviewLogId));
       }
       if (issue) return err("VALIDATION_ERROR", issue);
+      const adjusted = space.banks.some(b => b.id === q.bankId && b.targetExamDate)
+        ? webPlans(space, nowIso(), q.bankId)[q.bankId]?.adjusted[q.id] : undefined;
+      const state = refreshQuestionDue(adjusted ? { ...q.state, srsDueAt: adjusted } : q.state);
       saveSpace(spaceId, space);
       const response = {
-        questionId: q.id, state: refreshQuestionDue(q.state), slots: session.slots, reviewLogId: slot.reviewLogId!,
+        questionId: q.id, state, slots: session.slots, reviewLogId: slot.reviewLogId!,
       };
       if (command === "qb_submit_answer") {
         const res: SubmitAnswerResult = {
           ...response, isCorrect: slot.result === "correct", canOverrideCorrect: slot.canOverrideCorrect,
           expectedAnswer: q.answer, explanation: q.explanation,
         };
-        return ok(res as T, res.isCorrect ? "回答正确" : "回答错误，已加入错题本");
+        return ok(res as T, res.isCorrect ? "回答正确" : "回答有误");
       }
       if (command === "qb_rate_memory") {
         const res: RateMemoryResult = { ...response, rating: Number(input.rating) };
-        return ok(res as T, "已记录记忆反馈");
+        return ok(res as T, "已记录判分");
       }
       return ok(response as T, command === "qb_undo_practice_answer" ? "已撤销作答" : "已标记为不会");
     }
@@ -5145,7 +5335,7 @@ async function handleWebCommandInner<T>(
         }
         return err("VALIDATION_ERROR", "昨日学习时间已到，本轮练习已自动归档，请查看今日学习计划");
       }
-      if (!slot || session.status !== "active") return err("VALIDATION_ERROR", "练习槽位不存在或已结束");
+      if (!slot || session.mode === "memorize" || session.status !== "active") return err("VALIDATION_ERROR", "练习槽位不存在或已结束");
       if (slot.result) return ok(slot as T, "该题已经作答");
       if (req.userAnswer !== undefined) slot.userAnswer = req.userAnswer;
       if (req.revealed !== undefined) slot.revealed = req.revealed;
@@ -5155,12 +5345,20 @@ async function handleWebCommandInner<T>(
 
     case "qb_update_session_cursor": {
       const session = space.practiceSessions[String(input.sessionId ?? "")];
-      if (session) {
-        const idx = session.slots.findIndex((s) => s.id === String(input.slotId ?? ""));
-        if (idx >= 0) {
-          session.currentIndex = idx;
-          session.currentSlotId = session.slots[idx].id;
-        }
+      if (!session || session.mode === "memorize") return err("VALIDATION_ERROR", "练习会话不存在");
+      if (session.mode === "ebbinghaus" && session.studyDay !== studyDay(nowIso())) {
+        session.status = "completed";
+        saveSpace(spaceId, space);
+        return err("VALIDATION_ERROR", "昨日学习时间已到，本轮练习已自动归档，请查看今日学习计划");
+      }
+      if (input.markCompleted && session.slots.some(s => !s.result)) {
+        return err("VALIDATION_ERROR", "还有未完成的题目或复测，请先完成本轮");
+      }
+      const idx = session.slots.findIndex((s) => s.id === String(input.slotId ?? ""));
+      if (idx < 0) return err("VALIDATION_ERROR", "这道题的练习记录已不存在");
+      if (session.status === "active") {
+        session.currentIndex = idx;
+        session.currentSlotId = session.slots[idx].id;
         if (input.markCompleted) session.status = "completed";
         saveSpace(spaceId, space);
       }
@@ -5292,7 +5490,7 @@ async function handleWebCommandInner<T>(
           pendingSub++;
           continue;
         }
-        const correct = it.userAnswer ? gradeUserAnswer(it.question.answer, it.userAnswer) : false;
+        const correct = it.userAnswer ? gradeWebAnswer(it.question, it.userAnswer) ?? false : false;
         it.isCorrect = correct;
         it.earnedScore = correct ? it.maxScore : 0;
         objectiveEarned += it.earnedScore;
@@ -6057,7 +6255,7 @@ async function handleWebCommandInner<T>(
         quota: null,
         backups: [],
         officialBanks: [],
-        pendingOutboxCount: await webUnsyncedCount(meta, space, false),
+        ...await webSyncPlan(meta, space),
         openConflictCount: space.conflicts.filter((c) => c.status === "open").length,
       };
       let remote = loginHead;
@@ -6075,9 +6273,10 @@ async function handleWebCommandInner<T>(
         const fresh = loadSpace(spaceId);
         if (recoverWebCommit(meta, fresh, remote.head)) {
           overview.localCloudVersion = fresh.cloudVersion;
-          overview.pendingOutboxCount = await webUnsyncedCount(meta, fresh, false);
+          Object.assign(overview, await webSyncPlan(meta, fresh));
         }
         overview.remoteCloudVersion = remote.head === null ? 0 : remote.head?.headVersion ?? null;
+        overview.remoteUpdatedAt = remote.head?.updatedAt ?? null;
         overview.backups = remote.head?.backupRefs ?? [];
         overview.quota = remote.quota ?? null;
         overview.officialBanks = remote.officialBanks ?? [];
@@ -6227,11 +6426,17 @@ async function handleWebCommandInner<T>(
           });
         }
         if (webHasAnyData(guest)) {
-          const guestItems = (await buildWebReviewItems(guest, account)).map((item) => ({
-            ...item,
-            recommended: item.status === "local_only" ? "keep_local" : "skip",
-          }));
-          items.push(...guestItems);
+          const origins = await webOfficialGroups(remote);
+          for (const item of await buildWebReviewItems(guest, account)) {
+            const bank = item.category === "bank" && guest.banks.find(b => b.id === item.entityId);
+            const key = bank ? await webOfficialOrigin(bank) : null;
+            // 对照的是本机账号，不能将其哈希误当作同名的云端记录。
+            items.push({
+              ...item, remoteHash: null,
+              sameOfficialSource: item.sameOfficialSource || Boolean(key && origins.has(key)),
+              recommended: item.status === "local_only" && !(key && origins.has(key)) ? "keep_local" : "skip",
+            });
+          }
         }
       }
 
@@ -6287,6 +6492,16 @@ async function handleWebCommandInner<T>(
         return err("VALIDATION_ERROR", "本机数据已变化，请重新核对");
       }
       const remote = prepared.remote;
+      if (req.clearGuestAfterApply && (
+        prepared.mode !== "unified" || !remote ||
+        !prepared.items.some((item) => item.remoteHash) ||
+        req.decisions.length !== prepared.items.length ||
+        !prepared.items.every((item) => req.decisions.some((d) =>
+          d.itemId === item.itemId && d.resolution === (item.remoteHash ? "use_remote" : "skip")
+        ))
+      )) {
+        return err("VALIDATION_ERROR", "只有明确选择全部采用云端时才能清除游客数据，请重新核对");
+      }
       if (remote) {
         const check = await readWebHead(meta);
         if (!check.ok) return err(check.code, check.message);
@@ -6386,6 +6601,13 @@ async function handleWebCommandInner<T>(
         seen.add(item.itemId);
         const choice = decision.resolution;
         if (choice === "skip") continue;
+        const otherId = item.remoteEntityId ?? item.entityId;
+        if (choice === "use_remote" && !item.remoteHash) {
+          return err("VALIDATION_ERROR", "该项没有对应的云端记录，请重新核对");
+        }
+        if (item.remoteEntityId && choice === "keep_local") {
+          return err("VALIDATION_ERROR", "同源题库的学习记录相互独立，请选择保留双份或暂不处理");
+        }
 
         if (item.sourceSpace === "account") {
           if (choice === "keep_local") continue;
@@ -6395,27 +6617,28 @@ async function handleWebCommandInner<T>(
           if (item.category === "navigation_layout" && choice === "keep_both") {
             return err("VALIDATION_ERROR", "导航布局不支持保留双份，请选择保留本机或采用云端");
           }
-          const failMsg = applyFromSource(remote, item.category, item.entityId, "copy", choice === "use_remote", false);
+          if (choice === "use_remote" && item.remoteEntityId) removeWebBank(account, item.entityId);
+          const failMsg = applyFromSource(remote, item.category, otherId, "copy", choice === "use_remote", false);
           if (failMsg) return err("VALIDATION_ERROR", failMsg);
         } else {
           // sourceSpace === "local"（游客项）
           if (choice === "use_remote") {
             if (!remote) return err("VALIDATION_ERROR", "当前没有可用的云端数据");
-            const failMsg = applyFromSource(remote, item.category, item.entityId, "copy", true, false);
+            const failMsg = applyFromSource(remote, item.category, otherId, "copy", true, false);
             if (failMsg) return err("VALIDATION_ERROR", failMsg);
           } else if (choice === "keep_local" || choice === "keep_both") {
             if (item.category === "navigation_layout" && choice === "keep_both") {
               return err("VALIDATION_ERROR", "导航布局不支持保留双份，请选择认领或暂不认领");
             }
-            if (choice === "keep_both" && remote && item.remoteHash && !account.banks.some((b) => b.id === item.entityId)) {
-              const remoteErr = applyFromSource(remote, item.category, item.entityId, "copy", false, false);
+            if (choice === "keep_both" && remote && item.remoteHash && !account.banks.some((b) => b.id === otherId)) {
+              const remoteErr = applyFromSource(remote, item.category, otherId, "copy", false, false);
               if (remoteErr) return err("VALIDATION_ERROR", remoteErr);
             }
             const failMsg = applyFromSource(
               guest,
               item.category,
               item.entityId,
-              choice === "keep_both" ? "copy" : "guest",
+              choice === "keep_both" && !item.remoteEntityId ? "copy" : "guest",
               false,
               true
             );
@@ -6512,6 +6735,14 @@ async function handleWebCommandInner<T>(
       saveMeta(meta);
       verifiedSpace = nextSpaceId;
       await ensureSpaceLoaded(nextSpaceId, true);
+      let loginMessage = "云账号登录成功";
+      try {
+        if (await receiveWebProgress(meta, loadSpace(nextSpaceId), headRes.data.head)) {
+          loginMessage = "登录成功，已接收其他设备的学习进度";
+        }
+      } catch {
+        loginMessage = "登录成功，学习进度暂未接收，可在云服务重试";
+      }
       loginHead = headRes.data;
       previewFile = null;
       try {
@@ -6519,8 +6750,9 @@ async function handleWebCommandInner<T>(
       } catch {
         // 隐私模式可能禁用 sessionStorage
       }
+      const status = await handleWebCommandInner<T>("cloud_get_status", { refreshRemote: false });
       window.dispatchEvent(new Event("web-login"));
-      return handleWebCommandInner<T>("cloud_get_status", { refreshRemote: false });
+      return status?.ok ? { ...status, message: loginMessage } : status;
     }
 
     case "cloud_logout": {
@@ -6666,70 +6898,37 @@ async function handleWebCommandInner<T>(
         typeof input.expectedEffectiveVersion === "number" && Number.isFinite(input.expectedEffectiveVersion)
           ? input.expectedEffectiveVersion
           : null;
-      let bundle: Bundle;
-      let version = 0;
-      let latest = false;
-      let backupVersion: number | undefined;
-      let appendedProgressEventCount = 0;
-      let includesLatestProgress = false;
       if (!previewing) {
         if (!["latest", "overwrite", "copy"].includes(mode)) return err("VALIDATION_ERROR", "未知的恢复方式");
         if (!conflict && mode === "overwrite" && input.confirmedOverwrite !== true) return err("VALIDATION_ERROR", "覆盖恢复需要二次确认");
-        const check = await readWebHead(meta);
-        if (!check.ok || !check.data) return err(check.code, check.message);
-        const head = check.data.head;
-        if (conflict && head?.backupRefs[0] &&
-            (head.headVersion !== expected?.serverVersion || head.backupRefs[0].fileId !== fileId)) {
-          if (webAuthorized(meta) && JSON.stringify(loadSpace(spaceId)) === before) {
-            conflict.remoteJson = JSON.stringify({ serverVersion: head.headVersion, manifestFileId: head.backupRefs[0].fileId });
-            saveSpace(spaceId, freshSpace);
-          }
-          return err("VERSION_CONFLICT", "云端版本已变化，请重新核对后选择");
-        }
-        const ref = head?.backupRefs.find(item => item.fileId === fileId);
-        if (!head || !ref) return err("BACKUP_INVALID", "恢复点已失效，请刷新");
-        latest = head.backupRefs[0]?.fileId === fileId;
-        if (mode === "latest" && (!empty || !latest)) return err("VERSION_CONFLICT", "本机数据或备份已变化，请先核对差异");
-        version = latest ? head.headVersion : ref.version;
-        if (expectedEffectiveVersion !== null && expectedEffectiveVersion !== version) {
-          return err("VERSION_CONFLICT", "预览后云端备份或学习进度已更新，请重新预览确认后再恢复");
-        }
-        bundle = await readWebBackup(meta, ref, version);
-      } else {
-        const headCheck = await readWebHead(meta).catch(() => null);
-        const head = headCheck?.ok ? headCheck.data?.head : null;
-        const ref = head?.backupRefs.find((item) => item.fileId === fileId);
-        const file = await downloadWebFile(meta, fileId);
-        bundle = file.bundle;
-        previewFile = { ...file, fileId, space: spaceId, expires: Date.now() + 600_000 };
-        if (head && ref) {
-          backupVersion = ref.version;
-          const isLatest = head.backupRefs[0]?.fileId === fileId;
-          version = isLatest ? head.headVersion : ref.version;
-          if (isLatest && version > ref.version) {
-            const baseIds = new Set<string>(
-              (Array.isArray(bundle.learningEvents) ? bundle.learningEvents : [])
-                .map((ev) => String((ev as { eventId?: unknown })?.eventId ?? ""))
-                .filter(Boolean)
-            );
-            try {
-              const extraEvents = await readWebEvents(meta, ref.version, version);
-              const merged = Array.isArray(bundle.learningEvents) ? [...bundle.learningEvents] : [];
-              for (const ev of extraEvents) {
-                if (ev?.eventId && !baseIds.has(ev.eventId)) {
-                  baseIds.add(ev.eventId);
-                  merged.push(ev);
-                  appendedProgressEventCount += 1;
-                }
-              }
-              bundle = { ...bundle, learningEvents: merged };
-              includesLatestProgress = true;
-            } catch {
-              // 拉取增量进度失败时仍返回基础备份预览并标记版本
-            }
-          }
-        }
       }
+      const check = await readWebHead(meta);
+      if (!check.ok || !check.data) return err(check.code, check.message);
+      const head = check.data.head;
+      if (conflict && head?.backupRefs[0] &&
+          (head.headVersion !== expected?.serverVersion || head.backupRefs[0].fileId !== fileId)) {
+        if (webAuthorized(meta) && JSON.stringify(loadSpace(spaceId)) === before) {
+          conflict.remoteJson = JSON.stringify({ serverVersion: head.headVersion, manifestFileId: head.backupRefs[0].fileId });
+          saveSpace(spaceId, freshSpace);
+        }
+        return err("VERSION_CONFLICT", "云端版本已变化，请重新核对后选择");
+      }
+      const ref = head?.backupRefs.find(item => item.fileId === fileId);
+      if (!head || !ref) return err("BACKUP_INVALID", "恢复点已失效，请刷新");
+      const latest = head.backupRefs[0]?.fileId === fileId;
+      if (!previewing && mode === "latest" && (!empty || !latest)) return err("VERSION_CONFLICT", "本机数据或备份已变化，请先核对差异");
+      const version = latest ? head.headVersion : ref.version;
+      if ((expectedEffectiveVersion !== null && expectedEffectiveVersion !== version) ||
+          (typeof input.expectedLatestBackup === "boolean" && input.expectedLatestBackup !== latest)) {
+        return err("VERSION_CONFLICT", "预览后云端备份或学习进度已更新，请重新预览确认后再恢复");
+      }
+      let verified;
+      try {
+        verified = await verifiedWebBackup(meta, ref, version, previewing);
+      } catch (error) {
+        return err("BACKUP_INVALID", error instanceof Error ? error.message : "无法校验备份和学习进度");
+      }
+      const { bundle, appended } = verified;
       const schoolId = String(bundle.schoolId ?? "");
       const banksArr = Array.isArray(bundle.banks) ? bundle.banks : [];
       const questionsArr = Array.isArray(bundle.questions) ? bundle.questions : [];
@@ -6763,14 +6962,11 @@ async function handleWebCommandInner<T>(
           navigationDesktopPinned: extractWebNavPreview(bundle, NAV_DESKTOP_PREF_KEY),
           schoolMatches,
           localStateFingerprint: beforeFingerprint,
-          ...(backupVersion !== undefined
-            ? {
-                backupVersion,
-                effectiveVersion: version,
-                appendedProgressEventCount,
-                includesLatestProgress,
-              }
-            : {}),
+          backupVersion: ref.version,
+          isLatestBackup: latest,
+          effectiveVersion: version,
+          appendedProgressEventCount: appended,
+          includesLatestProgress: version > ref.version,
         };
         return ok(preview as T, "备份校验通过");
       }
@@ -6781,6 +6977,7 @@ async function handleWebCommandInner<T>(
           `备份归属学校（${schoolId}）与当前应用（${SCHOOL_MANIFEST.schoolId}）不一致`
         );
       }
+      await ensureWebStudy();
       return await withSpaceLock(spaceId, async () => {
         await ensureSpaceLoaded(spaceId, true);
         const latestLocal = verifiedSpace === spaceId ? loadSpace(spaceId) : emptySpace();
@@ -6818,8 +7015,7 @@ async function handleWebCommandInner<T>(
         } else if (latest && (empty || mode === "overwrite")) {
           delete latestLocal.pendingCommit;
           latestLocal.cloudVersion = version;
-          const includesStudy = bundle.questionBankIncluded === true ||
-            (bundle.questionBankIncluded !== false && !!(banksArr.length || questionsArr.length || eventsArr.length));
+          const includesStudy = webBundleIncludesStudy(bundle);
           const restoredScope = {
             ...latestLocal,
             cloudPreferences: {
@@ -6831,6 +7027,15 @@ async function handleWebCommandInner<T>(
           latestLocal.recordIndex = await webIndex(meta, restoredScope);
           latestLocal.lastPayloadHash = await webFullBackupFingerprint(meta, restoredScope);
         } else {
+          if (!latest && mode === "overwrite") {
+            // 历史备份中缺失的记录不能作为删除上传，重新核对后才能建立同步基线。
+            latestLocal.cloudVersion = 0;
+            latestLocal.lastFullSyncAt = null;
+            latestLocal.lastProgressSyncAt = null;
+            delete latestLocal.recordIndex;
+            delete latestLocal.pendingCommit;
+            latestLocal.conflicts = latestLocal.conflicts.filter(c => c.entityType !== "cloud_snapshot");
+          }
           latestLocal.lastPayloadHash = null;
         }
         if (mode === "overwrite") {
@@ -6873,7 +7078,9 @@ async function handleWebCommandInner<T>(
           restoredCourses: restored.courses,
           verifiedOk: true,
         };
-        return ok(res as T, "云端备份已恢复到浏览器本地空间");
+        return ok(res as T, !latest && mode === "overwrite"
+          ? "已恢复历史备份。上传已暂停，请先在云服务核对差异"
+          : "云端备份已恢复到浏览器本地空间");
       });
     }
 

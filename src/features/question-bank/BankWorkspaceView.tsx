@@ -95,20 +95,36 @@ export function BankWorkspaceView({
 
   const bank = detail?.bank;
   const plan = detail?.dailyStudyPlan;
-  const dailySession = detail?.activeSessions.find(
-    (s) => s.mode === "ebbinghaus"
-  );
-  const isExtraSession = Boolean(dailySession?.filter?.extraNewCount);
-  const isAdvanceSession = Boolean(
-    dailySession?.filter?.advanceReviewTomorrow
-  );
-  const dailySessionRemaining = dailySession
-    ? isExtraSession || isAdvanceSession
-      ? Math.max(0, dailySession.totalCount - dailySession.answeredCount)
-      : dailySession.pendingRetryCount ?? 0
-    : 0;
-  const planRemaining = plan ? plan.reviewDue + plan.newRemaining : 0;
-  const extraBatchSize = plan?.extraBatchSize ?? 0;
+  const dailyActions = plan && (["study", "review"] as const).map((dailyKind) => {
+    const study = dailyKind === "study";
+    const saved = detail?.activeSessions.find(s =>
+      s.mode === "ebbinghaus" && s.filter?.dailyKind === dailyKind &&
+      (s.answeredCount < s.totalCount || (s.pendingRetryCount ?? 0) > 0)
+    );
+    const retries = saved?.pendingRetryCount ?? 0;
+    const extra = study && plan.newRemaining === 0 && saved?.filter?.extraNewCount;
+    const remaining = study
+      ? extra && saved ? Math.min(plan.unseen, saved.totalCount - saved.answeredCount) : plan.newRemaining
+      : plan.reviewDue;
+    const addNew = study && !remaining && !retries && plan.extraBatchSize > 0;
+    const available = remaining > 0 || retries > 0 || addNew;
+    const label = study ? "学习" : "复习";
+    const count = addNew ? `加练 ${plan.extraBatchSize} 题`
+      : remaining ? `${remaining} 道${study ? "新题" : "到期题"}`
+      : retries ? `复测 ${retries} 题`
+      : study ? "暂无新题" : "今日已完成";
+    const hint = retries && remaining ? `另有 ${retries} 题待复测`
+      : study ? `今日已学 ${plan.newCompleted} 题`
+      : plan.overdue ? `含逾期 ${plan.overdue} 题`
+      : available ? "仅复习到期题" : "暂无到期题";
+    return {
+      dailyKind, label: saved && available && !addNew ? `继续${extra ? "加练" : label}` : label,
+      icon: study ? BookOpen : Brain, count, hint, available,
+      start: () => onStartPractice("ebbinghaus",
+        addNew ? { dailyKind, extraNewCount: plan.extraBatchSize } : { dailyKind },
+        addNew, addNew ? undefined : saved?.id),
+    };
+  });
   const inProgressExam =
     detail?.recentExams.find((ex) => ex.status === "in_progress") ?? null;
   const latestResume = detail?.activeSessions.find(
@@ -118,78 +134,6 @@ export function BankWorkspaceView({
   useEffect(() => {
     setConfirmAbandonExamId(null);
   }, [inProgressExam?.id]);
-
-  // 融合「今日学习计划 + 顺序刷题」主卡片状态计算（全状态可行动，永不死锁）
-  const dailyCard = (() => {
-    if (!bank || !plan) return null;
-    const hasUnfinishedExtraOrRetry =
-      Boolean(dailySession) &&
-      dailySessionRemaining > 0 &&
-      (planRemaining === 0 || isExtraSession || isAdvanceSession);
-
-    if (hasUnfinishedExtraOrRetry && dailySession) {
-      const badge = isExtraSession
-        ? "顺序加练"
-        : isAdvanceSession
-          ? "提前复习"
-          : "巩固复测";
-      const headline = isExtraSession
-        ? `顺序加练进行中 · 剩 ${dailySessionRemaining} 题`
-        : isAdvanceSession
-          ? `提前复习进行中 · 剩 ${dailySessionRemaining} 题`
-          : `继续本轮巩固 · 剩 ${dailySessionRemaining} 题`;
-      return {
-        badge: planRemaining === 0 ? "今日计划已完成" : badge,
-        headline,
-        hint: `今日已新学 ${plan.newCompleted} 题 · 题库进度 ${bank.answeredCount}/${bank.totalQuestions}`,
-        actionLabel: isExtraSession ? "继续加练" : "继续",
-        onClick: () =>
-          onStartPractice("ebbinghaus", undefined, false, dailySession.id),
-      };
-    }
-
-    if (planRemaining > 0) {
-      return {
-        badge: plan.dailyPlanMode === "custom" ? "自定义计划" : "按序推进",
-        headline: `复习 ${plan.reviewDue} · 新学 ${plan.newRemaining}`,
-        hint: `今日已新学 ${plan.newCompleted} 题${plan.newTarget > 0 ? ` · 目标 ${plan.newTarget} 题` : ""}${
-          plan.overdue > 0 ? ` · 逾期 ${plan.overdue} 题` : ""
-        } · 总进度 ${bank.answeredCount}/${bank.totalQuestions}`,
-        actionLabel: dailySession ? "继续" : "开始",
-        onClick: () => onStartPractice("ebbinghaus"),
-      };
-    }
-
-    if (plan.unseen > 0 && extraBatchSize > 0) {
-      return {
-        badge: "今日计划已完成",
-        headline: `已学 ${bank.answeredCount}/${bank.totalQuestions} 题`,
-        hint: `今日已新学 ${plan.newCompleted} 题 · 目标 ${plan.newTarget} 题 · 还可继续学 ${plan.unseen} 道新题`,
-        actionLabel: `顺序加练 +${extraBatchSize}`,
-        onClick: () =>
-          onStartPractice("ebbinghaus", { extraNewCount: extraBatchSize }, true),
-      };
-    }
-
-    if (plan.tomorrowReviewDue > 0) {
-      return {
-        badge: "今日计划已完成",
-        headline: `全库已首刷 · 明日待复习 ${plan.tomorrowReviewDue} 题`,
-        hint: `今日已新学 ${plan.newCompleted} 题，复习已完成，可提前复习明日题目`,
-        actionLabel: "提前复习",
-        onClick: () =>
-          onStartPractice("ebbinghaus", { advanceReviewTomorrow: true }, true),
-      };
-    }
-
-    return {
-      badge: "今日计划已完成",
-      headline: `全库均已首刷 (${bank.totalQuestions}/${bank.totalQuestions})`,
-      hint: `今日已新学 ${plan.newCompleted} 题，复习已完成，可随时按顺序再刷一轮`,
-      actionLabel: "顺序重刷",
-      onClick: () => onStartPractice("sequential", undefined, true),
-    };
-  })();
 
   return (
     <div className="qb-page" data-testid="qb-bank-workspace">
@@ -466,32 +410,28 @@ export function BankWorkspaceView({
                 </div>
               ) : null}
 
-              {plan && dailyCard && (
-                <section className="qb-daily tabular" aria-label="今日学习计划">
-                  <button
-                    type="button"
-                    className="qb-daily__start"
-                    onClick={dailyCard.onClick}
-                    data-testid="qb-mode-ebbinghaus"
-                  >
-                    <span className="qb-daily__body">
-                      <span className="qb-daily__title">
-                        <Brain size={16} aria-hidden="true" />
-                        <span>今日学习</span>
-                        <span className="qb-pill qb-daily__badge">
-                          {dailyCard.badge}
+              {plan && dailyActions && (
+                <section className="qb-daily tabular" aria-label="今日学习与复习">
+                  <div className="qb-daily__actions">
+                    {dailyActions.map(({ dailyKind, label, icon: Icon, count, hint, available, start }) => (
+                      <button
+                        key={dailyKind}
+                        type="button"
+                        className="qb-daily__start"
+                        disabled={!available}
+                        onClick={start}
+                        data-testid={`qb-mode-${dailyKind}`}
+                      >
+                        <span className="qb-daily__title">
+                          <Icon size={16} aria-hidden="true" />
+                          {label}
+                          {available && <ChevronRight size={15} aria-hidden="true" />}
                         </span>
-                      </span>
-                      <strong className="qb-daily__count">
-                        {dailyCard.headline}
-                      </strong>
-                      <span className="qb-daily__hint">{dailyCard.hint}</span>
-                    </span>
-                    <span className="qb-daily__go">
-                      {dailyCard.actionLabel}
-                      <ChevronRight size={15} aria-hidden="true" />
-                    </span>
-                  </button>
+                        <strong className="qb-daily__count">{count}</strong>
+                        <span className="qb-daily__hint">{hint}</span>
+                      </button>
+                    ))}
+                  </div>
                   <div className="qb-daily__footer">
                     <span>
                       明日复习 {plan.tomorrowReviewDue} · 预计新学{" "}
@@ -527,7 +467,7 @@ export function BankWorkspaceView({
                     <Eye size={16} strokeWidth={1.9} aria-hidden="true" />
                   </span>
                   <span className="qb-quick-tile__title">背题模式</span>
-                  <span className="qb-quick-tile__meta">遮罩 / 展开</span>
+                  <span className="qb-quick-tile__meta">只预习，不计进度</span>
                 </button>
 
                 <button
