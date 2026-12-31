@@ -252,7 +252,7 @@ export function createMcpServerApp(deps: McpServerDeps) {
     c.json({
       ok: true,
       service: "superwzbc-mcp-server",
-      version: "0.3.10",
+      version: "0.3.11",
       protocolVersion: "2025-03-26",
       oauthConfigured:
         Boolean(deps.authorizationServerOrigin) &&
@@ -338,7 +338,7 @@ export function createMcpServerApp(deps: McpServerDeps) {
           },
           serverInfo: {
             name: "superwzbc-mcp",
-            version: "0.3.10",
+            version: "0.3.11",
           },
         });
         await recordResponseBytes(responseBody);

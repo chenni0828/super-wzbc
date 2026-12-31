@@ -1,7 +1,7 @@
 [package]
 name = "superwzbc"
-version = "0.3.10"
-description = "SuperWZBC v0.3.10 modular cross-platform campus & study platform built with Tauri 2"
+version = "0.3.11"
+description = "SuperWZBC v0.3.11 modular cross-platform campus & study platform built with Tauri 2"
 authors = ["SuperWZBC"]
 edition = "2021"
 
