@@ -14,7 +14,11 @@ import { EmptyStateCard } from "../../shared/EmptyStateCard";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { registerBackLayer } from "../../shared/backStack";
 import { AnnouncementContentView } from "./AnnouncementContentView";
-import { formatBeijingDateTime, type PublicAnnouncement } from "./types";
+import {
+  formatAnnouncementRelativeTime,
+  formatBeijingDateTime,
+  type PublicAnnouncement,
+} from "./types";
 
 interface AnnouncementCenterModalProps {
   open: boolean;
@@ -22,6 +26,7 @@ interface AnnouncementCenterModalProps {
   readIds: Readonly<Record<string, string>>;
   remindedIds: Readonly<Record<string, string>>;
   fetchedAt: string | null;
+  nowMs?: number;
   loading: boolean;
   refreshing: boolean;
   error: string | null;
@@ -43,6 +48,7 @@ export function AnnouncementCenterModal({
   readIds,
   remindedIds,
   fetchedAt,
+  nowMs,
   loading,
   refreshing,
   error,
@@ -103,7 +109,13 @@ export function AnnouncementCenterModal({
     setSelectedId(item.id);
   };
 
-  const fetchedText = fetchedAt ? formatBeijingDateTime(fetchedAt) : "";
+  const fetchedRelative = fetchedAt
+    ? formatAnnouncementRelativeTime(fetchedAt, nowMs)
+    : "";
+  const fetchedFull = fetchedAt
+    ? formatBeijingDateTime(fetchedAt, { includeYear: true })
+    : "";
+  const unreadCount = items.reduce((acc, item) => acc + (readIds[item.id] ? 0 : 1), 0);
   const isInitialLoading = loading && !fetchedAt && !error && items.length === 0;
   const isHardError = Boolean(error) && items.length === 0;
   const isTrueEmpty = !isInitialLoading && !error && fetchedAt !== null && items.length === 0;
@@ -117,6 +129,8 @@ export function AnnouncementCenterModal({
       panelClassName="ann-modal"
       panelTestId="announcement-center-modal"
     >
+      <div className="ann-modal__grabber" aria-hidden="true" />
+
       <header className="shared-modal__head ann-modal__head">
         {selectedItem ? (
           <div className="ann-modal__nav-head">
@@ -138,10 +152,19 @@ export function AnnouncementCenterModal({
             <h2 id="ann-center-title" className="shared-modal__title ann-modal__title">
               <Bell size={17} strokeWidth={2} aria-hidden="true" />
               <span>本校公告</span>
+              {unreadCount > 0 && (
+                <span className="ann-modal__unread-pill tabular">
+                  {unreadCount} 未读
+                </span>
+              )}
             </h2>
-            <p className="shared-modal__subtitle tabular">
-              {SCHOOL_MANIFEST.schoolName}
-              {fetchedText ? ` · 更新于 ${fetchedText}` : ""}
+            <p
+              className="shared-modal__subtitle ann-modal__subtitle tabular"
+              title={fetchedFull ? `上次刷新：${fetchedFull}（北京时间）` : undefined}
+            >
+              <span>{SCHOOL_MANIFEST.schoolName}</span>
+              {items.length > 0 && unreadCount === 0 && <span>· 全部已读</span>}
+              {fetchedRelative && <span>· 更新于 {fetchedRelative}</span>}
             </p>
           </div>
         )}
@@ -168,7 +191,7 @@ export function AnnouncementCenterModal({
           )}
           <button
             type="button"
-            className="shared-modal__close"
+            className="shared-modal__close ann-modal__close-btn"
             aria-label="关闭公告"
             onClick={onClose}
           >
@@ -185,6 +208,7 @@ export function AnnouncementCenterModal({
             important={selectedItem.important}
             publishedAt={selectedItem.publishedAt}
             endsAt={selectedItem.endsAt}
+            nowMs={nowMs}
           />
         ) : isInitialLoading ? (
           <EmptyStateCard
@@ -202,8 +226,8 @@ export function AnnouncementCenterModal({
             icon={<CircleAlert size={17} strokeWidth={1.9} />}
             title="公告读取失败"
             description={
-              fetchedText
-                ? `${error}（上次成功刷新：${fetchedText}）`
+              fetchedRelative
+                ? `${error}（上次成功刷新：${fetchedRelative}）`
                 : (error ?? "无法连接公告服务，请稍后重试")
             }
             actions={[
@@ -239,7 +263,9 @@ export function AnnouncementCenterModal({
                 <div className="ann-stale-banner__text">
                   <strong>刷新失败</strong>
                   <span className="tabular">
-                    {fetchedText ? `上次成功刷新于 ${fetchedText}，当前展示本机缓存` : "当前展示本机缓存"}
+                    {fetchedRelative
+                      ? `上次成功刷新于 ${fetchedRelative}，当前展示本机缓存`
+                      : "当前展示本机缓存"}
                   </span>
                 </div>
                 <button
@@ -256,29 +282,49 @@ export function AnnouncementCenterModal({
             <ul className="ann-list" aria-label="公告列表">
               {items.map((item) => {
                 const isRead = Boolean(readIds[item.id]);
-                const timeText = formatBeijingDateTime(item.publishedAt);
+                const timeText = formatAnnouncementRelativeTime(item.publishedAt, nowMs);
+                const fullTime = formatBeijingDateTime(item.publishedAt, {
+                  includeYear: true,
+                });
+                const itemClasses = [
+                  "ann-list__item",
+                  isRead ? "is-read" : "is-unread",
+                  item.important ? "is-important" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+
                 return (
                   <li key={item.id} className="ann-list__li">
                     <button
                       type="button"
-                      className={`ann-list__item${isRead ? " is-read" : " is-unread"}`}
+                      className={itemClasses}
                       onClick={() => handleOpenDetail(item)}
                       data-testid={`announcement-item-${item.id}`}
                     >
-                      <span
-                        className={`ann-list__dot${isRead ? " is-hidden" : ""}`}
-                        aria-hidden="true"
-                      />
                       <span className="ann-list__content">
                         <span className="ann-list__top">
+                          {!isRead && (
+                            <span
+                              className="ann-list__dot"
+                              aria-hidden="true"
+                            />
+                          )}
                           {item.important && (
                             <span className="ann-badge ann-badge--important">重要</span>
                           )}
                           <span className="ann-list__title">{item.title}</span>
                         </span>
-                        <span className="ann-list__meta tabular">
-                          {timeText}
-                          {!isRead ? " · 未读" : " · 已读"}
+                        <span className="ann-list__meta">
+                          <span
+                            className="ann-list__time tabular"
+                            title={fullTime ? `${fullTime}（北京时间）` : undefined}
+                          >
+                            {timeText}
+                          </span>
+                          {!isRead && (
+                            <span className="ann-list__status">未读</span>
+                          )}
                         </span>
                       </span>
                       <ChevronRight

@@ -7,6 +7,7 @@ export {
   createAnnouncementMutationId,
   deriveAnnouncementState,
   filterVisiblePublicAnnouncements,
+  formatAnnouncementRelativeTime,
   formatBeijingDateTime,
   isoToBeijingDateTimeLocal,
   normalizeAnnouncementBody,

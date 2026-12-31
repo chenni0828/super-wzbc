@@ -1,15 +1,20 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Bell, ChevronLeft, ChevronRight, X } from "lucide-react";
 import { SCHOOL_MANIFEST } from "../../platform/schoolConfig";
 import { useViewportMode } from "../../platform/viewport";
 import { ModalSheet } from "../../shared/ModalSheet";
 import { registerBackLayer } from "../../shared/backStack";
 import { AnnouncementContentView } from "./AnnouncementContentView";
-import { formatBeijingDateTime, type PublicAnnouncement } from "./types";
+import {
+  formatAnnouncementRelativeTime,
+  formatBeijingDateTime,
+  type PublicAnnouncement,
+} from "./types";
 
 interface AnnouncementReminderModalProps {
   items: PublicAnnouncement[] | null;
   readIds: Readonly<Record<string, string>>;
+  nowMs?: number;
   onTitlesDisplayed: (ids: readonly string[]) => void;
   onOpenDetail: (id: string) => void;
   onClose: () => void;
@@ -17,7 +22,7 @@ interface AnnouncementReminderModalProps {
 
 /**
  * 重要公告合并提醒弹窗：
- * - 多条未提醒重要公告合并为一个弹窗，列表态仅显示标题，不展开正文；
+ * - 多条未提醒重要公告合并为一个弹窗，列表态仅显示标题与元信息，不展开正文；
  * - 仅在标题列表实际渲染后才记录 reminded；
  * - 点击某条标题在同一 ModalSheet 内切换详情并只将该条标为 read；
  * - 关闭、返回、点遮罩均不把未打开的公告标为已读。
@@ -25,6 +30,7 @@ interface AnnouncementReminderModalProps {
 export function AnnouncementReminderModal({
   items,
   readIds,
+  nowMs,
   onTitlesDisplayed,
   onOpenDetail,
   onClose,
@@ -39,8 +45,8 @@ export function AnnouncementReminderModal({
     }
   }, [open]);
 
-  // 只有弹窗实际渲染并展示标题后，才记录已提醒
-  useEffect(() => {
+  // 只有弹窗实际渲染并提交标题 DOM 后，才同步记录已提醒（消除高负载下异步 effect 竞态）
+  useLayoutEffect(() => {
     if (!items || items.length === 0) return;
     onTitlesDisplayed(items.map((item) => item.id));
   }, [items, onTitlesDisplayed]);
@@ -76,6 +82,8 @@ export function AnnouncementReminderModal({
     setSelectedId(item.id);
   };
 
+  const unreadCount = items.reduce((acc, item) => acc + (readIds[item.id] ? 0 : 1), 0);
+
   return (
     <ModalSheet
       open={open}
@@ -85,6 +93,8 @@ export function AnnouncementReminderModal({
       panelClassName="ann-modal ann-modal--reminder"
       panelTestId="announcement-reminder-modal"
     >
+      <div className="ann-modal__grabber" aria-hidden="true" />
+
       <header className="shared-modal__head ann-modal__head">
         {selectedItem ? (
           <div className="ann-modal__nav-head">
@@ -106,16 +116,22 @@ export function AnnouncementReminderModal({
             <h2 id="ann-reminder-title" className="shared-modal__title ann-modal__title">
               <Bell size={17} strokeWidth={2} aria-hidden="true" />
               <span>重要公告</span>
+              {unreadCount > 0 && (
+                <span className="ann-modal__unread-pill tabular">
+                  {unreadCount} 条
+                </span>
+              )}
             </h2>
-            <p className="shared-modal__subtitle tabular">
-              {SCHOOL_MANIFEST.schoolName} · 共 {items.length} 条，点击标题查看详情
+            <p className="shared-modal__subtitle ann-modal__subtitle tabular">
+              <span>{SCHOOL_MANIFEST.schoolName}</span>
+              <span>· 点击标题查看正文</span>
             </p>
           </div>
         )}
 
         <button
           type="button"
-          className="shared-modal__close"
+          className="shared-modal__close ann-modal__close-btn"
           aria-label="关闭重要公告提醒"
           onClick={onClose}
         >
@@ -131,31 +147,45 @@ export function AnnouncementReminderModal({
             important={selectedItem.important}
             publishedAt={selectedItem.publishedAt}
             endsAt={selectedItem.endsAt}
+            nowMs={nowMs}
           />
         ) : (
           <ul className="ann-list" aria-label="重要公告标题列表">
             {items.map((item) => {
               const isRead = Boolean(readIds[item.id]);
+              const timeText = formatAnnouncementRelativeTime(item.publishedAt, nowMs);
+              const fullTime = formatBeijingDateTime(item.publishedAt, {
+                includeYear: true,
+              });
               return (
                 <li key={item.id} className="ann-list__li">
                   <button
                     type="button"
-                    className={`ann-list__item${isRead ? " is-read" : " is-unread"}`}
+                    className={`ann-list__item is-important${isRead ? " is-read" : " is-unread"}`}
                     onClick={() => handleSelect(item)}
                     data-testid={`announcement-reminder-item-${item.id}`}
                   >
-                    <span
-                      className={`ann-list__dot${isRead ? " is-hidden" : ""}`}
-                      aria-hidden="true"
-                    />
                     <span className="ann-list__content">
                       <span className="ann-list__top">
+                        {!isRead && (
+                          <span
+                            className="ann-list__dot"
+                            aria-hidden="true"
+                          />
+                        )}
                         <span className="ann-badge ann-badge--important">重要</span>
                         <span className="ann-list__title">{item.title}</span>
                       </span>
-                      <span className="ann-list__meta tabular">
-                        {formatBeijingDateTime(item.publishedAt)}
-                        {isRead ? " · 已读" : " · 点击查看正文"}
+                      <span className="ann-list__meta">
+                        <span
+                          className="ann-list__time tabular"
+                          title={fullTime ? `${fullTime}（北京时间）` : undefined}
+                        >
+                          {timeText}
+                        </span>
+                        <span className={isRead ? "ann-list__status is-read" : "ann-list__status"}>
+                          {isRead ? "已读" : "点击查看"}
+                        </span>
                       </span>
                     </span>
                     <ChevronRight

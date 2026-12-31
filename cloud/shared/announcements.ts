@@ -292,6 +292,43 @@ export function formatBeijingDateTime(
   return y === nowYear ? `${m}-${d} ${hh}:${mm}` : `${y}-${m}-${d} ${hh}:${mm}`;
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 按北京时间（UTC+8）输出适合用户端快速扫读的相对/简写时间：
+ * - 当天：`今天 HH:mm`
+ * - 昨天：`昨天 HH:mm`
+ * - 明天：`明天 HH:mm`（用于展示截止或定时提示）
+ * - 同年其他日期：`MM-DD HH:mm`
+ * - 跨年：`YYYY-MM-DD HH:mm`
+ */
+export function formatAnnouncementRelativeTime(
+  iso: string | null | undefined,
+  nowMs: number = Date.now()
+): string {
+  const ms = parseIsoTimestampMs(iso);
+  if (ms === null) return "";
+  const shifted = new Date(ms + SHANGHAI_OFFSET_MS);
+  const nowShifted = new Date(nowMs + SHANGHAI_OFFSET_MS);
+  const hh = String(shifted.getUTCHours()).padStart(2, "0");
+  const mm = String(shifted.getUTCMinutes()).padStart(2, "0");
+
+  const targetDayIndex = Math.floor((ms + SHANGHAI_OFFSET_MS) / DAY_MS);
+  const nowDayIndex = Math.floor((nowMs + SHANGHAI_OFFSET_MS) / DAY_MS);
+  const dayDiff = nowDayIndex - targetDayIndex;
+
+  if (dayDiff === 0) return `今天 ${hh}:${mm}`;
+  if (dayDiff === 1) return `昨天 ${hh}:${mm}`;
+  if (dayDiff === -1) return `明天 ${hh}:${mm}`;
+
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(shifted.getUTCDate()).padStart(2, "0");
+  return y === nowShifted.getUTCFullYear()
+    ? `${m}-${d} ${hh}:${mm}`
+    : `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
 // ============================================================================
 // 版本有效性、可见性与状态推导（纯函数）
 // ============================================================================

@@ -532,6 +532,7 @@ export function AnnouncementsProvider({
         readIds={persisted.read}
         remindedIds={persisted.reminded}
         fetchedAt={persisted.fetchedAt}
+        nowMs={currentNowMs}
         loading={loading}
         refreshing={refreshing}
         error={error}
@@ -544,6 +545,7 @@ export function AnnouncementsProvider({
       <AnnouncementReminderModal
         items={centerOpen ? null : activeReminderItems}
         readIds={persisted.read}
+        nowMs={currentNowMs}
         onTitlesDisplayed={markReminded}
         onOpenDetail={markRead}
         onClose={() => setActiveReminderItems(null)}
