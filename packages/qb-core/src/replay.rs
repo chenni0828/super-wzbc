@@ -1,4 +1,4 @@
-use crate::history::{timestamp, StudyHistory};
+use crate::history::{formal_answer, timestamp, StudyHistory};
 use crate::model::{
     BankReplayConfig, LearningEvent, LearningEventType, McpReviewBankItem, McpStudySnapshot,
     McpWeakTopicItem, McpWrongQuestionItem, QuestionMetaLite, QuestionStateView,
@@ -16,7 +16,7 @@ pub fn replay_learning_events(
     replay_with_snapshots(events, banks, now_iso, HashMap::new())
 }
 
-/// 无事件的老备份仍保留学习状态。相同历史下，迁移只重排首轮，后续轮次沿用有效日期。
+/// 缺少可重放的正式作答时保留快照。事件齐全时由同一算法推演，不继承另一端的排期。
 pub fn replay_with_snapshots(
     events: &[LearningEvent],
     banks: &HashMap<String, BankReplayConfig>,
@@ -34,41 +34,49 @@ pub fn replay_with_snapshots(
     let mut reviews = history.reviews.iter();
     let mut states = HashMap::<String, QuestionStateView>::new();
     let mut question_bank_map = HashMap::<String, String>::new();
-    // 包括已撤销和重置前的原作答，避免最后一笔撤销后又从备份取回旧进度。
+    // 只计算快照保存时已经覆盖的作答。撤销较晚的一笔不能使此前未同步的历史失效。
+    let revoked: HashSet<_> = events
+        .iter()
+        .filter(|e| !e.is_in_session_retry && e.event_type == LearningEventType::Revoke)
+        .filter_map(|e| e.target_event_id.as_deref())
+        .collect();
     let mut attempted = HashSet::new();
-    for ev in events.iter().filter(|e| {
-        e.event_type == LearningEventType::Attempt
-            && !e.is_in_session_retry
-            && timestamp(&e.client_ts).is_some()
-    }) {
-        if let Some(id) = &ev.question_id {
-            attempted.insert(id.as_str());
-            states.entry(id.clone()).or_default();
-            question_bank_map
-                .entry(id.clone())
-                .or_insert_with(|| ev.bank_id.clone());
+    let mut unpaired = HashSet::new();
+    for ev in events.iter().filter(|e| formal_answer(e).is_some()) {
+        let (Some(id), Some(at)) = (&ev.question_id, timestamp(&ev.client_ts)) else {
+            continue;
+        };
+        attempted.insert(id.as_str());
+        states.entry(id.clone()).or_default();
+        question_bank_map
+            .entry(id.clone())
+            .or_insert_with(|| ev.bank_id.clone());
+        if revoked.contains(ev.event_id.as_str()) {
+            unpaired.insert((id.as_str(), at));
         }
     }
     let mut before_snapshot = HashMap::<&str, u32>::new();
-    for review in &history.reviews {
-        let Some(qid) = review.event.question_id.as_deref() else {
-            continue;
-        };
+    let mut count_saved = |id, at| {
         if snapshots
-            .get(qid)
+            .get(id)
             .and_then(|(_, s)| s.last_answered_at.as_deref())
             .and_then(timestamp)
-            .is_some_and(|saved| review.at <= saved)
+            .is_some_and(|saved| at <= saved)
         {
-            *before_snapshot.entry(qid).or_default() += 1;
+            *before_snapshot.entry(id).or_default() += 1;
+        }
+    };
+    for review in &history.reviews {
+        if let Some(id) = review.event.question_id.as_deref() {
+            // 纠偏沿用原作答时刻，新判分和已撤销的旧判分合计只算一次。
+            unpaired.remove(&(id, review.at));
+            count_saved(id, review.at);
         }
     }
-    let revoked_questions: HashSet<_> = events
-        .iter()
-        .filter(|e| e.event_type == LearningEventType::Revoke)
-        .filter_map(|e| e.question_id.as_deref())
-        .collect();
-    let mut legacy_end = HashMap::new();
+    for (id, at) in unpaired {
+        count_saved(id, at);
+    }
+    let mut snapshot_end = HashMap::new();
     for (qid, (bank, snapshot)) in &snapshots {
         question_bank_map
             .entry(qid.clone())
@@ -77,13 +85,12 @@ pub fn replay_with_snapshots(
         state.is_favorite = snapshot.is_favorite;
         if !attempted.contains(qid.as_str()) {
             *state = snapshot.clone();
-        } else if !revoked_questions.contains(qid.as_str())
-            && snapshot.attempts_count > before_snapshot.get(qid.as_str()).copied().unwrap_or(0)
+        } else if snapshot.attempts_count > before_snapshot.get(qid.as_str()).copied().unwrap_or(0)
         {
-            // 旧备份只含部分答题事件，以保存时点为起点，之后新增的正式作答仍需应用。
+            // 部分事件缺失，保留快照并且只补算保存时点之后的正式作答。
             if let Some(last) = snapshot.last_answered_at.as_deref().and_then(timestamp) {
                 *state = snapshot.clone();
-                legacy_end.insert(qid.as_str(), last);
+                snapshot_end.insert(qid.as_str(), last);
             }
         }
     }
@@ -108,7 +115,7 @@ pub fn replay_with_snapshots(
                             st.consecutive_correct = 0;
                         }
                     } else {
-                        legacy_end.remove(qid.as_str());
+                        snapshot_end.remove(qid.as_str());
                         let fav = st.is_favorite;
                         *st = QuestionStateView::default();
                         st.is_favorite = fav;
@@ -141,7 +148,7 @@ pub fn replay_with_snapshots(
                 let Some(qid) = ev.question_id.as_deref() else {
                     continue;
                 };
-                if legacy_end.get(qid).is_some_and(|last| review.at <= *last) {
+                if snapshot_end.get(qid).is_some_and(|last| review.at <= *last) {
                     continue;
                 }
                 question_bank_map
@@ -152,36 +159,10 @@ pub fn replay_with_snapshots(
                 apply_review(
                     st,
                     review.result,
-                    review.rating,
-                    ev.source_mode.as_deref(),
                     bank.map_or(2, |b| b.wrong_auto_resolve_streak),
-                    bank.and_then(|b| b.target_exam_date.as_deref()),
                     review.at,
                     review.scale,
                 );
-                // 新作答、撤销或纠偏需要重新计算。仅在已复习题确为同一笔历史时承接原排期。
-                if let Some((_, saved)) = snapshots.get(qid) {
-                    let same_answer = saved.attempts_count == st.attempts_count
-                        && saved.correct_count == st.correct_count
-                        && saved.wrong_count == st.wrong_count
-                        && saved.last_result == st.last_result
-                        && saved.last_answered_at.as_deref().and_then(timestamp) == Some(review.at);
-                    if same_answer {
-                        // 保留旧版原始时间字符串，避免秒与毫秒格式差异导致已答槽位无法撤销。
-                        st.last_answered_at.clone_from(&saved.last_answered_at);
-                    }
-                    if same_answer
-                        && saved.attempts_count >= 2
-                        && saved.srs_interval_minutes > 0
-                        && saved.srs_due_at.as_deref().and_then(review_date).is_some()
-                        && (!revoked_questions.contains(qid) || saved.srs_stage == st.srs_stage)
-                    {
-                        st.srs_stage = saved.srs_stage;
-                        st.srs_ease = saved.srs_ease;
-                        st.srs_interval_minutes = saved.srs_interval_minutes;
-                        st.srs_due_at.clone_from(&saved.srs_due_at);
-                    }
-                }
             }
         }
     }
@@ -208,6 +189,7 @@ pub fn build_mcp_study_snapshot(
     let mut topic_stats: BTreeMap<(&str, &str), (u32, u32)> = BTreeMap::new(); // (attempts, wrong)
     let mut wrong_items: Vec<McpWrongQuestionItem> = Vec::new();
 
+    let mut counts = HashMap::<&str, Vec<_>>::new();
     let mut due_today_count = 0u32;
     let mut wrong_total_count = 0u32;
     let mut favorite_total_count = 0u32;
@@ -217,10 +199,7 @@ pub fn build_mcp_study_snapshot(
         entry.0 += 1;
 
         if let Some(st) = states.get(&q.question_id) {
-            if st.is_due {
-                entry.1 += 1;
-                due_today_count += 1;
-            }
+            counts.entry(&q.bank_id).or_default().push((q.question_id.as_str(), st));
             if st.is_wrong {
                 entry.2 += 1;
                 wrong_total_count += 1;
@@ -260,6 +239,14 @@ pub fn build_mcp_study_snapshot(
         }
     }
 
+    if let Some(now) = timestamp(now_iso) {
+        for (bank, items) in counts {
+            let exam = banks.get(bank).and_then(|b| b.target_exam_date.as_deref());
+            let due = crate::review_plan::review_plan(items.into_iter(), exam, now).due_ids.len() as u32;
+            bank_totals.entry(bank).or_default().1 = due;
+            due_today_count += due;
+        }
+    }
     let mut review_plan: Vec<McpReviewBankItem> = banks
         .values()
         .map(|b| {

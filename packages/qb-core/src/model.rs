@@ -152,7 +152,9 @@ pub struct QuestionStateView {
     pub last_answered_at: Option<String>,
     pub srs_stage: u32,
     pub srs_ease: f64,
+    /// 预计回忆率降至 80% 的分钟数，不受考期影响。
     pub srs_interval_minutes: i64,
+    /// 持久化日常日期，考前调整只用于展示及选题。
     pub srs_due_at: Option<String>,
     pub is_due: bool,
 }
@@ -387,7 +389,7 @@ pub struct GlobalCalibrationStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LearningEventType {
-    /// 正式作答/记忆自评事件（支持 rating 1..=3 与 result）
+    /// 正式判分事件，按最终正误计入学习历史。
     Attempt,
     /// 撤销指定历史事件（通过 target_event_id 引用）
     Revoke,

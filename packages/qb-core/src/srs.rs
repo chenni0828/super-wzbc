@@ -8,8 +8,8 @@ pub fn shanghai_offset() -> FixedOffset {
     FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset")
 }
 
-/// 独立答对后的基础间隔。弱回忆另设次日巩固，首轮正确从 2 天起步。
-const EBBINGHAUS_DAYS: &[i64] = &[2, 4, 7, 15, 30];
+/// 首次学习的先验。此后按真实回忆间隔、单题难度和个人能力更新。
+const STAGE_DAYS: &[i64] = &[1, 2, 4, 7, 15, 30, 75, 180];
 const MIN_EASE: f64 = 1.3;
 const MAX_EASE: f64 = 3.0;
 const MAX_INTERVAL_DAYS: i64 = 180;
@@ -136,122 +136,101 @@ impl RecallModel {
     }
 }
 
-/// 推演给定 SRS 阶段对应的标准基线稳定度（分钟）。
-pub fn baseline_stage_minutes(stage: u32) -> f64 {
-    let days = if stage == 0 {
-        1.0
-    } else if (stage as usize) <= EBBINGHAUS_DAYS.len() {
-        EBBINGHAUS_DAYS[(stage as usize) - 1] as f64
-    } else {
-        let extra = (stage - EBBINGHAUS_DAYS.len() as u32).min(6) as i32;
-        (30.0 * 2.5_f64.powi(extra)).min(MAX_INTERVAL_DAYS as f64)
-    };
-    days * MINUTES_PER_DAY as f64
+/// 当天重复作答或跨午夜的短间隔回忆均不用于校准、进阶、自动移出错题本。
+pub fn independent_recall(last: DateTime<FixedOffset>, now: DateTime<FixedOffset>) -> bool {
+    now - last >= Duration::hours(12)
+        && now.with_timezone(&shanghai_offset()).date_naive()
+            > last.with_timezone(&shanghai_offset()).date_naive()
 }
 
-/// 统一本地作答、模拟考和跨端重放的题目状态变化。判分统计与记忆把握度分开。
+pub fn baseline_stage_minutes(stage: u32) -> f64 {
+    (STAGE_DAYS[(stage as usize).min(STAGE_DAYS.len() - 1)] * MINUTES_PER_DAY) as f64
+}
+
+/// 记录日常排期。稳定度是预计回忆率降到 80% 的实际分钟数，考期只影响读出的计划。
 pub fn apply_review(
     state: &mut QuestionStateView,
     result: PracticeResult,
-    rating: u8,
-    mode: Option<&str>,
     streak_threshold: u32,
-    exam: Option<&str>,
     now: DateTime<FixedOffset>,
     scale: f64,
 ) {
-    let rating = effective_rating(result, rating);
-    let minutes_since = state
+    let now = now.with_timezone(&shanghai_offset());
+    let today = now.date_naive();
+    let last = state
         .last_answered_at
         .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|prev| (now - prev).num_minutes());
-    let mut next = schedule_review_with_recall(
-        SrsSnapshot {
-            stage: state.srs_stage,
-            ease: state.srs_ease,
-            interval_minutes: state.srs_interval_minutes,
-            consecutive_correct: state.consecutive_correct,
-            is_wrong: state.is_wrong,
-        },
-        rating,
-        streak_threshold,
-        exam,
-        now,
-        scale,
-    );
-    // 短时间内刷过同一题不能跳过一个长期阶段，也不推迟已安排的巩固。
-    if rating == 3
-        && minutes_since.is_some_and(|mins| (0..720).contains(&mins))
-        && state.attempts_count > 0
-        && state
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+    let correct = result == PracticeResult::Correct;
+    let day = MINUTES_PER_DAY as f64;
+    let ease = if state.srs_ease.is_finite() {
+        state.srs_ease.clamp(MIN_EASE, MAX_EASE)
+    } else {
+        2.5
+    };
+    let scale = if scale.is_finite() {
+        scale.clamp(MIN_CALIBRATION_SCALE, MAX_CALIBRATION_SCALE)
+    } else {
+        1.0
+    };
+    let previous = state.srs_interval_minutes.max(1) as f64;
+    let due = if !correct {
+        // 失误保留部分积累，但无论已有多熟，下一次正式复习都在明天。
+        state.srs_stage = state.srs_stage.saturating_sub(2).min(3);
+        state.srs_ease = (ease - 0.2).max(MIN_EASE);
+        state.srs_interval_minutes = (previous * 0.25).clamp(day, 7.0 * day).round() as i64;
+        state.is_wrong = true;
+        state.wrong_reason = Some(if result == PracticeResult::Unknown {
+            WrongReason::Unknown
+        } else {
+            WrongReason::Wrong
+        });
+        state.consecutive_correct = 0;
+        today + Duration::days(1)
+    } else if last.is_some_and(|at| !independent_recall(at, now)) {
+        // 若已跨日且确实到期，消费本次任务，次日再验证。不得把近距离复述当成掌握。
+        state
             .srs_due_at
             .as_deref()
             .and_then(review_date)
-            .is_some_and(|date| date > now.with_timezone(&shanghai_offset()).date_naive())
-    {
-        next.next_stage = state.srs_stage;
-        next.interval_minutes = state.srs_interval_minutes;
-        next.due_at_iso = state.srs_due_at.clone().unwrap_or(next.due_at_iso);
-    }
+            .filter(|date| *date > today)
+            .unwrap_or(today + Duration::days(1))
+    } else {
+        let ratio = last.map(|at| (now - at).num_seconds() as f64 / 60.0 / previous);
+        state.srs_stage = state
+            .srs_stage
+            .saturating_add(1)
+            .min(STAGE_DAYS.len() as u32 - 1);
+        // 以按期答对为基准，越晚仍能答对，独立回忆提供的证据越强。
+        let evidence = ratio.map_or(0.0, |r| r.clamp(0.25, 8.0).log2());
+        state.srs_ease = if last.is_some() {
+            (ease + 0.3 * (2.5 - ease) + 0.06 * evidence).clamp(MIN_EASE, MAX_EASE)
+        } else {
+            ease
+        };
+        // 每次从阶段先验出发，避免把已经包含的个人倍率逐轮累乘。
+        let baseline = baseline_stage_minutes(state.srs_stage);
+        let stability = baseline * (state.srs_ease / 2.5) * scale * (1.0 + 0.15 * evidence);
+        state.srs_interval_minutes =
+            stability.round().clamp(day, MAX_INTERVAL_DAYS as f64 * day) as i64;
+        state.consecutive_correct = state.consecutive_correct.saturating_add(1);
+        if state.consecutive_correct >= streak_threshold.max(1) {
+            state.is_wrong = false;
+            state.wrong_reason = None;
+        }
+        let days = (state.srs_interval_minutes as f64 / day).round() as i64;
+        today + Duration::days(days.max(if last.is_none() { 2 } else { 1 }))
+    };
+    state.srs_ease = (state.srs_ease * 100.0).round() / 100.0;
     state.attempts_count = state.attempts_count.saturating_add(1);
-    state.correct_count = state
-        .correct_count
-        .saturating_add((result == PracticeResult::Correct) as u32);
+    state.correct_count = state.correct_count.saturating_add(correct as u32);
     state.wrong_count = state
         .wrong_count
         .saturating_add((result == PracticeResult::Wrong) as u32);
-    state.last_result = Some(
-        if result == PracticeResult::Correct && mode == Some("memorize") {
-            "memorized".into()
-        } else {
-            result.as_db_str().into()
-        },
-    );
-    state.last_answered_at = Some(
-        now.with_timezone(&shanghai_offset())
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
-    );
-    state.srs_stage = next.next_stage;
-    state.srs_ease = next.next_ease;
-    state.srs_interval_minutes = next.interval_minutes;
-    state.srs_due_at = Some(next.due_at_iso);
+    state.last_result = Some(result.as_db_str().into());
+    state.last_answered_at = Some(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, false));
+    state.srs_due_at = Some(format!("{due}T00:00:00+08:00"));
     state.is_due = false;
-    state.consecutive_correct = next.consecutive_correct;
-    state.is_wrong = next.is_wrong;
-    state.wrong_reason = match result {
-        PracticeResult::Unknown => Some(WrongReason::Unknown),
-        PracticeResult::Wrong => Some(WrongReason::Wrong),
-        _ if next.is_wrong => state.wrong_reason.or(Some(WrongReason::Wrong)),
-        _ => None,
-    };
-}
-
-pub fn effective_rating(result: PracticeResult, rating: u8) -> u8 {
-    match result {
-        PracticeResult::Wrong | PracticeResult::Unknown => 1,
-        PracticeResult::Partial => 2,
-        PracticeResult::Correct => rating.clamp(1, 3),
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct SrsSnapshot {
-    pub stage: u32,
-    pub ease: f64,
-    pub interval_minutes: i64,
-    pub consecutive_correct: u32,
-    pub is_wrong: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct SrsOutcome {
-    pub next_stage: u32,
-    pub next_ease: f64,
-    pub interval_minutes: i64,
-    pub due_at_iso: String,
-    pub consecutive_correct: u32,
-    pub is_wrong: bool,
 }
 
 pub fn days_until_exam_date(
@@ -278,95 +257,6 @@ pub fn review_date(raw: &str) -> Option<NaiveDate> {
         .ok()
         .map(|time| time.with_timezone(&shanghai_offset()).date_naive())
         .or_else(|| NaiveDate::parse_from_str(value.get(..10)?, "%Y-%m-%d").ok())
-}
-
-pub fn schedule_review(
-    current: SrsSnapshot,
-    rating: u8,
-    wrong_auto_resolve_streak: u32,
-    target_exam_date: Option<&str>,
-    now: DateTime<FixedOffset>,
-) -> SrsOutcome {
-    schedule_review_with_recall(
-        current,
-        rating,
-        wrong_auto_resolve_streak,
-        target_exam_date,
-        now,
-        1.0,
-    )
-}
-
-pub fn schedule_review_with_recall(
-    current: SrsSnapshot,
-    rating: u8,
-    wrong_auto_resolve_streak: u32,
-    target_exam_date: Option<&str>,
-    now: DateTime<FixedOffset>,
-    recall_scale: f64,
-) -> SrsOutcome {
-    let streak_threshold = wrong_auto_resolve_streak.max(1);
-    let safe_ease = if current.ease.is_finite() {
-        current.ease.clamp(MIN_EASE, MAX_EASE)
-    } else {
-        2.5
-    };
-    let (next_stage, next_ease, consecutive_correct, is_wrong) = match rating {
-        1 => (0, (safe_ease - 0.20).max(MIN_EASE), 0, true),
-        2 => (
-            0,
-            (safe_ease - 0.12).max(MIN_EASE),
-            current.consecutive_correct,
-            current.is_wrong,
-        ),
-        _ => {
-            let streak = current.consecutive_correct.saturating_add(1);
-            (
-                current.stage.saturating_add(1),
-                safe_ease,
-                streak,
-                current.is_wrong && streak < streak_threshold,
-            )
-        }
-    };
-
-    // 直接从未缩放的单题基准计算，避免把上次已个性化的间隔反复乘以个人倍率。
-    let scale = if recall_scale.is_finite() {
-        recall_scale.clamp(MIN_CALIBRATION_SCALE, MAX_CALIBRATION_SCALE)
-    } else {
-        1.0
-    };
-    let mut interval_minutes = if rating < 3 {
-        MINUTES_PER_DAY
-    } else {
-        (baseline_stage_minutes(next_stage) * (safe_ease / 2.5) * scale)
-            .round()
-            .clamp(
-                MINUTES_PER_DAY as f64,
-                (MAX_INTERVAL_DAYS * MINUTES_PER_DAY) as f64,
-            ) as i64
-    };
-    let mut days = ((interval_minutes as f64 / MINUTES_PER_DAY as f64).round() as i64).max(1);
-    if rating == 3 && current.interval_minutes == 0 && !current.is_wrong {
-        days = days.max(2);
-    }
-    if let Some(left @ 1..=30) = days_until_exam_date(target_exam_date, now) {
-        let cap = (left / 2).max(1);
-        days = days.min(cap);
-        interval_minutes = interval_minutes.min(cap * MINUTES_PER_DAY);
-    }
-    let today = now.with_timezone(&shanghai_offset()).date_naive();
-    let due_date = today + Duration::days(days);
-    let due_at_iso = format!("{}T00:00:00+08:00", due_date.format("%Y-%m-%d"));
-
-    SrsOutcome {
-        next_stage,
-        next_ease: (next_ease * 100.0).round() / 100.0,
-        interval_minutes,
-        due_at_iso,
-        consecutive_correct,
-        is_wrong,
-    }
 }
 
 const FORGETTING_CURVE_NODES: &[(&str, &str, i64, f64)] = &[
@@ -403,7 +293,7 @@ pub fn forgetting_bucket_index(elapsed_minutes: f64) -> Option<usize> {
     }
 }
 
-/// 间隔已经包含难度、个人倍率和考期约束，图表直接使用最终稳定度。
+/// 使用未经考前调整的单题稳定度，单位为分钟。
 pub fn estimate_item_retention(interval_minutes: i64, elapsed_minutes: f64) -> f64 {
     if !elapsed_minutes.is_finite() || elapsed_minutes <= 0.0 {
         return 100.0;

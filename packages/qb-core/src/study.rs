@@ -3,7 +3,10 @@ use crate::history::{recall_fraction, timestamp, StudyHistory, Time};
 use crate::model::{
     ForgettingCurvePoint, GlobalCalibrationStats, PracticeResult, QuestionStateView,
 };
-use crate::srs::{build_forgetting_curve, estimate_item_retention, review_date, shanghai_offset};
+use crate::srs::{
+    build_forgetting_curve, estimate_item_retention, independent_recall, review_date,
+    shanghai_offset,
+};
 use chrono::{Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -313,8 +316,8 @@ pub fn memory_analytics<'a>(
         let passed = review.result == PracticeResult::Correct;
         if let Some(last) = review.previous {
             let elapsed = (review.at - last).num_seconds() as f64 / 60.0;
-            if elapsed >= 5.0 {
-                review_pairs.push((elapsed, recall_fraction(review.rating)));
+            if independent_recall(last, review.at) {
+                review_pairs.push((elapsed, recall_fraction(review.result)));
             }
             if last.date_naive() == day {
                 continue;

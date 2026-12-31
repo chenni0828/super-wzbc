@@ -2,9 +2,7 @@
 use crate::model::{
     GlobalCalibrationStats, LearningEvent, LearningEventType, PracticeResult, QuestionStateView,
 };
-use crate::srs::{
-    apply_review, baseline_stage_minutes, effective_rating, shanghai_offset, RecallModel,
-};
+use crate::srs::{apply_review, independent_recall, shanghai_offset, RecallModel};
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use std::collections::{HashMap, HashSet};
 
@@ -16,8 +14,36 @@ pub fn timestamp(raw: &str) -> Option<Time> {
         .map(|ts| ts.with_timezone(&shanghai_offset()))
 }
 
+/// 预习、复测和缺失有效判分的记录不能产生记忆证据。
+pub(crate) fn formal_answer(ev: &LearningEvent) -> Option<PracticeResult> {
+    if ev.event_type != LearningEventType::Attempt
+        || ev.is_in_session_retry
+        || ev.source_mode.as_deref() == Some("memorize")
+        || ev.question_id.is_none()
+    {
+        return None;
+    }
+    match ev.result {
+        Some(PracticeResult::Partial) => None,
+        Some(result) => Some(result),
+        None => ev.is_correct.map(|ok| {
+            if ok {
+                PracticeResult::Correct
+            } else {
+                PracticeResult::Wrong
+            }
+        }),
+    }
+}
+
 pub fn ordered_events(events: &[LearningEvent]) -> Vec<&LearningEvent> {
-    let mut ordered: Vec<_> = events.iter().filter(|ev| !ev.is_in_session_retry).collect();
+    let mut ordered: Vec<_> = events
+        .iter()
+        .filter(|ev| {
+            !ev.is_in_session_retry
+                && (ev.event_type != LearningEventType::Attempt || formal_answer(ev).is_some())
+        })
+        .collect();
     ordered.sort_by_cached_key(|ev| {
         (
             timestamp(&ev.client_ts)
@@ -61,16 +87,15 @@ pub struct Review<'a> {
     pub event: &'a LearningEvent,
     pub at: Time,
     pub result: PracticeResult,
-    pub rating: u8,
     pub scale: f64,
     pub previous: Option<Time>,
 }
 
-pub fn recall_fraction(rating: u8) -> f64 {
-    match rating {
-        3 => 1.0,
-        2 => 0.5,
-        _ => 0.0,
+pub fn recall_fraction(result: PracticeResult) -> f64 {
+    if result == PracticeResult::Correct {
+        1.0
+    } else {
+        0.0
     }
 }
 
@@ -90,18 +115,18 @@ impl<'a> StudyHistory<'a> {
             .filter(|e| e.event_type == LearningEventType::Attempt)
             .filter_map(|event| {
                 let at = timestamp(&event.client_ts)?;
-                let (result, rating) = answer(event);
+                let result = formal_answer(event)?;
                 Some(Review {
                     event,
                     at,
                     result,
-                    rating,
                     scale: 1.0,
                     previous: None,
                 })
             })
             .collect::<Vec<_>>();
-        let mut previous: HashMap<&str, (Time, u32)> = HashMap::new();
+        // 以单题的上一轮稳定度估计个人倍率，剔除当时已应用的倍率，避免重复放大。
+        let mut previous = HashMap::<&str, (Time, QuestionStateView, f64)>::new();
         // 同一毫秒的交卷视为一批，避免随机事件编号决定哪道题刚好越过校准阈值。
         for batch in reviews.chunk_by_mut(|a, b| a.at.timestamp_millis() == b.at.timestamp_millis())
         {
@@ -110,32 +135,33 @@ impl<'a> StudyHistory<'a> {
                 let Some(id) = review.event.question_id.as_deref() else {
                     continue;
                 };
-                let at = review.at;
-                let prior = previous.get(id).copied();
-                let stage = prior.map_or(0, |(_, stage)| stage);
-                review.previous = prior.map(|(last, _)| last);
-                if let Some(last) = review.previous {
-                    let elapsed = (at - last).num_seconds() as f64 / 60.0;
-                    if elapsed >= 720.0 {
-                        model.observe(
-                            elapsed / baseline_stage_minutes(stage),
-                            recall_fraction(review.rating),
-                        );
+                if let Some((last, state, prior_scale)) = previous.get(id) {
+                    review.previous = Some(*last);
+                    if independent_recall(*last, review.at) {
+                        let elapsed = (review.at - *last).num_seconds() as f64 / 60.0;
+                        let stability = state.srs_interval_minutes.max(1) as f64 / prior_scale;
+                        model.observe(elapsed / stability, recall_fraction(review.result));
                     }
                 }
-                let short_repeat = review.previous.is_some_and(|last| {
-                    last.date_naive() == at.date_naive() && (at - last).num_hours() < 12
-                });
-                let next_stage = match review.rating {
-                    3 if short_repeat => stage,
-                    3 => stage.saturating_add(1),
-                    _ => 0,
-                };
-                previous.insert(id, (at, next_stage));
             }
             let scale = model.stats().interval_scale;
             for review in batch {
                 review.scale = scale;
+                let Some(id) = review.event.question_id.as_deref() else {
+                    continue;
+                };
+                let (last, state, applied_scale) = previous
+                    .entry(id)
+                    .or_insert_with(|| (review.at, QuestionStateView::default(), 1.0));
+                if review.result == PracticeResult::Correct {
+                    if state.attempts_count == 0 || independent_recall(*last, review.at) {
+                        *applied_scale = scale;
+                    }
+                } else {
+                    *applied_scale = 1.0;
+                }
+                apply_review(state, review.result, 2, review.at, scale);
+                *last = review.at;
             }
         }
         model.advance(now.timestamp());
@@ -145,14 +171,6 @@ impl<'a> StudyHistory<'a> {
             calibration: model.stats(),
         }
     }
-
-    pub fn first_reviews(&self) -> HashMap<&'a str, &Review<'a>> {
-        self.reviews
-            .iter()
-            .filter(|r| r.previous.is_none())
-            .filter_map(|r| r.event.question_id.as_deref().map(|id| (id, r)))
-            .collect()
-    }
 }
 
 /// 一次练习或交卷只读一次历史。以事件编号取回该题作答当时的倍率，避免使用后续样本。
@@ -160,7 +178,6 @@ pub fn apply_recorded_answers(
     events: &[LearningEvent],
     now: Time,
     bank_id: &str,
-    exam: Option<&str>,
     threshold: u32,
     mut pending: HashMap<String, (String, QuestionStateView)>,
 ) -> Result<HashMap<String, QuestionStateView>, String> {
@@ -179,10 +196,7 @@ pub fn apply_recorded_answers(
         apply_review(
             &mut state,
             review.result,
-            review.rating,
-            review.event.source_mode.as_deref(),
             threshold,
-            exam,
             review.at,
             review.scale,
         );
@@ -195,58 +209,6 @@ pub fn apply_recorded_answers(
         return Err("找不到有效的正式作答".into());
     }
     Ok(states)
-}
-
-pub fn answer(ev: &LearningEvent) -> (PracticeResult, u8) {
-    let result = ev
-        .result
-        .unwrap_or_else(|| match (ev.is_correct, ev.rating) {
-            (Some(false), _) => PracticeResult::Wrong,
-            (Some(true), _) | (_, Some(3)) => PracticeResult::Correct,
-            (_, Some(2)) => PracticeResult::Partial,
-            _ => PracticeResult::Wrong,
-        });
-    let rating = ev.rating.unwrap_or(match result {
-        PracticeResult::Correct => 3,
-        PracticeResult::Partial => 2,
-        _ => 1,
-    });
-    (result, effective_rating(result, rating))
-}
-
-/// 只有一次正式作答时才允许迁移排期。保留用户记录、计数和错题标记。
-pub fn reschedule_first(
-    state: &mut QuestionStateView,
-    first: Option<&Review<'_>>,
-    exam: Option<&str>,
-) -> bool {
-    if state.attempts_count != 1 {
-        return false;
-    }
-    let Some(at) = state.last_answered_at.as_deref().and_then(timestamp) else {
-        return false;
-    };
-    let (result, rating, scale) = if let Some(first) = first {
-        (first.result, first.rating, first.scale)
-    } else {
-        match state.last_result.as_deref() {
-            Some("correct" | "memorized") if state.srs_ease >= 2.5 => {
-                (PracticeResult::Correct, 3, 1.0)
-            }
-            Some("correct" | "partial") => (PracticeResult::Partial, 2, 1.0),
-            Some("wrong" | "unknown") => (PracticeResult::Wrong, 1, 1.0),
-            _ => return false,
-        }
-    };
-    let mut projected = QuestionStateView::default();
-    apply_review(&mut projected, result, rating, None, 2, exam, at, scale);
-    let changed = state.srs_interval_minutes != projected.srs_interval_minutes
-        || state.srs_due_at != projected.srs_due_at
-        || state.srs_stage != projected.srs_stage;
-    state.srs_stage = projected.srs_stage;
-    state.srs_interval_minutes = projected.srs_interval_minutes;
-    state.srs_due_at = projected.srs_due_at;
-    changed
 }
 
 /// 不以每日目标倒推完成量，只有首次有效作答才占用新题名额。
@@ -284,7 +246,7 @@ pub fn today_counts<'a>(
             if count == 1 {
                 new.insert(id);
             } else if count > counts.get(id).copied().unwrap_or(0) {
-                // 旧版只保存了状态。今天第一条可见的事件可能已经是复习。
+                // 部分同步只带累计状态，今天第一条可见事件也可能是复习。
                 new.remove(id);
             }
         }
