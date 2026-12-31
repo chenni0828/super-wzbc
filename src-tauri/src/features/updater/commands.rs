@@ -2,7 +2,10 @@ use crate::features::updater::models::{
     UpdateCheckResult, UpdateProgressPayload, UpdateProgressStage, UpdaterRuntimeStatus,
 };
 #[cfg(desktop)]
-use crate::features::updater::models::{InstallStrategy, UpdateCheckStatus};
+use crate::features::updater::models::{InstallStrategy, UpdateChannel, UpdateCheckStatus};
+#[cfg(desktop)]
+use crate::features::updater::parser::normalize_and_parse_semver;
+use crate::features::updater::parser::parse_update_channel;
 use crate::features::updater::service;
 use crate::shared::logger::{log_info, log_warn};
 use crate::shared::storage::AppState;
@@ -50,6 +53,8 @@ pub struct PendingUpdateState {
     #[cfg(desktop)]
     desktop_update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
     #[cfg(desktop)]
+    desktop_resolved_channel: tokio::sync::Mutex<Option<UpdateChannel>>,
+    #[cfg(desktop)]
     desktop_installing: tokio::sync::Mutex<()>,
     #[cfg(target_os = "android")]
     android_pending: tokio::sync::Mutex<Option<PendingAndroidUpdate>>,
@@ -58,12 +63,14 @@ pub struct PendingUpdateState {
 }
 
 impl PendingUpdateState {
-    /// 清除内存中的待安装更新缓存句柄（供全量清理本地数据时同步调用）。
+    /// 清除内存中的待安装更新缓存句柄（供全量清理本地数据或切换通道时同步调用）。
     pub async fn clear(&self) {
         #[cfg(desktop)]
         {
             let mut guard = self.desktop_update.lock().await;
             *guard = None;
+            let mut ch_guard = self.desktop_resolved_channel.lock().await;
+            *ch_guard = None;
         }
         #[cfg(target_os = "android")]
         {
@@ -103,6 +110,101 @@ fn read_desktop_updater_plugin_config(app: &AppHandle) -> (Vec<String>, Option<S
     (endpoints, pubkey)
 }
 
+#[cfg(desktop)]
+async fn check_desktop_single_channel(
+    app: &AppHandle,
+    channel: UpdateChannel,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    let endpoint_str = service::desktop_endpoint_for_channel(channel);
+    let endpoint_url =
+        url::Url::parse(&endpoint_str).map_err(|e| format!("更新端点格式无效：{}", e))?;
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![endpoint_url])
+        .map_err(|e| format!("配置桌面更新通道失败：{}", e))?
+        .build()
+        .map_err(|e| format!("初始化桌面更新器失败（请确认公钥与端点格式正确）：{}", e))?;
+    updater
+        .check()
+        .await
+        .map_err(|e| format!("检查桌面端更新失败：{}", e))
+}
+
+#[cfg(desktop)]
+async fn check_desktop_for_channel(
+    app: &AppHandle,
+    preferred_channel: UpdateChannel,
+) -> Result<Option<(UpdateChannel, tauri_plugin_updater::Update)>, String> {
+    if preferred_channel == UpdateChannel::Stable {
+        return check_desktop_single_channel(app, UpdateChannel::Stable)
+            .await
+            .map(|opt| opt.map(|u| (UpdateChannel::Stable, u)));
+    }
+
+    // Beta 通道：同时检查 beta 与 stable，择取 SemVer 更高者；beta 尚未发版时平滑回落 stable
+    let (beta_res, stable_res) = tokio::join!(
+        check_desktop_single_channel(app, UpdateChannel::Beta),
+        check_desktop_single_channel(app, UpdateChannel::Stable),
+    );
+
+    let mut candidates: Vec<(UpdateChannel, tauri_plugin_updater::Update)> = Vec::new();
+    let mut stable_err: Option<String> = None;
+    let mut beta_err: Option<String> = None;
+
+    match stable_res {
+        Ok(Some(u)) => candidates.push((UpdateChannel::Stable, u)),
+        Ok(None) => {}
+        Err(e) => stable_err = Some(e),
+    }
+
+    match beta_res {
+        Ok(Some(u)) => candidates.push((UpdateChannel::Beta, u)),
+        Ok(None) => {}
+        Err(e) => {
+            log_warn(
+                "updater",
+                format!("桌面端 beta 通道检查未命中（将回落稳定通道）：{}", e),
+            );
+            beta_err = Some(e);
+        }
+    }
+
+    if candidates.is_empty() {
+        if let Some(err) = stable_err {
+            return Err(err);
+        }
+        // stable 已明确返回 None（已是最新），则即使 beta 通道尚未初始化也不报错
+        let _ = beta_err;
+        return Ok(None);
+    }
+
+    let mut best: Option<(UpdateChannel, tauri_plugin_updater::Update)> = None;
+    for (ch, upd) in candidates {
+        let should_replace = match &best {
+            None => true,
+            Some((prev_ch, prev_upd)) => {
+                match (
+                    normalize_and_parse_semver(&upd.version),
+                    normalize_and_parse_semver(&prev_upd.version),
+                ) {
+                    (Ok(next_v), Ok(prev_v)) => {
+                        next_v > prev_v
+                            || (next_v == prev_v
+                                && *prev_ch == UpdateChannel::Beta
+                                && ch == UpdateChannel::Stable)
+                    }
+                    _ => ch == UpdateChannel::Stable,
+                }
+            }
+        };
+        if should_replace {
+            best = Some((ch, upd));
+        }
+    }
+
+    Ok(best)
+}
+
 fn is_current_platform_configured(app: &AppHandle) -> bool {
     #[cfg(desktop)]
     {
@@ -130,16 +232,51 @@ fn is_current_platform_configured(app: &AppHandle) -> bool {
 #[tauri::command]
 pub async fn updater_get_status(
     app: AppHandle,
+    state: State<'_, AppState>,
 ) -> Result<ApiResponse<UpdaterRuntimeStatus>, String> {
     let current_version = app.package_info().version.to_string();
     let configured = is_current_platform_configured(&app);
+    let channel = service::load_update_channel(&state.data_dir);
     Ok(ApiResponse::ok(
-        service::build_runtime_status(&current_version, configured),
+        service::build_runtime_status_with_channel(&current_version, channel, configured),
         "已读取应用版本与更新配置状态",
     ))
 }
 
-/// 检查是否有可用更新（Windows 走 CrabNebula /update/，Android 走 /download/.../android-latest.json）。
+/// 切换本机应用更新通道（`stable` 稳定版 / `beta` 测试版），持久化并清空旧待安装缓存。
+#[tauri::command]
+pub async fn updater_set_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pending: State<'_, PendingUpdateState>,
+    channel: String,
+) -> Result<ApiResponse<UpdaterRuntimeStatus>, String> {
+    let parsed = match parse_update_channel(&channel) {
+        Ok(c) => c,
+        Err(err) => return Ok(ApiResponse::validation_error(err)),
+    };
+
+    if let Err(err) = service::save_update_channel(&state.data_dir, parsed) {
+        return Ok(ApiResponse::internal_error(err));
+    }
+
+    pending.clear().await;
+    log_info("updater", format!("已切换应用更新通道至 {}", parsed.as_str()));
+
+    let current_version = app.package_info().version.to_string();
+    let configured = is_current_platform_configured(&app);
+    let label = match parsed {
+        crate::features::updater::models::UpdateChannel::Stable => "稳定版",
+        crate::features::updater::models::UpdateChannel::Beta => "测试版",
+    };
+
+    Ok(ApiResponse::ok(
+        service::build_runtime_status_with_channel(&current_version, parsed, configured),
+        format!("已切换至{}更新通道", label),
+    ))
+}
+
+/// 检查是否有可用更新（Windows 走 CrabNebula /update/ + update-policy.json；移动端走清单 + 双通道比对）。
 #[tauri::command]
 pub async fn updater_check(
     app: AppHandle,
@@ -155,21 +292,12 @@ pub async fn updater_check(
         ));
     }
 
+    let preferred_channel = service::load_update_channel(&state.data_dir);
+
     #[cfg(desktop)]
     {
-        let _ = &state;
-        let updater = match app.updater() {
-            Ok(instance) => instance,
-            Err(err) => {
-                return Ok(ApiResponse::internal_error(format!(
-                    "初始化桌面更新器失败（请确认公钥与端点格式正确）：{}",
-                    err
-                )));
-            }
-        };
-
-        match updater.check().await {
-            Ok(Some(update)) => {
+        match check_desktop_for_channel(&app, preferred_channel).await {
+            Ok(Some((chosen_channel, update))) => {
                 let latest_version = update.version.clone();
                 let notes = update
                     .body
@@ -179,16 +307,59 @@ pub async fn updater_check(
                 let pub_date = update.date.map(|d| d.to_string());
                 let download_url = Some(update.download_url.to_string());
 
-                let mut guard = pending.desktop_update.lock().await;
-                *guard = Some(update);
+                let (channel_policy, stable_floor) = tokio::join!(
+                    service::fetch_channel_policy(&state.http, chosen_channel),
+                    async {
+                        if chosen_channel == UpdateChannel::Beta {
+                            service::fetch_channel_policy(&state.http, UpdateChannel::Stable).await
+                        } else {
+                            None
+                        }
+                    }
+                );
 
-                log_info("updater", format!("桌面端发现新版本 v{}", latest_version));
+                let policy = service::resolve_update_policy(
+                    &current_version,
+                    &latest_version,
+                    None,
+                    None,
+                    None,
+                    channel_policy.as_ref(),
+                    stable_floor.as_ref(),
+                );
+
+                {
+                    let mut guard = pending.desktop_update.lock().await;
+                    *guard = Some(update);
+                    let mut ch_guard = pending.desktop_resolved_channel.lock().await;
+                    *ch_guard = Some(chosen_channel);
+                }
+
+                let message = service::format_available_update_message(
+                    &latest_version,
+                    chosen_channel,
+                    policy.effective_mode,
+                );
+                log_info(
+                    "updater",
+                    format!(
+                        "桌面端发现新版本 v{}（channel={}, mode={}）",
+                        latest_version,
+                        chosen_channel.as_str(),
+                        policy.effective_mode.as_str()
+                    ),
+                );
                 Ok(ApiResponse::ok(
                     UpdateCheckResult {
                         status: UpdateCheckStatus::Available,
                         has_update: true,
                         current_version,
-                        latest_version: Some(latest_version.clone()),
+                        latest_version: Some(latest_version),
+                        channel: chosen_channel,
+                        update_mode: policy.effective_mode,
+                        declared_update_mode: policy.declared_mode,
+                        min_supported_version: policy.min_supported_version,
+                        force_message: policy.force_message,
                         notes,
                         pub_date,
                         download_url,
@@ -197,34 +368,37 @@ pub async fn updater_check(
                         install_strategy: InstallStrategy::InApp,
                         checked_at: now_iso_shanghai(),
                     },
-                    format!("发现新版本 v{}", latest_version),
+                    message,
                 ))
             }
             Ok(None) => {
-                let mut guard = pending.desktop_update.lock().await;
-                *guard = None;
-                Ok(service::build_up_to_date_response(
+                {
+                    let mut guard = pending.desktop_update.lock().await;
+                    *guard = None;
+                    let mut ch_guard = pending.desktop_resolved_channel.lock().await;
+                    *ch_guard = None;
+                }
+                Ok(service::build_up_to_date_response_for_channel(
                     &current_version,
+                    preferred_channel,
                     InstallStrategy::InApp,
                 ))
             }
             Err(err) => {
                 log_warn("updater", format!("桌面端检查更新失败：{}", err));
-                Ok(ApiResponse::internal_error(format!(
-                    "检查桌面端更新失败：{}",
-                    err
-                )))
+                Ok(ApiResponse::internal_error(err))
             }
         }
     }
 
     #[cfg(target_os = "android")]
     {
-        let manifest_url = service::default_android_manifest_url();
-        let response = service::check_android_update(
+        let response = service::check_mobile_update_for_channel(
             &state.http,
             &current_version,
-            &manifest_url,
+            preferred_channel,
+            crate::features::updater::models::InstallStrategy::AndroidApkInstaller,
+            service::ANDROID_MANIFEST_FILENAME,
             service::ALLOWED_UPDATE_HOSTS,
         )
         .await;
@@ -268,11 +442,12 @@ pub async fn updater_check(
 
     #[cfg(target_os = "ios")]
     {
-        let manifest_url = service::default_ios_manifest_url();
-        let response = service::check_ios_update(
+        let response = service::check_mobile_update_for_channel(
             &state.http,
             &current_version,
-            &manifest_url,
+            preferred_channel,
+            crate::features::updater::models::InstallStrategy::IosSideload,
+            service::IOS_MANIFEST_FILENAME,
             service::ALLOWED_UPDATE_HOSTS,
         )
         .await;
@@ -305,7 +480,7 @@ pub async fn updater_check(
 
     #[cfg(not(any(desktop, target_os = "android", target_os = "ios")))]
     {
-        let _ = (&state, &pending);
+        let _ = (&state, &pending, preferred_channel);
         Ok(service::build_unsupported_response(&current_version))
     }
 }
@@ -325,7 +500,6 @@ pub async fn updater_install_or_open(
 
     #[cfg(desktop)]
     {
-        let _ = &state;
         let _install_guard = match pending.desktop_installing.try_lock() {
             Ok(g) => g,
             Err(_) => {
@@ -335,26 +509,24 @@ pub async fn updater_install_or_open(
             }
         };
 
-        let cached_update = {
+        let (cached_update, resolved_channel) = {
             let mut guard = pending.desktop_update.lock().await;
-            guard.take()
+            let ch = *pending.desktop_resolved_channel.lock().await;
+            (guard.take(), ch)
         };
 
-        // 首次下载失败会消费原 Update 句柄；用户直接点击重试时自动重新检查并获取新句柄
+        // 首次下载失败会消费原 Update 句柄；用户直接点击重试时按原命中通道（或当前持久化通道）重新获取句柄
         let update = match cached_update {
             Some(u) => u,
             None => {
-                let updater = match app.updater() {
-                    Ok(u) => u,
-                    Err(err) => {
-                        return Ok(ApiResponse::internal_error(format!(
-                            "初始化更新器失败：{}",
-                            err
-                        )));
+                let target_channel = resolved_channel
+                    .unwrap_or_else(|| service::load_update_channel(&state.data_dir));
+                match check_desktop_for_channel(&app, target_channel).await {
+                    Ok(Some((ch, fresh))) => {
+                        let mut ch_guard = pending.desktop_resolved_channel.lock().await;
+                        *ch_guard = Some(ch);
+                        fresh
                     }
-                };
-                match updater.check().await {
-                    Ok(Some(fresh)) => fresh,
                     Ok(None) => {
                         return Ok(ApiResponse::validation_error(
                             "当前已是最新版本，没有待安装的更新",
@@ -380,7 +552,8 @@ pub async fn updater_install_or_open(
         let install_res = update
             .download_and_install(
                 move |chunk_length, content_length| {
-                    let prev = downloaded_for_chunk.fetch_add(chunk_length as u64, Ordering::Relaxed);
+                    let prev =
+                        downloaded_for_chunk.fetch_add(chunk_length as u64, Ordering::Relaxed);
                     let current = prev.saturating_add(chunk_length as u64);
                     let percent = content_length.and_then(|total| {
                         if total == 0 {

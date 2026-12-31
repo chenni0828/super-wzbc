@@ -60,8 +60,9 @@ pub async fn system_clear_local_data(
     let include_logs = req.include_logs.unwrap_or(true);
     let include_question_banks = req.include_question_banks.unwrap_or(false);
 
-    // 1. 清空待安装更新句柄
+    // 1. 清空待安装更新句柄并重置设备级更新通道偏好
     pending_update.clear().await;
+    crate::features::updater::service::reset_update_channel(&state.data_dir);
 
     // 2. 关闭桌面端已打开的副窗口（授权窗 / 任务窗 / 图书馆官方页），释放 WebView2 目录占用
     #[cfg(desktop)]

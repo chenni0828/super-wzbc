@@ -526,7 +526,10 @@ export function App() {
       <SyncProgressToast viewport={viewport} controller={accountSync} />
 
       <UpdateModal
-        open={updater.modalOpen && !announcements?.modalOpen}
+        open={
+          updater.modalOpen &&
+          (Boolean(updater.isForceUpdate) || !announcements?.modalOpen)
+        }
         updateInfo={updater.lastCheck}
         progress={updater.progress}
         updating={updater.updating}

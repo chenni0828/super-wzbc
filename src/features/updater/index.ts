@@ -13,13 +13,22 @@ export {
   type ReleaseNotesBlock,
   type ReleaseNotesListItem,
 } from "./notesParser";
-export type {
-  InstallStrategy,
-  UpdateCheckResult,
-  UpdateCheckStatus,
-  UpdateProgressPayload,
-  UpdateProgressStage,
-  UpdaterController,
-  UpdaterPlatform,
-  UpdaterRuntimeStatus,
+export {
+  compareSemver,
+  parseSemver,
+  setUpdateChannel,
+} from "./api";
+export {
+  normalizeUpdateChannel,
+  resolveUpdateMode,
+  type InstallStrategy,
+  type UpdateChannel,
+  type UpdateCheckResult,
+  type UpdateCheckStatus,
+  type UpdateMode,
+  type UpdateProgressPayload,
+  type UpdateProgressStage,
+  type UpdaterController,
+  type UpdaterPlatform,
+  type UpdaterRuntimeStatus,
 } from "./types";

@@ -146,8 +146,9 @@ pub fn run() {
             features::account::commands::account_sync_provider,
             features::account::commands::account_logout,
             features::account::commands::account_check_session,
-            // 应用更新模块接口（Windows 应用内更新 + Android 浏览器下载）
+            // 应用更新模块接口（Windows 应用内更新 + 移动端清单更新 + 通道切换）
             features::updater::commands::updater_get_status,
+            features::updater::commands::updater_set_channel,
             features::updater::commands::updater_check,
             features::updater::commands::updater_install_or_open,
             features::updater::commands::updater_relaunch,

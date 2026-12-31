@@ -5,6 +5,7 @@ import {
   getUpdaterStatus,
   installOrOpenUpdate,
   relaunchApp,
+  setUpdateChannel,
   subscribeUpdateProgress,
 } from "./api";
 import {
@@ -13,14 +14,22 @@ import {
   isVersionIgnored,
   setIgnoredUpdateVersion,
 } from "./ignoredVersion";
-import type {
-  UpdateCheckResult,
-  UpdateProgressPayload,
-  UpdaterController,
-  UpdaterRuntimeStatus,
+import {
+  resolveUpdateMode,
+  type UpdateChannel,
+  type UpdateCheckResult,
+  type UpdateProgressPayload,
+  type UpdaterController,
+  type UpdaterRuntimeStatus,
 } from "./types";
 
 const STARTUP_SILENT_CHECK_DELAY_MS = 1500;
+
+function shouldAutoCheckInBrowser(): boolean {
+  if (typeof window === "undefined") return false;
+  if (/jsdom/i.test(window.navigator?.userAgent ?? "")) return false;
+  return typeof window.fetch === "function";
+}
 
 export function useUpdater(): UpdaterController {
   const [runtimeStatus, setRuntimeStatus] =
@@ -29,6 +38,7 @@ export function useUpdater(): UpdaterController {
   const [progress, setProgress] = useState<UpdateProgressPayload | null>(null);
   const [checking, setChecking] = useState(false);
   const [updating, setUpdating] = useState(false);
+  const [switchingChannel, setSwitchingChannel] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [ignoredVersion, setIgnoredVersionState] = useState<string | null>(() =>
@@ -38,6 +48,13 @@ export function useUpdater(): UpdaterController {
   const mountedRef = useRef(true);
   const checkingRef = useRef(false);
   const updatingRef = useRef(false);
+  const switchingRef = useRef(false);
+
+  const isForceUpdate = Boolean(
+    lastCheck?.hasUpdate && resolveUpdateMode(lastCheck) === "force"
+  );
+  const isForceUpdateRef = useRef(isForceUpdate);
+  isForceUpdateRef.current = isForceUpdate;
 
   const checkUpdates = useCallback(
     async (options?: { silent?: boolean }) => {
@@ -61,8 +78,17 @@ export function useUpdater(): UpdaterController {
           if (res.data.hasUpdate && res.data.latestVersion) {
             const currentIgnored = getIgnoredUpdateVersion();
             setIgnoredVersionState(currentIgnored);
+            const mode = resolveUpdateMode(res.data);
 
-            if (
+            if (mode === "force") {
+              // 强制更新无视历史忽略记录，立即弹出且锁定
+              setModalOpen(true);
+            } else if (mode === "optional") {
+              // 可选更新：启动静默检查不弹窗，仅在更新卡片呈现入口；手动检查时弹窗
+              if (!silent) {
+                setModalOpen(true);
+              }
+            } else if (
               !silent ||
               !isVersionIgnored(res.data.latestVersion, currentIgnored)
             ) {
@@ -130,8 +156,8 @@ export function useUpdater(): UpdaterController {
       }
     });
 
-    // 仅在真实 Tauri 客户端中延迟执行启动静默检查，避免影响首屏渲染或单元测试
-    if (isTauriRuntime()) {
+    // 在真实 Tauri 客户端或浏览器运行时延迟执行启动静默检查，避免影响首屏渲染与 jsdom 单元测试
+    if (isTauriRuntime() || shouldAutoCheckInBrowser()) {
       startupTimer = window.setTimeout(() => {
         if (!cancelled) {
           void checkUpdates({ silent: true });
@@ -150,6 +176,41 @@ export function useUpdater(): UpdaterController {
       }
     };
   }, [checkUpdates]);
+
+  const setChannel = useCallback(
+    async (channel: UpdateChannel) => {
+      if (switchingRef.current || checkingRef.current || updatingRef.current) {
+        return;
+      }
+      switchingRef.current = true;
+      setSwitchingChannel(true);
+      setFeedback(null);
+
+      try {
+        const res = await setUpdateChannel(channel);
+        if (!mountedRef.current) return;
+        if (!res.ok || !res.data) {
+          setFeedback(res.message);
+          return;
+        }
+        setRuntimeStatus(res.data);
+        setLastCheck(null);
+        setProgress(null);
+        setModalOpen(false);
+        setFeedback(res.message);
+      } finally {
+        switchingRef.current = false;
+        if (mountedRef.current) {
+          setSwitchingChannel(false);
+        }
+      }
+
+      if (mountedRef.current) {
+        await checkUpdates({ silent: false });
+      }
+    },
+    [checkUpdates]
+  );
 
   const startUpdate = useCallback(async () => {
     if (updatingRef.current) return;
@@ -188,6 +249,7 @@ export function useUpdater(): UpdaterController {
   }, []);
 
   const ignoreLatestVersion = useCallback(() => {
+    if (isForceUpdateRef.current) return;
     const version = lastCheck?.latestVersion;
     if (version) {
       setIgnoredUpdateVersion(version);
@@ -202,6 +264,7 @@ export function useUpdater(): UpdaterController {
   }, []);
 
   const closeModal = useCallback(() => {
+    if (isForceUpdateRef.current) return;
     setModalOpen(false);
   }, []);
 
@@ -212,14 +275,21 @@ export function useUpdater(): UpdaterController {
   const resetState = useCallback(() => {
     checkingRef.current = false;
     updatingRef.current = false;
+    switchingRef.current = false;
     clearIgnoredUpdateVersion();
     setLastCheck(null);
     setProgress(null);
     setChecking(false);
     setUpdating(false);
+    setSwitchingChannel(false);
     setModalOpen(false);
     setFeedback(null);
     setIgnoredVersionState(null);
+    void getUpdaterStatus().then((res) => {
+      if (mountedRef.current && res.data) {
+        setRuntimeStatus(res.data);
+      }
+    });
   }, []);
 
   return {
@@ -228,10 +298,13 @@ export function useUpdater(): UpdaterController {
     progress,
     checking,
     updating,
+    switchingChannel,
+    isForceUpdate,
     modalOpen,
     feedback,
     ignoredVersion,
     checkUpdates,
+    setChannel,
     startUpdate,
     relaunch,
     ignoreLatestVersion,

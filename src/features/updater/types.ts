@@ -1,10 +1,15 @@
 export type UpdaterPlatform = "windows" | "android" | "ios" | "other";
 
+export type UpdateChannel = "stable" | "beta";
+
+export type UpdateMode = "optional" | "recommended" | "force";
+
 export type InstallStrategy =
   | "inApp"
   | "androidApkInstaller"
   | "iosSideload"
   | "externalBrowser"
+  | "webReload"
   | "unsupported";
 
 export type UpdateCheckStatus =
@@ -26,6 +31,7 @@ export interface UpdaterRuntimeStatus {
   currentVersion: string;
   platform: UpdaterPlatform;
   channel: string;
+  supportedChannels?: UpdateChannel[];
   configured: boolean;
   installStrategy: InstallStrategy;
   providerName: string;
@@ -36,6 +42,11 @@ export interface UpdateCheckResult {
   hasUpdate: boolean;
   currentVersion: string;
   latestVersion: string | null;
+  channel?: UpdateChannel;
+  updateMode?: UpdateMode;
+  declaredUpdateMode?: UpdateMode;
+  minSupportedVersion?: string | null;
+  forceMessage?: string | null;
   notes: string | null;
   pubDate: string | null;
   downloadUrl: string | null;
@@ -59,10 +70,13 @@ export interface UpdaterController {
   progress: UpdateProgressPayload | null;
   checking: boolean;
   updating: boolean;
+  switchingChannel?: boolean;
+  isForceUpdate?: boolean;
   modalOpen: boolean;
   feedback: string | null;
   ignoredVersion: string | null;
   checkUpdates: (options?: { silent?: boolean }) => Promise<void>;
+  setChannel?: (channel: UpdateChannel) => Promise<void>;
   startUpdate: () => Promise<void>;
   relaunch: () => Promise<void>;
   ignoreLatestVersion: () => void;
@@ -70,4 +84,17 @@ export interface UpdaterController {
   closeModal: () => void;
   clearFeedback: () => void;
   resetState?: () => void;
+}
+
+export function normalizeUpdateChannel(raw: string | null | undefined): UpdateChannel {
+  return raw?.trim().toLowerCase() === "beta" ? "beta" : "stable";
+}
+
+export function resolveUpdateMode(
+  result: Pick<UpdateCheckResult, "updateMode"> | null | undefined
+): UpdateMode {
+  if (result?.updateMode === "optional" || result?.updateMode === "force") {
+    return result.updateMode;
+  }
+  return "recommended";
 }
