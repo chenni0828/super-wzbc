@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { materialize, summaryBytes, verifyProgressOnlyHead } from "./recordSync.ts";
+import { materialize, progressSummary, summaryBytes, verifyProgressOnlyHead } from "./recordSync.ts";
 import { Hono } from "hono";
 import {
   checkOfficialBank,
@@ -857,13 +857,20 @@ export function createCoreApiApp(deps: CoreApiDeps) {
         if (storedBytes.length > MAX_SYNC_CHUNK_BYTES) {
           return jsonStatus(c, apiErr("VALIDATION_ERROR", "合并后恢复点超出 2 MB 上限，请先整理题库"), 413);
         }
-        mcpBytes = input.mcpSnapshot && !absorbed.size
-          ? Buffer.from(JSON.stringify(input.mcpSnapshot))
-          : summaryBytes(result.bundle, nowIso, MAX_MCP_SNAPSHOT_BYTES);
+        mcpBytes = summaryBytes(result.bundle, nowIso, MAX_MCP_SNAPSHOT_BYTES,
+          absorbed.size ? undefined : input.mcpSnapshot);
       } catch (error) {
         return jsonStatus(c, apiErr("BACKUP_INVALID",
           error instanceof Error && /^[\u4e00-\u9fff]/.test(error.message)
             ? error.message : "无法合并或校验备份，已保留原云端版本"), 400);
+      }
+    }
+    if (input.kind === "progress_events" && currentHead) {
+      try {
+        mcpBytes = await progressSummary(deps.store, currentHead, decodedPayload, nowIso, MAX_MCP_SNAPSHOT_BYTES);
+      } catch {
+        // 摘要不可用时保留上一份快照，独立的作答事件仍可提交。
+        console.warn("MCP 进度摘要暂未刷新");
       }
     }
     const storedSha = storedBytes === gzipBytes ? actualSha : sha256Hex(storedBytes);
@@ -906,6 +913,8 @@ export function createCoreApiApp(deps: CoreApiDeps) {
     if (input.kind !== "progress_events") {
       backups.unshift({
         batchId: input.batchId,
+        uploadKind: input.kind,
+        uploadBytes: gzipBytes.byteLength,
         backupId: `bk_${nextVersion}_${storedSha.slice(0, 8)}`,
         version: nextVersion,
         fileId: blobFileId,

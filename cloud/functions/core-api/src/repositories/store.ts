@@ -76,6 +76,8 @@ export interface UserDailyUsageRecord {
 
 export interface BackupRef {
   backupId: string;
+  uploadKind?: "full_backup" | "record_delta";
+  uploadBytes?: number;
   batchId?: string;
   version: number;
   fileId: string;

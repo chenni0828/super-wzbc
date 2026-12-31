@@ -468,7 +468,7 @@ export function createMcpServerApp(deps: McpServerDeps) {
           return c.json(responseBody, 500);
         }
 
-        const payload = selectToolData(tool.name, snapshot, args);
+        const payload = selectToolData(tool.name, snapshot, args, dateKey);
         const responseBody = rpcResult(body.id, {
           content: [
             {
@@ -501,10 +501,11 @@ export function createMcpServerApp(deps: McpServerDeps) {
   return app;
 }
 
-function selectToolData(
+export function selectToolData(
   toolName: (typeof MCP_TOOLS)[number]["name"],
   snapshot: McpSnapshotDocument,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  dateKey: string
 ): unknown {
   const bankId = typeof args.bankId === "string" && args.bankId.trim() ? args.bankId.trim() : null;
   const limit =
@@ -515,10 +516,18 @@ function selectToolData(
   switch (toolName) {
     case "get_review_plan": {
       const plan = snapshot.study?.reviewPlan ?? null;
-      if (bankId && Array.isArray(plan)) {
-        return plan.filter((item) => (item as Record<string, unknown>)?.bankId === bankId);
-      }
-      return plan;
+      if (!Array.isArray(plan)) return plan;
+      return plan.filter(item => !bankId || item?.bankId === bankId).map(item => {
+        if (!item || typeof item !== "object") return item;
+        const { dueChanges, ...row } = item;
+        if (Array.isArray(dueChanges)) {
+          for (const change of dueChanges) {
+            if (Array.isArray(change) && typeof change[0] === "string" && change[0] <= dateKey &&
+                Number.isSafeInteger(change[1]) && change[1] >= 0) row.dueCount = change[1];
+          }
+        }
+        return row;
+      });
     }
     case "get_weak_topics": {
       const topics = Array.isArray(snapshot.study?.weakTopics) ? snapshot.study.weakTopics : [];

@@ -1,3 +1,4 @@
+import { reviewTimeline } from "./reviewTimeline.ts";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
 import { canonical, campusSections, isObject, keys, recordKey, section, type Bundle } from "../../../../packages/sync-core/records.ts";
@@ -278,10 +279,22 @@ export async function materialize(
   return { changed, bytes: gzipSync(bytes), files, bundle };
 }
 
+// 只在临时副本上合并进度，不改恢复点、已提交的事件文件或回执。
+export async function progressSummary(store: CloudStore, head: SyncHeadRecord, raw: unknown, now: string, limit: number) {
+  const ref = head.backupRefs[0];
+  const bundle = await loadBlob(store, head.userId, ref);
+  if (bundle.schoolId !== head.schoolId || bundle.questionBankIncluded === false) return null;
+  await appendProgress(store, head, bundle, ref.version);
+  bundle.learningEvents = [...rows(bundle.learningEvents), ...ProgressEventsPayloadSchema.parse(raw).events];
+  return summaryBytes(bundle, now, limit);
+}
+
 // 摘要从已核准的备份字段重建，增量请求不再附带一整份题库、课表或待办。
-export function summaryBytes(bundle: Bundle, now: string, limit: number): Buffer {
+export function summaryBytes(bundle: Bundle, now: string, limit: number, supplied?: Bundle): Buffer {
   const states = new Map(rows(bundle.questionStates).map(s => [s.questionId, s]));
-  const banks = new Map(rows(bundle.banks).filter(b => !b.deletedAt).map(b => [b.id, {
+  const source = bundle.questionBankIncluded === false ? [] : rows(bundle.banks).filter(b => !b.deletedAt);
+  const items: Bundle[] = [];
+  const banks = new Map(source.map(b => [b.id, {
     bankId: b.id, bankName: b.name, targetExamDate: b.targetExamDate,
     totalQuestions: 0, wrongCount: 0, dueCount: 0,
   }]));
@@ -292,7 +305,11 @@ export function summaryBytes(bundle: Bundle, now: string, limit: number): Buffer
     if (!bank || q.deletedAt) continue;
     const state = states.get(q.id) ?? (isObject(q.state) ? q.state : {});
     bank.totalQuestions++;
-    if (typeof state.srsDueAt === "string" && Date.parse(state.srsDueAt) <= Date.parse(now)) bank.dueCount++;
+    items.push({ id: q.id, bankId: q.bankId, state: {
+      attemptsCount: 0, correctCount: 0, wrongCount: 0, consecutiveCorrect: 0,
+      isWrong: false, isFavorite: false, srsStage: 0, srsEase: 2.5, srsIntervalMinutes: 0,
+      ...state, isDue: false,
+    } });
     const topicId = JSON.stringify([q.bankId, q.chapter]);
     const topic = topics.get(topicId) ?? { bankId: q.bankId, bankName: bank.bankName,
       chapter: q.chapter, totalQuestions: 0, wrongCount: 0 };
@@ -306,10 +323,21 @@ export function summaryBytes(bundle: Bundle, now: string, limit: number): Buffer
         userNote: q.userNote, wrongCount: state.wrongCount });
     }
   }
+  let timelines: ReturnType<typeof reviewTimeline> = {};
+  try {
+    timelines = reviewTimeline(now, source, items, rows(bundle.learningEvents));
+  } catch {
+    // 不能因旧格式记录无法解析而拒绝备份，也不能把未知数量当成零。
+    console.warn("MCP 复习排期暂不可用");
+  }
   const summary: Bundle = {
     generatedAt: now,
     study: {
-      reviewPlan: [...banks.values()],
+      reviewPlan: [...banks.values()].map(bank => {
+        const changes = timelines[String(bank.bankId)];
+        return changes?.length ? { ...bank, dueCount: changes[0][1], dueChanges: changes.slice(1) }
+          : { ...bank, dueCount: null };
+      }),
       weakTopics: [...topics.values()].filter(t => t.wrongCount)
         .sort((a, b) => b.wrongCount - a.wrongCount).slice(0, 30)
         .map(t => ({ ...t, wrongRate: t.wrongCount / t.totalQuestions })),
@@ -320,6 +348,13 @@ export function summaryBytes(bundle: Bundle, now: string, limit: number): Buffer
   };
   for (const group of ["schedule", "exams", "tasks"]) {
     if (bundle[group]) summary[group] = structuredClone(bundle[group]);
+  }
+  if (supplied) {
+    const { reviewPlan } = summary.study as Bundle;
+    const existing = structuredClone(supplied);
+    existing.study = { ...(isObject(existing.study) ? existing.study : {}), reviewPlan };
+    for (const key of Object.keys(summary)) delete summary[key];
+    Object.assign(summary, existing, { generatedAt: now });
   }
   const encode = () => Buffer.from(JSON.stringify(summary));
   let bytes = encode();

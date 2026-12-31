@@ -145,6 +145,15 @@ function buildLockedRuntimeFiles(spec) {
 
 function bundleFunction(spec) {
   fs.mkdirSync(path.dirname(spec.outMjs), { recursive: true });
+  const extraFiles = [];
+  if (spec.id === "core-api") {
+    const root = path.resolve(CLOUD_DIR, "../packages/qb-core");
+    execFileSync("cargo", ["build", "--locked", "--release", "--target", "wasm32-unknown-unknown",
+      "--target-dir", path.join(root, "target")], { cwd: root, stdio: "inherit" });
+    const wasm = path.join(root, "target/wasm32-unknown-unknown/release/superwzbc_qb_core.wasm");
+    fs.copyFileSync(wasm, path.join(spec.dir, "dist/review.wasm"));
+    extraFiles.push("dist/review.wasm");
+  }
   const esbuildCli = path.join(CLOUD_DIR, "node_modules/esbuild/bin/esbuild");
   execFileSync(
     process.execPath,
@@ -169,6 +178,7 @@ function bundleFunction(spec) {
   fs.rmSync(stageDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(stageDir, "dist"), { recursive: true });
   fs.copyFileSync(spec.outMjs, path.join(stageDir, "dist/main.mjs"));
+  for (const file of extraFiles) fs.copyFileSync(path.join(spec.dir, file), path.join(stageDir, file));
   fs.writeFileSync(
     path.join(stageDir, "package.json"),
     `${JSON.stringify(deployPackageJson, null, 2)}\n`,
@@ -184,7 +194,7 @@ function bundleFunction(spec) {
   try {
     execFileSync(
       "tar",
-      ["-czf", tarPath, "-C", stageDir, "dist/main.mjs", "package.json", "package-lock.json"],
+      ["-czf", tarPath, "-C", stageDir, "dist/main.mjs", ...extraFiles, "package.json", "package-lock.json"],
       { stdio: "inherit" }
     );
   } finally {
