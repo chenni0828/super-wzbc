@@ -7,7 +7,26 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "可选发布通道（留空表示默认 stable 主通道，例如 beta）"
+        description: "可选发布通道（留空按版本号自动识别：含 -beta/-rc 等预发布后缀自动走 beta，否则走 stable）"
+        required: false
+        default: ""
+        type: string
+      update_mode:
+        description: "本次版本更新提示级别（recommended=常规提示，optional=静默可选更新，force=强制更新）"
+        required: false
+        default: "recommended"
+        type: choice
+        options:
+          - recommended
+          - optional
+          - force
+      min_supported_version:
+        description: "可选最低兼容版本号（例如 0.3.10；低于此版本的旧客户端将自动触发强制更新）"
+        required: false
+        default: ""
+        type: string
+      force_message:
+        description: "可选强制更新原因说明（展示在强制更新弹窗顶部）"
         required: false
         default: ""
         type: string
@@ -48,6 +67,7 @@ env:
   IOS_IPA_FILENAME: SuperWZBC-ios-unsigned.ipa
   IOS_MANIFEST_FILENAME: ios-latest.json
   ALTSTORE_SOURCE_FILENAME: altstore-source.json
+  UPDATE_POLICY_FILENAME: update-policy.json
   IPHONEOS_DEPLOYMENT_TARGET: "15.0"
   NDK_VERSION: 27.2.12479018
 
@@ -58,7 +78,12 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       channel: ${{ steps.meta.outputs.channel }}
+      channel_label: ${{ steps.meta.outputs.channel_label }}
       channel_flag: ${{ steps.meta.outputs.channel_flag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      update_mode: ${{ steps.meta.outputs.update_mode }}
+      min_supported_version: ${{ steps.meta.outputs.min_supported_version }}
+      force_message: ${{ steps.meta.outputs.force_message }}
       notes_b64: ${{ steps.meta.outputs.notes_b64 }}
       sync_github_release: ${{ steps.meta.outputs.sync_github_release }}
       gh_release_is_draft: ${{ steps.ensure_gh_release.outputs.is_draft }}
@@ -100,11 +125,66 @@ jobs:
             exit 1
           fi
 
-          CHANNEL="$(echo "${{ inputs.channel }}" | xargs)"
-          CHANNEL_FLAG=""
-          if [[ -n "${CHANNEL}" ]]; then
-            CHANNEL_FLAG="--channel ${CHANNEL}"
+          CHANNEL="$(echo "${{ inputs.channel }}" | xargs | tr '[:upper:]' '[:lower:]')"
+          if [[ -z "${CHANNEL}" && "${TAURI_VERSION}" == *-* ]]; then
+            CHANNEL="beta"
           fi
+          if [[ "${CHANNEL}" == "stable" ]]; then
+            CHANNEL=""
+          fi
+          if [[ -n "${CHANNEL}" && "${CHANNEL}" != "beta" ]]; then
+            echo "::error::不支持的发布通道：${CHANNEL}（仅支持留空/stable 或 beta）"
+            exit 1
+          fi
+
+          CHANNEL_LABEL="stable"
+          CHANNEL_FLAG=""
+          IS_PRERELEASE="false"
+          if [[ -n "${CHANNEL}" ]]; then
+            CHANNEL_LABEL="${CHANNEL}"
+            CHANNEL_FLAG="--channel ${CHANNEL}"
+            IS_PRERELEASE="true"
+          elif [[ "${TAURI_VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          UPDATE_MODE="$(echo "${{ inputs.update_mode }}" | xargs | tr '[:upper:]' '[:lower:]')"
+          if [[ -z "${UPDATE_MODE}" ]]; then
+            UPDATE_MODE="recommended"
+          fi
+          if [[ "${UPDATE_MODE}" != "optional" && "${UPDATE_MODE}" != "recommended" && "${UPDATE_MODE}" != "force" ]]; then
+            echo "::error::无效的 update_mode：${UPDATE_MODE}（仅支持 optional / recommended / force）"
+            exit 1
+          fi
+
+          MIN_SUPPORTED_VERSION="$(echo "${{ inputs.min_supported_version }}" | xargs)"
+          MIN_SUPPORTED_VERSION="${MIN_SUPPORTED_VERSION#v}"
+          MIN_SUPPORTED_VERSION="${MIN_SUPPORTED_VERSION#V}"
+          if [[ -n "${MIN_SUPPORTED_VERSION}" && ! "${MIN_SUPPORTED_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::min_supported_version (${MIN_SUPPORTED_VERSION}) 不符合 SemVer 规范"
+            exit 1
+          fi
+
+          FORCE_MESSAGE="$(echo "${{ inputs.force_message }}" | xargs)"
+          POLICY_PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          jq -n \
+            --arg version "${TAURI_VERSION}" \
+            --arg channel "${CHANNEL_LABEL}" \
+            --arg updateMode "${UPDATE_MODE}" \
+            --arg minSupportedVersion "${MIN_SUPPORTED_VERSION}" \
+            --arg forceMessage "${FORCE_MESSAGE}" \
+            --arg pubDate "${POLICY_PUB_DATE}" \
+            '{
+              version: $version,
+              channel: $channel,
+              updateMode: $updateMode,
+              minSupportedVersion: (if ($minSupportedVersion | length) > 0 then $minSupportedVersion else null end),
+              forceMessage: (if ($forceMessage | length) > 0 then $forceMessage else null end),
+              pubDate: $pubDate
+            }' > "${RUNNER_TEMP}/${UPDATE_POLICY_FILENAME}"
+          echo "=== Generated ${UPDATE_POLICY_FILENAME} ==="
+          cat "${RUNNER_TEMP}/${UPDATE_POLICY_FILENAME}"
 
           SYNC_GH_RELEASE="false"
           if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
@@ -199,7 +279,12 @@ jobs:
 
           echo "version=${TAURI_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "channel=${CHANNEL}" >> "${GITHUB_OUTPUT}"
+          echo "channel_label=${CHANNEL_LABEL}" >> "${GITHUB_OUTPUT}"
           echo "channel_flag=${CHANNEL_FLAG}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "update_mode=${UPDATE_MODE}" >> "${GITHUB_OUTPUT}"
+          echo "min_supported_version=${MIN_SUPPORTED_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "force_message=${FORCE_MESSAGE}" >> "${GITHUB_OUTPUT}"
           echo "notes_b64=${NOTES_B64}" >> "${GITHUB_OUTPUT}"
           echo "sync_github_release=${SYNC_GH_RELEASE}" >> "${GITHUB_OUTPUT}"
 
@@ -222,11 +307,16 @@ jobs:
             echo "复用已存在的草稿 GitHub Release: ${RELEASE_TAG}"
             echo "is_draft=true" >> "${GITHUB_OUTPUT}"
           else
-            echo "创建草稿 GitHub Release: ${RELEASE_TAG}"
+            echo "创建草稿 GitHub Release: ${RELEASE_TAG} (prerelease=${{ steps.meta.outputs.is_prerelease }})"
+            PRERELEASE_FLAG=()
+            if [[ "${{ steps.meta.outputs.is_prerelease }}" == "true" ]]; then
+              PRERELEASE_FLAG=(--prerelease)
+            fi
             gh release create "${RELEASE_TAG}" \
               --repo "${{ github.repository }}" \
               --draft \
               --verify-tag \
+              "${PRERELEASE_FLAG[@]}" \
               --title "${RELEASE_TAG}" \
               --notes-file "${RUNNER_TEMP}/release-notes.md"
             echo "is_draft=true" >> "${GITHUB_OUTPUT}"
@@ -245,6 +335,13 @@ jobs:
         uses: crabnebula-dev/cloud-release@v0
         with:
           command: release draft ${{ env.CN_APPLICATION }} ${{ steps.meta.outputs.version }} ${{ steps.meta.outputs.channel_flag }} --notes-file ${{ runner.temp }}/release-notes.md
+          api-key: ${{ secrets.CN_API_KEY }}
+
+      - name: Upload cross-platform update-policy.json to CrabNebula Cloud
+        if: steps.check_draft.outcome != 'success'
+        uses: crabnebula-dev/cloud-release@v0
+        with:
+          command: release upload ${{ env.CN_APPLICATION }} ${{ steps.meta.outputs.version }} --file ${{ runner.temp }}/${{ env.UPDATE_POLICY_FILENAME }} ${{ steps.meta.outputs.channel_flag }}
           api-key: ${{ secrets.CN_API_KEY }}
 
   build-windows:
@@ -480,6 +577,10 @@ jobs:
 
           jq -n \
             --arg version "${{ needs.draft.outputs.version }}" \
+            --arg channel "${{ needs.draft.outputs.channel_label }}" \
+            --arg updateMode "${{ needs.draft.outputs.update_mode }}" \
+            --arg minSupportedVersion "${{ needs.draft.outputs.min_supported_version }}" \
+            --arg forceMessage "${{ needs.draft.outputs.force_message }}" \
             --arg notes "${RELEASE_NOTES}" \
             --arg pubDate "${PUB_DATE}" \
             --arg url "${DOWNLOAD_URL}" \
@@ -488,6 +589,10 @@ jobs:
             --argjson fileSize "${FILE_SIZE}" \
             '{
               version: $version,
+              channel: $channel,
+              updateMode: $updateMode,
+              minSupportedVersion: (if ($minSupportedVersion | length) > 0 then $minSupportedVersion else null end),
+              forceMessage: (if ($forceMessage | length) > 0 then $forceMessage else null end),
               notes: $notes,
               pubDate: $pubDate,
               url: $url,
@@ -609,6 +714,10 @@ jobs:
           NOTES_B64: ${{ needs.draft.outputs.notes_b64 }}
           RELEASE_VERSION: ${{ needs.draft.outputs.version }}
           RELEASE_CHANNEL: ${{ needs.draft.outputs.channel }}
+          RELEASE_CHANNEL_LABEL: ${{ needs.draft.outputs.channel_label }}
+          RELEASE_UPDATE_MODE: ${{ needs.draft.outputs.update_mode }}
+          RELEASE_MIN_SUPPORTED_VERSION: ${{ needs.draft.outputs.min_supported_version }}
+          RELEASE_FORCE_MESSAGE: ${{ needs.draft.outputs.force_message }}
           BUNDLE_ID: ${{ steps.xcode.outputs.bundle_id }}
           IOS_SCHEME: ${{ steps.xcode.outputs.scheme }}
         run: |
@@ -657,6 +766,10 @@ jobs:
 
           jq -n \
             --arg version "${RELEASE_VERSION}" \
+            --arg channel "${RELEASE_CHANNEL_LABEL}" \
+            --arg updateMode "${RELEASE_UPDATE_MODE}" \
+            --arg minSupportedVersion "${RELEASE_MIN_SUPPORTED_VERSION}" \
+            --arg forceMessage "${RELEASE_FORCE_MESSAGE}" \
             --arg notes "${RELEASE_NOTES}" \
             --arg pubDate "${PUB_DATE}" \
             --arg url "${DOWNLOAD_URL}" \
@@ -665,6 +778,10 @@ jobs:
             --argjson fileSize "${FILE_SIZE}" \
             '{
               version: $version,
+              channel: $channel,
+              updateMode: $updateMode,
+              minSupportedVersion: (if ($minSupportedVersion | length) > 0 then $minSupportedVersion else null end),
+              forceMessage: (if ($forceMessage | length) > 0 then $forceMessage else null end),
               notes: $notes,
               pubDate: $pubDate,
               url: $url,
